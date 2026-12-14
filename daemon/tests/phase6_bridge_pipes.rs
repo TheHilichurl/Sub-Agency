@@ -70,10 +70,13 @@ async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
     let mcp_pipe = format!(r"\\.\pipe\bbx_test_mcp_{uid}");
     let nat_pipe = format!(r"\\.\pipe\bbx_test_nat_{uid}");
     let mutex_name = format!(r"Local\BbxTestMutex_{uid}");
+    let app_data_override = root.join("appdata");
 
     // 1. Spawn shim WITHOUT pre-starting BlindboxBridge.exe -> tests auto_start_bridge!
     let mut shim1 = Command::new(&shim_exe)
-        .env("BLINDBOX_BRIDGE_ROOT", root)
+        .current_dir(root)
+        .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data_override)
+        .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
         .env("BLINDBOX_WORKSPACE", root)
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
@@ -122,7 +125,9 @@ async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
 
     // 2. Spawn shim2 -> connects to the SAME running BlindboxBridge; src/target.rs must NOT be deadlocked!
     let mut shim2 = Command::new(&shim_exe)
-        .env("BLINDBOX_BRIDGE_ROOT", root)
+        .current_dir(root)
+        .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data_override)
+        .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
         .env("BLINDBOX_WORKSPACE", root)
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
@@ -165,7 +170,7 @@ async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
     let _ = shim2.wait().await;
 
     // Cleanly stop ONLY the isolated BlindboxBridge.exe PID spawned by this test
-    if let Ok(pid_str) = std::fs::read_to_string(root.join(".blindbox/bridge.pid")) {
+    if let Ok(pid_str) = std::fs::read_to_string(app_data_override.join("bridge.pid")) {
         let pid_str = pid_str.trim();
         if !pid_str.is_empty() {
             let _ = std::process::Command::new("taskkill")

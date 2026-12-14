@@ -1,9 +1,13 @@
+use crate::bootstrap::{
+    auto_provision_mcp_configs, build_single_exe_mcp_entry, check_extension_readiness,
+    provision_native_messaging,
+};
 use crate::config::{ArchitectMode, ConfigManager, SlotDefinition, SlotsConfig, StorageMode};
+use crate::desktop::launcher::BrowserLauncher;
 use crate::desktop::profiles::discover_browser_profiles;
 use crate::desktop::tray::OperatorController;
 use crate::native_msg::{
-    install_native_host_manifest, uninstall_native_host_registry, NativeMessagingMultiplexer,
-    PINNED_EXTENSION_ID,
+    uninstall_native_host_registry, NativeMessagingMultiplexer, PINNED_EXTENSION_ID,
 };
 use rand::Rng;
 use serde::Deserialize;
@@ -41,6 +45,12 @@ struct ConfigPatch {
 #[derive(Debug, Deserialize)]
 struct SaveSlotsBody {
     slots: Vec<SlotDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenExtensionsBody {
+    browser: Option<String>,
+    profile_directory: Option<String>,
 }
 
 pub async fn start_dashboard_server(
@@ -243,14 +253,8 @@ async fn handle_http_connection(
             }
         }
         ("POST", "/api/setup/register") => {
-            let native_host_exe = resolve_native_host_exe(&ctx.bridge_root);
-            let manifest_path = ctx.bridge_root.join("config").join("native_host_manifest.json");
-            match install_native_host_manifest(
-                &manifest_path,
-                &native_host_exe,
-                PINNED_EXTENSION_ID,
-                true,
-            ) {
+            let exe_path = std::env::current_exe().unwrap_or_else(|_| ctx.bridge_root.join("BlindboxBridge.exe"));
+            match provision_native_messaging(&ctx.bridge_root, &exe_path, true) {
                 Ok(written) => write_json_response(
                     &mut w,
                     "200 OK",
@@ -278,9 +282,69 @@ async fn handle_http_connection(
                     .await
             }
         },
+        ("GET", "/api/readiness") => {
+            let slots = ctx.config.get().slots.slots;
+            let readiness = check_extension_readiness(&slots);
+            let ext_dir = ctx.bridge_root.join("extension");
+            write_json_response(
+                &mut w,
+                "200 OK",
+                &json!({
+                    "extension_id": PINNED_EXTENSION_ID,
+                    "extension_dir": ext_dir,
+                    "profiles": readiness,
+                }),
+            )
+            .await
+        }
+        ("POST", "/api/setup/patch-mcp") => {
+            let exe_path = std::env::current_exe().unwrap_or_else(|_| ctx.bridge_root.join("BlindboxBridge.exe"));
+            let results = auto_provision_mcp_configs(&exe_path);
+            write_json_response(
+                &mut w,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "patched": results,
+                }),
+            )
+            .await
+        }
+        ("POST", "/api/setup/open-extensions") => {
+            let req: OpenExtensionsBody = serde_json::from_slice(&body).unwrap_or(OpenExtensionsBody {
+                browser: None,
+                profile_directory: None,
+            });
+            let is_edge = req.browser.as_deref() == Some("edge");
+            let configured_browser = if is_edge {
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+            } else {
+                ""
+            };
+            let exe_res = BrowserLauncher::detect_browser_executable(configured_browser)
+                .or_else(|_| BrowserLauncher::detect_browser_executable(&ctx.config.get().system.browser_executable));
+            match exe_res {
+                Ok(browser_exe) => {
+                    let mut args = Vec::new();
+                    if let Some(prof) = req.profile_directory.as_deref().filter(|s| !s.trim().is_empty()) {
+                        args.push(format!("--profile-directory={}", prof.trim()));
+                    }
+                    let url = if is_edge { "edge://extensions" } else { "chrome://extensions" };
+                    args.push(url.to_string());
+                    if let Err(err) = BrowserLauncher::validate_launch_args(&args) {
+                        return write_http_response(&mut w, "400 Bad Request", "text/plain", err.to_string().as_bytes()).await;
+                    }
+                    match std::process::Command::new(&browser_exe).args(&args).spawn() {
+                        Ok(_) => write_json_response(&mut w, "200 OK", &json!({ "ok": true, "url": url })).await,
+                        Err(err) => write_http_response(&mut w, "500 Internal Server Error", "text/plain", err.to_string().as_bytes()).await,
+                    }
+                }
+                Err(err) => write_http_response(&mut w, "404 Not Found", "text/plain", err.to_string().as_bytes()).await,
+            }
+        }
         ("GET", "/api/setup/mcp-snippet") => {
-            let shim_exe = resolve_mcp_shim_exe(&ctx.bridge_root);
-            let snippet = build_antigravity_mcp_snippet(&shim_exe, &ctx.bridge_root);
+            let exe_path = std::env::current_exe().unwrap_or_else(|_| ctx.bridge_root.join("BlindboxBridge.exe"));
+            let snippet = build_antigravity_mcp_snippet(&exe_path, &ctx.bridge_root);
             write_json_response(&mut w, "200 OK", &json!({ "mcp_config": snippet })).await
         }
         _ => write_http_response(&mut w, "404 Not Found", "text/plain", b"Not Found").await,
@@ -311,16 +375,10 @@ pub fn resolve_mcp_shim_exe(bridge_root: &Path) -> PathBuf {
     bridge_root.join("blindbox-mcp-shim.exe")
 }
 
-pub fn build_antigravity_mcp_snippet(shim_exe: &Path, bridge_root: &Path) -> Value {
+pub fn build_antigravity_mcp_snippet(exe_path: &Path, _bridge_root: &Path) -> Value {
     json!({
         "mcpServers": {
-            "blindbox-broker": {
-                "command": shim_exe.to_string_lossy(),
-                "args": [],
-                "env": {
-                    "BLINDBOX_BRIDGE_ROOT": bridge_root.to_string_lossy()
-                }
-            }
+            "blindbox-broker": build_single_exe_mcp_entry(exe_path)
         }
     })
 }

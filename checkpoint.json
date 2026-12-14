@@ -1,98 +1,37 @@
 {
   "project": "blindbox-broker",
-  "current_phase": 6,
+  "current_phase": 7,
   "phases": {
-    "1": {
-      "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server",
+    "1": { "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server", "status": "COMPLETED", "commit": "b7dd767" },
+    "2": { "name": "Native Messaging Host, IPC Multiplexer & Extension MV3 Skeleton", "status": "COMPLETED", "commit": "8c75efb" },
+    "3": { "name": "Content Script DOM Adapter, Delimiter Framing & 3-Signal Completion Detector", "status": "COMPLETED", "commit": "7addb1e" },
+    "4": { "name": "Virtual Desktop, Hibernation, Recycling, Asset Diet & Circuit Breaker", "status": "COMPLETED", "commit": "907c76f" },
+    "5": { "name": "Storage Bridge (DriveSyncBridge), TTL GC & Windows System Tray UI", "status": "COMPLETED", "commit": "46dc4f1" },
+    "6": { "name": "Audit Hardening, Named Pipe Bridge Shims, Local Dashboard & Portable Release Bundle", "status": "COMPLETED", "commit": "88f7416" },
+    "7": {
+      "name": "Single Self-Configuring Multi-Call Executable (BlindboxBridge.exe) & Per-Session Multi-Repo Locking",
       "status": "COMPLETED",
-      "commit": "b7dd767",
+      "commit": "phase-7",
       "files": [
+        "daemon/build.rs",
         "daemon/Cargo.toml",
         "daemon/src/lib.rs",
-        "daemon/src/main.rs",
-        "daemon/src/config/mod.rs",
+        "daemon/src/bootstrap/assets.rs",
+        "daemon/src/bootstrap/mod.rs",
         "daemon/src/lock/mod.rs",
         "daemon/src/blindbox/mod.rs",
-        "daemon/src/broker/models.rs",
-        "daemon/src/broker/lifecycle.rs",
         "daemon/src/broker/mod.rs",
         "daemon/src/mcp/mod.rs",
-        "daemon/src/storage/mod.rs",
-        "daemon/tests/phase1_mcp_integration.rs"
-      ],
-      "verification": "cargo test: passed"
-    },
-    "2": {
-      "name": "Native Messaging Host, IPC Multiplexer & Extension MV3 Skeleton",
-      "status": "COMPLETED",
-      "commit": "8c75efb",
-      "files": [
-        "daemon/src/native_msg/framing.rs",
-        "daemon/src/native_msg/protocol.rs",
-        "daemon/src/native_msg/mod.rs",
-        "daemon/tests/phase2_native_messaging.rs"
-      ],
-      "verification": "cargo test + extension test: passed"
-    },
-    "3": {
-      "name": "Content Script DOM Adapter, Delimiter Framing & 3-Signal Completion Detector",
-      "status": "COMPLETED",
-      "commit": "7addb1e",
-      "files": [
-        "extension/src/shared/delimiter.ts",
-        "extension/src/content/domAdapter.ts",
-        "extension/src/content/injector.ts",
-        "extension/src/content/completionDetector.ts",
-        "daemon/tests/phase3_end_to_end.rs"
-      ],
-      "verification": "extension + daemon E2E: passed"
-    },
-    "4": {
-      "name": "Virtual Desktop, Hibernation, Recycling, Asset Diet & Circuit Breaker",
-      "status": "COMPLETED",
-      "commit": "907c76f",
-      "files": [
-        "daemon/src/desktop/launcher.rs",
-        "daemon/src/desktop/virtual_desktop.rs",
-        "daemon/tests/phase4_resilience.rs"
-      ],
-      "verification": "extension + daemon resilience tests: passed"
-    },
-    "5": {
-      "name": "Storage Bridge (DriveSyncBridge), TTL GC & Windows System Tray UI",
-      "status": "COMPLETED",
-      "commit": "46dc4f1",
-      "files": [
-        "daemon/src/storage/mod.rs",
-        "daemon/src/blindbox/gc.rs",
         "daemon/src/desktop/tray.rs",
-        "daemon/tests/phase5_storage_gc_tray.rs",
-        "README.md"
-      ],
-      "verification": "extension + daemon phase5 tests: passed"
-    },
-    "6": {
-      "name": "Audit Hardening, Named Pipe Bridge Shims, Local Dashboard & Portable Release Bundle",
-      "status": "COMPLETED",
-      "commit": "pending-commit",
-      "files": [
-        "AUDIT_REPORT.md",
-        "config/selectors.json",
-        "extension/selectors.json",
-        "extension/manifest.json",
-        "extension/rules/asset_diet.json",
-        "daemon/src/bin/blindbox_bridge.rs",
-        "daemon/src/bin/blindbox_mcp_shim.rs",
-        "daemon/src/bin/blindbox_native_host.rs",
-        "daemon/src/desktop/profiles.rs",
         "daemon/src/desktop/dashboard.rs",
         "daemon/src/desktop/dashboard.html",
+        "daemon/src/bin/blindbox_bridge.rs",
         "daemon/tests/phase6_bridge_pipes.rs",
-        "scripts/live_smoke_test.ps1",
-        "scripts/package_release.ps1",
-        "scripts/installer.iss"
+        "daemon/tests/phase7_single_exe.rs",
+        "scripts/build_single_exe.ps1",
+        "README.md"
       ],
-      "verification": "extension 12/12 passed; rust 18/18 passed; release binaries built (BlindboxBridge.exe PE Subsystem=2 WINDOWS_GUI); isolated %TEMP% portable bundle verified end-to-end"
+      "verification": "extension 12/12 passed; rust 21/21 passed; dist/BlindboxBridge.exe 2,707,968 bytes (2.58 MB, WINDOWS_GUI=2); live 1-file isolated smoke test passed"
     }
   }
 }

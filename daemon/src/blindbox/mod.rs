@@ -1,7 +1,7 @@
 pub mod gc;
 
 use crate::broker::models::{Envelope, TargetFiles};
-use crate::lock::canonicalize_relative_path;
+use crate::lock::resolve_workspace_target;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,20 @@ impl BlindboxPackager {
         })
     }
 
+    pub fn with_jobs_root(
+        default_workspace: impl AsRef<Path>,
+        jobs_root: impl AsRef<Path>,
+    ) -> Result<Self, BlindboxError> {
+        let workspace_root = std::fs::canonicalize(default_workspace.as_ref())
+            .unwrap_or_else(|_| default_workspace.as_ref().to_path_buf());
+        std::fs::create_dir_all(jobs_root.as_ref())?;
+        let jobs_root = std::fs::canonicalize(jobs_root.as_ref())?;
+        Ok(Self {
+            workspace_root,
+            jobs_root,
+        })
+    }
+
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
@@ -79,6 +93,16 @@ impl BlindboxPackager {
         instruction: &str,
         target_files: &TargetFiles,
     ) -> Result<PathBuf, BlindboxError> {
+        self.package_job_in_workspace(&self.workspace_root, envelope, instruction, target_files)
+    }
+
+    pub fn package_job_in_workspace(
+        &self,
+        workspace_root: &Path,
+        envelope: &Envelope,
+        instruction: &str,
+        target_files: &TargetFiles,
+    ) -> Result<PathBuf, BlindboxError> {
         let job_dir = self.job_dir(&envelope.job_id);
         let context_dir = job_dir.join("context");
         let output_dir = job_dir.join("output");
@@ -89,30 +113,29 @@ impl BlindboxPackager {
         std::fs::write(job_dir.join("manifest.json"), manifest_bytes)?;
         std::fs::write(job_dir.join("instruction.md"), instruction.as_bytes())?;
 
-        let mut unique_files = BTreeSet::new();
-        for p in &target_files.read_only {
-            unique_files.insert(canonicalize_relative_path(p).map_err(|e| BlindboxError::Path(e.to_string()))?);
-        }
-        for p in &target_files.write_intent {
-            unique_files.insert(canonicalize_relative_path(p).map_err(|e| BlindboxError::Path(e.to_string()))?);
+        let mut unique_files: Vec<(PathBuf, String)> = Vec::new();
+        let mut seen_rel = BTreeSet::new();
+        for raw in target_files
+            .read_only
+            .iter()
+            .chain(target_files.write_intent.iter())
+        {
+            let resolved = resolve_workspace_target(workspace_root, raw)
+                .map_err(|e| BlindboxError::Path(e.to_string()))?;
+            if seen_rel.insert(resolved.context_rel.clone()) {
+                unique_files.push((resolved.source_path, resolved.context_rel));
+            }
         }
 
-        for rel in unique_files {
-            let src = self.workspace_root.join(&rel);
+        for (src, rel) in unique_files {
             if !src.is_file() {
                 return Err(BlindboxError::MissingSourceFile(rel));
-            }
-            let canon_src = std::fs::canonicalize(&src)?;
-            if !canon_src.starts_with(&self.workspace_root) {
-                return Err(BlindboxError::Path(format!(
-                    "resolved path escapes workspace root: {rel}"
-                )));
             }
             let dst = context_dir.join(&rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::copy(&canon_src, &dst)?;
+            std::fs::copy(&src, &dst)?;
         }
 
         Ok(job_dir)

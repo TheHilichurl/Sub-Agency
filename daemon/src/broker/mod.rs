@@ -9,7 +9,7 @@ use crate::broker::models::{
     SlotState, TargetFiles,
 };
 use crate::config::{ConfigManager, RuntimeConfig, StorageMode};
-use crate::lock::{canonicalize_relative_path, FileLockManager, LockError};
+use crate::lock::{resolve_workspace_target, FileLockManager, LockError};
 use crate::storage::{StorageBridge, StorageRouter};
 use chrono::Utc;
 use rand::Rng;
@@ -129,6 +129,8 @@ struct QueuedJobMeta {
     instruction_path: PathBuf,
     context_dir: PathBuf,
     session_id: Option<String>,
+    read_lock_keys: Vec<String>,
+    write_lock_keys: Vec<String>,
 }
 
 struct BrokerState {
@@ -372,7 +374,8 @@ impl Broker {
         batch_id: Option<String>,
         tasks: Vec<DispatchTaskInput>,
     ) -> Result<DispatchResponse, BrokerError> {
-        self.dispatch_blindbox_with_session(batch_id, tasks, None).await
+        self.dispatch_blindbox_with_context(batch_id, tasks, None, None)
+            .await
     }
 
     pub async fn dispatch_blindbox_with_session(
@@ -381,11 +384,27 @@ impl Broker {
         tasks: Vec<DispatchTaskInput>,
         session_id: Option<String>,
     ) -> Result<DispatchResponse, BrokerError> {
+        self.dispatch_blindbox_with_context(batch_id, tasks, session_id, None)
+            .await
+    }
+
+    pub async fn dispatch_blindbox_with_context(
+        self: &Arc<Self>,
+        batch_id: Option<String>,
+        tasks: Vec<DispatchTaskInput>,
+        session_id: Option<String>,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<DispatchResponse, BrokerError> {
         if tasks.is_empty() {
             return Err(BrokerError::InvalidRequest(
                 "tasks array must not be empty".into(),
             ));
         }
+
+        let effective_ws = workspace_root
+            .unwrap_or_else(|| self.packager.workspace_root().to_path_buf());
+        let canon_ws = std::fs::canonicalize(&effective_ws).unwrap_or_else(|_| effective_ws.clone());
+        let jobs_inside_ws = self.packager.jobs_root().starts_with(&canon_ws);
 
         let batch_id = batch_id.unwrap_or_else(|| format!("batch_{}", ulid::Ulid::new()));
         let cfg = self.config.get();
@@ -402,12 +421,19 @@ impl Broker {
             }
 
             let mut read_only = Vec::with_capacity(task.read_files.len());
+            let mut read_lock_keys = Vec::with_capacity(task.read_files.len());
             for raw in &task.read_files {
-                read_only.push(canonicalize_relative_path(raw)?);
+                let resolved = resolve_workspace_target(&canon_ws, raw)?;
+                read_only.push(resolved.context_rel);
+                read_lock_keys.push(resolved.lock_key);
             }
+
             let mut write_intent = Vec::with_capacity(task.write_files.len());
+            let mut write_lock_keys = Vec::with_capacity(task.write_files.len());
             for raw in &task.write_files {
-                write_intent.push(canonicalize_relative_path(raw)?);
+                let resolved = resolve_workspace_target(&canon_ws, raw)?;
+                write_intent.push(resolved.context_rel);
+                write_lock_keys.push(resolved.lock_key);
             }
 
             let job_id = format!("job_{}", ulid::Ulid::new());
@@ -422,11 +448,34 @@ impl Broker {
 
             let acquired = self
                 .locks
-                .try_acquire(&job_id, &read_only, &write_intent)?;
+                .try_acquire_keys(&job_id, &read_lock_keys, &write_lock_keys)?;
             let initial_status = if acquired {
                 JobStatus::Queued
             } else {
                 JobStatus::LockWait
+            };
+
+            let job_dir_path = self.packager.job_dir(&job_id);
+            let (input_ref, output_ref, summary_ref) = if jobs_inside_ws {
+                (
+                    format!(".blindbox/jobs/{job_id}"),
+                    format!(".blindbox/jobs/{job_id}/output/artifact.md"),
+                    format!(".blindbox/jobs/{job_id}/output/summary.txt"),
+                )
+            } else {
+                (
+                    job_dir_path.to_string_lossy().to_string(),
+                    job_dir_path
+                        .join("output")
+                        .join("artifact.md")
+                        .to_string_lossy()
+                        .to_string(),
+                    job_dir_path
+                        .join("output")
+                        .join("summary.txt")
+                        .to_string_lossy()
+                        .to_string(),
+                )
             };
 
             let mut envelope = Envelope {
@@ -436,10 +485,10 @@ impl Broker {
                 assigned_slot_id: None,
                 status: initial_status,
                 target_files: target_files.clone(),
-                input_ref: format!(".blindbox/jobs/{job_id}"),
+                input_ref,
                 drive_folder_id: None,
-                output_ref: format!(".blindbox/jobs/{job_id}/output/artifact.md"),
-                summary_ref: format!(".blindbox/jobs/{job_id}/output/summary.txt"),
+                output_ref,
+                summary_ref,
                 delimiter_nonce,
                 attempt: 1,
                 max_retries: cfg.system.max_retries,
@@ -449,10 +498,17 @@ impl Broker {
                 updated_at: now,
             };
 
-            let job_dir = match self
-                .packager
-                .package_job(&envelope, &task.instruction, &target_files)
-            {
+            let raw_target_files = TargetFiles {
+                read_only: task.read_files,
+                write_intent: task.write_files,
+            };
+
+            let job_dir = match self.packager.package_job_in_workspace(
+                &canon_ws,
+                &envelope,
+                &task.instruction,
+                &raw_target_files,
+            ) {
                 Ok(dir) => dir,
                 Err(err) => {
                     let _ = self.locks.release_job(&job_id);
@@ -477,6 +533,8 @@ impl Broker {
                         instruction_path: job_dir.join("instruction.md"),
                         context_dir: job_dir.join("context"),
                         session_id: session_id.clone(),
+                        read_lock_keys,
+                        write_lock_keys,
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -772,11 +830,20 @@ impl Broker {
                 if env.status != JobStatus::LockWait {
                     continue;
                 }
-                match self.locks.try_acquire(
-                    &jid,
-                    &env.target_files.read_only,
-                    &env.target_files.write_intent,
-                ) {
+                let (read_keys, write_keys) = guard
+                    .job_meta
+                    .get(&jid)
+                    .map(|m| (m.read_lock_keys.clone(), m.write_lock_keys.clone()))
+                    .unwrap_or_else(|| {
+                        (
+                            env.target_files.read_only.clone(),
+                            env.target_files.write_intent.clone(),
+                        )
+                    });
+                match self
+                    .locks
+                    .try_acquire_keys(&jid, &read_keys, &write_keys)
+                {
                     Ok(true) => {
                         let state = &mut *guard;
                         if let Some(j) = state.jobs.get_mut(&jid) {

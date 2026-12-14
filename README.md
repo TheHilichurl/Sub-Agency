@@ -1,43 +1,23 @@
-# blindbox-broker
+# BlindboxBridge (`blindbox-broker`)
 
-Actor-based Local Broker and Pass-by-Reference (Blindbox) Multi-Agent Orchestrator connecting Antigravity IDE (MCP `stdio`) with multi-profile Chromium Worker Slots via an Unpacked Manifest V3 Extension (`ISOLATED` world + Chrome Native Messaging).
+Actor-based Local Broker and Pass-by-Reference (Blindbox) Multi-Agent Orchestrator packaged as a **single self-configuring Windows executable (`BlindboxBridge.exe`)**.
 
-## Architecture Highlights
-- **Local-First & Zero Direct Codebase Mutation:** Workers receive immutable snapshots in `.blindbox/jobs/<job_id>/context/` and write outputs only to `.blindbox/jobs/<job_id>/output/`. Antigravity IDE acts as the sole Gatekeeper.
-- **Zero-CDP / Native Browser Integrity:** No Playwright, Puppeteer, Selenium, or `--remote-debugging-port`. All browser interaction happens inside the MV3 extension over 4-byte little-endian Chrome Native Messaging.
-- **Shared-Process & Anti-Throttling:** Multiple `--profile-directory` windows share one Chromium `--user-data-dir` process at `1280x720`, isolated onto a secondary Windows Virtual Desktop via COM `IVirtualDesktopManager`.
-- **Atomic File Ownership Locks:** Lexicographically ordered all-or-nothing `read_only` / `write_intent` locks prevent deadlocks and race conditions.
-- **Pluggable Storage & Resilience:** Switch live between `local_direct` and `drive_sync_bridge` (with exclusive OS file-handle + stability barriers), plus lazy tab scaling, idle hibernation, stateless tab recycling, Circuit Breaker (`QUARANTINED` + auto re-queue), TTL GC, and Windows System Tray controls.
+## 1-Step Usage (Zero Manual Setup)
+1. Double-click `BlindboxBridge.exe` (built via `scripts/build_single_exe.ps1` into `dist/BlindboxBridge.exe`).
+   - Runs silently in the Windows System Tray (`WINDOWS_GUI`, no console window).
+   - Auto-extracts the embedded MV3 Extension and config templates into `%LOCALAPPDATA%\BlindboxBridge\`.
+   - Self-heals HKCU Chrome & Edge Native Messaging Registry pointing directly to `BlindboxBridge.exe`.
+   - Auto-discovers Chrome/Edge profiles into `config\slots.toml` and auto-patches `mcp_config.json` (creating a `.bak` backup) with `"command": "<BlindboxBridge.exe>"`, `"args": ["--mcp-shim"]`.
+2. Open **Control Dashboard** from the Tray icon to enable worker slots and click **1-Click Open Extensions** once per profile to load `%LOCALAPPDATA%\BlindboxBridge\extension` (pinned Extension ID: `bbedopggmiinphanmhaojfgjkchhpjbn`).
 
-## Build
-### 1. Local Daemon (Rust)
+## Multi-Call Modes of `BlindboxBridge.exe`
+- **Default (no args):** Starts Core Bridge + System Tray + Named Pipe IPC + Local Control Dashboard (or opens Dashboard if already running).
+- **`--mcp-shim`:** Thin JSON-RPC 2.0 `stdio` relay for Antigravity IDE (forwards per-session `workspace_root` to the Core Bridge and auto-starts it if offline).
+- **`chrome-extension://...` / `--native-host`:** Chrome/Edge Native Messaging 4-byte LE relay to `\\.\pipe\blindbox_bridge_native`.
+- **`--status` / `--uninstall`:** Prints JSON status or cleanly removes HKCU Registry keys, Antigravity MCP entry, and stops the running bridge.
+
+## Build & Verify from Source
 ```powershell
-Set-Location daemon
-cargo test
-cargo build --release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_single_exe.ps1
+Set-Location daemon; cargo test
 ```
-Binary output: `daemon/target/release/blindbox-broker.exe`.
-
-### 2. Unpacked Extension MV3 (TypeScript)
-```powershell
-Set-Location extension
-npm install
-npm run typecheck
-npm run build
-npm test
-```
-Load `extension/` as an unpacked extension in Chrome/Edge (`chrome://extensions` -> Developer Mode -> Load unpacked) and note the generated Extension ID.
-
-## Register Native Messaging Host (Windows)
-```powershell
-.\daemon\target\release\blindbox-broker.exe install-native-host <EXTENSION_ID> --register
-```
-This writes `config/native_host_manifest.json` and registers `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker` (and Edge).
-
-## Configuration
-- `config/system.toml`: Master Switch, `architect_mode` (`ide_led` | `web_led`), `storage_mode` (`local_direct` | `drive_sync_bridge`), timeouts, jitter, `idle_ttl_sec`, `heap_recycle_threshold_mb`, `blindbox_ttl_hours`, and `virtual_desktop_index`.
-- `config/slots.toml`: Maps `slot_id`, `profile_directory`, `role`, optional `proxy_url`, `priority`, and `target_url`.
-
-## Antigravity IDE MCP Setup
-Run `blindbox-broker.exe mcp` (set `BLINDBOX_WORKSPACE` to your target project root) as a `stdio` MCP server exposing:
-`list_capabilities`, `dispatch_blindbox`, `await_blindbox`, `read_summary`, `release_lock`, and `cancel_job`.

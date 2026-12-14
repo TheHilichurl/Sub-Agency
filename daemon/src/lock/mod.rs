@@ -83,6 +83,102 @@ pub fn canonicalize_relative_path(raw: &str) -> Result<String, LockError> {
     Ok(segments.join("/"))
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedTargetPath {
+    pub lock_key: String,
+    pub source_path: PathBuf,
+    pub context_rel: String,
+}
+
+fn normalize_canonical_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+    #[cfg(windows)]
+    {
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_string()
+    }
+}
+
+/// Resolves a relative or explicit absolute target path against a specific `workspace_root`
+/// into an unambiguous canonical lock key so concurrent multi-repo sessions never collide.
+pub fn resolve_workspace_target(
+    workspace_root: &Path,
+    raw: &str,
+) -> Result<ResolvedTargetPath, LockError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LockError::InvalidPath(
+            raw.into(),
+            "path must not be empty".into(),
+        ));
+    }
+
+    let canon_ws = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let norm = trimmed.replace('\\', "/");
+    let is_abs = norm.starts_with('/')
+        || norm.starts_with("//")
+        || (norm.len() >= 2 && norm.as_bytes()[1] == b':');
+
+    if !is_abs {
+        let rel = canonicalize_relative_path(trimmed)?;
+        let candidate = canon_ws.join(&rel);
+        let canon_target = if candidate.exists() {
+            let c = std::fs::canonicalize(&candidate)?;
+            if !c.starts_with(&canon_ws) {
+                return Err(LockError::InvalidPath(
+                    raw.into(),
+                    "resolved path escapes workspace root".into(),
+                ));
+            }
+            c
+        } else {
+            candidate
+        };
+        return Ok(ResolvedTargetPath {
+            lock_key: normalize_canonical_key(&canon_target),
+            source_path: canon_target,
+            context_rel: rel,
+        });
+    }
+
+    // Explicit absolute path: reject '..' and reserved directories
+    for seg in norm.split('/') {
+        if seg == ".." {
+            return Err(LockError::InvalidPath(
+                raw.into(),
+                "parent directory traversal '..' is forbidden".into(),
+            ));
+        }
+        if seg == ".blindbox" || seg == ".git" {
+            return Err(LockError::InvalidPath(
+                raw.into(),
+                "cannot lock reserved internal directory".into(),
+            ));
+        }
+    }
+
+    let abs_path = PathBuf::from(trimmed);
+    let canon_target = if abs_path.exists() {
+        std::fs::canonicalize(&abs_path)?
+    } else {
+        abs_path
+    };
+    let lock_key = normalize_canonical_key(&canon_target);
+    let sanitized_rel = format!(
+        "_abs/{}",
+        lock_key.replace(':', "").trim_start_matches('/')
+    );
+    Ok(ResolvedTargetPath {
+        lock_key,
+        source_path: canon_target,
+        context_rel: sanitized_rel,
+    })
+}
+
 pub struct FileLockManager {
     state_path: Option<PathBuf>,
     entries: Mutex<BTreeMap<String, FileLockEntry>>,
@@ -126,14 +222,29 @@ impl FileLockManager {
         read_only: &[String],
         write_intent: &[String],
     ) -> Result<bool, LockError> {
-        let mut required: BTreeMap<String, LockMode> = BTreeMap::new();
+        let mut read_keys = Vec::with_capacity(read_only.len());
         for raw in read_only {
-            let canon = canonicalize_relative_path(raw)?;
-            required.entry(canon).or_insert(LockMode::ReadOnly);
+            read_keys.push(canonicalize_relative_path(raw)?);
         }
+        let mut write_keys = Vec::with_capacity(write_intent.len());
         for raw in write_intent {
-            let canon = canonicalize_relative_path(raw)?;
-            required.insert(canon, LockMode::WriteIntent);
+            write_keys.push(canonicalize_relative_path(raw)?);
+        }
+        self.try_acquire_keys(job_id, &read_keys, &write_keys)
+    }
+
+    pub fn try_acquire_keys(
+        &self,
+        job_id: &str,
+        read_keys: &[String],
+        write_keys: &[String],
+    ) -> Result<bool, LockError> {
+        let mut required: BTreeMap<String, LockMode> = BTreeMap::new();
+        for key in read_keys {
+            required.entry(key.clone()).or_insert(LockMode::ReadOnly);
+        }
+        for key in write_keys {
+            required.insert(key.clone(), LockMode::WriteIntent);
         }
 
         let mut guard = self.entries.lock().expect("lock manager mutex poisoned");

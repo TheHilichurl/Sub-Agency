@@ -2,75 +2,34 @@
 
 use blindbox_broker::blindbox::gc::BlindboxGc;
 use blindbox_broker::blindbox::BlindboxPackager;
+use blindbox_broker::bootstrap::{
+    candidate_antigravity_mcp_paths, resolve_app_data_dir, run_zero_touch_bootstrap,
+    unpatch_mcp_config_file,
+};
 use blindbox_broker::broker::Broker;
-use blindbox_broker::config::{ConfigManager, SlotsConfig, SystemConfig};
+use blindbox_broker::config::{ConfigManager, SlotsConfig};
 use blindbox_broker::desktop::dashboard::start_dashboard_server;
-use blindbox_broker::desktop::tray::{OperatorController, SingleInstanceGuard, SystemTrayHandle};
+use blindbox_broker::desktop::tray::{
+    open_url_in_default_browser, OperatorController, SingleInstanceGuard, SystemTrayHandle,
+};
 use blindbox_broker::lock::FileLockManager;
 use blindbox_broker::mcp::{start_mcp_named_pipe_server, DEFAULT_MCP_PIPE_NAME};
-use blindbox_broker::native_msg::{NativeMessagingMultiplexer, DEFAULT_NATIVE_PIPE_NAME};
+use blindbox_broker::native_msg::framing::{
+    read_native_frame, write_native_frame, DEFAULT_MAX_NATIVE_FRAME_BYTES,
+};
+use blindbox_broker::native_msg::{
+    uninstall_native_host_registry, NativeMessagingMultiplexer, DEFAULT_NATIVE_PIPE_NAME,
+};
+use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-fn resolve_bridge_root(args: &[String]) -> PathBuf {
-    for i in 0..args.len() {
-        if args[i] == "--root" {
-            if let Some(p) = args.get(i + 1) {
-                return PathBuf::from(p);
-            }
-        }
-    }
-    if let Ok(env_root) = std::env::var("BLINDBOX_BRIDGE_ROOT") {
-        if !env_root.trim().is_empty() {
-            return PathBuf::from(env_root);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("config").join("system.toml").is_file() {
-                return dir.to_path_buf();
-            }
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
+const MAX_BRIDGE_DOWNSTREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-fn resolve_workspace_root(args: &[String], bridge_root: &Path, cfg_target: &str) -> PathBuf {
-    for i in 0..args.len() {
-        if args[i] == "--workspace" {
-            if let Some(p) = args.get(i + 1) {
-                return PathBuf::from(p);
-            }
-        }
-    }
-    if let Ok(ws) = std::env::var("BLINDBOX_WORKSPACE") {
-        if !ws.trim().is_empty() {
-            return PathBuf::from(ws);
-        }
-    }
-    if !cfg_target.trim().is_empty() {
-        return PathBuf::from(cfg_target.trim());
-    }
-    bridge_root.to_path_buf()
-}
-
-fn ensure_default_configs(config_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(config_dir)?;
-    let sys_path = config_dir.join("system.toml");
-    if !sys_path.exists() {
-        let default_sys = toml::to_string_pretty(&SystemConfig::default())?;
-        std::fs::write(&sys_path, default_sys)?;
-    }
-    let slots_path = config_dir.join("slots.toml");
-    if !slots_path.exists() {
-        let default_slots = toml::to_string_pretty(&SlotsConfig::default())?;
-        std::fs::write(&slots_path, default_slots)?;
-    }
-    Ok(())
-}
-
-fn init_logging(workspace_root: &Path) {
-    let logs_dir = workspace_root.join(".blindbox").join("logs");
+fn init_logging(app_data_dir: &Path) {
+    let logs_dir = app_data_dir.join("logs");
     let _ = std::fs::create_dir_all(&logs_dir);
     let log_file = std::fs::OpenOptions::new()
         .create(true)
@@ -89,38 +48,321 @@ fn init_logging(workspace_root: &Path) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+#[cfg(windows)]
+async fn connect_or_autostart_pipe(
+    pipe_name: &str,
+    timeout_secs: u64,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::os::windows::process::CommandExt;
+    use tokio::net::windows::named_pipe::ClientOptions;
 
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let mut spawned = false;
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+
+    loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
+            }
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
+                if !spawned {
+                    spawned = true;
+                    let exe = std::env::current_exe()?;
+                    let mut cmd = std::process::Command::new(exe);
+                    // Spawn self with ZERO args -> Core Bridge mode, zero console flash
+                    cmd.stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+                    let _ = cmd.spawn()?;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("Timed out waiting for BlindboxBridge pipe {pipe_name}"),
+                    ));
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(70)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn run_native_host_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let pipe_name = std::env::var("BLINDBOX_NATIVE_PIPE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_NATIVE_PIPE_NAME.to_string());
+
+    #[cfg(windows)]
+    {
+        let pipe = connect_or_autostart_pipe(&pipe_name, 5).await?;
+        let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
+        let mut pipe_reader = BufReader::new(pipe_r);
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut stdout = tokio::io::stdout();
+
+        let up = tokio::spawn(async move {
+            while let Ok(Some(frame)) =
+                read_native_frame(&mut stdin, DEFAULT_MAX_NATIVE_FRAME_BYTES).await
+            {
+                if write_native_frame(&mut pipe_w, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let down = tokio::spawn(async move {
+            while let Ok(Some(frame)) =
+                read_native_frame(&mut pipe_reader, MAX_BRIDGE_DOWNSTREAM_FRAME_BYTES).await
+            {
+                if write_native_frame(&mut stdout, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        tokio::select! {
+            _ = up => {}
+            _ = down => {}
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = pipe_name;
+    }
+    Ok(())
+}
+
+fn resolve_session_workspace(args: &[String]) -> PathBuf {
+    for i in 0..args.len() {
+        if args[i] == "--workspace" {
+            if let Some(p) = args.get(i + 1) {
+                if !p.trim().is_empty() {
+                    return PathBuf::from(p.trim());
+                }
+            }
+        }
+    }
+    if let Ok(ws) = std::env::var("BLINDBOX_WORKSPACE") {
+        if !ws.trim().is_empty() {
+            return PathBuf::from(ws.trim());
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let pipe_name = std::env::var("BLINDBOX_MCP_PIPE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MCP_PIPE_NAME.to_string());
+
+    let session_ws = resolve_session_workspace(args);
+
+    #[cfg(windows)]
+    {
+        let pipe = connect_or_autostart_pipe(&pipe_name, 10).await?;
+        let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
+
+        let init_note = json!({
+            "jsonrpc": "2.0",
+            "method": "blindbox/session_init",
+            "params": {
+                "workspace_root": session_ws.to_string_lossy()
+            }
+        });
+        let mut init_line = serde_json::to_vec(&init_note)?;
+        init_line.push(b'\n');
+        pipe_w.write_all(&init_line).await?;
+        pipe_w.flush().await?;
+
+        let mut pipe_reader = BufReader::new(pipe_r);
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut stdout = tokio::io::stdout();
+
+        let up = tokio::spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if pipe_w.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if pipe_w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = pipe_w.shutdown().await;
+        });
+
+        let down = tokio::spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match pipe_reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if stdout.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if stdout.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        tokio::select! {
+            _ = up => {}
+            _ = down => {}
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_name, session_ws);
+    }
+    Ok(())
+}
+
+fn run_uninstall_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let pid_file = app_data_dir.join("bridge.pid");
+    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+        let pid_str = pid_str.trim();
+        if !pid_str.is_empty() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", pid_str])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    let _ = uninstall_native_host_registry();
+    for mcp_path in candidate_antigravity_mcp_paths() {
+        let _ = unpatch_mcp_config_file(&mcp_path);
+    }
+    Ok(())
+}
+
+async fn run_status_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let pid_file = app_data_dir.join("bridge.pid");
+    let dash_file = app_data_dir.join("dashboard.json");
+    let pid = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let dash = std::fs::read_to_string(&dash_file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+    let out = serde_json::to_string_pretty(&json!({
+        "app_data_dir": app_data_dir,
+        "bridge_pid": pid,
+        "dashboard": dash,
+    }))?;
+    let mut stdout = tokio::io::stdout();
+    let _ = stdout.write_all(out.as_bytes()).await;
+    let _ = stdout.write_all(b"\n").await;
+    let _ = stdout.flush().await;
+    Ok(())
+}
+
+async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let app_data_dir = resolve_app_data_dir();
     let mutex_name = args
         .windows(2)
         .find(|w| w[0] == "--mutex")
         .map(|w| w[1].clone())
-        .or_else(|| std::env::var("BLINDBOX_MUTEX_NAME").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            std::env::var("BLINDBOX_MUTEX_NAME")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| r"Local\BlindboxBridgeSingleInstance".to_string());
 
+    let no_tray = args.iter().any(|a| a == "--no-tray")
+        || std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() == Some("1");
+
     let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
-        // Another BlindboxBridge instance is already running.
+        // Already running -> open Local Control Dashboard in user's browser instead of failing silently
+        if !no_tray {
+            let dash_file = app_data_dir.join("dashboard.json");
+            if let Ok(txt) = std::fs::read_to_string(&dash_file) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if let Some(url) = val.get("url").and_then(serde_json::Value::as_str) {
+                        open_url_in_default_browser(url);
+                    }
+                }
+            }
+        }
         return Ok(());
     };
 
-    let bridge_root = resolve_bridge_root(&args);
-    ensure_default_configs(&bridge_root.join("config"))?;
+    init_logging(&app_data_dir);
 
-    let system_toml = bridge_root.join("config").join("system.toml");
-    let slots_toml = bridge_root.join("config").join("slots.toml");
+    let exe_path = std::env::current_exe()?;
+    let skip_host_provision =
+        std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() == Some("1");
+
+    let boot = run_zero_touch_bootstrap(&app_data_dir, &exe_path, skip_host_provision)?;
+    tracing::info!(
+        app_data_dir = %boot.app_data_dir.display(),
+        assets_updated = boot.assets_updated,
+        slots_discovered = boot.slots_auto_discovered,
+        "zero-touch bootstrap completed"
+    );
+
+    let system_toml = app_data_dir.join("config").join("system.toml");
+    let slots_toml = app_data_dir.join("config").join("slots.toml");
+    if !slots_toml.exists() {
+        let _ = std::fs::write(&slots_toml, toml::to_string_pretty(&SlotsConfig::default())?);
+    }
+
     let cfg = ConfigManager::load(&system_toml, &slots_toml)?;
     let _ = cfg.start_hot_reload();
-
+    let mut cfg_rx = cfg.subscribe();
     let sys_snapshot = cfg.get().system;
-    let workspace_root = resolve_workspace_root(&args, &bridge_root, &sys_snapshot.target_workspace);
-    init_logging(&workspace_root);
+
+    let default_ws = if !sys_snapshot.target_workspace.trim().is_empty() {
+        PathBuf::from(sys_snapshot.target_workspace.trim())
+    } else if let Ok(ws) = std::env::var("BLINDBOX_WORKSPACE") {
+        if !ws.trim().is_empty() {
+            PathBuf::from(ws.trim())
+        } else {
+            app_data_dir.clone()
+        }
+    } else {
+        app_data_dir.clone()
+    };
 
     let locks = Arc::new(FileLockManager::with_persistence(
-        workspace_root.join(".blindbox").join("locks").join("locks.json"),
+        app_data_dir.join("blindbox").join("locks").join("locks.json"),
     )?);
-    let packager = Arc::new(BlindboxPackager::new(&workspace_root)?);
+    let packager = Arc::new(BlindboxPackager::with_jobs_root(
+        &default_ws,
+        app_data_dir.join("blindbox").join("jobs"),
+    )?);
     let mux = NativeMessagingMultiplexer::new();
     let broker = Broker::new(
         Arc::clone(&cfg),
@@ -158,20 +400,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let controller = OperatorController::new(Arc::clone(&broker), Arc::clone(&cfg));
     let dash_info = start_dashboard_server(
         sys_snapshot.dashboard_port,
-        bridge_root.clone(),
+        app_data_dir.clone(),
         Arc::clone(&controller),
         Arc::clone(&cfg),
         Arc::clone(&mux),
     )
     .await?;
 
-    let pid_file = workspace_root.join(".blindbox").join("bridge.pid");
+    let pid_file = app_data_dir.join("bridge.pid");
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
 
-    let dash_file = workspace_root.join(".blindbox").join("dashboard.json");
+    let dash_file = app_data_dir.join("dashboard.json");
     let _ = std::fs::write(
         &dash_file,
-        serde_json::to_vec_pretty(&serde_json::json!({
+        serde_json::to_vec_pretty(&json!({
             "url": dash_info.url,
             "port": dash_info.port,
             "token": dash_info.token,
@@ -184,9 +426,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&locks),
         Arc::clone(&cfg),
     );
+    let broker_cfg_sync = Arc::clone(&broker);
+    let cfg_sync_handle = tokio::spawn(async move {
+        while cfg_rx.changed().await.is_ok() {
+            let next = cfg_rx.borrow().clone();
+            broker_cfg_sync.sync_slots_from_config(&next).await;
+        }
+    });
 
-    let no_tray = args.iter().any(|a| a == "--no-tray")
-        || std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() == Some("1");
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let tray = if no_tray {
         None
@@ -204,13 +451,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    tracing::info!(
-        bridge_root = %bridge_root.display(),
-        workspace = %workspace_root.display(),
-        dashboard = %dash_info.url,
-        "BlindboxBridge started"
-    );
-
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = shutdown_rx.changed() => {}
@@ -218,8 +458,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     reaper_handle.abort();
     gc_handle.abort();
+    cfg_sync_handle.abort();
     if let Some(h) = tray {
         h.shutdown();
     }
+    let _ = std::fs::remove_file(&pid_file);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+
+    let is_native_host = args
+        .iter()
+        .skip(1)
+        .any(|a| a.starts_with("chrome-extension://") || a == "--native-host");
+    let is_mcp_shim = args.iter().skip(1).any(|a| a == "--mcp-shim");
+    let is_uninstall = args.iter().skip(1).any(|a| a == "--uninstall");
+    let is_status = args.iter().skip(1).any(|a| a == "--status");
+
+    if is_native_host {
+        if let Err(err) = run_native_host_mode().await {
+            tracing::error!(error = %err, "native host mode failed");
+            return Err(err);
+        }
+    } else if is_mcp_shim {
+        if let Err(err) = run_mcp_shim_mode(&args).await {
+            tracing::error!(error = %err, "mcp shim mode failed");
+            return Err(err);
+        }
+    } else if is_uninstall {
+        run_uninstall_mode(&resolve_app_data_dir())?;
+    } else if is_status {
+        run_status_mode(&resolve_app_data_dir()).await?;
+    } else {
+        if let Err(err) = run_core_bridge_mode(&args).await {
+            let app_data_dir = resolve_app_data_dir();
+            let _ = std::fs::create_dir_all(app_data_dir.join("logs"));
+            let _ = std::fs::write(
+                app_data_dir.join("logs").join("startup_error.log"),
+                format!("{err}\n"),
+            );
+            return Err(err);
+        }
+    }
+
     Ok(())
 }

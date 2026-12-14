@@ -1,4 +1,5 @@
 pub mod blindbox;
+pub mod bootstrap;
 pub mod broker;
 pub mod config;
 pub mod desktop;

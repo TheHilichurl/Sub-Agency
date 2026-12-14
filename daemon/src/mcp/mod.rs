@@ -2,6 +2,7 @@ use crate::broker::models::{AwaitMode, DispatchTaskInput};
 use crate::broker::Broker;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -168,6 +169,48 @@ where
     run_mcp_session_loop(broker, reader, writer, None).await
 }
 
+fn parse_file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if let Some(rest) = trimmed.strip_prefix("file:///") {
+        let decoded = rest.replace("%20", " ");
+        #[cfg(windows)]
+        {
+            return Some(PathBuf::from(decoded.replace('/', "\\")));
+        }
+        #[cfg(not(windows))]
+        {
+            return Some(PathBuf::from(format!("/{decoded}")));
+        }
+    }
+    if !trimmed.is_empty() && !trimmed.contains("://") {
+        return Some(PathBuf::from(trimmed));
+    }
+    None
+}
+
+fn extract_workspace_from_initialize(params: &Value) -> Option<PathBuf> {
+    if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+        for f in folders {
+            if let Some(uri) = f.get("uri").and_then(Value::as_str) {
+                if let Some(p) = parse_file_uri_to_path(uri) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str) {
+        if let Some(p) = parse_file_uri_to_path(root_uri) {
+            return Some(p);
+        }
+    }
+    if let Some(root_path) = params.get("rootPath").and_then(Value::as_str) {
+        if !root_path.trim().is_empty() {
+            return Some(PathBuf::from(root_path.trim()));
+        }
+    }
+    None
+}
+
 pub async fn run_mcp_session_loop<R, W>(
     broker: Arc<Broker>,
     mut reader: R,
@@ -179,6 +222,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut line = String::new();
+    let mut session_workspace: Option<PathBuf> = None;
     loop {
         line.clear();
         let read = reader.read_line(&mut line).await?;
@@ -207,12 +251,44 @@ where
             }
         };
 
+        if req.method == "blindbox/session_init" {
+            if let Some(ws) = req.params.get("workspace_root").and_then(Value::as_str) {
+                if !ws.trim().is_empty() {
+                    session_workspace = Some(PathBuf::from(ws.trim()));
+                }
+            }
+            if let Some(id) = req.id {
+                let resp = JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(json!({ "ok": true })),
+                    error: None,
+                };
+                write_json_line(&mut writer, &resp).await?;
+            }
+            continue;
+        }
+
+        if req.method == "initialize" {
+            if session_workspace.is_none() {
+                session_workspace = extract_workspace_from_initialize(&req.params);
+            }
+        }
+
         // JSON-RPC notifications have no id
         let Some(id) = req.id.clone() else {
             continue;
         };
 
-        let resp = handle_request(&broker, id, &req.method, req.params, session_id.as_deref()).await;
+        let resp = handle_request(
+            &broker,
+            id,
+            &req.method,
+            req.params,
+            session_id.as_deref(),
+            session_workspace.clone(),
+        )
+        .await;
         write_json_line(&mut writer, &resp).await?;
     }
     Ok(())
@@ -276,6 +352,7 @@ async fn handle_request(
     method: &str,
     params: Value,
     session_id: Option<&str>,
+    session_workspace: Option<PathBuf>,
 ) -> JsonRpcResponse {
     match method {
         "initialize" => JsonRpcResponse {
@@ -322,7 +399,7 @@ async fn handle_request(
                     };
                 }
             };
-            match dispatch_tool_call(broker, &call.name, call.arguments, session_id).await {
+            match dispatch_tool_call(&broker, &call.name, call.arguments, session_id, session_workspace).await {
                 Ok(payload) => JsonRpcResponse {
                     jsonrpc: "2.0",
                     id,
@@ -371,6 +448,7 @@ async fn dispatch_tool_call(
     name: &str,
     arguments: Value,
     session_id: Option<&str>,
+    session_workspace: Option<PathBuf>,
 ) -> Result<Value, (i64, String)> {
     match name {
         "list_capabilities" => {
@@ -383,10 +461,11 @@ async fn dispatch_tool_call(
             let args: DispatchBlindboxArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
             let resp = broker
-                .dispatch_blindbox_with_session(
+                .dispatch_blindbox_with_context(
                     args.batch_id,
                     args.tasks,
                     session_id.map(str::to_string),
+                    session_workspace,
                 )
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;

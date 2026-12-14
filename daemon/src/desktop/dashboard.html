@@ -126,9 +126,27 @@
   </div>
 
   <div class="card">
+    <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+      <h2 style="margin:0;">Extension Readiness (1-Time Load)</h2>
+      <div class="row">
+        <button class="btn" onclick="copyExtDir()">Copy Extension Path</button>
+        <button class="btn" onclick="refreshReadiness()">Refresh Readiness</button>
+      </div>
+    </div>
+    <div class="sub" id="extDirLine" style="margin-bottom: 10px;"></div>
+    <table>
+      <thead>
+        <tr><th>Slot ID</th><th>Browser</th><th>Profile</th><th>Enabled</th><th>Status</th><th>Action</th></tr>
+      </thead>
+      <tbody id="readinessBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
     <h2>One-Click Bridge Setup</h2>
     <div class="row">
       <button class="btn primary" onclick="setupReg('register')">Register Native Host (Chrome &amp; Edge HKCU)</button>
+      <button class="btn primary" onclick="patchMcp()">Auto-Patch Antigravity MCP</button>
       <button class="btn off" onclick="setupReg('unregister')">Unregister Native Host</button>
       <button class="btn" onclick="copyMcp()">Copy Antigravity MCP JSON</button>
     </div>
@@ -300,6 +318,48 @@ async function saveSlots() {
   await refreshStatus();
 }
 
+let extensionDirPath = "";
+
+async function refreshReadiness() {
+  try {
+    const data = await api("/api/readiness");
+    extensionDirPath = data.extension_dir || "";
+    document.getElementById("extDirLine").textContent =
+      `Unpacked folder: ${extensionDirPath} (Pinned ID: ${data.extension_id})`;
+    const rb = document.getElementById("readinessBody");
+    rb.innerHTML = (data.profiles || []).map((p) => `
+      <tr>
+        <td><code>${p.slot_id}</code></td>
+        <td>${p.browser}</td>
+        <td><code>${p.profile_directory}</code></td>
+        <td>${p.enabled ? "Yes" : "No"}</td>
+        <td><span class="badge ${p.installed ? "st-IDLE" : "st-QUARANTINED"}">${p.status_label}</span></td>
+        <td><button class="btn primary" onclick="openExtensions('${p.browser}','${p.profile_directory}')">1-Click Open Extensions</button></td>
+      </tr>
+    `).join("");
+  } catch (e) {
+    toast("Readiness error: " + e.message);
+  }
+}
+
+async function copyExtDir() {
+  if (extensionDirPath) {
+    await navigator.clipboard.writeText(extensionDirPath);
+    toast("Copied extension folder path: " + extensionDirPath);
+  }
+}
+
+async function openExtensions(browser, profileDir) {
+  await copyExtDir();
+  await api("/api/setup/open-extensions", "POST", { browser, profile_directory: profileDir });
+  toast(`Opened ${browser}://extensions for ${profileDir} (extension path copied to clipboard)`);
+}
+
+async function patchMcp() {
+  const res = await api("/api/setup/patch-mcp", "POST", {});
+  toast("Auto-patched MCP configs: " + (res.patched || []).length);
+}
+
 async function setupReg(action) {
   const res = await api(`/api/setup/${action}`, "POST", {});
   toast(res.message || "Done");
@@ -318,6 +378,7 @@ async function copyMcp() {
 
 refreshStatus();
 loadProfiles();
+refreshReadiness();
 loadSnippet();
 setInterval(refreshStatus, 3000);
 </script>
