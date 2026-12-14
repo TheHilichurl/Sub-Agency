@@ -31,6 +31,14 @@ await Promise.all([
     target: "es2022",
   }),
   build({
+    entryPoints: ["src/background/tabLifecycle.ts"],
+    outfile: "dist/lib/tabLifecycle.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
+  build({
     entryPoints: ["src/shared/delimiter.ts"],
     outfile: "dist/lib/delimiter.mjs",
     bundle: true,

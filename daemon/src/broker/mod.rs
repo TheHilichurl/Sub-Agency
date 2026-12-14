@@ -808,7 +808,19 @@ impl Broker {
             guard.ready_queue = unscheduled;
         }
 
-        for (slot_id, target_url) in wakes {
+        for (idx, (slot_id, target_url)) in wakes.into_iter().enumerate() {
+            if idx > 0 && cfg.system.jitter_max_ms > 0 {
+                let min = cfg.system.jitter_min_ms;
+                let max = cfg.system.jitter_max_ms.max(min);
+                let delay = if max > min {
+                    rand::thread_rng().gen_range(min..=max)
+                } else {
+                    min
+                };
+                if delay > 0 {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
+                }
+            }
             if let Err(err) = self.transport.send_wake_tab(&slot_id, &target_url).await {
                 tracing::warn!(slot_id = %slot_id, error = %err, "WAKE_TAB failed");
                 let _ = self
@@ -1145,7 +1157,8 @@ impl Broker {
         tab_id: Option<i64>,
         heap_mb: Option<f64>,
     ) -> Result<(), BrokerError> {
-        let became_idle = {
+        let heap_threshold = self.config.get().system.heap_recycle_threshold_mb as f64;
+        let (became_idle, needs_heap_recycle) = {
             let mut guard = self.state.lock().await;
             let slot = guard
                 .slots
@@ -1158,7 +1171,7 @@ impl Broker {
             if let Some(h) = heap_mb {
                 slot.heap_mb = Some(h);
             }
-            if slot.state == SlotState::Offline
+            let became_idle = if slot.state == SlotState::Offline
                 || (slot.state == SlotState::Waking && reported_state == SlotState::Idle)
             {
                 slot.state = reported_state;
@@ -1170,8 +1183,20 @@ impl Broker {
                 }
             } else {
                 false
+            };
+            let high_heap = slot.state == SlotState::Idle
+                && slot.active_job_id.is_none()
+                && heap_mb.map(|h| h > heap_threshold).unwrap_or(false);
+            if high_heap {
+                slot.state = SlotState::Recycling;
+                slot.idle_since = None;
             }
+            (became_idle, high_heap)
         };
+        if needs_heap_recycle {
+            self.recycle_and_cooldown_slot(slot_id, RecycleMode::Reload).await;
+            return Ok(());
+        }
         if became_idle {
             let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                 slot_id: slot_id.to_string(),
@@ -1207,6 +1232,72 @@ impl Broker {
             });
             let _ = self.transport.send_hibernate_tab(&sid).await;
         }
+    }
+
+    pub async fn check_timeouts(self: &Arc<Self>) {
+        let cfg = self.config.get().system;
+        let now = Utc::now();
+        let mut stale_slots: Vec<(String, Option<String>)> = Vec::new();
+        let mut timed_out_jobs: Vec<(String, Option<String>)> = Vec::new();
+
+        {
+            let guard = self.state.lock().await;
+            for slot in guard.slots.values() {
+                if matches!(slot.state, SlotState::Busy | SlotState::Waking) {
+                    if crate::broker::lifecycle::is_heartbeat_expired(
+                        slot.last_heartbeat,
+                        now,
+                        cfg.heartbeat_timeout_sec,
+                    ) {
+                        stale_slots.push((slot.slot_id.clone(), slot.active_job_id.clone()));
+                    }
+                }
+            }
+            for job in guard.jobs.values() {
+                if matches!(job.status, JobStatus::Running | JobStatus::Dispatched)
+                    && (now - job.updated_at).num_seconds() > cfg.job_timeout_sec as i64
+                {
+                    timed_out_jobs.push((job.job_id.clone(), job.assigned_slot_id.clone()));
+                }
+            }
+        }
+
+        for (slot_id, active_job) in stale_slots {
+            let _ = self
+                .handle_slot_alert(
+                    &slot_id,
+                    active_job.as_deref(),
+                    "SESSION_EXPIRED",
+                    "Heartbeat timeout exceeded",
+                )
+                .await;
+        }
+
+        for (job_id, assigned_slot) in timed_out_jobs {
+            if let Some(sid) = assigned_slot {
+                let _ = self
+                    .handle_slot_alert(&sid, Some(&job_id), "DOM_ERROR", "Job execution timeout")
+                    .await;
+            } else {
+                self.requeue_or_fail_job(&job_id, Some("JOB_TIMEOUT".into()))
+                    .await;
+            }
+        }
+    }
+
+    pub fn spawn_reaper_task(
+        self: &Arc<Self>,
+        interval_ms: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let broker = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(interval_ms.max(100)));
+            loop {
+                ticker.tick().await;
+                broker.check_idle_hibernation().await;
+                broker.check_timeouts().await;
+            }
+        })
     }
 
     pub async fn job_status(&self, job_id: &str) -> Option<JobStatus> {

@@ -1,0 +1,137 @@
+use crate::config::{SlotDefinition, SystemConfig};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use thiserror::Error;
+
+const FORBIDDEN_CDP_FLAGS: &[&str] = &[
+    "--remote-debugging-port",
+    "--remote-debugging-pipe",
+    "--enable-automation",
+    "chromedriver",
+];
+
+#[derive(Debug, Error)]
+pub enum LauncherError {
+    #[error("forbidden CDP/WebDriver flag detected: {0}")]
+    ForbiddenCdpFlag(String),
+    #[error("no Chromium/Chrome/Edge executable found; configure browser_executable in system.toml")]
+    BrowserNotFound,
+    #[error("failed to launch browser process: {0}")]
+    Spawn(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserLaunchSpec {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+}
+
+pub struct BrowserLauncher;
+
+impl BrowserLauncher {
+    pub fn detect_browser_executable(configured: &str) -> Result<PathBuf, LauncherError> {
+        if !configured.trim().is_empty() {
+            let p = PathBuf::from(configured.trim());
+            if p.exists() {
+                return Ok(p);
+            }
+            return Err(LauncherError::BrowserNotFound);
+        }
+
+        #[cfg(windows)]
+        {
+            let candidates = [
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ];
+            for c in candidates {
+                let p = PathBuf::from(c);
+                if p.exists() {
+                    return Ok(p);
+                }
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let p = PathBuf::from(local).join(r"Google\Chrome\Application\chrome.exe");
+                if p.exists() {
+                    return Ok(p);
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            for c in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"] {
+                let p = PathBuf::from(format!("/usr/bin/{c}"));
+                if p.exists() {
+                    return Ok(p);
+                }
+            }
+        }
+
+        Err(LauncherError::BrowserNotFound)
+    }
+
+    pub fn validate_launch_args(args: &[String]) -> Result<(), LauncherError> {
+        for arg in args {
+            let lower = arg.to_ascii_lowercase();
+            for forbidden in FORBIDDEN_CDP_FLAGS {
+                if lower.contains(forbidden) {
+                    return Err(LauncherError::ForbiddenCdpFlag(arg.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build_launch_args(
+        sys: &SystemConfig,
+        user_data_dir: &Path,
+        extension_dir: &Path,
+        slot: &SlotDefinition,
+    ) -> Result<Vec<String>, LauncherError> {
+        let width = sys.window_width.max(800);
+        let height = sys.window_height.max(600);
+
+        let mut args = vec![
+            format!("--user-data-dir={}", user_data_dir.display()),
+            format!("--profile-directory={}", slot.profile_directory),
+            format!("--window-size={width},{height}"),
+            format!("--load-extension={}", extension_dir.display()),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+        ];
+        if let Some(url) = &slot.target_url {
+            if !url.trim().is_empty() {
+                args.push(url.clone());
+            }
+        }
+        Self::validate_launch_args(&args)?;
+        Ok(args)
+    }
+
+    /// Launches the primary shared Chromium process for the first enabled slot,
+    /// then opens additional enabled profile windows into that same Chromium process.
+    pub fn launch_shared_profiles(
+        sys: &SystemConfig,
+        user_data_dir: &Path,
+        extension_dir: &Path,
+        slots: &[SlotDefinition],
+    ) -> Result<Vec<Child>, LauncherError> {
+        let exe = Self::detect_browser_executable(&sys.browser_executable)?;
+        let enabled: Vec<&SlotDefinition> = slots.iter().filter(|s| s.enabled).collect();
+        let mut children = Vec::with_capacity(enabled.len());
+
+        for (idx, slot) in enabled.iter().enumerate() {
+            let args = Self::build_launch_args(sys, user_data_dir, extension_dir, slot)?;
+            let child = Command::new(&exe).args(&args).spawn()?;
+            children.push(child);
+            if idx == 0 {
+                // Give primary browser process brief head start to claim the user-data-dir singleton
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+        Ok(children)
+    }
+}

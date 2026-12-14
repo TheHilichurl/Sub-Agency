@@ -1,6 +1,6 @@
 {
   "project": "blindbox-broker",
-  "current_phase": 3,
+  "current_phase": 4,
   "phases": {
     "1": {
       "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server",
@@ -47,7 +47,7 @@
     "3": {
       "name": "Content Script DOM Adapter, Delimiter Framing & 3-Signal Completion Detector",
       "status": "COMPLETED",
-      "commit": "pending-commit",
+      "commit": "7addb1e",
       "files": [
         "extension/src/shared/delimiter.ts",
         "extension/src/content/domAdapter.ts",
@@ -63,14 +63,26 @@
     },
     "4": {
       "name": "Virtual Desktop, Hibernation, Recycling, Asset Diet & Circuit Breaker",
-      "status": "IN_PROGRESS",
-      "commit": null,
-      "files": [],
-      "verification": null
+      "status": "COMPLETED",
+      "commit": "pending-commit",
+      "files": [
+        "daemon/src/desktop/mod.rs",
+        "daemon/src/desktop/launcher.rs",
+        "daemon/src/desktop/virtual_desktop.rs",
+        "daemon/src/desktop/tray.rs",
+        "daemon/src/broker/mod.rs",
+        "daemon/tests/phase4_resilience.rs",
+        "extension/rules/asset_diet.json",
+        "extension/src/background/tabLifecycle.ts",
+        "extension/src/background/index.ts",
+        "extension/build.mjs",
+        "extension/test/lifecycle.test.mjs"
+      ],
+      "verification": "extension typecheck/build/test (10 tests passed) & daemon cargo test (5 unit + phase1 + phase2 + phase3 + 3 phase4 tests passed)"
     },
     "5": {
       "name": "Storage Bridge (DriveSyncBridge), TTL GC & Windows System Tray UI",
-      "status": "PENDING",
+      "status": "IN_PROGRESS",
       "commit": null,
       "files": [],
       "verification": null
