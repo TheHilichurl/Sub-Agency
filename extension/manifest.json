@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Blindbox Worker Sidecar",
+  "version": "0.1.0",
+  "description": "Isolated-world worker adapter communicating with local blindbox-broker via Native Messaging",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "scripting",
+    "proxy",
+    "declarativeNetRequest",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "dist/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["dist/content.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "asset_diet",
+        "enabled": true,
+        "path": "rules/asset_diet.json"
+      }
+    ]
+  }
+}

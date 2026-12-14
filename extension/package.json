@@ -1,0 +1,18 @@
+{
+  "name": "blindbox-worker-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Unpacked Manifest V3 Extension Sidecar for blindbox-broker",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/jsdom": "^21.1.7",
+    "esbuild": "^0.24.2",
+    "jsdom": "^25.0.1",
+    "typescript": "^5.7.2"
+  }
+}

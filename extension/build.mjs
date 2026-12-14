@@ -1,0 +1,33 @@
+import { build } from "esbuild";
+import { mkdirSync } from "node:fs";
+
+mkdirSync("dist/lib", { recursive: true });
+
+await Promise.all([
+  build({
+    entryPoints: ["src/background/index.ts"],
+    outfile: "dist/background.js",
+    bundle: true,
+    format: "esm",
+    platform: "browser",
+    target: "chrome120",
+    sourcemap: true,
+  }),
+  build({
+    entryPoints: ["src/content/index.ts"],
+    outfile: "dist/content.js",
+    bundle: true,
+    format: "iife",
+    platform: "browser",
+    target: "chrome120",
+    sourcemap: true,
+  }),
+  build({
+    entryPoints: ["src/background/nativeClient.ts"],
+    outfile: "dist/lib/nativeClient.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
+]);

@@ -1,0 +1,100 @@
+use crate::broker::models::SlotState;
+use crate::broker::RecycleMode;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextFilePayload {
+    pub path: String,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ExtToDaemonMessage {
+    #[serde(rename = "AUTH")]
+    Auth { token: String },
+    #[serde(rename = "REGISTER_SLOT")]
+    RegisterSlot {
+        profile_dir: String,
+        extension_version: String,
+        browser_pid: u32,
+        #[serde(default)]
+        initial_state: Option<SlotState>,
+    },
+    #[serde(rename = "HEARTBEAT")]
+    Heartbeat {
+        slot_id: String,
+        state: SlotState,
+        tab_id: Option<i64>,
+        active_job_id: Option<String>,
+        heap_mb: Option<f64>,
+    },
+    #[serde(rename = "JOB_RESULT")]
+    JobResult {
+        slot_id: String,
+        job_id: String,
+        status: String,
+        output_path: Option<String>,
+        summary_path: Option<String>,
+        checksum_sha256: Option<String>,
+        error_code: Option<String>,
+        #[serde(default)]
+        artifact_text: Option<String>,
+        #[serde(default)]
+        summary_text: Option<String>,
+    },
+    #[serde(rename = "JOB_RESULT_CHUNK")]
+    JobResultChunk {
+        slot_id: String,
+        job_id: String,
+        chunk_index: usize,
+        total_chunks: usize,
+        data_base64: String,
+        summary_text: Option<String>,
+        checksum_sha256: Option<String>,
+    },
+    #[serde(rename = "SLOT_ALERT")]
+    SlotAlert {
+        slot_id: String,
+        job_id: Option<String>,
+        reason: String,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DaemonToExtMessage {
+    #[serde(rename = "AUTH_ACK")]
+    AuthAck { ok: bool },
+    #[serde(rename = "REGISTER_ACK")]
+    RegisterAck {
+        slot_id: String,
+        role: String,
+        proxy_url: Option<String>,
+        target_url: String,
+        heartbeat_interval_sec: u64,
+    },
+    #[serde(rename = "WAKE_TAB")]
+    WakeTab { slot_id: String, target_url: String },
+    #[serde(rename = "DISPATCH_JOB")]
+    DispatchJob {
+        slot_id: String,
+        job_id: String,
+        instruction_path: String,
+        #[serde(default)]
+        instruction_text: Option<String>,
+        context_files: Vec<String>,
+        #[serde(default)]
+        context_payloads: Vec<ContextFilePayload>,
+        drive_refs: Vec<String>,
+        delimiter_nonce: String,
+        target_url: String,
+    },
+    #[serde(rename = "RECYCLE_TAB")]
+    RecycleTab { slot_id: String, mode: RecycleMode },
+    #[serde(rename = "HIBERNATE_TAB")]
+    HibernateTab { slot_id: String },
+    #[serde(rename = "ERROR")]
+    Error { message: String },
+}

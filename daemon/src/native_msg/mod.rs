@@ -1,1 +1,702 @@
-// Native Messaging Host & IPC Multiplexer implemented in Phase 2.
+pub mod framing;
+pub mod protocol;
+
+use crate::broker::models::SlotState;
+use crate::broker::{BoxFuture, Broker, DispatchPayload, RecycleMode, WorkerTransport};
+use crate::native_msg::framing::{
+    read_native_frame, write_native_frame, DEFAULT_MAX_NATIVE_FRAME_BYTES,
+};
+use crate::native_msg::protocol::{ContextFilePayload, DaemonToExtMessage, ExtToDaemonMessage};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::io::BufReader;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Mutex, RwLock};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcConnectionInfo {
+    pub addr: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeHostManifest {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub host_type: String,
+    pub allowed_origins: Vec<String>,
+}
+
+pub struct NativeMessagingMultiplexer {
+    broker: StdMutex<Option<Arc<Broker>>>,
+    connections: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<DaemonToExtMessage>>>>,
+    chunk_buffers: Arc<Mutex<HashMap<String, ChunkAssembly>>>,
+    ipc_info: StdMutex<Option<IpcConnectionInfo>>,
+}
+
+struct ChunkAssembly {
+    total_chunks: usize,
+    parts: HashMap<usize, String>,
+    summary_text: Option<String>,
+    checksum_sha256: Option<String>,
+}
+
+impl NativeMessagingMultiplexer {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            broker: StdMutex::new(None),
+            connections: Arc::new(RwLock::new(HashMap::new())),
+            chunk_buffers: Arc::new(Mutex::new(HashMap::new())),
+            ipc_info: StdMutex::new(None),
+        })
+    }
+
+    pub fn attach_broker(&self, broker: Arc<Broker>) {
+        *self.broker.lock().expect("broker lock poisoned") = Some(broker);
+    }
+
+    fn broker(&self) -> Option<Arc<Broker>> {
+        self.broker.lock().expect("broker lock poisoned").clone()
+    }
+
+    pub fn ipc_info(&self) -> Option<IpcConnectionInfo> {
+        self.ipc_info.lock().expect("ipc lock poisoned").clone()
+    }
+
+    pub async fn start_ipc_server(
+        self: &Arc<Self>,
+        port: u16,
+        ipc_file_path: Option<&Path>,
+    ) -> std::io::Result<IpcConnectionInfo> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+        let local_addr: SocketAddr = listener.local_addr()?;
+        let token_bytes: [u8; 16] = rand::thread_rng().gen();
+        let token = hex::encode(token_bytes);
+        let info = IpcConnectionInfo {
+            addr: local_addr.to_string(),
+            token: token.clone(),
+        };
+        *self.ipc_info.lock().expect("ipc lock poisoned") = Some(info.clone());
+
+        if let Some(path) = ipc_file_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&info)?)?;
+            std::fs::rename(tmp, path)?;
+        }
+
+        let mux = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _peer)) => {
+                        let m = Arc::clone(&mux);
+                        let tok = token.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = m.handle_ipc_connection(stream, &tok).await {
+                                tracing::debug!(error = %err, "native messaging IPC connection closed");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "IPC listener accept failed");
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(info)
+    }
+
+    async fn handle_ipc_connection(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        expected_token: &str,
+    ) -> Result<(), String> {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        // Optional AUTH frame first, or direct REGISTER_SLOT if token matched
+        let first_bytes = read_native_frame(&mut reader, DEFAULT_MAX_NATIVE_FRAME_BYTES)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "EOF before AUTH/REGISTER_SLOT".to_string())?;
+
+        let first_msg: ExtToDaemonMessage =
+            serde_json::from_slice(&first_bytes).map_err(|e| e.to_string())?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<DaemonToExtMessage>();
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                let bytes = match serde_json::to_vec(&msg) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                if write_native_frame(&mut write_half, &bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut bound_slot_id: Option<String> = None;
+
+        match first_msg {
+            ExtToDaemonMessage::Auth { token } => {
+                if token != expected_token {
+                    let _ = tx.send(DaemonToExtMessage::AuthAck { ok: false });
+                    writer_task.abort();
+                    return Err("invalid IPC auth token".into());
+                }
+                let _ = tx.send(DaemonToExtMessage::AuthAck { ok: true });
+            }
+            other => {
+                // Reject unauthenticated messages unless token is empty
+                if !expected_token.is_empty() {
+                    let _ = tx.send(DaemonToExtMessage::Error {
+                        message: "AUTH frame required".into(),
+                    });
+                    writer_task.abort();
+                    return Err("missing AUTH frame".into());
+                }
+                self.process_ext_message(other, &tx, &mut bound_slot_id)
+                    .await?;
+            }
+        }
+
+        loop {
+            match read_native_frame(&mut reader, DEFAULT_MAX_NATIVE_FRAME_BYTES).await {
+                Ok(Some(bytes)) => {
+                    let msg: ExtToDaemonMessage = match serde_json::from_slice(&bytes) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            let _ = tx.send(DaemonToExtMessage::Error {
+                                message: format!("invalid message JSON: {err}"),
+                            });
+                            continue;
+                        }
+                    };
+                    if let Err(err) = self
+                        .process_ext_message(msg, &tx, &mut bound_slot_id)
+                        .await
+                    {
+                        let _ = tx.send(DaemonToExtMessage::Error { message: err });
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "native frame read error");
+                    break;
+                }
+            }
+        }
+
+        // Cleanup on disconnect
+        if let Some(slot_id) = bound_slot_id {
+            self.connections.write().await.remove(&slot_id);
+            if let Some(broker) = self.broker() {
+                let _ = broker
+                    .handle_slot_alert(
+                        &slot_id,
+                        None,
+                        "SESSION_EXPIRED",
+                        "Native Messaging connection closed unexpectedly",
+                    )
+                    .await;
+            }
+        }
+        writer_task.abort();
+        Ok(())
+    }
+
+    async fn process_ext_message(
+        self: &Arc<Self>,
+        msg: ExtToDaemonMessage,
+        tx: &mpsc::UnboundedSender<DaemonToExtMessage>,
+        bound_slot_id: &mut Option<String>,
+    ) -> Result<(), String> {
+        let broker = self
+            .broker()
+            .ok_or_else(|| "broker not attached to multiplexer".to_string())?;
+
+        match msg {
+            ExtToDaemonMessage::Auth { .. } => Ok(()),
+            ExtToDaemonMessage::RegisterSlot {
+                profile_dir,
+                extension_version,
+                browser_pid,
+                initial_state,
+            } => {
+                let state = initial_state.unwrap_or(SlotState::Idle);
+                let runtime = broker
+                    .register_slot_by_profile(&profile_dir, Some(browser_pid), state)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                *bound_slot_id = Some(runtime.slot_id.clone());
+                self.connections
+                    .write()
+                    .await
+                    .insert(runtime.slot_id.clone(), tx.clone());
+
+                let heartbeat_interval_sec = broker.config_manager().get().system.heartbeat_interval_sec;
+                let _ = tx.send(DaemonToExtMessage::RegisterAck {
+                    slot_id: runtime.slot_id.clone(),
+                    role: runtime.role,
+                    proxy_url: runtime.proxy_url,
+                    target_url: runtime.target_url,
+                    heartbeat_interval_sec,
+                });
+                tracing::info!(
+                    slot_id = %runtime.slot_id,
+                    profile = %profile_dir,
+                    ext_version = %extension_version,
+                    pid = browser_pid,
+                    "registered worker slot via Native Messaging"
+                );
+                Ok(())
+            }
+            ExtToDaemonMessage::Heartbeat {
+                slot_id,
+                state,
+                tab_id,
+                active_job_id: _,
+                heap_mb,
+            } => {
+                broker
+                    .record_heartbeat(&slot_id, state, tab_id, heap_mb)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            ExtToDaemonMessage::JobResult {
+                slot_id,
+                job_id,
+                status,
+                output_path,
+                summary_path,
+                checksum_sha256,
+                error_code,
+                artifact_text,
+                summary_text,
+            } => {
+                if status.eq_ignore_ascii_case("error") || error_code.is_some() {
+                    let code = error_code.unwrap_or_else(|| "WORKER_ERROR".to_string());
+                    broker
+                        .complete_job(&slot_id, &job_id, b"", "", None, Some(&code))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+
+                let artifact_bytes = if let Some(text) = artifact_text {
+                    text.into_bytes()
+                } else if let Some(path) = output_path {
+                    std::fs::read(&path).map_err(|e| format!("failed to read output_path '{path}': {e}"))?
+                } else {
+                    return Err("JOB_RESULT missing both artifact_text and output_path".into());
+                };
+
+                let summary = if let Some(s) = summary_text {
+                    s
+                } else if let Some(path) = summary_path {
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("failed to read summary_path '{path}': {e}"))?
+                } else {
+                    String::new()
+                };
+
+                broker
+                    .complete_job(
+                        &slot_id,
+                        &job_id,
+                        &artifact_bytes,
+                        &summary,
+                        checksum_sha256.as_deref(),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            ExtToDaemonMessage::JobResultChunk {
+                slot_id,
+                job_id,
+                chunk_index,
+                total_chunks,
+                data_base64,
+                summary_text,
+                checksum_sha256,
+            } => {
+                let complete = {
+                    let mut guard = self.chunk_buffers.lock().await;
+                    let entry = guard.entry(job_id.clone()).or_insert_with(|| ChunkAssembly {
+                        total_chunks,
+                        parts: HashMap::new(),
+                        summary_text: None,
+                        checksum_sha256: None,
+                    });
+                    entry.parts.insert(chunk_index, data_base64);
+                    if summary_text.is_some() {
+                        entry.summary_text = summary_text;
+                    }
+                    if checksum_sha256.is_some() {
+                        entry.checksum_sha256 = checksum_sha256;
+                    }
+                    if entry.parts.len() >= entry.total_chunks {
+                        guard.remove(&job_id)
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(assembly) = complete {
+                    let mut combined_b64 = String::new();
+                    for idx in 0..assembly.total_chunks {
+                        let part = assembly
+                            .parts
+                            .get(&idx)
+                            .ok_or_else(|| format!("missing chunk {idx} for {job_id}"))?;
+                        combined_b64.push_str(part);
+                    }
+                    let artifact_bytes = decode_base64(&combined_b64)?;
+                    broker
+                        .complete_job(
+                            &slot_id,
+                            &job_id,
+                            &artifact_bytes,
+                            &assembly.summary_text.unwrap_or_default(),
+                            assembly.checksum_sha256.as_deref(),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            ExtToDaemonMessage::SlotAlert {
+                slot_id,
+                job_id,
+                reason,
+                detail,
+            } => {
+                broker
+                    .handle_slot_alert(&slot_id, job_id.as_deref(), &reason, &detail)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn send_to_slot(&self, slot_id: &str, msg: DaemonToExtMessage) -> Result<(), String> {
+        let tx = {
+            let guard = self.connections.read().await;
+            guard.get(slot_id).cloned()
+        };
+        let Some(sender) = tx else {
+            return Err(format!("slot '{slot_id}' has no active Native Messaging connection"));
+        };
+        sender
+            .send(msg)
+            .map_err(|_| format!("slot '{slot_id}' channel closed"))
+    }
+}
+
+impl WorkerTransport for NativeMessagingMultiplexer {
+    fn send_wake_tab<'a>(
+        &'a self,
+        slot_id: &'a str,
+        target_url: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        let url = target_url.to_string();
+        Box::pin(async move {
+            self.send_to_slot(
+                &sid,
+                DaemonToExtMessage::WakeTab {
+                    slot_id: sid.clone(),
+                    target_url: url,
+                },
+            )
+            .await
+        })
+    }
+
+    fn send_dispatch_job<'a>(
+        &'a self,
+        payload: DispatchPayload,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let instruction_text = std::fs::read_to_string(&payload.instruction_path).ok();
+            let mut context_payloads = Vec::with_capacity(payload.context_files.len());
+            for rel in &payload.context_files {
+                let full_path = payload.context_dir.join(rel);
+                if let Ok(bytes) = std::fs::read(&full_path) {
+                    context_payloads.push(ContextFilePayload {
+                        path: rel.clone(),
+                        content_base64: encode_base64(&bytes),
+                    });
+                }
+            }
+
+            let sid = payload.slot_id.clone();
+            self.send_to_slot(
+                &sid,
+                DaemonToExtMessage::DispatchJob {
+                    slot_id: sid.clone(),
+                    job_id: payload.job_id,
+                    instruction_path: payload.instruction_path.to_string_lossy().to_string(),
+                    instruction_text,
+                    context_files: payload.context_files,
+                    context_payloads,
+                    drive_refs: payload.drive_refs,
+                    delimiter_nonce: payload.delimiter_nonce,
+                    target_url: payload.target_url,
+                },
+            )
+            .await
+        })
+    }
+
+    fn send_recycle_tab<'a>(
+        &'a self,
+        slot_id: &'a str,
+        mode: RecycleMode,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        Box::pin(async move {
+            self.send_to_slot(
+                &sid,
+                DaemonToExtMessage::RecycleTab {
+                    slot_id: sid.clone(),
+                    mode,
+                },
+            )
+            .await
+        })
+    }
+
+    fn send_hibernate_tab<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        Box::pin(async move {
+            self.send_to_slot(&sid, DaemonToExtMessage::HibernateTab { slot_id: sid.clone() })
+                .await
+        })
+    }
+}
+
+/// Runs as a Chrome Native Messaging Host stdio process, bridging 4-byte LE frames
+/// between browser stdin/stdout and the local daemon IPC server.
+pub async fn run_native_host_bridge(ipc_file: &Path) -> std::io::Result<()> {
+    let info_bytes = std::fs::read(ipc_file)?;
+    let info: IpcConnectionInfo = serde_json::from_slice(&info_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let stream = TcpStream::connect(&info.addr).await?;
+    let (tcp_r, mut tcp_w) = stream.into_split();
+    let mut tcp_reader = BufReader::new(tcp_r);
+
+    let auth_bytes = serde_json::to_vec(&ExtToDaemonMessage::Auth { token: info.token })
+        .map_err(std::io::Error::other)?;
+    write_native_frame(&mut tcp_w, &auth_bytes).await?;
+
+    let ack = read_native_frame(&mut tcp_reader, DEFAULT_MAX_NATIVE_FRAME_BYTES)
+        .await?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no AUTH_ACK"))?;
+    let ack_msg: DaemonToExtMessage = serde_json::from_slice(&ack)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    match ack_msg {
+        DaemonToExtMessage::AuthAck { ok: true } => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "IPC auth rejected",
+            ))
+        }
+    }
+
+    let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+
+    let up = tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_native_frame(&mut stdin, DEFAULT_MAX_NATIVE_FRAME_BYTES).await {
+            if write_native_frame(&mut tcp_w, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let down = tokio::spawn(async move {
+        while let Ok(Some(frame)) =
+            read_native_frame(&mut tcp_reader, DEFAULT_MAX_NATIVE_FRAME_BYTES).await
+        {
+            if write_native_frame(&mut stdout, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let _ = tokio::join!(up, down);
+    Ok(())
+}
+
+pub fn build_native_host_manifest(
+    exe_path: &Path,
+    extension_id: &str,
+) -> NativeHostManifest {
+    NativeHostManifest {
+        name: "com.blindbox.broker".to_string(),
+        description: "Blindbox Broker Local Native Messaging Host".to_string(),
+        path: exe_path.to_string_lossy().to_string(),
+        host_type: "stdio".to_string(),
+        allowed_origins: vec![format!("chrome-extension://{extension_id}/")],
+    }
+}
+
+pub fn install_native_host_manifest(
+    manifest_path: &Path,
+    exe_path: &Path,
+    extension_id: &str,
+    register_windows_registry: bool,
+) -> Result<PathBuf, std::io::Error> {
+    if let Some(parent) = manifest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let manifest = build_native_host_manifest(exe_path, extension_id);
+    let abs_manifest = if manifest_path.is_absolute() {
+        manifest_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(manifest_path)
+    };
+    std::fs::write(&abs_manifest, serde_json::to_vec_pretty(&manifest)?)?;
+
+    if register_windows_registry {
+        #[cfg(windows)]
+        register_host_in_windows_registry(&abs_manifest)?;
+    }
+
+    Ok(abs_manifest)
+}
+
+#[cfg(windows)]
+fn register_host_in_windows_registry(manifest_path: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+    };
+
+    let subkeys = [
+        r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker",
+        r"Software\Microsoft\Edge\NativeMessagingHosts\com.blindbox.broker",
+    ];
+    let value_wide: Vec<u16> = manifest_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    for subkey in subkeys {
+        let subkey_wide: Vec<u16> = OsStr::new(subkey)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyW(
+                HKEY_CURRENT_USER,
+                subkey_wide.as_ptr(),
+                &mut hkey,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                std::ptr::null(),
+                0,
+                REG_SZ,
+                value_wide.as_ptr() as *const u8,
+                (value_wide.len() * 2) as u32,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if set_status != 0 {
+            return Err(std::io::Error::from_raw_os_error(set_status as i32));
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => (b - b'A') as u32,
+                    b'a'..=b'z' => (b - b'a' + 26) as u32,
+                    b'0'..=b'9' => (b - b'0' + 52) as u32,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err(format!("invalid base64 byte {b}")),
+                };
+            }
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push(((triple >> 16) & 0xff) as u8);
+        if pad < 2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if pad < 1 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}

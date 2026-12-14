@@ -1145,20 +1145,39 @@ impl Broker {
         tab_id: Option<i64>,
         heap_mb: Option<f64>,
     ) -> Result<(), BrokerError> {
-        let mut guard = self.state.lock().await;
-        let slot = guard
-            .slots
-            .get_mut(slot_id)
-            .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
-        slot.last_heartbeat = Some(Utc::now());
-        if let Some(tid) = tab_id {
-            slot.tab_id = Some(tid);
-        }
-        if let Some(h) = heap_mb {
-            slot.heap_mb = Some(h);
-        }
-        if slot.state == SlotState::Offline {
-            slot.state = reported_state;
+        let became_idle = {
+            let mut guard = self.state.lock().await;
+            let slot = guard
+                .slots
+                .get_mut(slot_id)
+                .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+            slot.last_heartbeat = Some(Utc::now());
+            if let Some(tid) = tab_id {
+                slot.tab_id = Some(tid);
+            }
+            if let Some(h) = heap_mb {
+                slot.heap_mb = Some(h);
+            }
+            if slot.state == SlotState::Offline
+                || (slot.state == SlotState::Waking && reported_state == SlotState::Idle)
+            {
+                slot.state = reported_state;
+                if reported_state == SlotState::Idle {
+                    slot.idle_since = Some(Utc::now());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if became_idle {
+            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                slot_id: slot_id.to_string(),
+                state: SlotState::Idle,
+            });
+            self.schedule_ready_jobs().await;
         }
         Ok(())
     }

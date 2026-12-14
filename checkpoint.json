@@ -1,11 +1,11 @@
 {
   "project": "blindbox-broker",
-  "current_phase": 1,
+  "current_phase": 2,
   "phases": {
     "1": {
       "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server",
       "status": "COMPLETED",
-      "commit": "pending-commit",
+      "commit": "b7dd767",
       "files": [
         "daemon/Cargo.toml",
         "daemon/src/lib.rs",
@@ -20,18 +20,33 @@
         "daemon/src/storage/mod.rs",
         "daemon/tests/phase1_mcp_integration.rs"
       ],
-      "verification": "cargo test: 3 unit tests passed, 1 integration test (phase1_five_parallel_jobs_lock_matrix_await_and_release) passed in 0.40s"
+      "verification": "cargo test: 3 unit tests + 1 integration test passed"
     },
     "2": {
       "name": "Native Messaging Host, IPC Multiplexer & Extension MV3 Skeleton",
-      "status": "IN_PROGRESS",
-      "commit": null,
-      "files": [],
-      "verification": null
+      "status": "COMPLETED",
+      "commit": "pending-commit",
+      "files": [
+        "daemon/src/native_msg/framing.rs",
+        "daemon/src/native_msg/protocol.rs",
+        "daemon/src/native_msg/mod.rs",
+        "daemon/tests/phase2_native_messaging.rs",
+        "extension/package.json",
+        "extension/tsconfig.json",
+        "extension/build.mjs",
+        "extension/manifest.json",
+        "extension/rules/asset_diet.json",
+        "extension/src/shared/protocol.ts",
+        "extension/src/background/nativeClient.ts",
+        "extension/src/background/index.ts",
+        "extension/src/content/index.ts",
+        "extension/test/nativeClient.test.mjs"
+      ],
+      "verification": "daemon cargo test (5 unit + 2 integration passed) & extension typecheck/build/test (2 tests passed)"
     },
     "3": {
       "name": "Content Script DOM Adapter, Delimiter Framing & 3-Signal Completion Detector",
-      "status": "PENDING",
+      "status": "IN_PROGRESS",
       "commit": null,
       "files": [],
       "verification": null
