@@ -30,4 +30,20 @@ await Promise.all([
     platform: "neutral",
     target: "es2022",
   }),
+  build({
+    entryPoints: ["src/shared/delimiter.ts"],
+    outfile: "dist/lib/delimiter.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
+  build({
+    entryPoints: ["src/content/index.ts"],
+    outfile: "dist/lib/contentPipeline.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
 ]);

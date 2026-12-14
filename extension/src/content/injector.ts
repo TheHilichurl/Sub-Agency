@@ -1,0 +1,104 @@
+import { ContextFilePayload } from "../shared/protocol";
+import { WorkerDomAdapter } from "./domAdapter";
+
+export function base64ToBytes(base64: string): Uint8Array {
+  const clean = base64.replace(/\s+/g, "");
+  if (typeof atob === "function") {
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const rev = new Int16Array(256).fill(-1);
+  for (let i = 0; i < table.length; i++) rev[table.charCodeAt(i)] = i;
+  const bytes: number[] = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = rev[clean.charCodeAt(i)];
+    const b = rev[clean.charCodeAt(i + 1)];
+    const c = clean[i + 2] === "=" ? 0 : rev[clean.charCodeAt(i + 2)];
+    const d = clean[i + 3] === "=" ? 0 : rev[clean.charCodeAt(i + 3)];
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    bytes.push((triple >> 16) & 0xff);
+    if (clean[i + 2] !== "=") bytes.push((triple >> 8) & 0xff);
+    if (clean[i + 3] !== "=") bytes.push(triple & 0xff);
+  }
+  return new Uint8Array(bytes);
+}
+
+export function attachContextFiles(
+  adapter: WorkerDomAdapter,
+  payloads: ContextFilePayload[],
+  win: Window & typeof globalThis = globalThis as unknown as Window & typeof globalThis
+): { attachedCount: number; method: "file_input" | "drop_event" | "none" } {
+  if (payloads.length === 0) {
+    return { attachedCount: 0, method: "none" };
+  }
+
+  const FileCtor = win.File;
+  const DataTransferCtor = win.DataTransfer;
+  if (!FileCtor || !DataTransferCtor) {
+    return { attachedCount: 0, method: "none" };
+  }
+
+  const dt = new DataTransferCtor();
+  for (const item of payloads) {
+    const bytes = base64ToBytes(item.content_base64);
+    const fileName = item.path.replace(/\//g, "__");
+    const part = new Uint8Array(bytes.byteLength);
+    part.set(bytes);
+    const file = new FileCtor([part.buffer], fileName, { type: "text/plain" });
+    dt.items.add(file);
+  }
+
+  const fileInput = adapter.getFileInput();
+  if (fileInput) {
+    Object.defineProperty(fileInput, "files", {
+      value: dt.files,
+      configurable: true,
+    });
+    fileInput.dispatchEvent(new win.Event("change", { bubbles: true }));
+    return { attachedCount: payloads.length, method: "file_input" };
+  }
+
+  const dropZone = adapter.getDropZone();
+  if (dropZone && typeof win.DragEvent === "function") {
+    const dropEvt = new win.DragEvent("drop", {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt,
+    });
+    dropZone.dispatchEvent(dropEvt);
+    return { attachedCount: payloads.length, method: "drop_event" };
+  }
+
+  return { attachedCount: 0, method: "none" };
+}
+
+export function injectAndSubmitPrompt(
+  adapter: WorkerDomAdapter,
+  promptText: string,
+  win: Window & typeof globalThis = globalThis as unknown as Window & typeof globalThis
+): void {
+  const input = adapter.getInputElement();
+  if (!input) {
+    throw new Error("DOM_ERROR: prompt input element not found");
+  }
+
+  if (input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) {
+    input.value = promptText;
+  } else {
+    input.textContent = promptText;
+  }
+
+  input.dispatchEvent(new win.Event("input", { bubbles: true }));
+  input.dispatchEvent(new win.Event("change", { bubbles: true }));
+
+  const submitBtn = adapter.getSubmitButton();
+  if (!submitBtn) {
+    throw new Error("DOM_ERROR: submit button not found");
+  }
+  submitBtn.click();
+}

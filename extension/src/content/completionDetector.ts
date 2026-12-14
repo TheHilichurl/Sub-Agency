@@ -1,0 +1,100 @@
+import { ParsedWorkerResponse, parseWorkerResponse } from "../shared/delimiter";
+import { AlertCondition, WorkerDomAdapter } from "./domAdapter";
+
+export interface CompletionDetectorOptions {
+  jobId: string;
+  delimiterNonce: string;
+  debounceMs?: number;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  MutationObserverCtor?: typeof MutationObserver;
+}
+
+export type CompletionOutcome =
+  | { kind: "parsed"; result: Exclude<ParsedWorkerResponse, { kind: "incomplete" }> }
+  | { kind: "alert"; alert: AlertCondition }
+  | { kind: "timeout" };
+
+export async function waitForCompletion(
+  adapter: WorkerDomAdapter,
+  opts: CompletionDetectorOptions
+): Promise<CompletionOutcome> {
+  const debounceMs = opts.debounceMs ?? 1500;
+  const timeoutMs = opts.timeoutMs ?? 300_000;
+  const pollIntervalMs = opts.pollIntervalMs ?? 50;
+  const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
+
+  let lastMutationAt = Date.now();
+  let lastObservedText = adapter.getLatestResponseText();
+
+  return await new Promise<CompletionOutcome>((resolve) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const container = adapter.getResponseContainer();
+    const observer = new ObserverCtor(() => {
+      lastMutationAt = Date.now();
+    });
+
+    const finish = (outcome: CompletionOutcome) => {
+      if (settled) return;
+      settled = true;
+      observer.disconnect();
+      if (pollTimer !== null) clearInterval(pollTimer);
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+      resolve(outcome);
+    };
+
+    observer.observe(container, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+    });
+
+    const evaluate = () => {
+      if (settled) return;
+
+      const alert = adapter.detectAlertCondition();
+      if (alert) {
+        finish({ kind: "alert", alert });
+        return;
+      }
+
+      const currentText = adapter.getLatestResponseText();
+      if (currentText !== lastObservedText) {
+        lastObservedText = currentText;
+        lastMutationAt = Date.now();
+        return;
+      }
+
+      // Signal 1: streaming indicator / stop button must be absent
+      if (adapter.isStreaming()) {
+        return;
+      }
+
+      // Signal 2: no DOM/text mutation during debounceMs
+      if (Date.now() - lastMutationAt < debounceMs) {
+        return;
+      }
+
+      // Signal 3: valid delimiter tags matching exact job_id & delimiter_nonce
+      const parsed = parseWorkerResponse(
+        currentText,
+        opts.jobId,
+        opts.delimiterNonce
+      );
+      if (parsed.kind !== "incomplete") {
+        finish({ kind: "parsed", result: parsed });
+      }
+    };
+
+    pollTimer = setInterval(evaluate, pollIntervalMs);
+    timeoutTimer = setTimeout(() => {
+      finish({ kind: "timeout" });
+    }, timeoutMs);
+
+    evaluate();
+  });
+}
