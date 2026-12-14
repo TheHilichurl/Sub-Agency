@@ -1,6 +1,8 @@
+use blindbox_broker::blindbox::gc::BlindboxGc;
 use blindbox_broker::blindbox::BlindboxPackager;
 use blindbox_broker::broker::Broker;
 use blindbox_broker::config::ConfigManager;
+use blindbox_broker::desktop::tray::{OperatorController, SystemTrayHandle};
 use blindbox_broker::lock::FileLockManager;
 use blindbox_broker::mcp::run_mcp_stdio_loop;
 use blindbox_broker::native_msg::{
@@ -35,10 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let workspace_root = std::env::var("BLINDBOX_WORKSPACE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            // If invoked by Chrome as a native messaging host from another CWD, fall back to exe's grandparent if needed
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        });
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     init_logging(&workspace_root);
 
@@ -52,6 +51,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         args.get(1).map(String::as_str).unwrap_or("mcp")
     };
+
+    let no_tray = args.iter().any(|a| a == "--no-tray");
+    let with_tray = args.iter().any(|a| a == "--tray");
 
     let system_toml = workspace_root.join("config").join("system.toml");
     let slots_toml = workspace_root.join("config").join("slots.toml");
@@ -67,16 +69,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?);
             let packager = Arc::new(BlindboxPackager::new(&workspace_root)?);
             let mux = NativeMessagingMultiplexer::new();
-            let broker = Broker::new(cfg, locks, packager, Arc::clone(&mux) as _);
+            let broker = Broker::new(
+                Arc::clone(&cfg),
+                Arc::clone(&locks),
+                Arc::clone(&packager),
+                Arc::clone(&mux) as _,
+            );
             mux.attach_broker(Arc::clone(&broker));
             mux.start_ipc_server(ipc_port, Some(&ipc_file)).await?;
+
+            let reaper_handle = broker.spawn_reaper_task(5_000);
+            let gc_handle = BlindboxGc::spawn_gc_task(
+                Arc::clone(&packager),
+                Arc::clone(&locks),
+                Arc::clone(&cfg),
+            );
+
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let enable_tray = if mode == "daemon" { !no_tray } else { with_tray };
+            let tray = if enable_tray {
+                let controller = OperatorController::new(Arc::clone(&broker), Arc::clone(&cfg));
+                match SystemTrayHandle::start(controller, shutdown_tx.clone()) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to start system tray; continuing headless");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             if mode == "mcp" {
                 let stdin = BufReader::new(tokio::io::stdin());
                 let stdout = tokio::io::stdout();
                 run_mcp_stdio_loop(broker, stdin, stdout).await?;
             } else {
-                tokio::signal::ctrl_c().await?;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_rx.changed() => {}
+                }
+            }
+
+            reaper_handle.abort();
+            gc_handle.abort();
+            if let Some(h) = tray {
+                h.shutdown();
             }
         }
         "native-host" => {
@@ -100,7 +138,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         other => {
             tracing::warn!(mode = other, "unknown CLI mode");
-            eprintln!("Unknown mode: {other}. Supported: mcp | daemon | native-host | install-native-host");
+            eprintln!(
+                "Unknown mode: {other}. Supported: mcp | daemon | native-host | install-native-host"
+            );
             std::process::exit(2);
         }
     }

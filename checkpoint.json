@@ -1,6 +1,6 @@
 {
   "project": "blindbox-broker",
-  "current_phase": 4,
+  "current_phase": 5,
   "phases": {
     "1": {
       "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server",
@@ -20,7 +20,7 @@
         "daemon/src/storage/mod.rs",
         "daemon/tests/phase1_mcp_integration.rs"
       ],
-      "verification": "cargo test: 3 unit tests + 1 integration test passed"
+      "verification": "cargo test: 3 unit tests + phase1_mcp_integration passed"
     },
     "2": {
       "name": "Native Messaging Host, IPC Multiplexer & Extension MV3 Skeleton",
@@ -42,7 +42,7 @@
         "extension/src/content/index.ts",
         "extension/test/nativeClient.test.mjs"
       ],
-      "verification": "daemon cargo test (5 unit + 2 integration passed) & extension typecheck/build/test (2 tests passed)"
+      "verification": "daemon cargo test + extension typecheck/build/test passed"
     },
     "3": {
       "name": "Content Script DOM Adapter, Delimiter Framing & 3-Signal Completion Detector",
@@ -59,12 +59,12 @@
         "extension/test/content_pipeline.test.mjs",
         "daemon/tests/phase3_end_to_end.rs"
       ],
-      "verification": "extension typecheck/build/test (8 tests passed) & daemon cargo test (5 unit + phase1 + phase2 + phase3 E2E passed)"
+      "verification": "extension 8 tests + daemon phase3_end_to_end passed"
     },
     "4": {
       "name": "Virtual Desktop, Hibernation, Recycling, Asset Diet & Circuit Breaker",
       "status": "COMPLETED",
-      "commit": "pending-commit",
+      "commit": "907c76f",
       "files": [
         "daemon/src/desktop/mod.rs",
         "daemon/src/desktop/launcher.rs",
@@ -78,14 +78,21 @@
         "extension/build.mjs",
         "extension/test/lifecycle.test.mjs"
       ],
-      "verification": "extension typecheck/build/test (10 tests passed) & daemon cargo test (5 unit + phase1 + phase2 + phase3 + 3 phase4 tests passed)"
+      "verification": "extension 10 tests + daemon phase4_resilience (3 tests) passed"
     },
     "5": {
       "name": "Storage Bridge (DriveSyncBridge), TTL GC & Windows System Tray UI",
-      "status": "IN_PROGRESS",
-      "commit": null,
-      "files": [],
-      "verification": null
+      "status": "COMPLETED",
+      "commit": "phase-5-final",
+      "files": [
+        "daemon/src/storage/mod.rs",
+        "daemon/src/blindbox/gc.rs",
+        "daemon/src/desktop/tray.rs",
+        "daemon/src/main.rs",
+        "daemon/tests/phase5_storage_gc_tray.rs",
+        "README.md"
+      ],
+      "verification": "extension (10/10 passed), daemon cargo test (5 unit + 9 integration across 5 suites passed), cargo build --release succeeded"
     }
   }
 }
