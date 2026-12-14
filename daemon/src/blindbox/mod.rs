@@ -1,0 +1,234 @@
+pub mod gc;
+
+use crate::broker::models::{Envelope, TargetFiles};
+use crate::lock::canonicalize_relative_path;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BlindboxError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("lock/path error: {0}")]
+    Path(String),
+    #[error("source file missing in workspace: {0}")]
+    MissingSourceFile(String),
+    #[error("output already written for job {0} (write-once invariant)")]
+    OutputAlreadyExists(String),
+    #[error("SHA-256 mismatch for job {job_id}: expected {expected}, actual {actual}")]
+    ChecksumMismatch {
+        job_id: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("output missing for job {0}")]
+    OutputMissing(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputWriteResult {
+    pub checksum_sha256: String,
+    pub artifact_bytes: u64,
+    pub output_path: PathBuf,
+    pub summary_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct SummaryRead {
+    pub summary: String,
+    pub checksum_sha256: String,
+    pub artifact_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlindboxPackager {
+    workspace_root: PathBuf,
+    jobs_root: PathBuf,
+}
+
+impl BlindboxPackager {
+    pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, BlindboxError> {
+        let workspace_root = std::fs::canonicalize(workspace_root.as_ref())?;
+        let jobs_root = workspace_root.join(".blindbox").join("jobs");
+        std::fs::create_dir_all(&jobs_root)?;
+        Ok(Self {
+            workspace_root,
+            jobs_root,
+        })
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn jobs_root(&self) -> &Path {
+        &self.jobs_root
+    }
+
+    pub fn job_dir(&self, job_id: &str) -> PathBuf {
+        self.jobs_root.join(job_id)
+    }
+
+    pub fn package_job(
+        &self,
+        envelope: &Envelope,
+        instruction: &str,
+        target_files: &TargetFiles,
+    ) -> Result<PathBuf, BlindboxError> {
+        let job_dir = self.job_dir(&envelope.job_id);
+        let context_dir = job_dir.join("context");
+        let output_dir = job_dir.join("output");
+        std::fs::create_dir_all(&context_dir)?;
+        std::fs::create_dir_all(&output_dir)?;
+
+        let manifest_bytes = serde_json::to_vec_pretty(envelope)?;
+        std::fs::write(job_dir.join("manifest.json"), manifest_bytes)?;
+        std::fs::write(job_dir.join("instruction.md"), instruction.as_bytes())?;
+
+        let mut unique_files = BTreeSet::new();
+        for p in &target_files.read_only {
+            unique_files.insert(canonicalize_relative_path(p).map_err(|e| BlindboxError::Path(e.to_string()))?);
+        }
+        for p in &target_files.write_intent {
+            unique_files.insert(canonicalize_relative_path(p).map_err(|e| BlindboxError::Path(e.to_string()))?);
+        }
+
+        for rel in unique_files {
+            let src = self.workspace_root.join(&rel);
+            if !src.is_file() {
+                return Err(BlindboxError::MissingSourceFile(rel));
+            }
+            let canon_src = std::fs::canonicalize(&src)?;
+            if !canon_src.starts_with(&self.workspace_root) {
+                return Err(BlindboxError::Path(format!(
+                    "resolved path escapes workspace root: {rel}"
+                )));
+            }
+            let dst = context_dir.join(&rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&canon_src, &dst)?;
+        }
+
+        Ok(job_dir)
+    }
+
+    pub fn update_manifest(&self, envelope: &Envelope) -> Result<(), BlindboxError> {
+        let job_dir = self.job_dir(&envelope.job_id);
+        if job_dir.exists() {
+            let manifest_bytes = serde_json::to_vec_pretty(envelope)?;
+            let tmp = job_dir.join("manifest.json.tmp");
+            std::fs::write(&tmp, manifest_bytes)?;
+            std::fs::rename(tmp, job_dir.join("manifest.json"))?;
+        }
+        Ok(())
+    }
+
+    pub fn write_output_once(
+        &self,
+        job_id: &str,
+        artifact: &[u8],
+        summary: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<OutputWriteResult, BlindboxError> {
+        let output_dir = self.job_dir(job_id).join("output");
+        std::fs::create_dir_all(&output_dir)?;
+
+        let output_path = output_dir.join("artifact.md");
+        let summary_path = output_dir.join("summary.txt");
+
+        if output_path.exists() {
+            return Err(BlindboxError::OutputAlreadyExists(job_id.to_string()));
+        }
+
+        let actual_sha = compute_sha256_bytes(artifact);
+        if let Some(expected) = expected_sha256 {
+            if !expected.eq_ignore_ascii_case(&actual_sha) {
+                return Err(BlindboxError::ChecksumMismatch {
+                    job_id: job_id.to_string(),
+                    expected: expected.to_string(),
+                    actual: actual_sha,
+                });
+            }
+        }
+
+        let tmp_out = output_dir.join("artifact.md.tmp");
+        let tmp_sum = output_dir.join("summary.txt.tmp");
+        std::fs::write(&tmp_out, artifact)?;
+        std::fs::write(&tmp_sum, summary.as_bytes())?;
+        std::fs::rename(tmp_out, &output_path)?;
+        std::fs::rename(tmp_sum, &summary_path)?;
+
+        Ok(OutputWriteResult {
+            checksum_sha256: actual_sha,
+            artifact_bytes: artifact.len() as u64,
+            output_path,
+            summary_path,
+        })
+    }
+
+    pub fn read_summary(&self, job_id: &str) -> Result<SummaryRead, BlindboxError> {
+        let output_dir = self.job_dir(job_id).join("output");
+        let output_path = output_dir.join("artifact.md");
+        let summary_path = output_dir.join("summary.txt");
+        if !output_path.exists() || !summary_path.exists() {
+            return Err(BlindboxError::OutputMissing(job_id.to_string()));
+        }
+        let artifact_bytes_vec = std::fs::read(&output_path)?;
+        let checksum_sha256 = compute_sha256_bytes(&artifact_bytes_vec);
+        let summary = std::fs::read_to_string(&summary_path)?;
+        Ok(SummaryRead {
+            summary,
+            checksum_sha256,
+            artifact_bytes: artifact_bytes_vec.len() as u64,
+        })
+    }
+
+    pub fn read_instruction(&self, job_id: &str) -> Result<String, BlindboxError> {
+        Ok(std::fs::read_to_string(
+            self.job_dir(job_id).join("instruction.md"),
+        )?)
+    }
+
+    pub fn list_context_files(&self, job_id: &str) -> Result<Vec<String>, BlindboxError> {
+        let context_dir = self.job_dir(job_id).join("context");
+        let mut results = Vec::new();
+        collect_rel_files(&context_dir, &context_dir, &mut results)?;
+        results.sort();
+        Ok(results)
+    }
+}
+
+fn collect_rel_files(root: &Path, current: &Path, out: &mut Vec<String>) -> Result<(), BlindboxError> {
+    if !current.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rel_files(root, &path, out)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn compute_sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+pub fn compute_sha256_file(path: &Path) -> Result<String, BlindboxError> {
+    let bytes = std::fs::read(path)?;
+    Ok(compute_sha256_bytes(&bytes))
+}

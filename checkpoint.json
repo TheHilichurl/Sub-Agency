@@ -1,0 +1,54 @@
+{
+  "project": "blindbox-broker",
+  "current_phase": 1,
+  "phases": {
+    "1": {
+      "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server",
+      "status": "COMPLETED",
+      "commit": "pending-commit",
+      "files": [
+        "daemon/Cargo.toml",
+        "daemon/src/lib.rs",
+        "daemon/src/main.rs",
+        "daemon/src/config/mod.rs",
+        "daemon/src/lock/mod.rs",
+        "daemon/src/blindbox/mod.rs",
+        "daemon/src/broker/models.rs",
+        "daemon/src/broker/lifecycle.rs",
+        "daemon/src/broker/mod.rs",
+        "daemon/src/mcp/mod.rs",
+        "daemon/src/storage/mod.rs",
+        "daemon/tests/phase1_mcp_integration.rs"
+      ],
+      "verification": "cargo test: 3 unit tests passed, 1 integration test (phase1_five_parallel_jobs_lock_matrix_await_and_release) passed in 0.40s"
+    },
+    "2": {
+      "name": "Native Messaging Host, IPC Multiplexer & Extension MV3 Skeleton",
+      "status": "IN_PROGRESS",
+      "commit": null,
+      "files": [],
+      "verification": null
+    },
+    "3": {
+      "name": "Content Script DOM Adapter, Delimiter Framing & 3-Signal Completion Detector",
+      "status": "PENDING",
+      "commit": null,
+      "files": [],
+      "verification": null
+    },
+    "4": {
+      "name": "Virtual Desktop, Hibernation, Recycling, Asset Diet & Circuit Breaker",
+      "status": "PENDING",
+      "commit": null,
+      "files": [],
+      "verification": null
+    },
+    "5": {
+      "name": "Storage Bridge (DriveSyncBridge), TTL GC & Windows System Tray UI",
+      "status": "PENDING",
+      "commit": null,
+      "files": [],
+      "verification": null
+    }
+  }
+}

@@ -1,0 +1,198 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TargetFiles {
+    pub read_only: Vec<String>,
+    pub write_intent: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum JobStatus {
+    Queued,
+    LockWait,
+    Packaging,
+    Syncing,
+    Dispatched,
+    Running,
+    Extracting,
+    Completed,
+    Retrying,
+    DeadLetter,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::DeadLetter | Self::Cancelled)
+    }
+
+    pub fn is_failed_terminal(self) -> bool {
+        matches!(self, Self::DeadLetter | Self::Cancelled)
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        if self == next {
+            return true;
+        }
+        use JobStatus::*;
+        match (self, next) {
+            (_, Cancelled) if !self.is_terminal() => true,
+            (Queued, LockWait | Packaging | Syncing | Dispatched | Running) => true,
+            (LockWait, Queued | Packaging | Syncing | Dispatched) => true,
+            (Packaging, Syncing | Dispatched | Retrying) => true,
+            (Syncing, Dispatched | Retrying) => true,
+            (Dispatched, Running | Extracting | Completed | Retrying) => true,
+            (Running, Extracting | Completed | Retrying) => true,
+            (Extracting, Completed | Retrying) => true,
+            (Retrying, Queued | DeadLetter) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Envelope {
+    pub job_id: String,
+    pub batch_id: String,
+    pub role_required: String,
+    pub assigned_slot_id: Option<String>,
+    pub status: JobStatus,
+    pub target_files: TargetFiles,
+    pub input_ref: String,
+    pub drive_folder_id: Option<String>,
+    pub output_ref: String,
+    pub summary_ref: String,
+    pub delimiter_nonce: String,
+    pub attempt: u32,
+    pub max_retries: u32,
+    pub checksum_sha256: Option<String>,
+    pub error_code: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SlotState {
+    Offline,
+    Hibernated,
+    Waking,
+    Idle,
+    Busy,
+    Recycling,
+    Cooldown,
+    Quarantined,
+}
+
+impl SlotState {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        if self == next {
+            return true;
+        }
+        use SlotState::*;
+        match (self, next) {
+            (_, Quarantined) => true,
+            (Quarantined, Idle | Offline) => true,
+            (Offline, Hibernated | Idle | Waking) => true,
+            (Hibernated, Waking | Idle | Offline) => true,
+            (Waking, Idle | Busy | Hibernated | Offline) => true,
+            (Idle, Busy | Hibernated | Recycling | Offline) => true,
+            (Busy, Recycling | Cooldown | Idle | Offline) => true,
+            (Recycling, Cooldown | Idle | Hibernated | Offline) => true,
+            (Cooldown, Idle | Hibernated | Offline) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotRuntime {
+    pub slot_id: String,
+    pub profile_directory: String,
+    pub role: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub proxy_url: Option<String>,
+    pub target_url: String,
+    pub state: SlotState,
+    pub active_job_id: Option<String>,
+    pub tab_id: Option<i64>,
+    pub heap_mb: Option<f64>,
+    pub browser_pid: Option<u32>,
+    pub last_heartbeat: Option<DateTime<Utc>>,
+    pub idle_since: Option<DateTime<Utc>>,
+    pub quarantine_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleCapabilitySummary {
+    pub total: usize,
+    pub idle: usize,
+    pub busy: usize,
+    pub hibernated: usize,
+    pub quarantined: usize,
+    pub offline: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilitiesReport {
+    pub total_slots: usize,
+    pub idle: usize,
+    pub busy: usize,
+    pub hibernated: usize,
+    pub quarantined: usize,
+    pub by_role: BTreeMap<String, RoleCapabilitySummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DispatchTaskInput {
+    pub role: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub read_files: Vec<String>,
+    #[serde(default)]
+    pub write_files: Vec<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatchedJobInfo {
+    pub job_id: String,
+    pub status: JobStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatchResponse {
+    pub batch_id: String,
+    pub jobs: Vec<DispatchedJobInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwaitMode {
+    All,
+    Any,
+    FirstError,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AwaitResponse {
+    pub completed: Vec<Envelope>,
+    pub pending: Vec<String>,
+    pub failed: Vec<Envelope>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadSummaryResponse {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub summary: String,
+    pub checksum_sha256: Option<String>,
+    pub artifact_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}

@@ -1,0 +1,23 @@
+[[slots]]
+slot_id = "slot_worker_01"
+profile_directory = "Profile 1"
+role = "coder"
+priority = 10
+enabled = true
+target_url = "https://example.invalid/worker"
+
+[[slots]]
+slot_id = "slot_worker_02"
+profile_directory = "Profile 2"
+role = "coder"
+priority = 10
+enabled = true
+target_url = "https://example.invalid/worker"
+
+[[slots]]
+slot_id = "slot_architect_01"
+profile_directory = "Profile 3"
+role = "architect"
+priority = 20
+enabled = false
+target_url = "https://example.invalid/architect"

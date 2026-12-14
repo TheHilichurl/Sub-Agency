@@ -1,0 +1,1223 @@
+pub mod lifecycle;
+pub mod models;
+
+use crate::blindbox::{BlindboxError, BlindboxPackager};
+use crate::broker::lifecycle::{new_slot_runtime, select_best_slot};
+use crate::broker::models::{
+    AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
+    DispatchedJobInfo, Envelope, JobStatus, ReadSummaryResponse, RoleCapabilitySummary, SlotRuntime,
+    SlotState, TargetFiles,
+};
+use crate::config::{ConfigManager, RuntimeConfig, StorageMode};
+use crate::lock::{canonicalize_relative_path, FileLockManager, LockError};
+use crate::storage::{StorageBridge, StorageRouter};
+use chrono::Utc;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::sync::{broadcast, Mutex};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    #[error("lock manager error: {0}")]
+    Lock(#[from] LockError),
+    #[error("blindbox error: {0}")]
+    Blindbox(#[from] BlindboxError),
+    #[error("unknown job_id: {0}")]
+    UnknownJob(String),
+    #[error("unknown slot_id: {0}")]
+    UnknownSlot(String),
+    #[error("invalid job dispatch request: {0}")]
+    InvalidRequest(String),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchPayload {
+    pub slot_id: String,
+    pub job_id: String,
+    pub instruction_path: PathBuf,
+    pub context_dir: PathBuf,
+    pub context_files: Vec<String>,
+    pub drive_refs: Vec<String>,
+    pub delimiter_nonce: String,
+    pub target_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecycleMode {
+    NewChat,
+    Reload,
+}
+
+/// Transport abstraction between Broker and Worker Slots (Mock in Phase 1, Native Messaging in Phase 2+).
+pub trait WorkerTransport: Send + Sync {
+    fn send_wake_tab<'a>(
+        &'a self,
+        slot_id: &'a str,
+        target_url: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn send_dispatch_job<'a>(
+        &'a self,
+        payload: DispatchPayload,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn send_recycle_tab<'a>(
+        &'a self,
+        slot_id: &'a str,
+        mode: RecycleMode,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn send_hibernate_tab<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopTransport;
+
+impl WorkerTransport for NoopTransport {
+    fn send_wake_tab<'a>(
+        &'a self,
+        _slot_id: &'a str,
+        _target_url: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_dispatch_job<'a>(
+        &'a self,
+        _payload: DispatchPayload,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_recycle_tab<'a>(
+        &'a self,
+        _slot_id: &'a str,
+        _mode: RecycleMode,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_hibernate_tab<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    JobUpdated { job_id: String, status: JobStatus },
+    SlotUpdated { slot_id: String, state: SlotState },
+    SlotQuarantined { slot_id: String, reason: String },
+}
+
+#[derive(Debug, Clone)]
+struct QueuedJobMeta {
+    priority: i32,
+    seq: u64,
+    instruction_path: PathBuf,
+    context_dir: PathBuf,
+}
+
+struct BrokerState {
+    jobs: HashMap<String, Envelope>,
+    job_meta: HashMap<String, QueuedJobMeta>,
+    /// Ordered queue of jobs ready for dispatch (status == Queued)
+    ready_queue: VecDeque<String>,
+    /// Jobs waiting on file locks (status == LockWait)
+    lock_wait_queue: VecDeque<String>,
+    slots: BTreeMap<String, SlotRuntime>,
+    next_seq: u64,
+}
+
+pub struct Broker {
+    config: Arc<ConfigManager>,
+    locks: Arc<FileLockManager>,
+    packager: Arc<BlindboxPackager>,
+    storage: Arc<dyn StorageBridge>,
+    transport: Arc<dyn WorkerTransport>,
+    state: Arc<Mutex<BrokerState>>,
+    events_tx: broadcast::Sender<BrokerEvent>,
+}
+
+impl Broker {
+    pub fn new(
+        config: Arc<ConfigManager>,
+        locks: Arc<FileLockManager>,
+        packager: Arc<BlindboxPackager>,
+        transport: Arc<dyn WorkerTransport>,
+    ) -> Arc<Self> {
+        let storage: Arc<dyn StorageBridge> = Arc::new(StorageRouter::new(Arc::clone(&config)));
+        Self::with_storage(config, locks, packager, storage, transport)
+    }
+
+    pub fn with_storage(
+        config: Arc<ConfigManager>,
+        locks: Arc<FileLockManager>,
+        packager: Arc<BlindboxPackager>,
+        storage: Arc<dyn StorageBridge>,
+        transport: Arc<dyn WorkerTransport>,
+    ) -> Arc<Self> {
+        let runtime = config.get();
+        let mut slots = BTreeMap::new();
+        for def in &runtime.slots.slots {
+            slots.insert(def.slot_id.clone(), new_slot_runtime(def));
+        }
+        let (events_tx, _) = broadcast::channel(512);
+        Arc::new(Self {
+            config,
+            locks,
+            packager,
+            storage,
+            transport,
+            state: Arc::new(Mutex::new(BrokerState {
+                jobs: HashMap::new(),
+                job_meta: HashMap::new(),
+                ready_queue: VecDeque::new(),
+                lock_wait_queue: VecDeque::new(),
+                slots,
+                next_seq: 1,
+            })),
+            events_tx,
+        })
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<BrokerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn config_manager(&self) -> &Arc<ConfigManager> {
+        &self.config
+    }
+
+    pub fn lock_manager(&self) -> &Arc<FileLockManager> {
+        &self.locks
+    }
+
+    pub fn packager(&self) -> &Arc<BlindboxPackager> {
+        &self.packager
+    }
+
+    /// Syncs slot definitions when config hot-reloads without losing live state of existing slots.
+    pub async fn sync_slots_from_config(&self, cfg: &RuntimeConfig) {
+        let mut guard = self.state.lock().await;
+        let configured_ids: HashSet<&str> =
+            cfg.slots.slots.iter().map(|s| s.slot_id.as_str()).collect();
+        guard
+            .slots
+            .retain(|id, _| configured_ids.contains(id.as_str()));
+
+        for def in &cfg.slots.slots {
+            if let Some(existing) = guard.slots.get_mut(&def.slot_id) {
+                existing.profile_directory = def.profile_directory.clone();
+                existing.role = def.role.clone();
+                existing.priority = def.priority;
+                existing.enabled = def.enabled;
+                existing.proxy_url = def.proxy_url.clone();
+                if let Some(url) = &def.target_url {
+                    existing.target_url = url.clone();
+                }
+            } else {
+                guard
+                    .slots
+                    .insert(def.slot_id.clone(), new_slot_runtime(def));
+            }
+        }
+    }
+
+    /// Registers or reconnects a slot by its profile_directory (used by mock or Native Messaging).
+    pub async fn register_slot_by_profile(
+        self: &Arc<Self>,
+        profile_dir: &str,
+        browser_pid: Option<u32>,
+        initial_state: SlotState,
+    ) -> Result<SlotRuntime, BrokerError> {
+        let slot_snapshot = {
+            let mut guard = self.state.lock().await;
+            let slot_id = guard
+                .slots
+                .values()
+                .find(|s| s.profile_directory == profile_dir)
+                .map(|s| s.slot_id.clone())
+                .ok_or_else(|| {
+                    BrokerError::UnknownSlot(format!("profile_directory '{profile_dir}'"))
+                })?;
+
+            let slot = guard.slots.get_mut(&slot_id).expect("slot exists");
+            if slot.state != SlotState::Quarantined {
+                slot.state = initial_state;
+                if initial_state == SlotState::Idle {
+                    slot.idle_since = Some(Utc::now());
+                }
+            }
+            slot.browser_pid = browser_pid;
+            slot.last_heartbeat = Some(Utc::now());
+            let snap = slot.clone();
+            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                slot_id: snap.slot_id.clone(),
+                state: snap.state,
+            });
+            snap
+        };
+
+        self.schedule_ready_jobs().await;
+        Ok(slot_snapshot)
+    }
+
+    pub async fn set_slot_state(
+        self: &Arc<Self>,
+        slot_id: &str,
+        state: SlotState,
+        tab_id: Option<i64>,
+    ) -> Result<(), BrokerError> {
+        {
+            let mut guard = self.state.lock().await;
+            let slot = guard
+                .slots
+                .get_mut(slot_id)
+                .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+            slot.state = state;
+            if let Some(tid) = tab_id {
+                slot.tab_id = Some(tid);
+            }
+            if state == SlotState::Idle {
+                slot.idle_since = Some(Utc::now());
+            }
+            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                slot_id: slot_id.to_string(),
+                state,
+            });
+        }
+        if state == SlotState::Idle {
+            self.schedule_ready_jobs().await;
+        }
+        Ok(())
+    }
+
+    pub async fn list_capabilities(&self, role_filter: Option<&str>) -> CapabilitiesReport {
+        let guard = self.state.lock().await;
+        let mut total_slots = 0usize;
+        let mut idle = 0usize;
+        let mut busy = 0usize;
+        let mut hibernated = 0usize;
+        let mut quarantined = 0usize;
+        let mut by_role: BTreeMap<String, RoleCapabilitySummary> = BTreeMap::new();
+
+        for slot in guard.slots.values().filter(|s| s.enabled) {
+            if let Some(r) = role_filter {
+                if slot.role != r {
+                    continue;
+                }
+            }
+            total_slots += 1;
+            let role_entry = by_role
+                .entry(slot.role.clone())
+                .or_insert(RoleCapabilitySummary {
+                    total: 0,
+                    idle: 0,
+                    busy: 0,
+                    hibernated: 0,
+                    quarantined: 0,
+                    offline: 0,
+                });
+            role_entry.total += 1;
+
+            match slot.state {
+                SlotState::Idle | SlotState::Cooldown => {
+                    idle += 1;
+                    role_entry.idle += 1;
+                }
+                SlotState::Busy | SlotState::Recycling | SlotState::Waking => {
+                    busy += 1;
+                    role_entry.busy += 1;
+                }
+                SlotState::Hibernated => {
+                    hibernated += 1;
+                    role_entry.hibernated += 1;
+                }
+                SlotState::Quarantined => {
+                    quarantined += 1;
+                    role_entry.quarantined += 1;
+                }
+                SlotState::Offline => {
+                    role_entry.offline += 1;
+                }
+            }
+        }
+
+        CapabilitiesReport {
+            total_slots,
+            idle,
+            busy,
+            hibernated,
+            quarantined,
+            by_role,
+        }
+    }
+
+    pub async fn dispatch_blindbox(
+        self: &Arc<Self>,
+        batch_id: Option<String>,
+        tasks: Vec<DispatchTaskInput>,
+    ) -> Result<DispatchResponse, BrokerError> {
+        if tasks.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "tasks array must not be empty".into(),
+            ));
+        }
+
+        let batch_id = batch_id.unwrap_or_else(|| format!("batch_{}", ulid::Ulid::new()));
+        let cfg = self.config.get();
+        let mut created_jobs = Vec::with_capacity(tasks.len());
+
+        for task in tasks {
+            if task.role.trim().is_empty() {
+                return Err(BrokerError::InvalidRequest("task.role must not be empty".into()));
+            }
+            if task.instruction.trim().is_empty() {
+                return Err(BrokerError::InvalidRequest(
+                    "task.instruction must not be empty".into(),
+                ));
+            }
+
+            let mut read_only = Vec::with_capacity(task.read_files.len());
+            for raw in &task.read_files {
+                read_only.push(canonicalize_relative_path(raw)?);
+            }
+            let mut write_intent = Vec::with_capacity(task.write_files.len());
+            for raw in &task.write_files {
+                write_intent.push(canonicalize_relative_path(raw)?);
+            }
+
+            let job_id = format!("job_{}", ulid::Ulid::new());
+            let nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+            let delimiter_nonce = format!("bbx_{}", hex::encode(nonce_bytes));
+            let now = Utc::now();
+
+            let target_files = TargetFiles {
+                read_only: read_only.clone(),
+                write_intent: write_intent.clone(),
+            };
+
+            let acquired = self
+                .locks
+                .try_acquire(&job_id, &read_only, &write_intent)?;
+            let initial_status = if acquired {
+                JobStatus::Queued
+            } else {
+                JobStatus::LockWait
+            };
+
+            let mut envelope = Envelope {
+                job_id: job_id.clone(),
+                batch_id: batch_id.clone(),
+                role_required: task.role,
+                assigned_slot_id: None,
+                status: initial_status,
+                target_files: target_files.clone(),
+                input_ref: format!(".blindbox/jobs/{job_id}"),
+                drive_folder_id: None,
+                output_ref: format!(".blindbox/jobs/{job_id}/output/artifact.md"),
+                summary_ref: format!(".blindbox/jobs/{job_id}/output/summary.txt"),
+                delimiter_nonce,
+                attempt: 1,
+                max_retries: cfg.system.max_retries,
+                checksum_sha256: None,
+                error_code: None,
+                created_at: now,
+                updated_at: now,
+            };
+
+            let job_dir = match self
+                .packager
+                .package_job(&envelope, &task.instruction, &target_files)
+            {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = self.locks.release_job(&job_id);
+                    return Err(BrokerError::Blindbox(err));
+                }
+            };
+
+            envelope.status = initial_status;
+            let priority = task.priority.unwrap_or(10);
+
+            {
+                let mut guard = self.state.lock().await;
+                let state = &mut *guard;
+                let seq = state.next_seq;
+                state.next_seq += 1;
+                state.jobs.insert(job_id.clone(), envelope);
+                state.job_meta.insert(
+                    job_id.clone(),
+                    QueuedJobMeta {
+                        priority,
+                        seq,
+                        instruction_path: job_dir.join("instruction.md"),
+                        context_dir: job_dir.join("context"),
+                    },
+                );
+                if initial_status == JobStatus::Queued {
+                    insert_priority_sorted(&mut state.ready_queue, &state.job_meta, job_id.clone());
+                } else {
+                    insert_priority_sorted(
+                        &mut state.lock_wait_queue,
+                        &state.job_meta,
+                        job_id.clone(),
+                    );
+                }
+            }
+
+            let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+                job_id: job_id.clone(),
+                status: initial_status,
+            });
+            created_jobs.push(DispatchedJobInfo {
+                job_id,
+                status: initial_status,
+            });
+        }
+
+        self.schedule_ready_jobs().await;
+
+        Ok(DispatchResponse {
+            batch_id,
+            jobs: created_jobs,
+        })
+    }
+
+    pub async fn await_blindbox(
+        &self,
+        job_ids: Vec<String>,
+        mode: AwaitMode,
+        timeout_sec: u64,
+    ) -> Result<AwaitResponse, BrokerError> {
+        if job_ids.is_empty() {
+            return Err(BrokerError::InvalidRequest(
+                "job_ids must not be empty".into(),
+            ));
+        }
+
+        // Validate existence before waiting
+        {
+            let guard = self.state.lock().await;
+            for jid in &job_ids {
+                if !guard.jobs.contains_key(jid) {
+                    return Err(BrokerError::UnknownJob(jid.clone()));
+                }
+            }
+        }
+
+        // Subscribe BEFORE checking current snapshot to prevent missed-wakeup race
+        let mut rx = self.events_tx.subscribe();
+        let deadline = tokio::time::Instant::now()
+            + tokio::time::Duration::from_secs(timeout_sec.max(1));
+
+        loop {
+            let snapshot = self.collect_await_snapshot(&job_ids).await;
+            let satisfied = match mode {
+                AwaitMode::All => snapshot.pending.is_empty(),
+                AwaitMode::Any => !snapshot.completed.is_empty() || !snapshot.failed.is_empty(),
+                AwaitMode::FirstError => {
+                    !snapshot.failed.is_empty() || snapshot.pending.is_empty()
+                }
+            };
+            if satisfied {
+                return Ok(snapshot);
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(snapshot);
+            }
+
+            let remaining = deadline - now;
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(_event)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Ok(self.collect_await_snapshot(&job_ids).await);
+                }
+                Err(_) => return Ok(self.collect_await_snapshot(&job_ids).await),
+            }
+        }
+    }
+
+    async fn collect_await_snapshot(&self, job_ids: &[String]) -> AwaitResponse {
+        let guard = self.state.lock().await;
+        let mut completed = Vec::new();
+        let mut pending = Vec::new();
+        let mut failed = Vec::new();
+
+        for jid in job_ids {
+            if let Some(env) = guard.jobs.get(jid) {
+                match env.status {
+                    JobStatus::Completed => completed.push(env.clone()),
+                    JobStatus::DeadLetter | JobStatus::Cancelled => failed.push(env.clone()),
+                    _ => pending.push(jid.clone()),
+                }
+            }
+        }
+        AwaitResponse {
+            completed,
+            pending,
+            failed,
+        }
+    }
+
+    pub async fn read_summary(&self, job_id: &str) -> Result<ReadSummaryResponse, BrokerError> {
+        let env = {
+            let guard = self.state.lock().await;
+            guard
+                .jobs
+                .get(job_id)
+                .cloned()
+                .ok_or_else(|| BrokerError::UnknownJob(job_id.to_string()))?
+        };
+
+        if env.status == JobStatus::Completed {
+            let sum = self.packager.read_summary(job_id)?;
+            return Ok(ReadSummaryResponse {
+                job_id: job_id.to_string(),
+                status: env.status,
+                summary: sum.summary,
+                checksum_sha256: Some(sum.checksum_sha256),
+                artifact_bytes: sum.artifact_bytes,
+                error_code: env.error_code,
+            });
+        }
+
+        Ok(ReadSummaryResponse {
+            job_id: job_id.to_string(),
+            status: env.status,
+            summary: String::new(),
+            checksum_sha256: env.checksum_sha256,
+            artifact_bytes: 0,
+            error_code: env.error_code,
+        })
+    }
+
+    pub async fn release_lock(self: &Arc<Self>, job_ids: Vec<String>) -> Result<Vec<String>, BrokerError> {
+        {
+            let guard = self.state.lock().await;
+            for jid in &job_ids {
+                if !guard.jobs.contains_key(jid) {
+                    return Err(BrokerError::UnknownJob(jid.clone()));
+                }
+            }
+        }
+
+        self.locks.release_jobs(&job_ids)?;
+        self.promote_lock_wait_jobs().await;
+        self.schedule_ready_jobs().await;
+        Ok(job_ids)
+    }
+
+    pub async fn cancel_job(self: &Arc<Self>, job_ids: Vec<String>) -> Result<Vec<String>, BrokerError> {
+        let mut cancelled = Vec::new();
+        {
+            let mut guard = self.state.lock().await;
+            for jid in &job_ids {
+                let Some(env) = guard.jobs.get_mut(jid) else {
+                    return Err(BrokerError::UnknownJob(jid.clone()));
+                };
+                if !env.status.is_terminal() {
+                    env.status = JobStatus::Cancelled;
+                    env.updated_at = Utc::now();
+                    let assigned = env.assigned_slot_id.clone();
+                    let _ = self.packager.update_manifest(env);
+                    if let Some(slot_id) = assigned {
+                        if let Some(slot) = guard.slots.get_mut(&slot_id) {
+                            if slot.active_job_id.as_deref() == Some(jid.as_str()) {
+                                slot.active_job_id = None;
+                                if slot.state == SlotState::Busy {
+                                    slot.state = SlotState::Idle;
+                                    slot.idle_since = Some(Utc::now());
+                                }
+                            }
+                        }
+                    }
+                    guard.ready_queue.retain(|id| id != jid);
+                    guard.lock_wait_queue.retain(|id| id != jid);
+                    let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+                        job_id: jid.clone(),
+                        status: JobStatus::Cancelled,
+                    });
+                    cancelled.push(jid.clone());
+                }
+            }
+        }
+
+        self.locks.release_jobs(&job_ids)?;
+        self.promote_lock_wait_jobs().await;
+        self.schedule_ready_jobs().await;
+        Ok(cancelled)
+    }
+
+    pub async fn get_job(&self, job_id: &str) -> Option<Envelope> {
+        let guard = self.state.lock().await;
+        guard.jobs.get(job_id).cloned()
+    }
+
+    pub async fn list_slots(&self) -> Vec<SlotRuntime> {
+        let guard = self.state.lock().await;
+        guard.slots.values().cloned().collect()
+    }
+
+    async fn promote_lock_wait_jobs(&self) {
+        let mut promoted = Vec::new();
+        {
+            let mut guard = self.state.lock().await;
+            let waiting: Vec<String> = guard.lock_wait_queue.drain(..).collect();
+            let mut still_waiting = VecDeque::new();
+
+            for jid in waiting {
+                let Some(env) = guard.jobs.get(&jid).cloned() else {
+                    continue;
+                };
+                if env.status != JobStatus::LockWait {
+                    continue;
+                }
+                match self.locks.try_acquire(
+                    &jid,
+                    &env.target_files.read_only,
+                    &env.target_files.write_intent,
+                ) {
+                    Ok(true) => {
+                        let state = &mut *guard;
+                        if let Some(j) = state.jobs.get_mut(&jid) {
+                            j.status = JobStatus::Queued;
+                            j.updated_at = Utc::now();
+                            let _ = self.packager.update_manifest(j);
+                        }
+                        insert_priority_sorted(&mut state.ready_queue, &state.job_meta, jid.clone());
+                        promoted.push(jid);
+                    }
+                    Ok(false) => {
+                        still_waiting.push_back(jid);
+                    }
+                    Err(err) => {
+                        tracing::error!(job_id = %jid, error = %err, "failed to evaluate lock_wait job");
+                    }
+                }
+            }
+            guard.lock_wait_queue = still_waiting;
+        }
+
+        for jid in promoted {
+            let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+                job_id: jid,
+                status: JobStatus::Queued,
+            });
+        }
+    }
+
+    /// Core scheduler: pairs ready QUEUED jobs with IDLE slots, or wakes HIBERNATED slots (lazy scaling).
+    pub async fn schedule_ready_jobs(self: &Arc<Self>) {
+        let cfg = self.config.get();
+        if !cfg.system.master_switch {
+            return;
+        }
+
+        let mut dispatches: Vec<(DispatchPayload, String)> = Vec::new();
+        let mut wakes: Vec<(String, String)> = Vec::new();
+
+        {
+            let mut guard = self.state.lock().await;
+            let mut unscheduled = VecDeque::new();
+
+            while let Some(jid) = guard.ready_queue.pop_front() {
+                let Some(env) = guard.jobs.get(&jid).cloned() else {
+                    continue;
+                };
+                if env.status != JobStatus::Queued {
+                    continue;
+                }
+
+                // First preference: an IDLE slot matching role
+                if let Some(slot_id) =
+                    select_best_slot(guard.slots.values(), &env.role_required, true)
+                        .map(|s| s.slot_id.clone())
+                {
+                    let Some(meta) = guard.job_meta.get(&jid).cloned() else {
+                        continue;
+                    };
+                    let target_url = {
+                        let slot = guard.slots.get_mut(&slot_id).expect("slot exists");
+                        slot.state = SlotState::Busy;
+                        slot.active_job_id = Some(jid.clone());
+                        slot.idle_since = None;
+                        slot.target_url.clone()
+                    };
+                    if let Some(job) = guard.jobs.get_mut(&jid) {
+                        job.assigned_slot_id = Some(slot_id.clone());
+                        job.status = if cfg.system.storage_mode == StorageMode::DriveSyncBridge {
+                            JobStatus::Syncing
+                        } else {
+                            JobStatus::Dispatched
+                        };
+                        job.updated_at = Utc::now();
+                        let _ = self.packager.update_manifest(job);
+                    }
+                    let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                        slot_id: slot_id.clone(),
+                        state: SlotState::Busy,
+                    });
+                    dispatches.push((
+                        DispatchPayload {
+                            slot_id,
+                            job_id: jid.clone(),
+                            instruction_path: meta.instruction_path,
+                            context_dir: meta.context_dir,
+                            context_files: Vec::new(),
+                            drive_refs: Vec::new(),
+                            delimiter_nonce: env.delimiter_nonce,
+                            target_url,
+                        },
+                        jid,
+                    ));
+                } else {
+                    // Lazy scaling: wake one HIBERNATED slot if available, leave job queued
+                    if let Some((wake_id, target_url)) =
+                        select_best_slot(guard.slots.values(), &env.role_required, false)
+                            .map(|s| (s.slot_id.clone(), s.target_url.clone()))
+                    {
+                        if let Some(slot) = guard.slots.get_mut(&wake_id) {
+                            slot.state = SlotState::Waking;
+                        }
+                        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                            slot_id: wake_id.clone(),
+                            state: SlotState::Waking,
+                        });
+                        wakes.push((wake_id, target_url));
+                    }
+                    unscheduled.push_back(jid);
+                }
+            }
+            guard.ready_queue = unscheduled;
+        }
+
+        for (slot_id, target_url) in wakes {
+            if let Err(err) = self.transport.send_wake_tab(&slot_id, &target_url).await {
+                tracing::warn!(slot_id = %slot_id, error = %err, "WAKE_TAB failed");
+                let _ = self
+                    .handle_slot_alert(&slot_id, None, "DOM_ERROR", &format!("WAKE_TAB failed: {err}"))
+                    .await;
+            }
+        }
+
+        for (mut payload, jid) in dispatches {
+            let prep = match self
+                .storage
+                .prepare_job_context(&jid, &payload.context_dir)
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::error!(job_id = %jid, error = %err, "storage preparation failed");
+                    self.requeue_or_fail_job(&jid, Some("STORAGE_ERROR".into()))
+                        .await;
+                    continue;
+                }
+            };
+
+            {
+                let mut guard = self.state.lock().await;
+                if let Some(job) = guard.jobs.get_mut(&jid) {
+                    if job.status.is_terminal() {
+                        continue;
+                    }
+                    job.drive_folder_id = prep.drive_folder_id.clone();
+                    job.status = JobStatus::Dispatched;
+                    job.updated_at = Utc::now();
+                    let _ = self.packager.update_manifest(job);
+                }
+            }
+            payload.context_files = prep.local_context_files;
+            payload.drive_refs = prep.drive_refs;
+
+            if let Err(err) = self.transport.send_dispatch_job(payload.clone()).await {
+                tracing::warn!(job_id = %jid, slot_id = %payload.slot_id, error = %err, "DISPATCH_JOB transport failed");
+                let _ = self
+                    .handle_slot_alert(
+                        &payload.slot_id,
+                        Some(&jid),
+                        "DOM_ERROR",
+                        &format!("DISPATCH_JOB failed: {err}"),
+                    )
+                    .await;
+            } else {
+                let mut guard = self.state.lock().await;
+                if let Some(job) = guard.jobs.get_mut(&jid) {
+                    if job.status == JobStatus::Dispatched {
+                        job.status = JobStatus::Running;
+                        job.updated_at = Utc::now();
+                        let _ = self.packager.update_manifest(job);
+                        let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+                            job_id: jid,
+                            status: JobStatus::Running,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn complete_job(
+        self: &Arc<Self>,
+        slot_id: &str,
+        job_id: &str,
+        artifact: &[u8],
+        summary: &str,
+        expected_sha256: Option<&str>,
+        error_code: Option<&str>,
+    ) -> Result<(), BrokerError> {
+        let should_recycle = {
+            let guard = self.state.lock().await;
+            let job = guard
+                .jobs
+                .get(job_id)
+                .ok_or_else(|| BrokerError::UnknownJob(job_id.to_string()))?;
+            if job.status.is_terminal() {
+                return Ok(());
+            }
+            let heap = guard
+                .slots
+                .get(slot_id)
+                .and_then(|s| s.heap_mb)
+                .unwrap_or(0.0);
+            let threshold = self.config.get().system.heap_recycle_threshold_mb as f64;
+            if heap > threshold {
+                RecycleMode::Reload
+            } else {
+                RecycleMode::NewChat
+            }
+        };
+
+        if let Some(err_code) = error_code {
+            self.finish_job_with_error(slot_id, job_id, err_code, should_recycle)
+                .await;
+            return Ok(());
+        }
+
+        let write_res =
+            self.packager
+                .write_output_once(job_id, artifact, summary, expected_sha256);
+
+        match write_res {
+            Ok(out) => {
+                {
+                    let mut guard = self.state.lock().await;
+                    if let Some(job) = guard.jobs.get_mut(job_id) {
+                        job.status = JobStatus::Completed;
+                        job.checksum_sha256 = Some(out.checksum_sha256);
+                        job.error_code = None;
+                        job.updated_at = Utc::now();
+                        let _ = self.packager.update_manifest(job);
+                    }
+                    if let Some(slot) = guard.slots.get_mut(slot_id) {
+                        slot.active_job_id = None;
+                        if slot.state != SlotState::Quarantined {
+                            slot.state = SlotState::Recycling;
+                        }
+                    }
+                }
+                let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+                    job_id: job_id.to_string(),
+                    status: JobStatus::Completed,
+                });
+                self.recycle_and_cooldown_slot(slot_id, should_recycle).await;
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!(job_id = %job_id, error = %err, "output verification failed");
+                self.finish_job_with_error(slot_id, job_id, "OUTPUT_VERIFICATION_FAILED", should_recycle)
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn finish_job_with_error(
+        self: &Arc<Self>,
+        slot_id: &str,
+        job_id: &str,
+        error_code: &str,
+        recycle_mode: RecycleMode,
+    ) {
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(slot) = guard.slots.get_mut(slot_id) {
+                slot.active_job_id = None;
+                if slot.state != SlotState::Quarantined {
+                    slot.state = SlotState::Recycling;
+                }
+            }
+        }
+        if error_code == "MISSING_CONTEXT" {
+            // Do not blindly retry MISSING_CONTEXT; mark DEAD_LETTER so IDE supplies missing files.
+            {
+                let mut guard = self.state.lock().await;
+                if let Some(job) = guard.jobs.get_mut(job_id) {
+                    job.status = JobStatus::DeadLetter;
+                    job.error_code = Some(error_code.to_string());
+                    job.updated_at = Utc::now();
+                    let _ = self.packager.update_manifest(job);
+                }
+            }
+            let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+                job_id: job_id.to_string(),
+                status: JobStatus::DeadLetter,
+            });
+        } else {
+            self.requeue_or_fail_job(job_id, Some(error_code.to_string()))
+                .await;
+        }
+        self.recycle_and_cooldown_slot(slot_id, recycle_mode).await;
+    }
+
+    async fn recycle_and_cooldown_slot(self: &Arc<Self>, slot_id: &str, mode: RecycleMode) {
+        let _ = self.transport.send_recycle_tab(slot_id, mode).await;
+        let cooldown_ms = self.config.get().system.cooldown_ms;
+        if cooldown_ms > 0 {
+            let broker = Arc::clone(self);
+            let sid = slot_id.to_string();
+            tokio::spawn(async move {
+                {
+                    let mut guard = broker.state.lock().await;
+                    if let Some(slot) = guard.slots.get_mut(&sid) {
+                        if slot.state != SlotState::Quarantined && slot.state != SlotState::Offline {
+                            slot.state = SlotState::Cooldown;
+                        }
+                    }
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(cooldown_ms)).await;
+                let transitioned = {
+                    let mut guard = broker.state.lock().await;
+                    if let Some(slot) = guard.slots.get_mut(&sid) {
+                        if slot.state == SlotState::Cooldown || slot.state == SlotState::Recycling {
+                            slot.state = SlotState::Idle;
+                            slot.idle_since = Some(Utc::now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if transitioned {
+                    let _ = broker.events_tx.send(BrokerEvent::SlotUpdated {
+                        slot_id: sid,
+                        state: SlotState::Idle,
+                    });
+                    broker.schedule_ready_jobs().await;
+                }
+            });
+        } else {
+            {
+                let mut guard = self.state.lock().await;
+                if let Some(slot) = guard.slots.get_mut(slot_id) {
+                    if slot.state != SlotState::Quarantined && slot.state != SlotState::Offline {
+                        slot.state = SlotState::Idle;
+                        slot.idle_since = Some(Utc::now());
+                    }
+                }
+            }
+            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                slot_id: slot_id.to_string(),
+                state: SlotState::Idle,
+            });
+            self.schedule_ready_jobs().await;
+        }
+    }
+
+    pub async fn handle_slot_alert(
+        self: &Arc<Self>,
+        slot_id: &str,
+        job_id: Option<&str>,
+        reason: &str,
+        detail: &str,
+    ) -> Result<(), BrokerError> {
+        let affected_job = {
+            let mut guard = self.state.lock().await;
+            let slot = guard
+                .slots
+                .get_mut(slot_id)
+                .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+            slot.state = SlotState::Quarantined;
+            slot.quarantine_reason = Some(format!("{reason}: {detail}"));
+            let active = slot.active_job_id.take();
+            job_id.map(str::to_string).or(active)
+        };
+
+        let _ = self.events_tx.send(BrokerEvent::SlotQuarantined {
+            slot_id: slot_id.to_string(),
+            reason: format!("{reason}: {detail}"),
+        });
+        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+            slot_id: slot_id.to_string(),
+            state: SlotState::Quarantined,
+        });
+
+        if let Some(jid) = affected_job {
+            self.requeue_or_fail_job(&jid, Some(reason.to_string())).await;
+        }
+        Box::pin(self.schedule_ready_jobs()).await;
+        Ok(())
+    }
+
+    async fn requeue_or_fail_job(&self, job_id: &str, error_code: Option<String>) {
+        let new_status = {
+            let mut guard = self.state.lock().await;
+            let Some(job) = guard.jobs.get(job_id).cloned() else {
+                return;
+            };
+            if job.status.is_terminal() {
+                return;
+            }
+            if job.attempt < job.max_retries {
+                let state = &mut *guard;
+                if let Some(j) = state.jobs.get_mut(job_id) {
+                    j.attempt += 1;
+                    j.assigned_slot_id = None;
+                    j.status = JobStatus::Queued;
+                    j.error_code = error_code;
+                    j.updated_at = Utc::now();
+                    let _ = self.packager.update_manifest(j);
+                }
+                insert_priority_sorted(&mut state.ready_queue, &state.job_meta, job_id.to_string());
+                JobStatus::Queued
+            } else {
+                if let Some(j) = guard.jobs.get_mut(job_id) {
+                    j.assigned_slot_id = None;
+                    j.status = JobStatus::DeadLetter;
+                    j.error_code = error_code;
+                    j.updated_at = Utc::now();
+                    let _ = self.packager.update_manifest(j);
+                }
+                JobStatus::DeadLetter
+            }
+        };
+
+        let _ = self.events_tx.send(BrokerEvent::JobUpdated {
+            job_id: job_id.to_string(),
+            status: new_status,
+        });
+    }
+
+    pub async fn release_quarantine(self: &Arc<Self>, slot_id: &str) -> Result<(), BrokerError> {
+        {
+            let mut guard = self.state.lock().await;
+            let slot = guard
+                .slots
+                .get_mut(slot_id)
+                .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+            if slot.state == SlotState::Quarantined {
+                slot.state = SlotState::Idle;
+                slot.quarantine_reason = None;
+                slot.idle_since = Some(Utc::now());
+            }
+        }
+        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+            slot_id: slot_id.to_string(),
+            state: SlotState::Idle,
+        });
+        self.schedule_ready_jobs().await;
+        Ok(())
+    }
+
+    pub async fn record_heartbeat(
+        self: &Arc<Self>,
+        slot_id: &str,
+        reported_state: SlotState,
+        tab_id: Option<i64>,
+        heap_mb: Option<f64>,
+    ) -> Result<(), BrokerError> {
+        let mut guard = self.state.lock().await;
+        let slot = guard
+            .slots
+            .get_mut(slot_id)
+            .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+        slot.last_heartbeat = Some(Utc::now());
+        if let Some(tid) = tab_id {
+            slot.tab_id = Some(tid);
+        }
+        if let Some(h) = heap_mb {
+            slot.heap_mb = Some(h);
+        }
+        if slot.state == SlotState::Offline {
+            slot.state = reported_state;
+        }
+        Ok(())
+    }
+
+    pub async fn check_idle_hibernation(self: &Arc<Self>) {
+        let idle_ttl = self.config.get().system.idle_ttl_sec as i64;
+        let now = Utc::now();
+        let mut to_hibernate = Vec::new();
+        {
+            let mut guard = self.state.lock().await;
+            for slot in guard.slots.values_mut() {
+                if slot.state == SlotState::Idle {
+                    if let Some(since) = slot.idle_since {
+                        if (now - since).num_seconds() >= idle_ttl {
+                            slot.state = SlotState::Hibernated;
+                            slot.idle_since = None;
+                            to_hibernate.push(slot.slot_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for sid in to_hibernate {
+            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                slot_id: sid.clone(),
+                state: SlotState::Hibernated,
+            });
+            let _ = self.transport.send_hibernate_tab(&sid).await;
+        }
+    }
+
+    pub async fn job_status(&self, job_id: &str) -> Option<JobStatus> {
+        self.state
+            .lock()
+            .await
+            .jobs
+            .get(job_id)
+            .map(|j| j.status)
+    }
+}
+
+fn insert_priority_sorted(
+    queue: &mut VecDeque<String>,
+    meta: &HashMap<String, QueuedJobMeta>,
+    job_id: String,
+) {
+    if queue.iter().any(|id| id == &job_id) {
+        return;
+    }
+    let new_meta = meta.get(&job_id);
+    let pos = queue
+        .iter()
+        .position(|existing| {
+            let ex_meta = meta.get(existing);
+            match (new_meta, ex_meta) {
+                (Some(n), Some(e)) => (n.priority, std::cmp::Reverse(n.seq)) > (e.priority, std::cmp::Reverse(e.seq)),
+                _ => false,
+            }
+        })
+        .unwrap_or(queue.len());
+    queue.insert(pos, job_id);
+}

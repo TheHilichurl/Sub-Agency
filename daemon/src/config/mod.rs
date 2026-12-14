@@ -1,0 +1,373 @@
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use thiserror::Error;
+use tokio::sync::watch;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+    #[error("file watcher error: {0}")]
+    Watcher(#[from] notify::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectMode {
+    IdeLed,
+    WebLed,
+}
+
+impl Default for ArchitectMode {
+    fn default() -> Self {
+        Self::IdeLed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageMode {
+    LocalDirect,
+    DriveSyncBridge,
+}
+
+impl Default for StorageMode {
+    fn default() -> Self {
+        Self::LocalDirect
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemConfig {
+    pub master_switch: bool,
+    pub architect_mode: ArchitectMode,
+    pub storage_mode: StorageMode,
+    pub drive_sync_dir: String,
+    pub drive_sync_stability_ms: u64,
+    pub drive_sync_timeout_sec: u64,
+    pub job_timeout_sec: u64,
+    pub max_retries: u32,
+    pub idle_ttl_sec: u64,
+    pub cooldown_ms: u64,
+    pub jitter_min_ms: u64,
+    pub jitter_max_ms: u64,
+    pub heartbeat_interval_sec: u64,
+    pub heartbeat_timeout_sec: u64,
+    pub heap_recycle_threshold_mb: u64,
+    pub blindbox_ttl_hours: u64,
+    pub gc_interval_sec: u64,
+    pub ipc_port: u16,
+    pub browser_executable: String,
+    pub browser_user_data_dir: String,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub virtual_desktop_index: usize,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            master_switch: true,
+            architect_mode: ArchitectMode::IdeLed,
+            storage_mode: StorageMode::LocalDirect,
+            drive_sync_dir: String::new(),
+            drive_sync_stability_ms: 1500,
+            drive_sync_timeout_sec: 60,
+            job_timeout_sec: 300,
+            max_retries: 3,
+            idle_ttl_sec: 240,
+            cooldown_ms: 2000,
+            jitter_min_ms: 300,
+            jitter_max_ms: 1200,
+            heartbeat_interval_sec: 10,
+            heartbeat_timeout_sec: 35,
+            heap_recycle_threshold_mb: 450,
+            blindbox_ttl_hours: 24,
+            gc_interval_sec: 300,
+            ipc_port: 0,
+            browser_executable: String::new(),
+            browser_user_data_dir: String::new(),
+            window_width: 1280,
+            window_height: 720,
+            virtual_desktop_index: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotDefinition {
+    pub slot_id: String,
+    pub profile_directory: String,
+    pub role: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_url: Option<String>,
+}
+
+fn default_priority() -> i32 {
+    10
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SlotsConfig {
+    #[serde(default)]
+    pub slots: Vec<SlotDefinition>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub system: SystemConfig,
+    pub slots: SlotsConfig,
+}
+
+impl RuntimeConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.system.window_width < 800 || self.system.window_height < 600 {
+            return Err(ConfigError::Validation(
+                "window_width must be >= 800 and window_height >= 600 to prevent anti-throttling layout distortion".into(),
+            ));
+        }
+        if self.system.jitter_min_ms > self.system.jitter_max_ms {
+            return Err(ConfigError::Validation(
+                "jitter_min_ms cannot exceed jitter_max_ms".into(),
+            ));
+        }
+        if self.system.max_retries == 0 {
+            return Err(ConfigError::Validation(
+                "max_retries must be >= 1".into(),
+            ));
+        }
+        let mut seen_ids = HashSet::new();
+        let mut seen_profiles = HashSet::new();
+        for slot in &self.slots.slots {
+            if slot.slot_id.trim().is_empty() {
+                return Err(ConfigError::Validation("slot_id cannot be empty".into()));
+            }
+            if slot.profile_directory.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "profile_directory cannot be empty for slot {}",
+                    slot.slot_id
+                )));
+            }
+            if slot.role.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "role cannot be empty for slot {}",
+                    slot.slot_id
+                )));
+            }
+            if !seen_ids.insert(slot.slot_id.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate slot_id: {}",
+                    slot.slot_id
+                )));
+            }
+            if !seen_profiles.insert(slot.profile_directory.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate profile_directory: {}",
+                    slot.profile_directory
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct ConfigManager {
+    system_path: PathBuf,
+    slots_path: PathBuf,
+    current: Arc<RwLock<RuntimeConfig>>,
+    tx: watch::Sender<RuntimeConfig>,
+    rx: watch::Receiver<RuntimeConfig>,
+    _watcher: RwLock<Option<RecommendedWatcher>>,
+}
+
+impl ConfigManager {
+    pub fn load(system_path: impl AsRef<Path>, slots_path: impl AsRef<Path>) -> Result<Arc<Self>, ConfigError> {
+        let system_path = system_path.as_ref().to_path_buf();
+        let slots_path = slots_path.as_ref().to_path_buf();
+        let runtime = Self::read_and_validate(&system_path, &slots_path)?;
+        let (tx, rx) = watch::channel(runtime.clone());
+        Ok(Arc::new(Self {
+            system_path,
+            slots_path,
+            current: Arc::new(RwLock::new(runtime)),
+            tx,
+            rx,
+            _watcher: RwLock::new(None),
+        }))
+    }
+
+    pub fn from_runtime(runtime: RuntimeConfig) -> Result<Arc<Self>, ConfigError> {
+        runtime.validate()?;
+        let (tx, rx) = watch::channel(runtime.clone());
+        Ok(Arc::new(Self {
+            system_path: PathBuf::from("system.toml"),
+            slots_path: PathBuf::from("slots.toml"),
+            current: Arc::new(RwLock::new(runtime)),
+            tx,
+            rx,
+            _watcher: RwLock::new(None),
+        }))
+    }
+
+    fn read_and_validate(system_path: &Path, slots_path: &Path) -> Result<RuntimeConfig, ConfigError> {
+        let sys_str = std::fs::read_to_string(system_path).map_err(|e| ConfigError::Io {
+            path: system_path.to_path_buf(),
+            source: e,
+        })?;
+        let system: SystemConfig = toml::from_str(&sys_str).map_err(|e| ConfigError::Toml {
+            path: system_path.to_path_buf(),
+            source: e,
+        })?;
+
+        let slots_str = std::fs::read_to_string(slots_path).map_err(|e| ConfigError::Io {
+            path: slots_path.to_path_buf(),
+            source: e,
+        })?;
+        let slots: SlotsConfig = toml::from_str(&slots_str).map_err(|e| ConfigError::Toml {
+            path: slots_path.to_path_buf(),
+            source: e,
+        })?;
+
+        let runtime = RuntimeConfig { system, slots };
+        runtime.validate()?;
+        Ok(runtime)
+    }
+
+    pub fn get(&self) -> RuntimeConfig {
+        self.current.read().expect("config lock poisoned").clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<RuntimeConfig> {
+        self.rx.clone()
+    }
+
+    pub fn reload(&self) -> Result<RuntimeConfig, ConfigError> {
+        let next = Self::read_and_validate(&self.system_path, &self.slots_path)?;
+        {
+            let mut guard = self.current.write().expect("config lock poisoned");
+            *guard = next.clone();
+        }
+        let _ = self.tx.send(next.clone());
+        Ok(next)
+    }
+
+    pub fn update_system<F>(&self, mutator: F) -> Result<RuntimeConfig, ConfigError>
+    where
+        F: FnOnce(&mut SystemConfig),
+    {
+        let mut next = self.get();
+        mutator(&mut next.system);
+        next.validate()?;
+        {
+            let mut guard = self.current.write().expect("config lock poisoned");
+            *guard = next.clone();
+        }
+        let _ = self.tx.send(next.clone());
+        Ok(next)
+    }
+
+    pub fn start_hot_reload(self: &Arc<Self>) -> Result<(), ConfigError> {
+        let mgr = Arc::clone(self);
+        let sys_file = self.system_path.file_name().map(|s| s.to_os_string());
+        let slots_file = self.slots_path.file_name().map(|s| s.to_os_string());
+
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res {
+                let relevant = event.paths.iter().any(|p| {
+                    let fname = p.file_name().map(|s| s.to_os_string());
+                    fname == sys_file || fname == slots_file
+                });
+                if relevant {
+                    if let Err(err) = mgr.reload() {
+                        tracing::warn!(error = %err, "hot-reload config validation failed; keeping previous valid config");
+                    } else {
+                        tracing::info!("hot-reloaded system/slots configuration");
+                    }
+                }
+            }
+        })?;
+
+        if let Some(parent) = self.system_path.parent() {
+            if parent.exists() {
+                watcher.watch(parent, RecursiveMode::NonRecursive)?;
+            }
+        }
+        if let Some(parent) = self.slots_path.parent() {
+            if parent.exists() && self.system_path.parent() != Some(parent) {
+                watcher.watch(parent, RecursiveMode::NonRecursive)?;
+            }
+        }
+
+        let mut guard = self._watcher.write().expect("watcher lock poisoned");
+        *guard = Some(watcher);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duplicate_slot_ids_and_profiles() {
+        let mut cfg = RuntimeConfig {
+            system: SystemConfig::default(),
+            slots: SlotsConfig {
+                slots: vec![
+                    SlotDefinition {
+                        slot_id: "s1".into(),
+                        profile_directory: "Profile 1".into(),
+                        role: "coder".into(),
+                        proxy_url: None,
+                        priority: 10,
+                        enabled: true,
+                        target_url: None,
+                    },
+                    SlotDefinition {
+                        slot_id: "s1".into(),
+                        profile_directory: "Profile 2".into(),
+                        role: "coder".into(),
+                        proxy_url: None,
+                        priority: 10,
+                        enabled: true,
+                        target_url: None,
+                    },
+                ],
+            },
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg.slots.slots[1].slot_id = "s2".into();
+        cfg.slots.slots[1].profile_directory = "Profile 1".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.slots.slots[1].profile_directory = "Profile 2".into();
+        assert!(cfg.validate().is_ok());
+    }
+}

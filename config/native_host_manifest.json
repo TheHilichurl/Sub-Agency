@@ -1,0 +1,9 @@
+{
+  "name": "com.blindbox.broker",
+  "description": "Blindbox Broker Local Native Messaging Host",
+  "path": "C:\\path\\to\\blindbox-broker.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_UNPACKED_EXTENSION_ID/"
+  ]
+}
