@@ -1,9 +1,11 @@
 import {
   CHUNK_SIZE_BYTES,
   DaemonToExtMessage,
+  DispatchJobCommand,
   ExtToDaemonMessage,
   EXTENSION_VERSION,
-  MAX_NATIVE_MESSAGE_BYTES,
+  JobResultMessage,
+  MAX_SAFE_JSON_BYTES,
   NATIVE_HOST_NAME,
   RegisterAckCommand,
   SlotState,
@@ -28,6 +30,11 @@ export interface NativeClientDeps {
   maxReconnectMs?: number;
 }
 
+interface IncomingChunkAssembly {
+  totalChunks: number;
+  parts: Map<number, string>;
+}
+
 export class NativeClient {
   private port: NativePortLike | null = null;
   private slotId: string | null = null;
@@ -37,12 +44,19 @@ export class NativeClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private stopped = false;
+  private incomingJobChunks = new Map<string, IncomingChunkAssembly>();
 
   constructor(private readonly deps: NativeClientDeps) {}
 
   public start(): void {
     this.stopped = false;
     this.connect();
+  }
+
+  public ensureConnected(): void {
+    if (!this.stopped && !this.port) {
+      this.connect();
+    }
   }
 
   public stop(): void {
@@ -95,26 +109,28 @@ export class NativeClient {
       throw new Error("Cannot send JOB_RESULT before REGISTER_ACK");
     }
 
-    const rawBytes = new TextEncoder().encode(artifactText);
-    const base64 = bytesToBase64(rawBytes);
+    const inlineMsg: JobResultMessage = {
+      type: "JOB_RESULT",
+      slot_id: slotId,
+      job_id: jobId,
+      status: "ok",
+      output_path: null,
+      summary_path: null,
+      checksum_sha256: checksumSha256,
+      error_code: null,
+      artifact_text: artifactText,
+      summary_text: summaryText,
+    };
 
-    if (base64.length + summaryText.length < MAX_NATIVE_MESSAGE_BYTES - 1024) {
-      this.send({
-        type: "JOB_RESULT",
-        slot_id: slotId,
-        job_id: jobId,
-        status: "ok",
-        output_path: null,
-        summary_path: null,
-        checksum_sha256: checksumSha256,
-        error_code: null,
-        artifact_text: artifactText,
-        summary_text: summaryText,
-      });
+    const serializedBytes = new TextEncoder().encode(JSON.stringify(inlineMsg)).length;
+    if (serializedBytes <= MAX_SAFE_JSON_BYTES) {
+      this.send(inlineMsg);
       return;
     }
 
-    const totalChunks = Math.ceil(base64.length / CHUNK_SIZE_BYTES);
+    const rawBytes = new TextEncoder().encode(artifactText);
+    const base64 = bytesToBase64(rawBytes);
+    const totalChunks = Math.max(1, Math.ceil(base64.length / CHUNK_SIZE_BYTES));
     for (let i = 0; i < totalChunks; i++) {
       const slice = base64.slice(i * CHUNK_SIZE_BYTES, (i + 1) * CHUNK_SIZE_BYTES);
       this.send({
@@ -186,6 +202,28 @@ export class NativeClient {
       }
       return;
     }
+
+    if (msg.type === "DISPATCH_JOB_CHUNK") {
+      let entry = this.incomingJobChunks.get(msg.job_id);
+      if (!entry) {
+        entry = { totalChunks: msg.total_chunks, parts: new Map() };
+        this.incomingJobChunks.set(msg.job_id, entry);
+      }
+      entry.parts.set(msg.chunk_index, msg.data_base64);
+      if (entry.parts.size >= entry.totalChunks) {
+        this.incomingJobChunks.delete(msg.job_id);
+        let combined = "";
+        for (let i = 0; i < entry.totalChunks; i++) {
+          combined += entry.parts.get(i) ?? "";
+        }
+        const rawBytes = base64ToUint8(combined);
+        const jsonStr = new TextDecoder().decode(rawBytes);
+        const assembled = JSON.parse(jsonStr) as DispatchJobCommand;
+        await this.deps.onCommand(assembled);
+      }
+      return;
+    }
+
     await this.deps.onCommand(msg);
   }
 
@@ -277,4 +315,23 @@ export function bytesToBase64(bytes: Uint8Array): string {
     out += i + 2 < bytes.length ? table[triple & 0x3f] : "=";
   }
   return out;
+}
+
+function base64ToUint8(base64: string): Uint8Array {
+  const clean = base64.replace(/\s+/g, "");
+  const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const rev = new Int16Array(256).fill(-1);
+  for (let i = 0; i < table.length; i++) rev[table.charCodeAt(i)] = i;
+  const out: number[] = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = rev[clean.charCodeAt(i)];
+    const b = rev[clean.charCodeAt(i + 1)];
+    const c = clean[i + 2] === "=" ? 0 : rev[clean.charCodeAt(i + 2)];
+    const d = clean[i + 3] === "=" ? 0 : rev[clean.charCodeAt(i + 3)];
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    out.push((triple >> 16) & 0xff);
+    if (clean[i + 2] !== "=") out.push((triple >> 8) & 0xff);
+    if (clean[i + 3] !== "=") out.push(triple & 0xff);
+  }
+  return new Uint8Array(out);
 }

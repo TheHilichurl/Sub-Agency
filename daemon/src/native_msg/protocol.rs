@@ -74,6 +74,8 @@ pub enum DaemonToExtMessage {
         proxy_url: Option<String>,
         target_url: String,
         heartbeat_interval_sec: u64,
+        #[serde(default)]
+        asset_diet_enabled: Option<bool>,
     },
     #[serde(rename = "WAKE_TAB")]
     WakeTab { slot_id: String, target_url: String },
@@ -91,6 +93,16 @@ pub enum DaemonToExtMessage {
         delimiter_nonce: String,
         target_url: String,
     },
+    #[serde(rename = "DISPATCH_JOB_CHUNK")]
+    DispatchJobChunk {
+        slot_id: String,
+        job_id: String,
+        chunk_index: usize,
+        total_chunks: usize,
+        data_base64: String,
+    },
+    #[serde(rename = "SET_ASSET_DIET")]
+    SetAssetDiet { enabled: bool },
     #[serde(rename = "RECYCLE_TAB")]
     RecycleTab { slot_id: String, mode: RecycleMode },
     #[serde(rename = "HIBERNATE_TAB")]

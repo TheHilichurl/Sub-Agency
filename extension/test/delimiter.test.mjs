@@ -36,8 +36,30 @@ export const ok = true;
   assert.equal(wrongJob.kind, "incomplete");
 });
 
+test("parseWorkerResponse supports reversed attributes, embedded closing tag, and HTML-escaped tags", () => {
+  const reversed = `<blindbox_out nonce="bbx_abcd" job_id="job_rev">
+const example = "</blindbox_out>";
+</blindbox_out>
+<blindbox_summary nonce="bbx_abcd">
+- Reversed attrs ok
+</blindbox_summary>`;
+  const p1 = parseWorkerResponse(reversed, "job_rev", "bbx_abcd");
+  assert.equal(p1.kind, "success");
+  assert.equal(p1.artifact, 'const example = "</blindbox_out>";');
+
+  const escaped = `&lt;blindbox_out job_id=&quot;job_esc&quot; nonce=&quot;bbx_ef01&quot;&gt;
+hello
+&lt;/blindbox_out&gt;
+&lt;blindbox_summary nonce=&quot;bbx_ef01&quot;&gt;
+- Escaped ok
+&lt;/blindbox_summary&gt;`;
+  const p2 = parseWorkerResponse(escaped, "job_esc", "bbx_ef01");
+  assert.equal(p2.kind, "success");
+  assert.equal(p2.artifact, "hello");
+});
+
 test("parseWorkerResponse handles blindbox_error MISSING_CONTEXT", () => {
-  const raw = `<blindbox_error job_id="job_456" nonce="bbx_aabbccdd" code="MISSING_CONTEXT">
+  const raw = `<blindbox_error code="MISSING_CONTEXT" nonce="bbx_aabbccdd" job_id="job_456">
 Missing src/types.ts
 </blindbox_error>`;
 

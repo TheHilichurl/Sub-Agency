@@ -1,0 +1,84 @@
+{
+  "version": "1.0",
+  "description": "Multi-fallback externalized DOM selectors for Gemini Web (EN/VI) and generic worker harness",
+  "inputSelectors": [
+    "rich-textarea div.ql-editor[contenteditable=\"true\"]",
+    "div.ql-editor[role=\"textbox\"]",
+    "rich-textarea textarea",
+    "div[contenteditable=\"true\"][role=\"textbox\"]",
+    "textarea[data-blindbox-input]",
+    "textarea"
+  ],
+  "submitSelectors": [
+    "button.send-button:not(.stop)",
+    "button[aria-label=\"Send message\"]",
+    "button[aria-label=\"Gửi tin nhắn\"]",
+    "button[aria-label*=\"Send\"]",
+    "button[aria-label*=\"Gửi\"]",
+    "button[data-blindbox-submit]",
+    "button[data-testid=\"send-button\"]",
+    "button[type=\"submit\"]"
+  ],
+  "streamingSelectors": [
+    "button.send-button.stop",
+    "button[aria-label*=\"Stop response\"]",
+    "button[aria-label*=\"Dừng phản hồi\"]",
+    "button[aria-label*=\"Dừng\"]",
+    "button[aria-label*=\"Stop\"]",
+    "mat-icon[fonticon=\"stop\"]",
+    "[data-blindbox-streaming=\"true\"]",
+    "button[data-testid=\"stop-button\"]"
+  ],
+  "responseContainerSelectors": [
+    "infinite-scroller.chat-history",
+    "chat-window",
+    "[data-blindbox-responses]",
+    "main"
+  ],
+  "responseItemSelectors": [
+    "model-response message-content",
+    "model-response .model-response-text",
+    "message-content .markdown",
+    "[data-blindbox-message=\"assistant\"]",
+    "[data-message-author-role=\"assistant\"]",
+    ".assistant-message"
+  ],
+  "fileInputSelectors": [
+    "input[type=\"file\"]"
+  ],
+  "dropZoneSelectors": [
+    "rich-textarea",
+    ".input-area-container",
+    "[data-blindbox-dropzone]",
+    "form",
+    "main"
+  ],
+  "newChatSelectors": [
+    "button[aria-label*=\"New chat\"]",
+    "button[aria-label*=\"Cuộc trò chuyện mới\"]",
+    "[data-test-id=\"new-chat-button\"]",
+    "a[href=\"/app\"]",
+    "button[data-blindbox-new-chat]",
+    "a[data-testid=\"create-new-chat-button\"]"
+  ],
+  "captchaSelectors": [
+    "[data-blindbox-alert=\"NEEDS_HUMAN\"]",
+    "iframe[src*=\"challenges.cloudflare.com\"]",
+    "iframe[src*=\"recaptcha\"]",
+    ".cf-turnstile"
+  ],
+  "sessionExpiredSelectors": [
+    "[data-blindbox-alert=\"SESSION_EXPIRED\"]",
+    "[data-testid=\"login-button\"]",
+    "a[href*=\"accounts.google.com/ServiceLogin\"]"
+  ],
+  "rateLimitSelectors": [
+    "[data-blindbox-alert=\"RATE_LIMITED\"]"
+  ],
+  "alertBannerSelectors": [
+    "[role=\"alert\"]",
+    "[role=\"dialog\"]",
+    ".cdk-overlay-container",
+    "[data-blindbox-alert]"
+  ]
+}

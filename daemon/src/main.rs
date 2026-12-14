@@ -2,6 +2,7 @@ use blindbox_broker::blindbox::gc::BlindboxGc;
 use blindbox_broker::blindbox::BlindboxPackager;
 use blindbox_broker::broker::Broker;
 use blindbox_broker::config::ConfigManager;
+use blindbox_broker::desktop::doctor::run_doctor;
 use blindbox_broker::desktop::tray::{OperatorController, SystemTrayHandle};
 use blindbox_broker::lock::FileLockManager;
 use blindbox_broker::mcp::run_mcp_stdio_loop;
@@ -135,6 +136,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 register_reg,
             )?;
             println!("Installed native host manifest: {}", written.display());
+        }
+        "doctor" => {
+            let sub_args = if args.len() > 2 { &args[2..] } else { &[] };
+            run_doctor(sub_args, &workspace_root).await?;
         }
         other => {
             tracing::warn!(mode = other, "unknown CLI mode");

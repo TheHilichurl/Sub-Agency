@@ -7,15 +7,11 @@
 | Phase 2 | Native Messaging Host & Extension MV3 Skeleton | COMPLETED | 8c75efb |
 | Phase 3 | Content Script DOM Adapter, Framing & Completion Detector | COMPLETED | 7addb1e |
 | Phase 4 | Virtual Desktop, Hibernation, Recycling & Circuit Breaker | COMPLETED | 907c76f |
-| Phase 5 | DriveSyncBridge, TTL GC & Windows System Tray | COMPLETED | phase-5-final |
+| Phase 5 | DriveSyncBridge, TTL GC & Windows System Tray | COMPLETED | 46dc4f1 |
+| Phase 6 | Hardening, Named Pipe Shims, Dashboard & Portable Bundle | COMPLETED | phase-6 |
 
-## Final Verification Summary
-- `extension` (`npm run typecheck; npm run build; npm test`): 10/10 tests passed (`delimiter.test.mjs`, `content_pipeline.test.mjs`, `lifecycle.test.mjs`, `nativeClient.test.mjs`).
-- `daemon` (`cargo test; cargo build --release`):
-  - Unit tests (`src/lib.rs`): 5/5 passed.
-  - `phase1_mcp_integration`: 1/1 passed.
-  - `phase2_native_messaging`: 1/1 passed.
-  - `phase3_end_to_end`: 1/1 passed.
-  - `phase4_resilience`: 3/3 passed.
-  - `phase5_storage_gc_tray`: 3/3 passed.
-  - Release binary built at `daemon/target/release/blindbox-broker.exe`.
+## Phase 6 Verification Summary
+- `extension`: `npm run typecheck; npm run build; npm test` — **12/12 tests passed**.
+- `daemon`: `cargo test` — **18/18 tests passed** (6 unit + 12 integration across Phases 1–6 including Named Pipe MCP shim auto-start/lock cleanup, Native Host shim chunking, Dashboard HTTP auth, and SingleInstanceGuard).
+- `cargo build --release --bins` + `scripts/package_release.ps1`: generated `dist/BlindboxBridge/` with `BlindboxBridge.exe` (`WINDOWS_GUI`), `blindbox-mcp-shim.exe`, and `blindbox-native-host.exe`.
+- Isolated portable smoke test in `%TEMP%\BlindboxPortableVerify_*` passed `install.ps1 -NoRegistry` + live MCP session (`initialize`, `list_capabilities`, `dispatch_blindbox`, `cancel_job`, `Shim exit code: 0`).

@@ -98,10 +98,12 @@ impl BrowserLauncher {
             format!("--user-data-dir={}", user_data_dir.display()),
             format!("--profile-directory={}", slot.profile_directory),
             format!("--window-size={width},{height}"),
-            format!("--load-extension={}", extension_dir.display()),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
         ];
+        if sys.use_load_extension_flag {
+            args.push(format!("--load-extension={}", extension_dir.display()));
+        }
         if let Some(url) = &slot.target_url {
             if !url.trim().is_empty() {
                 args.push(url.clone());

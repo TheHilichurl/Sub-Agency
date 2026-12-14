@@ -1,7 +1,16 @@
 import { buildWorkerPrompt, computeSha256Hex } from "../shared/delimiter";
-import { AlertReason, DispatchJobCommand } from "../shared/protocol";
+import {
+  AlertReason,
+  DispatchJobCommand,
+  ExternalSelectorConfig,
+} from "../shared/protocol";
 import { waitForCompletion } from "./completionDetector";
-import { DefaultDomAdapter, WorkerDomAdapter } from "./domAdapter";
+import {
+  DEFAULT_EXTERNAL_SELECTORS,
+  DefaultDomAdapter,
+  WorkerDomAdapter,
+  compileSelectorProfile,
+} from "./domAdapter";
 import { attachContextFiles, injectAndSubmitPrompt } from "./injector";
 
 export type ContentJobResponse =
@@ -22,8 +31,27 @@ export interface ExecuteJobOptions {
   adapter?: WorkerDomAdapter;
   win?: Window & typeof globalThis;
   debounceMs?: number;
+  malformedGraceMs?: number;
   timeoutMs?: number;
   pollIntervalMs?: number;
+}
+
+let activeSelectorConfig: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS;
+
+async function loadPackagedSelectorsIfAvailable(): Promise<void> {
+  if (typeof chrome === "undefined" || !chrome.runtime?.getURL) return;
+  try {
+    const url = chrome.runtime.getURL("selectors.json");
+    const resp = await fetch(url);
+    if (resp.ok) {
+      const cfg = (await resp.json()) as ExternalSelectorConfig;
+      if (cfg && Array.isArray(cfg.inputSelectors)) {
+        activeSelectorConfig = cfg;
+      }
+    }
+  } catch {
+    // keep default selectors
+  }
 }
 
 export async function executeWorkerJob(
@@ -31,7 +59,9 @@ export async function executeWorkerJob(
   opts: ExecuteJobOptions = {}
 ): Promise<ContentJobResponse> {
   const win = opts.win ?? (globalThis as unknown as Window & typeof globalThis);
-  const adapter = opts.adapter ?? new DefaultDomAdapter(win.document);
+  const adapter =
+    opts.adapter ??
+    new DefaultDomAdapter(win.document, compileSelectorProfile(activeSelectorConfig));
 
   const preAlert = adapter.detectAlertCondition();
   if (preAlert) {
@@ -50,7 +80,7 @@ export async function executeWorkerJob(
       cmd.delimiter_nonce,
       cmd.instruction_text ?? ""
     );
-    injectAndSubmitPrompt(adapter, wrappedPrompt, win);
+    await injectAndSubmitPrompt(adapter, wrappedPrompt, win);
   } catch (err) {
     return {
       ok: false,
@@ -64,6 +94,7 @@ export async function executeWorkerJob(
     jobId: cmd.job_id,
     delimiterNonce: cmd.delimiter_nonce,
     debounceMs: opts.debounceMs,
+    malformedGraceMs: opts.malformedGraceMs,
     timeoutMs: opts.timeoutMs,
     pollIntervalMs: opts.pollIntervalMs,
     MutationObserverCtor: win.MutationObserver,
@@ -75,6 +106,14 @@ export async function executeWorkerJob(
       error_code: outcome.alert.reason,
       detail: outcome.alert.detail,
       alert_reason: outcome.alert.reason,
+    };
+  }
+
+  if (outcome.kind === "malformed") {
+    return {
+      ok: false,
+      error_code: "FORMAT_ERROR",
+      detail: outcome.detail,
     };
   }
 
@@ -104,6 +143,8 @@ export async function executeWorkerJob(
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  void loadPackagedSelectorsIfAvailable();
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "GET_HEAP_METRICS") {
       const perf = performance as Performance & {
@@ -116,8 +157,26 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       return false;
     }
 
+    if (message?.type === "UPDATE_SELECTORS" && message.selectors) {
+      activeSelectorConfig = message.selectors as ExternalSelectorConfig;
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message?.type === "CHECK_DOM_HEALTH") {
+      const adapter = new DefaultDomAdapter(
+        document,
+        compileSelectorProfile(activeSelectorConfig)
+      );
+      sendResponse(adapter.checkDomHealth());
+      return false;
+    }
+
     if (message?.type === "RECYCLE_NEW_CHAT") {
-      const adapter = new DefaultDomAdapter(document);
+      const adapter = new DefaultDomAdapter(
+        document,
+        compileSelectorProfile(activeSelectorConfig)
+      );
       const clicked = adapter.clickNewChat();
       sendResponse({ ok: clicked });
       return false;
@@ -127,7 +186,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       void executeWorkerJob(message.payload as DispatchJobCommand).then((res) => {
         sendResponse(res);
       });
-      return true; // keep async message channel open
+      return true;
     }
 
     return false;

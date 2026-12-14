@@ -100,7 +100,14 @@ impl DriveSyncBridge {
             let src_hash = compute_sha256_file(&src)
                 .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
 
-            if !dst.exists() {
+            let needs_copy = if dst.exists() {
+                compute_sha256_file(&dst)
+                    .map(|h| h != src_hash)
+                    .unwrap_or(true)
+            } else {
+                true
+            };
+            if needs_copy {
                 std::fs::copy(&src, &dst)?;
             }
             expected_hashes.push((rel.clone(), dst.clone(), src_hash));

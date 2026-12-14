@@ -154,10 +154,25 @@ pub fn mcp_tool_definitions() -> Value {
     ])
 }
 
+pub const DEFAULT_MCP_PIPE_NAME: &str = r"\\.\pipe\blindbox_bridge_mcp";
+
 pub async fn run_mcp_stdio_loop<R, W>(
+    broker: Arc<Broker>,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_mcp_session_loop(broker, reader, writer, None).await
+}
+
+pub async fn run_mcp_session_loop<R, W>(
     broker: Arc<Broker>,
     mut reader: R,
     mut writer: W,
+    session_id: Option<String>,
 ) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -197,9 +212,51 @@ where
             continue;
         };
 
-        let resp = handle_request(&broker, id, &req.method, req.params).await;
+        let resp = handle_request(&broker, id, &req.method, req.params, session_id.as_deref()).await;
         write_json_line(&mut writer, &resp).await?;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn start_mcp_named_pipe_server(
+    broker: Arc<Broker>,
+    pipe_name: &str,
+) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let first_server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(pipe_name)?;
+    let pipe = pipe_name.to_string();
+
+    tokio::spawn(async move {
+        let mut server = first_server;
+        loop {
+            if let Err(err) = server.connect().await {
+                tracing::error!(error = %err, pipe = %pipe, "MCP named pipe connect failed");
+                break;
+            }
+            let connected = server;
+            match ServerOptions::new().create(&pipe) {
+                Ok(next) => server = next,
+                Err(err) => {
+                    tracing::error!(error = %err, pipe = %pipe, "failed to create next MCP pipe instance");
+                    break;
+                }
+            }
+
+            let b = Arc::clone(&broker);
+            tokio::spawn(async move {
+                let sid = format!("mcp_{}", ulid::Ulid::new());
+                let (r, w) = tokio::io::split(connected);
+                let _ = run_mcp_session_loop(b.clone(), tokio::io::BufReader::new(r), w, Some(sid.clone())).await;
+                let cleaned = b.cleanup_session_locks(&sid).await;
+                if !cleaned.is_empty() {
+                    tracing::info!(session_id = %sid, released_jobs = ?cleaned, "cleaned up locks after MCP session disconnect");
+                }
+            });
+        }
+    });
     Ok(())
 }
 
@@ -218,6 +275,7 @@ async fn handle_request(
     id: Value,
     method: &str,
     params: Value,
+    session_id: Option<&str>,
 ) -> JsonRpcResponse {
     match method {
         "initialize" => JsonRpcResponse {
@@ -264,7 +322,7 @@ async fn handle_request(
                     };
                 }
             };
-            match dispatch_tool_call(broker, &call.name, call.arguments).await {
+            match dispatch_tool_call(broker, &call.name, call.arguments, session_id).await {
                 Ok(payload) => JsonRpcResponse {
                     jsonrpc: "2.0",
                     id,
@@ -312,6 +370,7 @@ async fn dispatch_tool_call(
     broker: &Arc<Broker>,
     name: &str,
     arguments: Value,
+    session_id: Option<&str>,
 ) -> Result<Value, (i64, String)> {
     match name {
         "list_capabilities" => {
@@ -324,7 +383,11 @@ async fn dispatch_tool_call(
             let args: DispatchBlindboxArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
             let resp = broker
-                .dispatch_blindbox(args.batch_id, args.tasks)
+                .dispatch_blindbox_with_session(
+                    args.batch_id,
+                    args.tasks,
+                    session_id.map(str::to_string),
+                )
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(serde_json::to_value(resp).map_err(|e| (-32603, e.to_string()))?)

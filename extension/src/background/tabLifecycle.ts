@@ -1,21 +1,33 @@
-import { DispatchJobCommand, RecycleMode } from "../shared/protocol";
+import {
+  DispatchJobCommand,
+  DomHealthReport,
+  RecycleMode,
+} from "../shared/protocol";
 import { NativeClient } from "./nativeClient";
 
+export interface TabLike {
+  id?: number;
+  status?: string;
+  url?: string;
+  active?: boolean;
+}
+
 export interface TabsApiLike {
-  get(tabId: number): Promise<{ id?: number; status?: string }>;
-  create(props: { url: string; active?: boolean }): Promise<{ id?: number }>;
-  update(tabId: number, props: { url?: string; active?: boolean }): Promise<{ id?: number }>;
+  get(tabId: number): Promise<TabLike>;
+  create(props: { url: string; active?: boolean }): Promise<TabLike>;
+  update(tabId: number, props: { url?: string; active?: boolean }): Promise<TabLike>;
   reload(tabId: number): Promise<void>;
   discard(tabId: number): Promise<unknown>;
   sendMessage(tabId: number, message: unknown): Promise<unknown>;
   onUpdated: {
-    addListener(cb: (tabId: number, info: { status?: string }) => void): void;
-    removeListener(cb: (tabId: number, info: { status?: string }) => void): void;
+    addListener(cb: (tabId: number, info: { status?: string; url?: string }) => void): void;
+    removeListener(cb: (tabId: number, info: { status?: string; url?: string }) => void): void;
   };
 }
 
 export class TabLifecycleController {
   private workerTabId: number | null = null;
+  private anchorTabId: number | null = null;
 
   constructor(
     private readonly client: NativeClient,
@@ -26,9 +38,22 @@ export class TabLifecycleController {
     return this.workerTabId;
   }
 
-  public async waitForTabComplete(tabId: number, timeoutMs = 30_000): Promise<void> {
+  public getAnchorTabId(): number | null {
+    return this.anchorTabId;
+  }
+
+  public async waitForTabComplete(
+    tabId: number,
+    expectedUrlPrefix?: string,
+    timeoutMs = 30_000
+  ): Promise<void> {
     const current = await this.tabs.get(tabId);
-    if (current.status === "complete") return;
+    if (
+      current.status === "complete" &&
+      (!expectedUrlPrefix || (current.url ?? "").startsWith(expectedUrlPrefix))
+    ) {
+      return;
+    }
 
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -36,8 +61,17 @@ export class TabLifecycleController {
         reject(new Error(`Timed out waiting for tab ${tabId} load`));
       }, timeoutMs);
 
-      const listener = (updatedId: number, info: { status?: string }) => {
-        if (updatedId === tabId && info.status === "complete") {
+      const listener = (updatedId: number, info: { status?: string; url?: string }) => {
+        if (updatedId !== tabId || info.status !== "complete") return;
+        if (expectedUrlPrefix) {
+          void this.tabs.get(tabId).then((t) => {
+            if ((t.url ?? "").startsWith(expectedUrlPrefix) || (info.url ?? "").startsWith(expectedUrlPrefix)) {
+              clearTimeout(timer);
+              this.tabs.onUpdated.removeListener(listener);
+              resolve();
+            }
+          });
+        } else {
           clearTimeout(timer);
           this.tabs.onUpdated.removeListener(listener);
           resolve();
@@ -47,8 +81,10 @@ export class TabLifecycleController {
     });
   }
 
-  public async wakeTab(targetUrl: string): Promise<void> {
-    this.client.setState("WAKING");
+  public async wakeTab(targetUrl: string, preserveBusyJobId: string | null = null): Promise<void> {
+    if (!preserveBusyJobId) {
+      this.client.setState("WAKING");
+    }
 
     if (this.workerTabId !== null) {
       try {
@@ -64,9 +100,42 @@ export class TabLifecycleController {
     }
 
     if (this.workerTabId !== null) {
-      await this.waitForTabComplete(this.workerTabId);
-      this.client.setState("IDLE", null);
-      await this.client.emitHeartbeat();
+      const urlPrefix = targetUrl.startsWith("http")
+        ? targetUrl.split("?")[0]
+        : undefined;
+      await this.waitForTabComplete(this.workerTabId, urlPrefix);
+
+      if (preserveBusyJobId) {
+        this.client.setState("BUSY", preserveBusyJobId);
+      } else {
+        this.client.setState("IDLE", null);
+        await this.client.emitHeartbeat();
+        await this.runDomHealthCheck();
+      }
+    }
+  }
+
+  public async runDomHealthCheck(): Promise<DomHealthReport | null> {
+    if (this.workerTabId === null) return null;
+    try {
+      const report = (await this.tabs.sendMessage(this.workerTabId, {
+        type: "CHECK_DOM_HEALTH",
+      })) as DomHealthReport | undefined;
+      if (report && !report.ok) {
+        const slotId = this.client.getSlotId();
+        if (slotId) {
+          this.client.send({
+            type: "SLOT_ALERT",
+            slot_id: slotId,
+            job_id: this.client.getActiveJobId(),
+            reason: "DOM_ERROR",
+            detail: `DOM health check failed; missing anchors: ${report.missing_anchors.join(", ")}`,
+          });
+        }
+      }
+      return report ?? null;
+    } catch {
+      return null;
     }
   }
 
@@ -74,9 +143,37 @@ export class TabLifecycleController {
     if (this.workerTabId !== null) {
       try {
         await this.tabs.update(this.workerTabId, { url: "about:blank" });
-        await this.tabs.discard(this.workerTabId);
       } catch {
         this.workerTabId = null;
+        this.client.setState("HIBERNATED", null);
+        return;
+      }
+
+      // Safely discard only if tab is not the sole active tab; NEVER null workerTabId if discard throws!
+      try {
+        const tab = await this.tabs.get(this.workerTabId);
+        if (tab.active) {
+          if (this.anchorTabId === null) {
+            try {
+              const anchor = await this.tabs.create({ url: "about:blank", active: true });
+              this.anchorTabId = anchor.id ?? null;
+            } catch {
+              // ignore anchor creation failure
+            }
+          } else {
+            try {
+              await this.tabs.update(this.anchorTabId, { active: true });
+            } catch {
+              this.anchorTabId = null;
+            }
+          }
+        }
+        const refreshed = await this.tabs.get(this.workerTabId);
+        if (!refreshed.active) {
+          await this.tabs.discard(this.workerTabId);
+        }
+      } catch {
+        // Tab remains parked on about:blank (~minimal memory); keep workerTabId intact!
       }
     }
     this.client.setState("HIBERNATED", null);
@@ -103,7 +200,7 @@ export class TabLifecycleController {
   public async dispatchJob(cmd: DispatchJobCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
     if (this.workerTabId === null) {
-      await this.wakeTab(cmd.target_url);
+      await this.wakeTab(cmd.target_url, cmd.job_id);
     }
     if (this.workerTabId === null) {
       this.client.setState("QUARANTINED", null);
@@ -171,6 +268,10 @@ export class TabLifecycleController {
   }
 
   public handleTabRemoved(closedTabId: number): void {
+    if (this.anchorTabId !== null && closedTabId === this.anchorTabId) {
+      this.anchorTabId = null;
+      return;
+    }
     if (this.workerTabId === null || closedTabId !== this.workerTabId) {
       return;
     }

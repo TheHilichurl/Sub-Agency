@@ -13,9 +13,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::io::BufReader;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, RwLock};
+
+pub const PINNED_EXTENSION_ID: &str = "bbedopggmiinphanmhaojfgjkchhpjbn";
+pub const DEFAULT_NATIVE_PIPE_NAME: &str = r"\\.\pipe\blindbox_bridge_native";
+const MAX_OUTBOUND_FRAME_BYTES: usize = 600_000;
+const OUTBOUND_CHUNK_B64_SIZE: usize = 450_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcConnectionInfo {
@@ -101,7 +106,8 @@ impl NativeMessagingMultiplexer {
                         let m = Arc::clone(&mux);
                         let tok = token.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = m.handle_ipc_connection(stream, &tok).await {
+                            let (r, w) = stream.into_split();
+                            if let Err(err) = m.handle_stream_connection(r, w, Some(&tok)).await {
                                 tracing::debug!(error = %err, "native messaging IPC connection closed");
                             }
                         });
@@ -117,15 +123,61 @@ impl NativeMessagingMultiplexer {
         Ok(info)
     }
 
-    async fn handle_ipc_connection(
+    #[cfg(windows)]
+    pub fn start_named_pipe_server(self: &Arc<Self>, pipe_name: &str) -> std::io::Result<()> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let first_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(pipe_name)?;
+        let mux = Arc::clone(self);
+        let pipe = pipe_name.to_string();
+
+        tokio::spawn(async move {
+            let mut server = first_server;
+            loop {
+                if let Err(err) = server.connect().await {
+                    tracing::error!(error = %err, pipe = %pipe, "native named pipe connect failed");
+                    break;
+                }
+                let connected = server;
+                match ServerOptions::new().create(&pipe) {
+                    Ok(next) => server = next,
+                    Err(err) => {
+                        tracing::error!(error = %err, pipe = %pipe, "failed to create next native pipe instance");
+                        break;
+                    }
+                }
+                let m = Arc::clone(&mux);
+                tokio::spawn(async move {
+                    let (r, w) = tokio::io::split(connected);
+                    if let Err(err) = m.handle_stream_connection(r, w, None).await {
+                        tracing::debug!(error = %err, "native named pipe connection closed");
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn broadcast_asset_diet(&self, enabled: bool) {
+        let guard = self.connections.read().await;
+        for tx in guard.values() {
+            let _ = tx.send(DaemonToExtMessage::SetAssetDiet { enabled });
+        }
+    }
+
+    async fn handle_stream_connection<R, W>(
         self: &Arc<Self>,
-        stream: TcpStream,
-        expected_token: &str,
-    ) -> Result<(), String> {
-        let (read_half, mut write_half) = stream.into_split();
+        read_half: R,
+        mut write_half: W,
+        expected_token: Option<&str>,
+    ) -> Result<(), String>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let mut reader = BufReader::new(read_half);
 
-        // Optional AUTH frame first, or direct REGISTER_SLOT if token matched
         let first_bytes = read_native_frame(&mut reader, DEFAULT_MAX_NATIVE_FRAME_BYTES)
             .await
             .map_err(|e| e.to_string())?
@@ -149,24 +201,27 @@ impl NativeMessagingMultiplexer {
 
         let mut bound_slot_id: Option<String> = None;
 
-        match first_msg {
-            ExtToDaemonMessage::Auth { token } => {
-                if token != expected_token {
+        match (first_msg, expected_token) {
+            (ExtToDaemonMessage::Auth { token }, Some(exp)) => {
+                if token != exp {
                     let _ = tx.send(DaemonToExtMessage::AuthAck { ok: false });
                     writer_task.abort();
                     return Err("invalid IPC auth token".into());
                 }
                 let _ = tx.send(DaemonToExtMessage::AuthAck { ok: true });
             }
-            other => {
-                // Reject unauthenticated messages unless token is empty
-                if !expected_token.is_empty() {
-                    let _ = tx.send(DaemonToExtMessage::Error {
-                        message: "AUTH frame required".into(),
-                    });
-                    writer_task.abort();
-                    return Err("missing AUTH frame".into());
-                }
+            (ExtToDaemonMessage::Auth { .. }, None) => {
+                let _ = tx.send(DaemonToExtMessage::AuthAck { ok: true });
+            }
+            (other, Some(exp)) if !exp.is_empty() => {
+                let _ = tx.send(DaemonToExtMessage::Error {
+                    message: "AUTH frame required".into(),
+                });
+                writer_task.abort();
+                let _ = other;
+                return Err("missing AUTH frame".into());
+            }
+            (other, _) => {
                 self.process_ext_message(other, &tx, &mut bound_slot_id)
                     .await?;
             }
@@ -247,13 +302,14 @@ impl NativeMessagingMultiplexer {
                     .await
                     .insert(runtime.slot_id.clone(), tx.clone());
 
-                let heartbeat_interval_sec = broker.config_manager().get().system.heartbeat_interval_sec;
+                let sys = broker.config_manager().get().system;
                 let _ = tx.send(DaemonToExtMessage::RegisterAck {
                     slot_id: runtime.slot_id.clone(),
                     role: runtime.role,
                     proxy_url: runtime.proxy_url,
                     target_url: runtime.target_url,
-                    heartbeat_interval_sec,
+                    heartbeat_interval_sec: sys.heartbeat_interval_sec,
+                    asset_diet_enabled: Some(sys.asset_diet_enabled),
                 });
                 tracing::info!(
                     slot_id = %runtime.slot_id,
@@ -449,21 +505,42 @@ impl WorkerTransport for NativeMessagingMultiplexer {
             }
 
             let sid = payload.slot_id.clone();
-            self.send_to_slot(
-                &sid,
-                DaemonToExtMessage::DispatchJob {
-                    slot_id: sid.clone(),
-                    job_id: payload.job_id,
-                    instruction_path: payload.instruction_path.to_string_lossy().to_string(),
-                    instruction_text,
-                    context_files: payload.context_files,
-                    context_payloads,
-                    drive_refs: payload.drive_refs,
-                    delimiter_nonce: payload.delimiter_nonce,
-                    target_url: payload.target_url,
-                },
-            )
-            .await
+            let job_id = payload.job_id.clone();
+            let full_msg = DaemonToExtMessage::DispatchJob {
+                slot_id: sid.clone(),
+                job_id: job_id.clone(),
+                instruction_path: payload.instruction_path.to_string_lossy().to_string(),
+                instruction_text,
+                context_files: payload.context_files,
+                context_payloads,
+                drive_refs: payload.drive_refs,
+                delimiter_nonce: payload.delimiter_nonce,
+                target_url: payload.target_url,
+            };
+
+            let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
+            if encoded_json.len() <= MAX_OUTBOUND_FRAME_BYTES {
+                self.send_to_slot(&sid, full_msg).await
+            } else {
+                let b64 = encode_base64(&encoded_json);
+                let chunks: Vec<&[u8]> = b64.as_bytes().chunks(OUTBOUND_CHUNK_B64_SIZE).collect();
+                let total_chunks = chunks.len();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let chunk_str = std::str::from_utf8(chunk).unwrap_or_default().to_string();
+                    self.send_to_slot(
+                        &sid,
+                        DaemonToExtMessage::DispatchJobChunk {
+                            slot_id: sid.clone(),
+                            job_id: job_id.clone(),
+                            chunk_index: idx,
+                            total_chunks,
+                            data_base64: chunk_str,
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
         })
     }
 
@@ -585,6 +662,33 @@ pub fn install_native_host_manifest(
     }
 
     Ok(abs_manifest)
+}
+
+#[cfg(windows)]
+pub fn uninstall_native_host_registry() -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+    let subkeys = [
+        r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker",
+        r"Software\Microsoft\Edge\NativeMessagingHosts\com.blindbox.broker",
+    ];
+    for subkey in subkeys {
+        let subkey_wide: Vec<u16> = OsStr::new(subkey)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey_wide.as_ptr());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn uninstall_native_host_registry() -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -1,6 +1,10 @@
 master_switch = true
 architect_mode = "ide_led"
 storage_mode = "local_direct"
+asset_diet_enabled = true
+use_load_extension_flag = false
+target_workspace = ""
+dashboard_port = 0
 drive_sync_dir = ""
 drive_sync_stability_ms = 1500
 drive_sync_timeout_sec = 60

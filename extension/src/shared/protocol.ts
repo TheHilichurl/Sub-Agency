@@ -1,7 +1,8 @@
 export const NATIVE_HOST_NAME = "com.blindbox.broker";
-export const MAX_NATIVE_MESSAGE_BYTES = 900_000;
-export const CHUNK_SIZE_BYTES = 512_000;
-export const EXTENSION_VERSION = "0.1.0";
+export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
+export const MAX_SAFE_JSON_BYTES = 850_000;
+export const CHUNK_SIZE_BYTES = 450_000;
+export const EXTENSION_VERSION = "0.2.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -24,6 +25,29 @@ export type AlertReason =
 export interface ContextFilePayload {
   path: string;
   content_base64: string;
+}
+
+export interface DomHealthReport {
+  ok: boolean;
+  missing_anchors: string[];
+  checked_anchors: Record<string, boolean>;
+}
+
+export interface ExternalSelectorConfig {
+  version?: string;
+  description?: string;
+  inputSelectors: string[];
+  submitSelectors: string[];
+  streamingSelectors: string[];
+  responseContainerSelectors: string[];
+  responseItemSelectors: string[];
+  fileInputSelectors: string[];
+  dropZoneSelectors: string[];
+  newChatSelectors: string[];
+  captchaSelectors: string[];
+  sessionExpiredSelectors: string[];
+  rateLimitSelectors: string[];
+  alertBannerSelectors: string[];
 }
 
 export interface RegisterSlotMessage {
@@ -89,6 +113,8 @@ export interface RegisterAckCommand {
   proxy_url: string | null;
   target_url: string;
   heartbeat_interval_sec: number;
+  asset_diet_enabled?: boolean;
+  selectors?: ExternalSelectorConfig;
 }
 
 export interface WakeTabCommand {
@@ -110,6 +136,15 @@ export interface DispatchJobCommand {
   target_url: string;
 }
 
+export interface DispatchJobChunkCommand {
+  type: "DISPATCH_JOB_CHUNK";
+  slot_id: string;
+  job_id: string;
+  chunk_index: number;
+  total_chunks: number;
+  data_base64: string;
+}
+
 export interface RecycleTabCommand {
   type: "RECYCLE_TAB";
   slot_id: string;
@@ -121,6 +156,16 @@ export interface HibernateTabCommand {
   slot_id: string;
 }
 
+export interface SetAssetDietCommand {
+  type: "SET_ASSET_DIET";
+  enabled: boolean;
+}
+
+export interface UpdateSelectorsCommand {
+  type: "UPDATE_SELECTORS";
+  selectors: ExternalSelectorConfig;
+}
+
 export interface ErrorCommand {
   type: "ERROR";
   message: string;
@@ -130,6 +175,9 @@ export type DaemonToExtMessage =
   | RegisterAckCommand
   | WakeTabCommand
   | DispatchJobCommand
+  | DispatchJobChunkCommand
   | RecycleTabCommand
   | HibernateTabCommand
+  | SetAssetDietCommand
+  | UpdateSelectorsCommand
   | ErrorCommand;

@@ -5,6 +5,7 @@ export interface CompletionDetectorOptions {
   jobId: string;
   delimiterNonce: string;
   debounceMs?: number;
+  malformedGraceMs?: number;
   timeoutMs?: number;
   pollIntervalMs?: number;
   MutationObserverCtor?: typeof MutationObserver;
@@ -12,6 +13,7 @@ export interface CompletionDetectorOptions {
 
 export type CompletionOutcome =
   | { kind: "parsed"; result: Exclude<ParsedWorkerResponse, { kind: "incomplete" }> }
+  | { kind: "malformed"; detail: string }
   | { kind: "alert"; alert: AlertCondition }
   | { kind: "timeout" };
 
@@ -20,6 +22,7 @@ export async function waitForCompletion(
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
   const debounceMs = opts.debounceMs ?? 1500;
+  const malformedGraceMs = opts.malformedGraceMs ?? 6000;
   const timeoutMs = opts.timeoutMs ?? 300_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 50;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
@@ -74,8 +77,9 @@ export async function waitForCompletion(
         return;
       }
 
+      const quietElapsed = Date.now() - lastMutationAt;
       // Signal 2: no DOM/text mutation during debounceMs
-      if (Date.now() - lastMutationAt < debounceMs) {
+      if (quietElapsed < debounceMs) {
         return;
       }
 
@@ -87,6 +91,18 @@ export async function waitForCompletion(
       );
       if (parsed.kind !== "incomplete") {
         finish({ kind: "parsed", result: parsed });
+        return;
+      }
+
+      // Fail-fast if stream settled with non-empty text but malformed/missing closing tags
+      if (
+        currentText.trim().length > 0 &&
+        quietElapsed >= debounceMs + malformedGraceMs
+      ) {
+        finish({
+          kind: "malformed",
+          detail: "Worker finished streaming without valid blindbox_out/blindbox_summary delimiter tags",
+        });
       }
     };
 

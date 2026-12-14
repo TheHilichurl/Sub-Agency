@@ -2,6 +2,8 @@ import { DaemonToExtMessage } from "../shared/protocol";
 import { applyProfileProxy, NativeClient } from "./nativeClient";
 import { TabLifecycleController } from "./tabLifecycle";
 
+const KEEPALIVE_ALARM = "blindbox_keepalive";
+
 let lifecycle: TabLifecycleController | null = null;
 let client: NativeClient | null = null;
 
@@ -11,6 +13,19 @@ async function resolveProfileDir(): Promise<string> {
     return stored.profile_dir;
   }
   return "Profile 1";
+}
+
+async function applyAssetDiet(enabled: boolean): Promise<void> {
+  if (!chrome.declarativeNetRequest?.updateEnabledRulesets) return;
+  try {
+    await chrome.declarativeNetRequest.updateEnabledRulesets(
+      enabled
+        ? { enableRulesetIds: ["asset_diet"] }
+        : { disableRulesetIds: ["asset_diet"] }
+    );
+  } catch (err) {
+    console.warn("[blindbox-broker] updateEnabledRulesets failed:", err);
+  }
 }
 
 async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
@@ -28,6 +43,23 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     case "HIBERNATE_TAB":
       await lifecycle.hibernateTab();
       break;
+    case "SET_ASSET_DIET":
+      await applyAssetDiet(cmd.enabled);
+      break;
+    case "UPDATE_SELECTORS": {
+      const tid = lifecycle.getWorkerTabId();
+      if (tid !== null) {
+        try {
+          await chrome.tabs.sendMessage(tid, {
+            type: "UPDATE_SELECTORS",
+            selectors: cmd.selectors,
+          });
+        } catch {
+          // ignore if content script not ready
+        }
+      }
+      break;
+    }
     case "ERROR":
       console.warn("[blindbox-broker] daemon error:", cmd.message);
       break;
@@ -41,6 +73,9 @@ async function bootstrap(): Promise<void> {
     connectNative: (name) => chrome.runtime.connectNative(name),
     onRegistered: async (ack) => {
       await applyProfileProxy(ack.proxy_url);
+      if (typeof ack.asset_diet_enabled === "boolean") {
+        await applyAssetDiet(ack.asset_diet_enabled);
+      }
     },
     onCommand: onDaemonCommand,
     getTabId: () => lifecycle?.getWorkerTabId() ?? null,
@@ -63,6 +98,16 @@ async function bootstrap(): Promise<void> {
   chrome.tabs.onRemoved.addListener((closedTabId) => {
     lifecycle?.handleTabRemoved(closedTabId);
   });
+
+  if (chrome.alarms) {
+    await chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+    chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name === KEEPALIVE_ALARM) {
+        client?.ensureConnected();
+        void client?.emitHeartbeat();
+      }
+    });
+  }
 
   client.start();
 }

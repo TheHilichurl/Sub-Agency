@@ -12,6 +12,18 @@ path = "src/lib.rs"
 name = "blindbox-broker"
 path = "src/main.rs"
 
+[[bin]]
+name = "BlindboxBridge"
+path = "src/bin/blindbox_bridge.rs"
+
+[[bin]]
+name = "blindbox-mcp-shim"
+path = "src/bin/blindbox_mcp_shim.rs"
+
+[[bin]]
+name = "blindbox-native-host"
+path = "src/bin/blindbox_native_host.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +42,7 @@ rand = "0.8"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",

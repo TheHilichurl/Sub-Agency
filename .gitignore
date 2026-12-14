@@ -3,7 +3,9 @@
 daemon/target/
 extension/node_modules/
 extension/dist/
+dist/
 *.log
 *.tmp
+*.bak
 .DS_Store
 Thumbs.db

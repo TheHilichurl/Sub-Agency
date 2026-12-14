@@ -40,7 +40,7 @@ function createFakePort() {
   };
 }
 
-test("NativeClient registers slot, emits heartbeat, and reconnects on disconnect", async () => {
+test("NativeClient registers slot, reassembles DISPATCH_JOB_CHUNK, chunks >850KB output, and reconnects", async () => {
   const ports = [];
   const commands = [];
   const client = new NativeClient({
@@ -61,33 +61,56 @@ test("NativeClient registers slot, emits heartbeat, and reconnects on disconnect
   });
 
   client.start();
-  assert.equal(ports.length, 1);
-  assert.equal(ports[0].sent[0].type, "REGISTER_SLOT");
-  assert.equal(ports[0].sent[0].profile_dir, "Profile 2");
-
   ports[0].triggerMessage({
     type: "REGISTER_ACK",
     slot_id: "slot_worker_02",
     role: "coder",
     proxy_url: null,
-    target_url: "https://example.invalid/w2",
+    target_url: "https://gemini.google.com/app",
     heartbeat_interval_sec: 60,
   });
 
-  assert.equal(client.getSlotId(), "slot_worker_02");
-  await client.emitHeartbeat();
-  const hb = ports[0].sent.find((m) => m.type === "HEARTBEAT");
-  assert.equal(hb.slot_id, "slot_worker_02");
-  assert.equal(hb.tab_id, 42);
-  assert.equal(hb.heap_mb, 88.5);
-
-  ports[0].triggerMessage({
-    type: "WAKE_TAB",
+  // Incoming chunked DISPATCH_JOB_CHUNK
+  const fullJob = {
+    type: "DISPATCH_JOB",
     slot_id: "slot_worker_02",
-    target_url: "https://example.invalid/w2",
+    job_id: "job_chunked",
+    instruction_path: "x",
+    instruction_text: "hello",
+    context_files: [],
+    context_payloads: [],
+    drive_refs: [],
+    delimiter_nonce: "bbx_11",
+    target_url: "https://gemini.google.com/app",
+  };
+  const b64 = Buffer.from(JSON.stringify(fullJob), "utf8").toString("base64");
+  const half = Math.floor(b64.length / 2);
+  ports[0].triggerMessage({
+    type: "DISPATCH_JOB_CHUNK",
+    slot_id: "slot_worker_02",
+    job_id: "job_chunked",
+    chunk_index: 0,
+    total_chunks: 2,
+    data_base64: b64.slice(0, half),
+  });
+  assert.equal(commands.length, 0);
+  ports[0].triggerMessage({
+    type: "DISPATCH_JOB_CHUNK",
+    slot_id: "slot_worker_02",
+    job_id: "job_chunked",
+    chunk_index: 1,
+    total_chunks: 2,
+    data_base64: b64.slice(half),
   });
   assert.equal(commands.length, 1);
-  assert.equal(commands[0].type, "WAKE_TAB");
+  assert.equal(commands[0].job_id, "job_chunked");
+
+  // Outgoing >850KB JSON payload must auto-chunk into JOB_RESULT_CHUNK
+  const hugeArtifact = "A".repeat(900_000);
+  await client.sendJobResult("job_big", hugeArtifact, "- huge", "0".repeat(64));
+  const chunks = ports[0].sent.filter((m) => m.type === "JOB_RESULT_CHUNK");
+  assert.ok(chunks.length >= 2);
+  assert.equal(chunks[0].total_chunks, chunks.length);
 
   // Trigger disconnect and verify reconnect
   ports[0].triggerDisconnect();

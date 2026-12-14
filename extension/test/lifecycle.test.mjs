@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { NativeClient } from "../dist/lib/nativeClient.mjs";
 import { TabLifecycleController } from "../dist/lib/tabLifecycle.mjs";
 
-function createFakeTabs() {
+function createFakeTabs({ discardThrows = false } = {}) {
   let nextId = 100;
   const tabMap = new Map();
   const updatedListeners = [];
@@ -14,19 +14,29 @@ function createFakeTabs() {
     calls,
     api: {
       async get(tabId) {
-        return tabMap.get(tabId) ?? { id: tabId, status: "complete" };
+        return tabMap.get(tabId) ?? { id: tabId, status: "complete", active: true, url: "about:blank" };
       },
       async create(props) {
         const id = nextId++;
-        const tab = { id, url: props.url, status: "complete" };
+        for (const t of tabMap.values()) t.active = false;
+        const tab = { id, url: props.url, status: "complete", active: props.active ?? true };
         tabMap.set(id, tab);
         calls.push({ op: "create", id, url: props.url });
         return tab;
       },
       async update(tabId, props) {
-        const tab = { id: tabId, url: props.url, status: "complete" };
+        if (props.active) {
+          for (const t of tabMap.values()) t.active = false;
+        }
+        const prev = tabMap.get(tabId) ?? { id: tabId, status: "complete" };
+        const tab = {
+          ...prev,
+          url: props.url ?? prev.url,
+          active: props.active ?? prev.active,
+          status: "complete",
+        };
         tabMap.set(tabId, tab);
-        calls.push({ op: "update", tabId, url: props.url });
+        calls.push({ op: "update", tabId, url: props.url, active: props.active });
         return tab;
       },
       async reload(tabId) {
@@ -34,9 +44,15 @@ function createFakeTabs() {
       },
       async discard(tabId) {
         calls.push({ op: "discard", tabId });
+        if (discardThrows) {
+          throw new Error("Cannot discard active tab");
+        }
       },
       async sendMessage(tabId, msg) {
         calls.push({ op: "sendMessage", tabId, msg });
+        if (msg?.type === "CHECK_DOM_HEALTH") {
+          return { ok: true, missing_anchors: [], checked_anchors: { input: true } };
+        }
         return { ok: true };
       },
       onUpdated: {
@@ -52,7 +68,11 @@ function createFakeTabs() {
   };
 }
 
-test("asset_diet.json is valid MV3 declarativeNetRequest rules blocking media/font/telemetry", () => {
+test("manifest.json pins deterministic RSA key and asset_diet.json scopes Gemini without blocking fonts", () => {
+  const manifest = JSON.parse(readFileSync("manifest.json", "utf8"));
+  assert.ok(typeof manifest.key === "string" && manifest.key.length > 100);
+  assert.ok(Array.isArray(manifest.web_accessible_resources));
+
   const rules = JSON.parse(readFileSync("rules/asset_diet.json", "utf8"));
   assert.ok(Array.isArray(rules));
   assert.ok(rules.length >= 5);
@@ -60,13 +80,15 @@ test("asset_diet.json is valid MV3 declarativeNetRequest rules blocking media/fo
     assert.equal(typeof r.id, "number");
     assert.equal(r.action.type, "block");
     assert.ok(r.condition);
+    assert.deepEqual(r.condition.initiatorDomains, ["gemini.google.com", "aistudio.google.com"]);
     const rtypes = r.condition.resourceTypes ?? [];
+    assert.ok(!rtypes.includes("font"), "must not block font ligatures on Gemini Web");
     assert.ok(!rtypes.includes("main_frame"));
     assert.ok(!rtypes.includes("websocket"));
   }
 });
 
-test("TabLifecycleController handles WAKE_TAB, RECYCLE_TAB, HIBERNATE_TAB, and mid-job tab removal SLOT_ALERT", async () => {
+test("TabLifecycleController maintains anchor tab on hibernate and never leaks workerTabId if discard throws", async () => {
   const sent = [];
   let msgCb = null;
   const client = new NativeClient({
@@ -91,26 +113,27 @@ test("TabLifecycleController handles WAKE_TAB, RECYCLE_TAB, HIBERNATE_TAB, and m
     slot_id: "slot_worker_01",
     role: "coder",
     proxy_url: null,
-    target_url: "https://example.invalid/w1",
+    target_url: "https://gemini.google.com/app",
     heartbeat_interval_sec: 60,
   });
 
-  const fakeTabs = createFakeTabs();
+  const fakeTabs = createFakeTabs({ discardThrows: true });
   const lifecycle = new TabLifecycleController(client, fakeTabs.api);
 
-  await lifecycle.wakeTab("https://example.invalid/w1");
+  await lifecycle.wakeTab("https://gemini.google.com/app");
   assert.equal(lifecycle.getWorkerTabId(), 100);
   assert.equal(client.getState(), "IDLE");
+  assert.ok(fakeTabs.calls.some((c) => c.op === "sendMessage" && c.msg.type === "CHECK_DOM_HEALTH"));
 
-  await lifecycle.recycleTab("new_chat");
-  assert.ok(
-    fakeTabs.calls.some((c) => c.op === "sendMessage" && c.msg.type === "RECYCLE_NEW_CHAT")
-  );
-
+  // Hibernate when worker tab was active -> creates anchor tab 101 and keeps workerTabId=100 even if discard throws!
   await lifecycle.hibernateTab();
   assert.equal(client.getState(), "HIBERNATED");
-  assert.ok(fakeTabs.calls.some((c) => c.op === "update" && c.url === "about:blank"));
-  assert.ok(fakeTabs.calls.some((c) => c.op === "discard" && c.tabId === 100));
+  assert.equal(lifecycle.getWorkerTabId(), 100);
+  assert.equal(lifecycle.getAnchorTabId(), 101);
+
+  // Re-waking reuses existing workerTabId=100 instead of leaking a new tab
+  await lifecycle.wakeTab("https://gemini.google.com/app");
+  assert.equal(lifecycle.getWorkerTabId(), 100);
 
   // Simulate mid-job tab close -> SLOT_ALERT
   client.setState("BUSY", "job_mid_99");

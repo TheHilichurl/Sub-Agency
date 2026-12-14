@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BlindboxBridge — Local Control Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0d10;
+    --panel: #13171d;
+    --border: #232a34;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #38bdf8;
+    --ok: #2ea043;
+    --warn: #d29922;
+    --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding: 24px; line-height: 1.45;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 18px; }
+  header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 12px 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .btn {
+    background: #1f2630; color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 8px 13px; cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.on { background: rgba(46,160,67,0.18); border-color: var(--ok); color: #7ee787; }
+  .btn.off { background: rgba(248,81,73,0.16); border-color: var(--err); color: #ff7b72; }
+  .btn.primary { background: rgba(56,189,248,0.16); border-color: var(--accent); color: #7dd3fc; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  input, select {
+    background: #0d1117; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; width: 100%;
+  }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .st-IDLE { background: rgba(46,160,67,0.18); color: #7ee787; }
+  .st-BUSY, .st-WAKING, .st-RECYCLING { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+  .st-HIBERNATED, .st-OFFLINE { background: rgba(139,148,158,0.18); color: var(--muted); }
+  .st-QUARANTINED { background: rgba(248,81,73,0.22); color: #ff7b72; }
+  pre {
+    background: #0d1117; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-size: 12px; overflow-x: auto; margin: 8px 0 0 0; color: #a5d6ff;
+  }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  #toast { font-size: 12px; color: var(--accent); min-height: 18px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>BlindboxBridge Control Dashboard</h1>
+      <div class="sub" id="bridgeRoot">Loading...</div>
+    </div>
+    <div id="toast"></div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Master Switch</h2>
+      <button class="btn" id="btnMaster" onclick="toggleCfg('master_switch')">...</button>
+    </div>
+    <div class="card">
+      <h2>Architect Mode</h2>
+      <button class="btn" id="btnArch" onclick="toggleCfg('architect_mode')">...</button>
+    </div>
+    <div class="card">
+      <h2>Storage Mode</h2>
+      <button class="btn" id="btnStorage" onclick="toggleCfg('storage_mode')">...</button>
+    </div>
+    <div class="card">
+      <h2>Asset Diet</h2>
+      <button class="btn" id="btnDiet" onclick="toggleCfg('asset_diet_enabled')">...</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Live Worker Pool</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Slot ID</th><th>Profile</th><th>Role</th><th>State</th><th>Heap (MB)</th><th>Active Job / Note</th><th>Action</th>
+        </tr>
+      </thead>
+      <tbody id="slotsBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+      <h2 style="margin:0;">Profile Auto-Discovery &amp; slots.toml</h2>
+      <div class="row">
+        <button class="btn" onclick="loadProfiles()">Refresh Local State</button>
+        <button class="btn primary" onclick="saveSlots()">Save slots.toml</button>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Use</th><th>Browser</th><th>Profile Dir</th><th>Display Name</th><th>Slot ID</th><th>Role</th><th>Proxy URL</th><th>Priority</th>
+        </tr>
+      </thead>
+      <tbody id="profilesBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Recent Jobs</h2>
+    <table>
+      <thead>
+        <tr><th>Job ID</th><th>Role</th><th>Slot</th><th>Status</th><th>Attempt</th><th>Error</th></tr>
+      </thead>
+      <tbody id="jobsBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>One-Click Bridge Setup</h2>
+    <div class="row">
+      <button class="btn primary" onclick="setupReg('register')">Register Native Host (Chrome &amp; Edge HKCU)</button>
+      <button class="btn off" onclick="setupReg('unregister')">Unregister Native Host</button>
+      <button class="btn" onclick="copyMcp()">Copy Antigravity MCP JSON</button>
+    </div>
+    <pre id="mcpSnippet"></pre>
+  </div>
+</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const TOKEN = params.get("token") || "";
+let latestStatus = null;
+let discoveredProfiles = [];
+let currentSlots = [];
+
+function toast(msg) {
+  document.getElementById("toast").textContent = msg;
+}
+
+async function api(path, method = "GET", body = null) {
+  const headers = { "X-Bridge-Token": TOKEN };
+  if (body !== null) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body !== null ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return await res.json();
+}
+
+async function refreshStatus() {
+  try {
+    const data = await api("/api/status");
+    latestStatus = data;
+    document.getElementById("bridgeRoot").textContent =
+      `Root: ${data.bridge_root} | Pinned Ext ID: ${data.pinned_extension_id}`;
+
+    const bm = document.getElementById("btnMaster");
+    bm.textContent = data.master_switch ? "ON (Dispatching)" : "OFF (Paused)";
+    bm.className = "btn " + (data.master_switch ? "on" : "off");
+
+    document.getElementById("btnArch").textContent =
+      data.architect_mode === "ide_led" ? "IDE-led" : "Web-led";
+    document.getElementById("btnStorage").textContent = data.storage_mode;
+
+    const bd = document.getElementById("btnDiet");
+    bd.textContent = data.asset_diet_enabled ? "ENABLED" : "DISABLED";
+    bd.className = "btn " + (data.asset_diet_enabled ? "on" : "off");
+
+    const sb = document.getElementById("slotsBody");
+    sb.innerHTML = data.slots.map((s) => `
+      <tr>
+        <td><code>${s.slot_id}</code></td>
+        <td>${s.profile_directory}</td>
+        <td>${s.role}</td>
+        <td><span class="badge st-${s.state}">${s.state}</span></td>
+        <td>${s.heap_mb != null ? s.heap_mb.toFixed(1) : "-"}</td>
+        <td>${s.active_job_id || s.quarantine_reason || "-"}</td>
+        <td>${s.state === "QUARANTINED"
+          ? `<button class="btn primary" onclick="releaseSlot('${s.slot_id}')">Release Quarantine</button>`
+          : "-"}</td>
+      </tr>
+    `).join("");
+
+    const jb = document.getElementById("jobsBody");
+    jb.innerHTML = (data.jobs || []).slice(0, 20).map((j) => `
+      <tr>
+        <td><code>${j.job_id}</code></td>
+        <td>${j.role_required}</td>
+        <td>${j.assigned_slot_id || "-"}</td>
+        <td>${j.status}</td>
+        <td>${j.attempt}/${j.max_retries}</td>
+        <td>${j.error_code || "-"}</td>
+      </tr>
+    `).join("");
+  } catch (e) {
+    toast("Status error: " + e.message);
+  }
+}
+
+async function toggleCfg(field) {
+  if (!latestStatus) return;
+  const payload = {};
+  if (field === "master_switch") payload.master_switch = !latestStatus.master_switch;
+  if (field === "asset_diet_enabled") payload.asset_diet_enabled = !latestStatus.asset_diet_enabled;
+  if (field === "architect_mode") {
+    payload.architect_mode = latestStatus.architect_mode === "ide_led" ? "web_led" : "ide_led";
+  }
+  if (field === "storage_mode") {
+    payload.storage_mode = latestStatus.storage_mode === "local_direct" ? "drive_sync_bridge" : "local_direct";
+  }
+  await api("/api/config", "POST", payload);
+  toast("Updated " + field);
+  await refreshStatus();
+}
+
+async function releaseSlot(slotId) {
+  await api(`/api/slots/${encodeURIComponent(slotId)}/release`, "POST", {});
+  toast("Released quarantine for " + slotId);
+  await refreshStatus();
+}
+
+async function loadProfiles() {
+  const data = await api("/api/profiles");
+  discoveredProfiles = data.discovered || [];
+  currentSlots = data.configured_slots || [];
+  const byDir = new Map(currentSlots.map((s) => [s.profile_directory, s]));
+
+  // Merge configured slots that might not be in Local State yet
+  const rows = [...discoveredProfiles];
+  for (const s of currentSlots) {
+    if (!rows.some((r) => r.profile_directory === s.profile_directory)) {
+      rows.push({
+        browser: "custom",
+        profile_directory: s.profile_directory,
+        display_name: s.profile_directory,
+        user_name: null,
+      });
+    }
+  }
+
+  const pb = document.getElementById("profilesBody");
+  pb.innerHTML = rows.map((p, idx) => {
+    const ex = byDir.get(p.profile_directory);
+    const enabled = ex ? ex.enabled : false;
+    const slotId = ex ? ex.slot_id : `slot_${p.profile_directory.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
+    const role = ex ? ex.role : "coder";
+    const proxy = ex?.proxy_url || "";
+    const prio = ex ? ex.priority : 10;
+    return `
+      <tr data-dir="${p.profile_directory}">
+        <td><input type="checkbox" class="p-en" ${enabled ? "checked" : ""} /></td>
+        <td>${p.browser}</td>
+        <td><code>${p.profile_directory}</code></td>
+        <td>${p.display_name}${p.user_name ? ` (${p.user_name})` : ""}</td>
+        <td><input type="text" class="p-id" value="${slotId}" /></td>
+        <td><input type="text" class="p-role" value="${role}" /></td>
+        <td><input type="text" class="p-proxy" value="${proxy}" placeholder="http://127.0.0.1:8080" /></td>
+        <td><input type="number" class="p-prio" value="${prio}" style="width:70px;" /></td>
+      </tr>
+    `;
+  }).join("");
+}
+
+async function saveSlots() {
+  const trs = Array.from(document.querySelectorAll("#profilesBody tr"));
+  const slots = [];
+  for (const tr of trs) {
+    const enabled = tr.querySelector(".p-en").checked;
+    const slot_id = tr.querySelector(".p-id").value.trim();
+    const role = tr.querySelector(".p-role").value.trim() || "coder";
+    const proxy_url = tr.querySelector(".p-proxy").value.trim() || null;
+    const priority = Number(tr.querySelector(".p-prio").value) || 10;
+    const profile_directory = tr.getAttribute("data-dir");
+    if (enabled || currentSlots.some((s) => s.profile_directory === profile_directory)) {
+      slots.push({
+        slot_id,
+        profile_directory,
+        role,
+        proxy_url,
+        priority,
+        enabled,
+        target_url: "https://gemini.google.com/app",
+      });
+    }
+  }
+  await api("/api/slots", "POST", { slots });
+  toast("Saved slots.toml and reloaded Worker Pool");
+  await refreshStatus();
+}
+
+async function setupReg(action) {
+  const res = await api(`/api/setup/${action}`, "POST", {});
+  toast(res.message || "Done");
+}
+
+async function loadSnippet() {
+  const data = await api("/api/setup/mcp-snippet");
+  document.getElementById("mcpSnippet").textContent = JSON.stringify(data.mcp_config, null, 2);
+}
+
+async function copyMcp() {
+  const txt = document.getElementById("mcpSnippet").textContent;
+  await navigator.clipboard.writeText(txt);
+  toast("Copied Antigravity MCP JSON snippet");
+}
+
+refreshStatus();
+loadProfiles();
+loadSnippet();
+setInterval(refreshStatus, 3000);
+</script>
+</body>
+</html>

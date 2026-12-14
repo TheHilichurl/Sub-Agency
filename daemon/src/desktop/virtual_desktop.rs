@@ -13,12 +13,76 @@ pub struct Guid {
 pub struct IsolationResult {
     pub windows_adjusted: usize,
     pub windows_moved: usize,
+    pub mode_used: String,
+    pub last_hresult: Option<String>,
     pub fallback_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WindowDesktopProbe {
+    pub hwnd_hex: String,
+    pub is_on_current_hr: String,
+    pub on_current_desktop: Option<bool>,
+    pub get_desktop_id_hr: String,
+    pub current_desktop_guid: Option<String>,
+    pub move_to_desktop_hr: String,
+    pub target_desktop_guid: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VirtualDesktopProbeReport {
+    pub target_pid: u32,
+    pub detected_desktops: Vec<String>,
+    pub visible_windows_found: usize,
+    pub co_init_hr: String,
+    pub co_create_hr: String,
+    pub windows: Vec<WindowDesktopProbe>,
+    pub notes: Vec<String>,
 }
 
 pub struct VirtualDesktopManager;
 
 impl VirtualDesktopManager {
+    pub fn format_guid(g: &Guid) -> String {
+        format!(
+            "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
+            g.data1,
+            g.data2,
+            g.data3,
+            g.data4[0],
+            g.data4[1],
+            g.data4[2],
+            g.data4[3],
+            g.data4[4],
+            g.data4[5],
+            g.data4[6],
+            g.data4[7],
+        )
+    }
+
+    pub fn probe_process_windows(
+        pid: u32,
+        virtual_desktop_index: usize,
+    ) -> VirtualDesktopProbeReport {
+        #[cfg(windows)]
+        {
+            win32::probe_process_windows_win32(pid, virtual_desktop_index)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, virtual_desktop_index);
+            VirtualDesktopProbeReport {
+                target_pid: pid,
+                detected_desktops: Vec::new(),
+                visible_windows_found: 0,
+                co_init_hr: "N/A".into(),
+                co_create_hr: "N/A".into(),
+                windows: Vec::new(),
+                notes: vec!["Only supported on Windows".into()],
+            }
+        }
+    }
+
     /// Ensures browser windows for `pid` are sized at `width x height` (never minimized)
     /// and moved to `virtual_desktop_index` (0-based, e.g., 1 = second desktop).
     pub fn isolate_process_windows(
@@ -37,6 +101,8 @@ impl VirtualDesktopManager {
             IsolationResult {
                 windows_adjusted: 0,
                 windows_moved: 0,
+                mode_used: "unsupported".into(),
+                last_hresult: None,
                 fallback_warning: Some("Virtual Desktop isolation is only supported on Windows".into()),
             }
         }
@@ -75,7 +141,8 @@ mod win32 {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowPos,
-        ShowWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE,
+        ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW, SW_RESTORE,
+        SW_SHOWNOACTIVATE,
     };
 
     const CLSID_VIRTUAL_DESKTOP_MANAGER: Guid = Guid {
@@ -201,42 +268,52 @@ mod win32 {
         }
 
         let mut adjusted = 0usize;
-        for &hwnd in &state.hwnds {
+        let apply_background_fallback = |hwnd: HWND| -> bool {
             unsafe {
                 if IsIconic(hwnd) != 0 {
                     // Never stay minimized (prevents Chromium occlusion throttling)
                     ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
-                if SetWindowPos(
+                SetWindowPos(
                     hwnd,
-                    std::ptr::null_mut(),
+                    HWND_BOTTOM,
                     0,
                     0,
                     width.max(800),
                     height.max(600),
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 ) != 0
-                {
-                    adjusted += 1;
-                }
+            }
+        };
+
+        for &hwnd in &state.hwnds {
+            if apply_background_fallback(hwnd) {
+                adjusted += 1;
             }
         }
 
         let desktops = read_virtual_desktop_ids_from_registry();
         let Some(&target_guid) = desktops.get(virtual_desktop_index) else {
             let msg = format!(
-                "Target virtual_desktop_index={virtual_desktop_index} unavailable (detected {} desktop(s)); keeping 1280x720 window unminimized",
-                desktops.len()
+                "Target virtual_desktop_index={virtual_desktop_index} unavailable (detected {} desktop(s)); applied background_noactivate_fallback at {}x{}",
+                desktops.len(),
+                width.max(800),
+                height.max(600)
             );
             tracing::warn!("{msg}");
             return IsolationResult {
                 windows_adjusted: adjusted,
                 windows_moved: 0,
+                mode_used: "background_noactivate_fallback".into(),
+                last_hresult: None,
                 fallback_warning: Some(msg),
             };
         };
 
         let mut moved = 0usize;
+        let mut last_hr: Option<String> = None;
         let mut warning = None;
         unsafe {
             let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
@@ -253,23 +330,145 @@ mod win32 {
                 let vtbl = &*mgr.vtbl;
                 for &hwnd in &state.hwnds {
                     let hr_move = (vtbl.move_window_to_desktop)(mgr_ptr, hwnd, &target_guid);
+                    last_hr = Some(format!("0x{:08x}", hr_move as u32));
                     if hr_move >= 0 {
                         moved += 1;
+                    } else {
+                        tracing::warn!(
+                            hwnd = format!("0x{:x}", hwnd as usize),
+                            hresult = format!("0x{:08x}", hr_move as u32),
+                            "IVirtualDesktopManager::MoveWindowToDesktop rejected cross-process move; keeping background_noactivate_fallback"
+                        );
+                        apply_background_fallback(hwnd);
                     }
                 }
                 (vtbl.release)(mgr_ptr);
             } else {
-                warning = Some(format!("CoCreateInstance(IVirtualDesktopManager) failed: 0x{hr_create:08x}"));
+                let hr_hex = format!("0x{:08x}", hr_create as u32);
+                last_hr = Some(hr_hex.clone());
+                warning = Some(format!("CoCreateInstance(IVirtualDesktopManager) failed: {hr_hex}"));
             }
             if hr_init >= 0 {
                 CoUninitialize();
             }
         }
 
+        let mode_used = if moved > 0 && moved == state.hwnds.len() {
+            "virtual_desktop".to_string()
+        } else {
+            if warning.is_none() && !state.hwnds.is_empty() && moved == 0 {
+                warning = Some(format!(
+                    "MoveWindowToDesktop returned {} (cross-process E_ACCESSDENIED); using HWND_BOTTOM + SW_SHOWNOACTIVATE fallback",
+                    last_hr.as_deref().unwrap_or("unknown")
+                ));
+            }
+            "background_noactivate_fallback".to_string()
+        };
+
         IsolationResult {
             windows_adjusted: adjusted,
             windows_moved: moved,
+            mode_used,
+            last_hresult: last_hr,
             fallback_warning: warning,
+        }
+    }
+
+    pub fn probe_process_windows_win32(
+        pid: u32,
+        virtual_desktop_index: usize,
+    ) -> VirtualDesktopProbeReport {
+        let mut state = EnumState {
+            target_pid: pid,
+            hwnds: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_windows_cb), &mut state as *mut EnumState as LPARAM);
+        }
+
+        let desktops = read_virtual_desktop_ids_from_registry();
+        let detected_desktops: Vec<String> =
+            desktops.iter().map(VirtualDesktopManager::format_guid).collect();
+        let mut notes = Vec::new();
+        if desktops.len() < 2 {
+            notes.push(format!(
+                "Host currently has {} virtual desktop(s); probing MoveWindowToDesktop against desktop[0] to verify cross-process COM HRESULT",
+                desktops.len()
+            ));
+        }
+        let target_guid_opt = desktops
+            .get(virtual_desktop_index)
+            .or_else(|| desktops.first())
+            .copied();
+
+        let mut windows = Vec::new();
+        let co_init_hr_val: i32;
+        let co_create_hr_val: i32;
+
+        unsafe {
+            co_init_hr_val = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let mut mgr_ptr: *mut c_void = std::ptr::null_mut();
+            co_create_hr_val = CoCreateInstance(
+                &CLSID_VIRTUAL_DESKTOP_MANAGER as *const Guid as *const _,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IVIRTUAL_DESKTOP_MANAGER as *const Guid as *const _,
+                &mut mgr_ptr,
+            );
+
+            if co_create_hr_val >= 0 && !mgr_ptr.is_null() {
+                let mgr = &*(mgr_ptr as *const IVirtualDesktopManagerRaw);
+                let vtbl = &*mgr.vtbl;
+                for &hwnd in &state.hwnds {
+                    let mut on_cur: BOOL = 0;
+                    let hr_cur =
+                        (vtbl.is_window_on_current_virtual_desktop)(mgr_ptr, hwnd, &mut on_cur);
+
+                    let mut cur_guid = Guid {
+                        data1: 0,
+                        data2: 0,
+                        data3: 0,
+                        data4: [0; 8],
+                    };
+                    let hr_get = (vtbl.get_window_desktop_id)(mgr_ptr, hwnd, &mut cur_guid);
+
+                    let move_target = target_guid_opt.unwrap_or(cur_guid);
+                    let hr_move = (vtbl.move_window_to_desktop)(mgr_ptr, hwnd, &move_target);
+
+                    windows.push(WindowDesktopProbe {
+                        hwnd_hex: format!("0x{:x}", hwnd as usize),
+                        is_on_current_hr: format!("0x{:08x}", hr_cur as u32),
+                        on_current_desktop: if hr_cur >= 0 { Some(on_cur != 0) } else { None },
+                        get_desktop_id_hr: format!("0x{:08x}", hr_get as u32),
+                        current_desktop_guid: if hr_get >= 0 {
+                            Some(VirtualDesktopManager::format_guid(&cur_guid))
+                        } else {
+                            None
+                        },
+                        move_to_desktop_hr: format!("0x{:08x}", hr_move as u32),
+                        target_desktop_guid: Some(VirtualDesktopManager::format_guid(&move_target)),
+                    });
+                }
+                (vtbl.release)(mgr_ptr);
+            } else {
+                notes.push(format!(
+                    "CoCreateInstance failed with HRESULT 0x{:08x}",
+                    co_create_hr_val as u32
+                ));
+            }
+            if co_init_hr_val >= 0 {
+                CoUninitialize();
+            }
+        }
+
+        VirtualDesktopProbeReport {
+            target_pid: pid,
+            detected_desktops,
+            visible_windows_found: state.hwnds.len(),
+            co_init_hr: format!("0x{:08x}", co_init_hr_val as u32),
+            co_create_hr: format!("0x{:08x}", co_create_hr_val as u32),
+            windows,
+            notes,
         }
     }
 }

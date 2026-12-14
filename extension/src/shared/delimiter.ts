@@ -55,50 +55,107 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function parseAttributes(attrStr: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(attrStr)) !== null) {
+    attrs[m[1]] = m[2];
+  }
+  return attrs;
+}
+
+function normalizeSanitizedTags(raw: string): string {
+  // Handle cases where a rich markdown renderer HTML-escapes angle brackets inside text nodes
+  if (
+    !raw.includes("<blindbox_out") &&
+    !raw.includes("<blindbox_error") &&
+    (raw.includes("&lt;blindbox_out") || raw.includes("&lt;blindbox_error"))
+  ) {
+    return raw
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;(\/?blindbox_(?:out|summary|error)\b[^<]*?)&gt;/g, "<$1>");
+  }
+  return raw;
+}
+
 export function parseWorkerResponse(
   rawText: string,
   expectedJobId: string,
   expectedNonce: string
 ): ParsedWorkerResponse {
-  const safeJob = escapeRegExp(expectedJobId);
-  const safeNonce = escapeRegExp(expectedNonce);
+  const normalized = normalizeSanitizedTags(rawText);
 
-  const errorRegex = new RegExp(
-    `<blindbox_error\\s+job_id="${safeJob}"\\s+nonce="${safeNonce}"\\s+code="([^"]+)"\\s*>([\\s\\S]*?)<\\/blindbox_error>`,
-    "m"
-  );
-  const errorMatch = errorRegex.exec(rawText);
-  if (errorMatch) {
-    return {
-      kind: "error",
-      code: errorMatch[1].trim(),
-      detail: errorMatch[2].trim(),
-    };
+  // 1. Check <blindbox_error ...> with attributes in any order
+  const errOpenRe = /<blindbox_error\b([^>]*)>/g;
+  let errOpen: RegExpExecArray | null;
+  while ((errOpen = errOpenRe.exec(normalized)) !== null) {
+    const attrs = parseAttributes(errOpen[1]);
+    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) {
+      const startIdx = errOpen.index + errOpen[0].length;
+      const closeIdx = normalized.indexOf("</blindbox_error>", startIdx);
+      if (closeIdx !== -1) {
+        return {
+          kind: "error",
+          code: (attrs.code ?? "WORKER_ERROR").trim(),
+          detail: normalized.slice(startIdx, closeIdx).trim(),
+        };
+      }
+    }
   }
 
-  const outRegex = new RegExp(
-    `<blindbox_out\\s+job_id="${safeJob}"\\s+nonce="${safeNonce}"\\s*>([\\s\\S]*?)<\\/blindbox_out>`,
-    "m"
-  );
-  const outMatch = outRegex.exec(rawText);
-  if (!outMatch) {
+  // 2. Find <blindbox_out ...> matching expected job_id & nonce (attributes in any order)
+  const outOpenRe = /<blindbox_out\b([^>]*)>/g;
+  let matchedOutStart = -1;
+  let outMatch: RegExpExecArray | null;
+  while ((outMatch = outOpenRe.exec(normalized)) !== null) {
+    const attrs = parseAttributes(outMatch[1]);
+    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) {
+      matchedOutStart = outMatch.index + outMatch[0].length;
+      break;
+    }
+  }
+  if (matchedOutStart === -1) {
     return { kind: "incomplete" };
   }
 
-  const afterOut = rawText.slice(outMatch.index + outMatch[0].length);
-  const summaryRegex = new RegExp(
-    `<blindbox_summary\\s+nonce="${safeNonce}"\\s*>([\\s\\S]*?)<\\/blindbox_summary>`,
-    "m"
+  // 3. Find matching <blindbox_summary ...> after <blindbox_out>, and pair with the LAST </blindbox_out> before summary
+  // so an embedded literal </blindbox_out> inside artifact code won't truncate early!
+  const sumOpenRe = new RegExp(
+    `<blindbox_summary\\b([^>]*)>([\\s\\S]*?)<\\/blindbox_summary>`,
+    "g"
   );
-  const summaryMatch = summaryRegex.exec(afterOut);
-  if (!summaryMatch) {
+  sumOpenRe.lastIndex = matchedOutStart;
+  let matchedSummary: { startIdx: number; text: string } | null = null;
+  let sumMatch: RegExpExecArray | null;
+  while ((sumMatch = sumOpenRe.exec(normalized)) !== null) {
+    const attrs = parseAttributes(sumMatch[1]);
+    if (attrs.nonce === expectedNonce) {
+      matchedSummary = {
+        startIdx: sumMatch.index,
+        text: sumMatch[2].trim(),
+      };
+      break;
+    }
+  }
+
+  if (!matchedSummary) {
+    // Summary not finished yet (or missing)
     return { kind: "incomplete" };
   }
+
+  const outCloseIdx = normalized.lastIndexOf("</blindbox_out>", matchedSummary.startIdx);
+  if (outCloseIdx < matchedOutStart) {
+    return { kind: "incomplete" };
+  }
+
+  // Suppress unused helper warning if any
+  void escapeRegExp;
 
   return {
     kind: "success",
-    artifact: outMatch[1].trim(),
-    summary: summaryMatch[1].trim(),
+    artifact: normalized.slice(matchedOutStart, outCloseIdx).trim(),
+    summary: matchedSummary.text,
   };
 }
 

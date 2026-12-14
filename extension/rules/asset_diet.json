@@ -4,7 +4,8 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
-      "resourceTypes": ["media", "font"]
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "resourceTypes": ["media"]
     }
   },
   {
@@ -12,6 +13,7 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
       "urlFilter": "||google-analytics.com^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "image", "other"]
     }
@@ -21,6 +23,7 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
       "urlFilter": "||googletagmanager.com^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "image", "other"]
     }
@@ -30,6 +33,7 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
       "urlFilter": "||doubleclick.net^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "image", "other"]
     }
@@ -39,6 +43,7 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
       "urlFilter": "||segment.io^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "other"]
     }
@@ -48,7 +53,8 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||sentry.io^",
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "urlFilter": "||hotjar.com^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "other"]
     }
   },
@@ -57,7 +63,8 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||hotjar.com^",
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "urlFilter": "||mixpanel.com^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "other"]
     }
   },
@@ -66,15 +73,7 @@
     "priority": 1,
     "action": { "type": "block" },
     "condition": {
-      "urlFilter": "||mixpanel.com^",
-      "resourceTypes": ["script", "xmlhttprequest", "ping", "other"]
-    }
-  },
-  {
-    "id": 9,
-    "priority": 1,
-    "action": { "type": "block" },
-    "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
       "urlFilter": "||amplitude.com^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "other"]
     }

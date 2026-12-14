@@ -1,4 +1,8 @@
-import { AlertReason } from "../shared/protocol";
+import {
+  AlertReason,
+  DomHealthReport,
+  ExternalSelectorConfig,
+} from "../shared/protocol";
 
 export interface DomSelectorProfile {
   inputSelector: string;
@@ -12,25 +16,107 @@ export interface DomSelectorProfile {
   captchaSelector: string;
   sessionExpiredSelector: string;
   rateLimitSelector: string;
+  alertBannerSelector: string;
 }
 
-export const DEFAULT_SELECTOR_PROFILE: DomSelectorProfile = {
-  inputSelector:
-    'textarea[data-blindbox-input], div[contenteditable="true"][role="textbox"], textarea',
-  submitSelector:
-    'button[data-blindbox-submit], button[data-testid="send-button"], button[type="submit"]',
-  fileInputSelector: 'input[type="file"]',
-  dropZoneSelector: '[data-blindbox-dropzone], form, main',
-  streamingIndicatorSelector:
-    '[data-blindbox-streaming="true"], button[data-testid="stop-button"], button[aria-label*="Stop"]',
-  responseContainerSelector: '[data-blindbox-responses], main, body',
-  responseItemSelector: '[data-blindbox-message="assistant"], [data-message-author-role="assistant"], .assistant-message',
-  newChatButtonSelector: 'button[data-blindbox-new-chat], a[data-testid="create-new-chat-button"]',
-  captchaSelector:
-    '[data-blindbox-alert="NEEDS_HUMAN"], iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], .cf-turnstile',
-  sessionExpiredSelector: '[data-blindbox-alert="SESSION_EXPIRED"], [data-testid="login-button"]',
-  rateLimitSelector: '[data-blindbox-alert="RATE_LIMITED"]',
+export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
+  inputSelectors: [
+    'rich-textarea div.ql-editor[contenteditable="true"]',
+    'div.ql-editor[role="textbox"]',
+    "rich-textarea textarea",
+    'div[contenteditable="true"][role="textbox"]',
+    "textarea[data-blindbox-input]",
+    "textarea",
+  ],
+  submitSelectors: [
+    "button.send-button:not(.stop)",
+    'button[aria-label="Send message"]',
+    'button[aria-label="Gửi tin nhắn"]',
+    'button[aria-label*="Send"]',
+    'button[aria-label*="Gửi"]',
+    "button[data-blindbox-submit]",
+    'button[data-testid="send-button"]',
+    'button[type="submit"]',
+  ],
+  streamingSelectors: [
+    "button.send-button.stop",
+    'button[aria-label*="Stop response"]',
+    'button[aria-label*="Dừng phản hồi"]',
+    'button[aria-label*="Dừng"]',
+    'button[aria-label*="Stop"]',
+    'mat-icon[fonticon="stop"]',
+    '[data-blindbox-streaming="true"]',
+    'button[data-testid="stop-button"]',
+  ],
+  responseContainerSelectors: [
+    "infinite-scroller.chat-history",
+    "chat-window",
+    "[data-blindbox-responses]",
+    "main",
+  ],
+  responseItemSelectors: [
+    "model-response message-content",
+    "model-response .model-response-text",
+    "message-content .markdown",
+    '[data-blindbox-message="assistant"]',
+    '[data-message-author-role="assistant"]',
+    ".assistant-message",
+  ],
+  fileInputSelectors: ['input[type="file"]'],
+  dropZoneSelectors: [
+    "rich-textarea",
+    ".input-area-container",
+    "[data-blindbox-dropzone]",
+    "form",
+    "main",
+  ],
+  newChatSelectors: [
+    'button[aria-label*="New chat"]',
+    'button[aria-label*="Cuộc trò chuyện mới"]',
+    '[data-test-id="new-chat-button"]',
+    'a[href="/app"]',
+    "button[data-blindbox-new-chat]",
+    'a[data-testid="create-new-chat-button"]',
+  ],
+  captchaSelectors: [
+    '[data-blindbox-alert="NEEDS_HUMAN"]',
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[src*="recaptcha"]',
+    ".cf-turnstile",
+  ],
+  sessionExpiredSelectors: [
+    '[data-blindbox-alert="SESSION_EXPIRED"]',
+    '[data-testid="login-button"]',
+    'a[href*="accounts.google.com/ServiceLogin"]',
+  ],
+  rateLimitSelectors: ['[data-blindbox-alert="RATE_LIMITED"]'],
+  alertBannerSelectors: [
+    '[role="alert"]',
+    '[role="dialog"]',
+    ".cdk-overlay-container",
+    "[data-blindbox-alert]",
+  ],
 };
+
+export function compileSelectorProfile(cfg: ExternalSelectorConfig): DomSelectorProfile {
+  return {
+    inputSelector: cfg.inputSelectors.join(", "),
+    submitSelector: cfg.submitSelectors.join(", "),
+    fileInputSelector: cfg.fileInputSelectors.join(", "),
+    dropZoneSelector: cfg.dropZoneSelectors.join(", "),
+    streamingIndicatorSelector: cfg.streamingSelectors.join(", "),
+    responseContainerSelector: cfg.responseContainerSelectors.join(", "),
+    responseItemSelector: cfg.responseItemSelectors.join(", "),
+    newChatButtonSelector: cfg.newChatSelectors.join(", "),
+    captchaSelector: cfg.captchaSelectors.join(", "),
+    sessionExpiredSelector: cfg.sessionExpiredSelectors.join(", "),
+    rateLimitSelector: cfg.rateLimitSelectors.join(", "),
+    alertBannerSelector: cfg.alertBannerSelectors.join(", "),
+  };
+}
+
+export const DEFAULT_SELECTOR_PROFILE: DomSelectorProfile =
+  compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS);
 
 export interface AlertCondition {
   reason: AlertReason;
@@ -47,39 +133,49 @@ export interface WorkerDomAdapter {
   getLatestResponseText(): string;
   clickNewChat(): boolean;
   detectAlertCondition(): AlertCondition | null;
+  checkDomHealth(): DomHealthReport;
+  updateProfile(cfg: ExternalSelectorConfig): void;
 }
 
 export class DefaultDomAdapter implements WorkerDomAdapter {
+  private profile: DomSelectorProfile;
+
   constructor(
     private readonly doc: Document = document,
-    private readonly profile: DomSelectorProfile = DEFAULT_SELECTOR_PROFILE
-  ) {}
+    profile: DomSelectorProfile = DEFAULT_SELECTOR_PROFILE
+  ) {
+    this.profile = profile;
+  }
+
+  public updateProfile(cfg: ExternalSelectorConfig): void {
+    this.profile = compileSelectorProfile(cfg);
+  }
 
   public getInputElement(): HTMLElement | null {
-    return this.doc.querySelector<HTMLElement>(this.profile.inputSelector);
+    return this.queryFirst<HTMLElement>(this.profile.inputSelector);
   }
 
   public getSubmitButton(): HTMLButtonElement | null {
-    return this.doc.querySelector<HTMLButtonElement>(this.profile.submitSelector);
+    return this.queryFirst<HTMLButtonElement>(this.profile.submitSelector);
   }
 
   public getFileInput(): HTMLInputElement | null {
-    return this.doc.querySelector<HTMLInputElement>(this.profile.fileInputSelector);
+    return this.queryFirst<HTMLInputElement>(this.profile.fileInputSelector);
   }
 
   public getDropZone(): HTMLElement | null {
-    return this.doc.querySelector<HTMLElement>(this.profile.dropZoneSelector);
+    return this.queryFirst<HTMLElement>(this.profile.dropZoneSelector);
   }
 
   public getResponseContainer(): HTMLElement {
     return (
-      this.doc.querySelector<HTMLElement>(this.profile.responseContainerSelector) ??
+      this.queryFirst<HTMLElement>(this.profile.responseContainerSelector) ??
       this.doc.body
     );
   }
 
   public isStreaming(): boolean {
-    return this.doc.querySelector(this.profile.streamingIndicatorSelector) !== null;
+    return this.queryFirst(this.profile.streamingIndicatorSelector) !== null;
   }
 
   public getLatestResponseText(): string {
@@ -92,14 +188,46 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   }
 
   public clickNewChat(): boolean {
-    const btn = this.doc.querySelector<HTMLElement>(this.profile.newChatButtonSelector);
+    const btn = this.queryFirst<HTMLElement>(this.profile.newChatButtonSelector);
     if (!btn) return false;
     btn.click();
     return true;
   }
 
+  public checkDomHealth(): DomHealthReport {
+    const hasInput = this.getInputElement() !== null;
+    const hasSubmitOrStop = this.getSubmitButton() !== null || this.isStreaming();
+    const hasResponseContainer =
+      this.queryFirst<HTMLElement>(this.profile.responseContainerSelector) !== null;
+    const hasFileOrDrop =
+      this.getFileInput() !== null || this.getDropZone() !== null || hasInput;
+    const hasNewChat = this.queryFirst<HTMLElement>(this.profile.newChatButtonSelector) !== null;
+
+    const checked_anchors: Record<string, boolean> = {
+      input: hasInput,
+      submit_or_stop: hasSubmitOrStop,
+      response_container: hasResponseContainer,
+      file_upload_or_paste: hasFileOrDrop,
+      new_chat: hasNewChat,
+    };
+
+    const missing_anchors: string[] = [];
+    for (const [key, ok] of Object.entries(checked_anchors)) {
+      // new_chat is advisory on some compact layouts; the core 4 anchors are mandatory
+      if (!ok && key !== "new_chat") {
+        missing_anchors.push(key);
+      }
+    }
+
+    return {
+      ok: missing_anchors.length === 0,
+      missing_anchors,
+      checked_anchors,
+    };
+  }
+
   public detectAlertCondition(): AlertCondition | null {
-    const captchaEl = this.doc.querySelector(this.profile.captchaSelector);
+    const captchaEl = this.queryFirst(this.profile.captchaSelector);
     if (captchaEl) {
       return {
         reason: "NEEDS_HUMAN",
@@ -107,7 +235,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       };
     }
 
-    const sessionEl = this.doc.querySelector(this.profile.sessionExpiredSelector);
+    const sessionEl = this.queryFirst(this.profile.sessionExpiredSelector);
     if (sessionEl) {
       return {
         reason: "SESSION_EXPIRED",
@@ -115,7 +243,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       };
     }
 
-    const rateEl = this.doc.querySelector(this.profile.rateLimitSelector);
+    const rateEl = this.queryFirst(this.profile.rateLimitSelector);
     if (rateEl) {
       return {
         reason: "RATE_LIMITED",
@@ -123,23 +251,50 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       };
     }
 
-    const bodyText = (this.doc.body?.textContent ?? "").toLowerCase();
-    if (
-      bodyText.includes("verify you are human") ||
-      bodyText.includes("cf-turnstile")
-    ) {
-      return {
-        reason: "NEEDS_HUMAN",
-        detail: "Human verification text detected",
-      };
-    }
-    if (bodyText.includes("too many requests") || bodyText.includes("rate limit exceeded")) {
-      return {
-        reason: "RATE_LIMITED",
-        detail: "Rate limit text detected",
-      };
+    // Only inspect dedicated alert banners/dialogs/overlays — NEVER scan assistant code responses!
+    const banners = this.doc.querySelectorAll<HTMLElement>(this.profile.alertBannerSelector);
+    for (const banner of banners) {
+      const txt = (banner.textContent ?? "").toLowerCase();
+      if (txt.includes("verify you are human") || txt.includes("cf-turnstile")) {
+        return {
+          reason: "NEEDS_HUMAN",
+          detail: "Human verification banner detected",
+        };
+      }
+      if (txt.includes("too many requests") || txt.includes("rate limit exceeded")) {
+        return {
+          reason: "RATE_LIMITED",
+          detail: "Rate limit banner detected",
+        };
+      }
+      if (txt.includes("sign in") || txt.includes("đăng nhập") || txt.includes("session expired")) {
+        return {
+          reason: "SESSION_EXPIRED",
+          detail: "Authentication dialog detected",
+        };
+      }
     }
 
     return null;
+  }
+
+  private queryFirst<T extends Element>(selectorList: string): T | null {
+    if (!selectorList.trim()) return null;
+    try {
+      return this.doc.querySelector<T>(selectorList);
+    } catch {
+      // Fallback per-selector if one CSS selector isn't supported by an older DOM implementation
+      for (const s of selectorList.split(",")) {
+        const trimmed = s.trim();
+        if (!trimmed) continue;
+        try {
+          const hit = this.doc.querySelector<T>(trimmed);
+          if (hit) return hit;
+        } catch {
+          // ignore invalid individual selector
+        }
+      }
+      return null;
+    }
   }
 }

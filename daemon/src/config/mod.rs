@@ -58,6 +58,10 @@ pub struct SystemConfig {
     pub master_switch: bool,
     pub architect_mode: ArchitectMode,
     pub storage_mode: StorageMode,
+    pub asset_diet_enabled: bool,
+    pub use_load_extension_flag: bool,
+    pub target_workspace: String,
+    pub dashboard_port: u16,
     pub drive_sync_dir: String,
     pub drive_sync_stability_ms: u64,
     pub drive_sync_timeout_sec: u64,
@@ -86,6 +90,10 @@ impl Default for SystemConfig {
             master_switch: true,
             architect_mode: ArchitectMode::IdeLed,
             storage_mode: StorageMode::LocalDirect,
+            asset_diet_enabled: true,
+            use_load_extension_flag: false,
+            target_workspace: String::new(),
+            dashboard_port: 0,
             drive_sync_dir: String::new(),
             drive_sync_stability_ms: 1500,
             drive_sync_timeout_sec: 60,
@@ -284,6 +292,72 @@ impl ConfigManager {
         let mut next = self.get();
         mutator(&mut next.system);
         next.validate()?;
+        {
+            let mut guard = self.current.write().expect("config lock poisoned");
+            *guard = next.clone();
+        }
+        let _ = self.tx.send(next.clone());
+        Ok(next)
+    }
+
+    pub fn save_system(&self, system: SystemConfig) -> Result<RuntimeConfig, ConfigError> {
+        let mut next = self.get();
+        next.system = system;
+        next.validate()?;
+        if let Some(parent) = self.system_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| ConfigError::Io {
+                    path: self.system_path.clone(),
+                    source: e,
+                })?;
+            }
+        }
+        if self.system_path.exists() || self.system_path.parent().map(|p| p.exists()).unwrap_or(false) {
+            let toml_str = toml::to_string_pretty(&next.system)
+                .map_err(|e| ConfigError::Validation(e.to_string()))?;
+            let tmp = self.system_path.with_extension("toml.tmp");
+            std::fs::write(&tmp, toml_str).map_err(|e| ConfigError::Io {
+                path: self.system_path.clone(),
+                source: e,
+            })?;
+            std::fs::rename(&tmp, &self.system_path).map_err(|e| ConfigError::Io {
+                path: self.system_path.clone(),
+                source: e,
+            })?;
+        }
+        {
+            let mut guard = self.current.write().expect("config lock poisoned");
+            *guard = next.clone();
+        }
+        let _ = self.tx.send(next.clone());
+        Ok(next)
+    }
+
+    pub fn save_slots(&self, slots: SlotsConfig) -> Result<RuntimeConfig, ConfigError> {
+        let mut next = self.get();
+        next.slots = slots;
+        next.validate()?;
+        if let Some(parent) = self.slots_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| ConfigError::Io {
+                    path: self.slots_path.clone(),
+                    source: e,
+                })?;
+            }
+        }
+        if self.slots_path.exists() || self.slots_path.parent().map(|p| p.exists()).unwrap_or(false) {
+            let toml_str = toml::to_string_pretty(&next.slots)
+                .map_err(|e| ConfigError::Validation(e.to_string()))?;
+            let tmp = self.slots_path.with_extension("toml.tmp");
+            std::fs::write(&tmp, toml_str).map_err(|e| ConfigError::Io {
+                path: self.slots_path.clone(),
+                source: e,
+            })?;
+            std::fs::rename(&tmp, &self.slots_path).map_err(|e| ConfigError::Io {
+                path: self.slots_path.clone(),
+                source: e,
+            })?;
+        }
         {
             let mut guard = self.current.write().expect("config lock poisoned");
             *guard = next.clone();

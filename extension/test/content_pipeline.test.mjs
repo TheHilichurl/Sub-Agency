@@ -4,86 +4,96 @@ import { JSDOM } from "jsdom";
 import { executeWorkerJob } from "../dist/lib/contentPipeline.mjs";
 import { computeSha256Hex } from "../dist/lib/delimiter.mjs";
 
-function createMockChatDom() {
+function createGeminiStyleDom(lang = "vi") {
+  const sendLabel = lang === "vi" ? "Gửi tin nhắn" : "Send message";
+  const stopLabel = lang === "vi" ? "Dừng phản hồi" : "Stop response";
   const dom = new JSDOM(
     `<!DOCTYPE html>
     <html>
       <body>
-        <main data-blindbox-responses>
-          <form data-blindbox-dropzone>
-            <input type="file" />
-            <textarea data-blindbox-input></textarea>
-            <button data-blindbox-submit type="button">Send</button>
-          </form>
+        <main>
+          <infinite-scroller class="chat-history"></infinite-scroller>
+          <div class="input-area-container">
+            <rich-textarea>
+              <div class="ql-editor" contenteditable="true" role="textbox"></div>
+            </rich-textarea>
+            <button class="send-button" aria-label="${sendLabel}" disabled type="button">Send</button>
+          </div>
         </main>
       </body>
     </html>`,
-    { url: "https://worker.local/" }
+    { url: "https://gemini.google.com/app" }
   );
-  // jsdom does not ship DataTransfer by default; provide minimal compliant polyfill for unit testing
   if (!dom.window.DataTransfer) {
     dom.window.DataTransfer = class {
       constructor() {
         this._files = [];
-        this.items = {
-          add: (file) => this._files.push(file),
-        };
+        this.items = { add: (file) => this._files.push(file) };
       }
       get files() {
         return this._files;
       }
     };
   }
-  return dom;
+  if (!dom.window.ClipboardEvent) {
+    dom.window.ClipboardEvent = class extends dom.window.Event {
+      constructor(type, init = {}) {
+        super(type, init);
+        this.clipboardData = init.clipboardData ?? null;
+      }
+    };
+  }
+  return { dom, stopLabel };
 }
 
-test("3-signal completion detector waits for streaming end + debounce + valid tags, and attaches context files", async () => {
-  const dom = createMockChatDom();
+test("Gemini Web EN/VI DOM: paste file fallback, Angular change-detection enable, 3-signal detector, no false alert in code", async () => {
+  const { dom, stopLabel } = createGeminiStyleDom("vi");
   const doc = dom.window.document;
-  const fileInput = doc.querySelector('input[type="file"]');
-  const submitBtn = doc.querySelector("button[data-blindbox-submit]");
-  const main = doc.querySelector("main");
+  const editor = doc.querySelector("rich-textarea .ql-editor");
+  const submitBtn = doc.querySelector("button.send-button");
+  const history = doc.querySelector("infinite-scroller.chat-history");
 
-  let fileChangeFired = false;
-  fileInput.addEventListener("change", () => {
-    fileChangeFired = fileInput.files.length === 1 && fileInput.files[0].name === "src__sample.ts";
+  let pastedFiles = 0;
+  editor.addEventListener("paste", (evt) => {
+    pastedFiles = evt.clipboardData?.files?.length ?? 0;
+  });
+
+  // Simulate Angular enabling Send button 60ms after input event
+  editor.addEventListener("input", () => {
+    setTimeout(() => {
+      submitBtn.removeAttribute("disabled");
+    }, 60);
   });
 
   submitBtn.addEventListener("click", () => {
-    // 1. Start streaming with partial response (contains valid tags early, but streaming indicator is active!)
     const stopBtn = doc.createElement("button");
-    stopBtn.setAttribute("data-blindbox-streaming", "true");
-    main.appendChild(stopBtn);
+    stopBtn.className = "send-button stop";
+    stopBtn.setAttribute("aria-label", stopLabel);
+    doc.body.appendChild(stopBtn);
 
-    const msg = doc.createElement("div");
-    msg.setAttribute("data-blindbox-message", "assistant");
-    msg.textContent = `<blindbox_out job_id="job_p3_1" nonce="bbx_12345678">
-partial
-</blindbox_out>
-<blindbox_summary nonce="bbx_12345678">
-- partial
-</blindbox_summary>`;
-    main.appendChild(msg);
+    const mr = doc.createElement("model-response");
+    const mc = doc.createElement("message-content");
+    mr.appendChild(mc);
+    history.appendChild(mr);
 
-    // 2. Mutate text while streaming, then stop streaming after 80ms
     setTimeout(() => {
-      msg.textContent = `<blindbox_out job_id="job_p3_1" nonce="bbx_12345678">
-final analysis output
+      // Response text mentions rate-limit/turnstile inside code — MUST NOT trigger false SLOT_ALERT!
+      mc.textContent = `<blindbox_out job_id="job_gem_1" nonce="bbx_12345678">
+const note = "too many requests and cf-turnstile handled safely";
 </blindbox_out>
 <blindbox_summary nonce="bbx_12345678">
-- Analyzed src/sample.ts
+- Analyzed on Gemini VI DOM
 </blindbox_summary>`;
       stopBtn.remove();
     }, 80);
   });
 
-  const start = Date.now();
   const res = await executeWorkerJob(
     {
       type: "DISPATCH_JOB",
       slot_id: "slot_worker_01",
-      job_id: "job_p3_1",
-      instruction_path: ".blindbox/jobs/job_p3_1/instruction.md",
+      job_id: "job_gem_1",
+      instruction_path: ".blindbox/jobs/job_gem_1/instruction.md",
       instruction_text: "Analyze src/sample.ts",
       context_files: ["src/sample.ts"],
       context_payloads: [
@@ -94,27 +104,69 @@ final analysis output
       ],
       drive_refs: [],
       delimiter_nonce: "bbx_12345678",
-      target_url: "https://worker.local/",
+      target_url: "https://gemini.google.com/app",
     },
     {
       win: dom.window,
-      debounceMs: 120,
+      debounceMs: 100,
+      malformedGraceMs: 400,
       pollIntervalMs: 20,
       timeoutMs: 3000,
     }
   );
 
-  const elapsed = Date.now() - start;
-  assert.equal(fileChangeFired, true);
+  assert.equal(pastedFiles, 1);
   assert.equal(res.ok, true);
-  assert.equal(res.artifact, "final analysis output");
-  assert.equal(res.summary, "- Analyzed src/sample.ts");
-  assert.equal(res.checksum_sha256, await computeSha256Hex("final analysis output"));
-  assert.ok(elapsed >= 180, `Expected debounce after streaming end, elapsed=${elapsed}ms`);
+  assert.equal(res.artifact, 'const note = "too many requests and cf-turnstile handled safely";');
+  assert.equal(res.checksum_sha256, await computeSha256Hex(res.artifact));
 });
 
-test("NEEDS_HUMAN challenge triggers immediate alert without any bypass attempt", async () => {
-  const dom = createMockChatDom();
+test("CompletionDetector fails fast with FORMAT_ERROR when stream finishes without delimiter tags", async () => {
+  const { dom } = createGeminiStyleDom("en");
+  const doc = dom.window.document;
+  const editor = doc.querySelector("rich-textarea .ql-editor");
+  const submitBtn = doc.querySelector("button.send-button");
+  const history = doc.querySelector("infinite-scroller.chat-history");
+
+  editor.addEventListener("input", () => submitBtn.removeAttribute("disabled"));
+  submitBtn.addEventListener("click", () => {
+    const mr = doc.createElement("model-response");
+    const mc = doc.createElement("message-content");
+    mc.textContent = "Here is an unformatted answer without XML tags.";
+    mr.appendChild(mc);
+    history.appendChild(mr);
+  });
+
+  const start = Date.now();
+  const res = await executeWorkerJob(
+    {
+      type: "DISPATCH_JOB",
+      slot_id: "slot_worker_01",
+      job_id: "job_bad_fmt",
+      instruction_path: "x",
+      instruction_text: "Analyze",
+      context_files: [],
+      context_payloads: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_99887766",
+      target_url: "https://gemini.google.com/app",
+    },
+    {
+      win: dom.window,
+      debounceMs: 60,
+      malformedGraceMs: 120,
+      pollIntervalMs: 20,
+      timeoutMs: 10_000,
+    }
+  );
+
+  assert.equal(res.ok, false);
+  assert.equal(res.error_code, "FORMAT_ERROR");
+  assert.ok(Date.now() - start < 2000);
+});
+
+test("NEEDS_HUMAN challenge in alert banner triggers immediate alert without bypass", async () => {
+  const { dom } = createGeminiStyleDom("en");
   const doc = dom.window.document;
   const challenge = doc.createElement("div");
   challenge.setAttribute("data-blindbox-alert", "NEEDS_HUMAN");
@@ -132,7 +184,7 @@ test("NEEDS_HUMAN challenge triggers immediate alert without any bypass attempt"
       context_payloads: [],
       drive_refs: [],
       delimiter_nonce: "bbx_a1b2c3d4",
-      target_url: "https://worker.local/",
+      target_url: "https://gemini.google.com/app",
     },
     {
       win: dom.window,

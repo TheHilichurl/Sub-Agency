@@ -128,6 +128,7 @@ struct QueuedJobMeta {
     seq: u64,
     instruction_path: PathBuf,
     context_dir: PathBuf,
+    session_id: Option<String>,
 }
 
 struct BrokerState {
@@ -371,6 +372,15 @@ impl Broker {
         batch_id: Option<String>,
         tasks: Vec<DispatchTaskInput>,
     ) -> Result<DispatchResponse, BrokerError> {
+        self.dispatch_blindbox_with_session(batch_id, tasks, None).await
+    }
+
+    pub async fn dispatch_blindbox_with_session(
+        self: &Arc<Self>,
+        batch_id: Option<String>,
+        tasks: Vec<DispatchTaskInput>,
+        session_id: Option<String>,
+    ) -> Result<DispatchResponse, BrokerError> {
         if tasks.is_empty() {
             return Err(BrokerError::InvalidRequest(
                 "tasks array must not be empty".into(),
@@ -466,6 +476,7 @@ impl Broker {
                         seq,
                         instruction_path: job_dir.join("instruction.md"),
                         context_dir: job_dir.join("context"),
+                        session_id: session_id.clone(),
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -612,7 +623,7 @@ impl Broker {
         {
             let guard = self.state.lock().await;
             for jid in &job_ids {
-                if !guard.jobs.contains_key(jid) {
+                if !guard.jobs.contains_key(jid) && !self.locks.has_locks(jid) {
                     return Err(BrokerError::UnknownJob(jid.clone()));
                 }
             }
@@ -622,6 +633,78 @@ impl Broker {
         self.promote_lock_wait_jobs().await;
         self.schedule_ready_jobs().await;
         Ok(job_ids)
+    }
+
+    /// Cancels non-terminal jobs from a disconnected MCP session and releases any orphaned locks.
+    pub async fn cleanup_session_locks(self: &Arc<Self>, session_id: &str) -> Vec<String> {
+        let session_jobs: Vec<String> = {
+            let guard = self.state.lock().await;
+            guard
+                .job_meta
+                .iter()
+                .filter(|(_, meta)| meta.session_id.as_deref() == Some(session_id))
+                .map(|(jid, _)| jid.clone())
+                .collect()
+        };
+
+        if session_jobs.is_empty() {
+            return Vec::new();
+        }
+
+        let to_cancel: Vec<String> = {
+            let guard = self.state.lock().await;
+            session_jobs
+                .iter()
+                .filter(|jid| {
+                    guard
+                        .jobs
+                        .get(*jid)
+                        .map(|e| !e.status.is_terminal())
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        if !to_cancel.is_empty() {
+            let _ = self.cancel_job(to_cancel).await;
+        }
+        let _ = self.locks.release_jobs(&session_jobs);
+        self.promote_lock_wait_jobs().await;
+        self.schedule_ready_jobs().await;
+        session_jobs
+    }
+
+    /// Releases persisted locks whose jobs no longer exist in memory (e.g., after process restart).
+    pub async fn recover_stale_locks_on_startup(&self) -> Result<Vec<String>, LockError> {
+        let snap = self.locks.snapshot();
+        let mut stale_jobs = HashSet::new();
+        {
+            let guard = self.state.lock().await;
+            for entry in snap.values() {
+                for r in &entry.readers {
+                    if !guard.jobs.contains_key(r) {
+                        stale_jobs.insert(r.clone());
+                    }
+                }
+                if let Some(w) = &entry.writer {
+                    if !guard.jobs.contains_key(w) {
+                        stale_jobs.insert(w.clone());
+                    }
+                }
+            }
+        }
+        let ids: Vec<String> = stale_jobs.into_iter().collect();
+        if !ids.is_empty() {
+            let _ = self.locks.release_jobs(&ids)?;
+        }
+        Ok(ids)
+    }
+
+    pub async fn list_jobs(&self) -> Vec<Envelope> {
+        let guard = self.state.lock().await;
+        let mut jobs: Vec<Envelope> = guard.jobs.values().cloned().collect();
+        jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        jobs
     }
 
     pub async fn cancel_job(self: &Arc<Self>, job_ids: Vec<String>) -> Result<Vec<String>, BrokerError> {
@@ -724,7 +807,8 @@ impl Broker {
     }
 
     /// Core scheduler: pairs ready QUEUED jobs with IDLE slots, or wakes HIBERNATED slots (lazy scaling).
-    pub async fn schedule_ready_jobs(self: &Arc<Self>) {
+    pub fn schedule_ready_jobs(self: &Arc<Self>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
         let cfg = self.config.get();
         if !cfg.system.master_switch {
             return;
@@ -829,61 +913,82 @@ impl Broker {
             }
         }
 
+        let mut handles = Vec::with_capacity(dispatches.len());
         for (mut payload, jid) in dispatches {
-            let prep = match self
-                .storage
-                .prepare_job_context(&jid, &payload.context_dir)
-                .await
-            {
-                Ok(p) => p,
-                Err(err) => {
-                    tracing::error!(job_id = %jid, error = %err, "storage preparation failed");
-                    self.requeue_or_fail_job(&jid, Some("STORAGE_ERROR".into()))
-                        .await;
-                    continue;
-                }
-            };
-
-            {
-                let mut guard = self.state.lock().await;
-                if let Some(job) = guard.jobs.get_mut(&jid) {
-                    if job.status.is_terminal() {
-                        continue;
+            let broker = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let prep = match broker
+                    .storage
+                    .prepare_job_context(&jid, &payload.context_dir)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        tracing::error!(job_id = %jid, error = %err, "storage preparation failed");
+                        {
+                            let mut guard = broker.state.lock().await;
+                            if let Some(slot) = guard.slots.get_mut(&payload.slot_id) {
+                                if slot.active_job_id.as_deref() == Some(jid.as_str()) {
+                                    slot.active_job_id = None;
+                                    if slot.state == SlotState::Busy {
+                                        slot.state = SlotState::Idle;
+                                        slot.idle_since = Some(Utc::now());
+                                    }
+                                }
+                            }
+                        }
+                        broker
+                            .requeue_or_fail_job(&jid, Some("STORAGE_ERROR".into()))
+                            .await;
+                        return;
                     }
-                    job.drive_folder_id = prep.drive_folder_id.clone();
-                    job.status = JobStatus::Dispatched;
-                    job.updated_at = Utc::now();
-                    let _ = self.packager.update_manifest(job);
-                }
-            }
-            payload.context_files = prep.local_context_files;
-            payload.drive_refs = prep.drive_refs;
+                };
 
-            if let Err(err) = self.transport.send_dispatch_job(payload.clone()).await {
-                tracing::warn!(job_id = %jid, slot_id = %payload.slot_id, error = %err, "DISPATCH_JOB transport failed");
-                let _ = self
-                    .handle_slot_alert(
-                        &payload.slot_id,
-                        Some(&jid),
-                        "DOM_ERROR",
-                        &format!("DISPATCH_JOB failed: {err}"),
-                    )
-                    .await;
-            } else {
-                let mut guard = self.state.lock().await;
-                if let Some(job) = guard.jobs.get_mut(&jid) {
-                    if job.status == JobStatus::Dispatched {
-                        job.status = JobStatus::Running;
+                {
+                    let mut guard = broker.state.lock().await;
+                    if let Some(job) = guard.jobs.get_mut(&jid) {
+                        if job.status.is_terminal() {
+                            return;
+                        }
+                        job.drive_folder_id = prep.drive_folder_id.clone();
+                        job.status = JobStatus::Dispatched;
                         job.updated_at = Utc::now();
-                        let _ = self.packager.update_manifest(job);
-                        let _ = self.events_tx.send(BrokerEvent::JobUpdated {
-                            job_id: jid,
-                            status: JobStatus::Running,
-                        });
+                        let _ = broker.packager.update_manifest(job);
                     }
                 }
-            }
+                payload.context_files = prep.local_context_files;
+                payload.drive_refs = prep.drive_refs;
+
+                if let Err(err) = broker.transport.send_dispatch_job(payload.clone()).await {
+                    tracing::warn!(job_id = %jid, slot_id = %payload.slot_id, error = %err, "DISPATCH_JOB transport failed");
+                    let _ = broker
+                        .handle_slot_alert(
+                            &payload.slot_id,
+                            Some(&jid),
+                            "DOM_ERROR",
+                            &format!("DISPATCH_JOB failed: {err}"),
+                        )
+                        .await;
+                } else {
+                    let mut guard = broker.state.lock().await;
+                    if let Some(job) = guard.jobs.get_mut(&jid) {
+                        if job.status == JobStatus::Dispatched {
+                            job.status = JobStatus::Running;
+                            job.updated_at = Utc::now();
+                            let _ = broker.packager.update_manifest(job);
+                            let _ = broker.events_tx.send(BrokerEvent::JobUpdated {
+                                job_id: jid,
+                                status: JobStatus::Running,
+                            });
+                        }
+                    }
+                }
+            }));
         }
+        for h in handles {
+            let _ = h.await;
+        }
+        })
     }
 
     pub async fn complete_job(
@@ -1086,7 +1191,8 @@ impl Broker {
         if let Some(jid) = affected_job {
             self.requeue_or_fail_job(&jid, Some(reason.to_string())).await;
         }
-        Box::pin(self.schedule_ready_jobs()).await;
+        let fut: BoxFuture<'_, ()> = Box::pin(self.schedule_ready_jobs());
+        fut.await;
         Ok(())
     }
 
