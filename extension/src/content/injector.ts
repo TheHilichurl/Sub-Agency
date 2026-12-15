@@ -133,8 +133,15 @@ export async function injectAndSubmitPrompt(
         insertedViaExec = false;
       }
     }
-    if (!insertedViaExec) {
-      input.textContent = promptText;
+    if (!insertedViaExec || !(input.textContent ?? "").trim()) {
+      if (input.classList.contains("ql-editor") && win.document?.createElement) {
+        input.innerHTML = "";
+        const p = win.document.createElement("p");
+        p.textContent = promptText;
+        input.appendChild(p);
+      } else {
+        input.textContent = promptText;
+      }
     }
   }
 
@@ -158,20 +165,56 @@ export async function injectAndSubmitPrompt(
     input.dispatchEvent(new win.Event("input", { bubbles: true }));
   }
   input.dispatchEvent(new win.Event("change", { bubbles: true }));
+  if (typeof win.KeyboardEvent === "function") {
+    input.dispatchEvent(new win.KeyboardEvent("keyup", { bubbles: true, key: " " }));
+  }
 
-  // Wait up to 1500ms for Angular/React change detection to enable the Send button
-  const deadline = Date.now() + 1500;
+  // Wait up to 2500ms for Angular/React change detection to mount & enable the Send button
+  const deadline = Date.now() + 2500;
   let submitBtn = adapter.getSubmitButton();
-  while (submitBtn && isButtonDisabled(submitBtn) && Date.now() < deadline) {
+  while ((!submitBtn || isButtonDisabled(submitBtn)) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 40));
     submitBtn = adapter.getSubmitButton();
+  }
+
+  if (submitBtn && !isButtonDisabled(submitBtn)) {
+    submitBtn.click();
+    return;
+  }
+
+  // Fallback: press Enter on the prompt editor (Gemini Web submits on Enter)
+  if (typeof win.KeyboardEvent === "function") {
+    input.focus();
+    const enterInit: KeyboardEventInit = {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    input.dispatchEvent(new win.KeyboardEvent("keydown", enterInit));
+    input.dispatchEvent(new win.KeyboardEvent("keypress", enterInit));
+    input.dispatchEvent(new win.KeyboardEvent("keyup", enterInit));
+
+    const enterDeadline = Date.now() + 1500;
+    while (Date.now() < enterDeadline) {
+      if (adapter.isStreaming()) {
+        return;
+      }
+      const curText =
+        input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement
+          ? input.value.trim()
+          : (input.textContent ?? "").trim();
+      if (curText.length === 0) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
   }
 
   if (!submitBtn) {
     throw new Error("DOM_ERROR: submit button not found");
   }
-  if (isButtonDisabled(submitBtn)) {
-    throw new Error("DOM_ERROR: submit button remained disabled after prompt injection");
-  }
-  submitBtn.click();
+  throw new Error("DOM_ERROR: submit button remained disabled after prompt injection");
 }

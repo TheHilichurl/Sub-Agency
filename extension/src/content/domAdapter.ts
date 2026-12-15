@@ -34,8 +34,14 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     "button.send-button:not(.stop)",
     'button[aria-label="Send message"]',
     'button[aria-label="Gửi tin nhắn"]',
-    'button[aria-label*="Send"]',
-    'button[aria-label*="Gửi"]',
+    'button[aria-label*="Send" i]',
+    'button[aria-label*="Gửi" i]',
+    'button[aria-label*="Submit" i]',
+    'button[mattooltip*="Send" i]',
+    'button[mattooltip*="Gửi" i]',
+    'button:has(mat-icon[fonticon="send"])',
+    'button:has(mat-icon[data-mat-icon-name="send"])',
+    ".send-button-container button",
     "button[data-blindbox-submit]",
     'button[data-testid="send-button"]',
     'button[type="submit"]',
@@ -339,8 +345,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     const missing_anchors: string[] = [];
     for (const [key, ok] of Object.entries(checked_anchors)) {
-      // new_chat is advisory on some compact layouts; the core 4 anchors are mandatory
-      if (!ok && key !== "new_chat") {
+      // new_chat and submit_or_stop are advisory on fresh empty Gemini chats (Send mounts after text input)
+      if (!ok && key !== "new_chat" && key !== "submit_or_stop") {
         missing_anchors.push(key);
       }
     }

@@ -19,6 +19,7 @@ export interface TabsApiLike {
   reload(tabId: number): Promise<void>;
   discard(tabId: number): Promise<unknown>;
   sendMessage(tabId: number, message: unknown): Promise<unknown>;
+  query?(queryInfo: { url?: string }): Promise<TabLike[]>;
   onUpdated: {
     addListener(cb: (tabId: number, info: { status?: string; url?: string }) => void): void;
     removeListener(cb: (tabId: number, info: { status?: string; url?: string }) => void): void;
@@ -114,6 +115,21 @@ export class TabLifecycleController {
           await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
         } catch {
           this.workerTabId = null;
+        }
+      }
+
+      if (this.workerTabId === null && this.tabs.query) {
+        const origin = expectedOriginOf(targetUrl);
+        if (origin) {
+          try {
+            const existing = await this.tabs.query({ url: `${origin}/*` });
+            const found = existing.find((t) => typeof t.id === "number");
+            if (found && typeof found.id === "number") {
+              this.workerTabId = found.id;
+            }
+          } catch {
+            // ignore query failure and fall back to tabs.create
+          }
         }
       }
 
@@ -300,10 +316,7 @@ export class TabLifecycleController {
     }
 
     try {
-      const res = (await this.tabs.sendMessage(this.workerTabId, {
-        type: "EXECUTE_JOB",
-        payload: cmd,
-      })) as
+      let res:
         | { ok: true; artifact: string; summary: string; checksum_sha256: string }
         | {
             ok: false;
@@ -311,6 +324,28 @@ export class TabLifecycleController {
             detail: string;
             alert_reason?: "NEEDS_HUMAN" | "SESSION_EXPIRED" | "DOM_ERROR" | "RATE_LIMITED";
           };
+      try {
+        res = (await this.tabs.sendMessage(this.workerTabId, {
+          type: "EXECUTE_JOB",
+          payload: cmd,
+        })) as typeof res;
+      } catch (sendErr) {
+        const msg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+        const scripting = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.scripting;
+        if (msg.includes("Receiving end does not exist") && scripting?.executeScript) {
+          await scripting.executeScript({
+            target: { tabId: this.workerTabId },
+            files: ["dist/content.js"],
+          });
+          await new Promise((r) => setTimeout(r, 400));
+          res = (await this.tabs.sendMessage(this.workerTabId, {
+            type: "EXECUTE_JOB",
+            payload: cmd,
+          })) as typeof res;
+        } else {
+          throw sendErr;
+        }
+      }
 
       if (res.ok) {
         await this.client.sendJobResult(

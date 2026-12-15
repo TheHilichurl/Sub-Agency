@@ -350,6 +350,42 @@ impl Broker {
         }
     }
 
+    /// Registers or reconnects a slot without immediately triggering job scheduling.
+    /// Used by NativeMessagingMultiplexer so the transport connection is registered and
+    /// RegisterAck is queued before any WAKE_TAB / DISPATCH_JOB frames are emitted.
+    pub async fn register_slot_by_profile_deferred(
+        self: &Arc<Self>,
+        profile_dir: &str,
+        browser_pid: Option<u32>,
+        initial_state: SlotState,
+    ) -> Result<SlotRuntime, BrokerError> {
+        let mut guard = self.state.lock().await;
+        let slot_id = guard
+            .slots
+            .values()
+            .find(|s| s.profile_directory == profile_dir)
+            .map(|s| s.slot_id.clone())
+            .ok_or_else(|| {
+                BrokerError::UnknownSlot(format!("profile_directory '{profile_dir}'"))
+            })?;
+
+        let slot = guard.slots.get_mut(&slot_id).expect("slot exists");
+        if slot.state != SlotState::Quarantined {
+            slot.state = initial_state;
+            if initial_state == SlotState::Idle {
+                slot.idle_since = Some(Utc::now());
+            }
+        }
+        slot.browser_pid = browser_pid;
+        slot.last_heartbeat = Some(Utc::now());
+        let snap = slot.clone();
+        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+            slot_id: snap.slot_id.clone(),
+            state: snap.state,
+        });
+        Ok(snap)
+    }
+
     /// Registers or reconnects a slot by its profile_directory (used by mock or Native Messaging).
     pub async fn register_slot_by_profile(
         self: &Arc<Self>,
@@ -357,34 +393,9 @@ impl Broker {
         browser_pid: Option<u32>,
         initial_state: SlotState,
     ) -> Result<SlotRuntime, BrokerError> {
-        let slot_snapshot = {
-            let mut guard = self.state.lock().await;
-            let slot_id = guard
-                .slots
-                .values()
-                .find(|s| s.profile_directory == profile_dir)
-                .map(|s| s.slot_id.clone())
-                .ok_or_else(|| {
-                    BrokerError::UnknownSlot(format!("profile_directory '{profile_dir}'"))
-                })?;
-
-            let slot = guard.slots.get_mut(&slot_id).expect("slot exists");
-            if slot.state != SlotState::Quarantined {
-                slot.state = initial_state;
-                if initial_state == SlotState::Idle {
-                    slot.idle_since = Some(Utc::now());
-                }
-            }
-            slot.browser_pid = browser_pid;
-            slot.last_heartbeat = Some(Utc::now());
-            let snap = slot.clone();
-            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
-                slot_id: snap.slot_id.clone(),
-                state: snap.state,
-            });
-            snap
-        };
-
+        let slot_snapshot = self
+            .register_slot_by_profile_deferred(profile_dir, browser_pid, initial_state)
+            .await?;
         self.schedule_ready_jobs().await;
         Ok(slot_snapshot)
     }
@@ -1428,6 +1439,13 @@ impl Broker {
         reason: &str,
         detail: &str,
     ) -> Result<(), BrokerError> {
+        tracing::warn!(
+            slot_id = %slot_id,
+            job_id = ?job_id,
+            reason = %reason,
+            detail = %detail,
+            "slot alert -> quarantined"
+        );
         let affected_job = {
             let mut guard = self.state.lock().await;
             let slot = guard

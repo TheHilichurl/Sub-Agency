@@ -285,7 +285,7 @@ impl NativeMessagingMultiplexer {
             } => {
                 let state = initial_state.unwrap_or(SlotState::Idle);
                 let runtime = broker
-                    .register_slot_by_profile(&profile_dir, Some(browser_pid), state)
+                    .register_slot_by_profile_deferred(&profile_dir, Some(browser_pid), state)
                     .await
                     .map_err(|e| e.to_string())?;
 
@@ -317,6 +317,8 @@ impl NativeMessagingMultiplexer {
                     pid = browser_pid,
                     "registered worker slot via Native Messaging"
                 );
+                // Schedule queued jobs ONLY AFTER connection is in self.connections and RegisterAck is queued.
+                broker.schedule_ready_jobs().await;
                 Ok(())
             }
             ExtToDaemonMessage::Heartbeat {

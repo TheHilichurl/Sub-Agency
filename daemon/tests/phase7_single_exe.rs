@@ -927,3 +927,98 @@ fn validate_c_drive_folder_enforces_c_drive_subdir() {
     assert!(validate_c_drive_folder(r"C:\..\Escape").is_err());
     assert!(validate_c_drive_folder("").is_err());
 }
+
+#[tokio::test]
+async fn register_slot_with_queued_job_sends_ack_before_wake_without_quarantine() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/demo.rs"), b"pub fn demo() {}\n").unwrap();
+
+    let sys = SystemConfig {
+        master_switch: true,
+        auto_launch_chrome: false,
+        ..SystemConfig::default()
+    };
+    let slots = SlotsConfig {
+        slots: vec![SlotDefinition {
+            slot_id: "slot_race_01".into(),
+            profile_directory: "Profile 1".into(),
+            role: "coder".into(),
+            proxy_url: None,
+            priority: 10,
+            enabled: true,
+            target_url: Some("https://gemini.google.com/app".into()),
+        }],
+    };
+    let cfg = ConfigManager::from_runtime(RuntimeConfig { system: sys, slots }).unwrap();
+    let locks = Arc::new(FileLockManager::in_memory());
+    let packager = Arc::new(BlindboxPackager::new(root).unwrap());
+    let mux = NativeMessagingMultiplexer::new();
+    let broker = Broker::new(cfg, locks, packager, Arc::clone(&mux) as _);
+    mux.attach_broker(Arc::clone(&broker));
+
+    // Queue job while slot is Offline (reproduces on-demand auto-launch flow)
+    let _ = broker
+        .dispatch_blindbox(
+            None,
+            vec![DispatchTaskInput {
+                role: "coder".into(),
+                instruction: "Inspect demo".into(),
+                read_files: vec!["src/demo.rs".into()],
+                write_files: vec![],
+                priority: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let pipe_name = format!(r"\\.\pipe\bbx_race_nat_{}", ulid::Ulid::new());
+    mux.start_named_pipe_server(&pipe_name).unwrap();
+    let client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&pipe_name)
+        .unwrap();
+    let (pr, mut pw) = tokio::io::split(client);
+    let mut pr_reader = BufReader::new(pr);
+
+    // Extension connects with initial_state = Hibernated -> must receive RegisterAck FIRST, then WakeTab!
+    let reg = serde_json::to_vec(&ExtToDaemonMessage::RegisterSlot {
+        profile_dir: "Profile 1".into(),
+        extension_version: "0.2.0".into(),
+        browser_pid: 9999,
+        initial_state: Some(SlotState::Hibernated),
+    })
+    .unwrap();
+    write_native_frame(&mut pw, &reg).await.unwrap();
+
+    let f1 = read_native_frame(&mut pr_reader, DEFAULT_MAX_NATIVE_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            serde_json::from_slice::<DaemonToExtMessage>(&f1).unwrap(),
+            DaemonToExtMessage::RegisterAck { .. }
+        ),
+        "first frame must be RegisterAck"
+    );
+
+    let f2 = read_native_frame(&mut pr_reader, DEFAULT_MAX_NATIVE_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            serde_json::from_slice::<DaemonToExtMessage>(&f2).unwrap(),
+            DaemonToExtMessage::WakeTab { .. }
+        ),
+        "second frame must be WakeTab after connection is registered"
+    );
+
+    let states = broker.list_slots().await;
+    assert_ne!(
+        states[0].state,
+        SlotState::Quarantined,
+        "slot must NOT be quarantined when RegisterSlot arrives with queued jobs"
+    );
+}
