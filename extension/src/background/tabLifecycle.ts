@@ -25,13 +25,32 @@ export interface TabsApiLike {
   };
 }
 
+export interface WindowsApiLike {
+  create(props: {
+    url: string;
+    focused?: boolean;
+    width?: number;
+    height?: number;
+  }): Promise<{ tabs?: TabLike[] } | undefined>;
+}
+
+function expectedOriginOf(targetUrl: string): string | undefined {
+  try {
+    const u = new URL(targetUrl);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class TabLifecycleController {
   private workerTabId: number | null = null;
   private anchorTabId: number | null = null;
 
   constructor(
     private readonly client: NativeClient,
-    private readonly tabs: TabsApiLike
+    private readonly tabs: TabsApiLike,
+    private readonly windows?: WindowsApiLike
   ) {}
 
   public getWorkerTabId(): number | null {
@@ -44,14 +63,17 @@ export class TabLifecycleController {
 
   public async waitForTabComplete(
     tabId: number,
-    expectedUrlPrefix?: string,
+    expectedOrigin?: string,
     timeoutMs = 30_000
   ): Promise<void> {
+    const matchesUrl = (url?: string): boolean => {
+      if (!expectedOrigin) return true;
+      const u = url ?? "";
+      return u.startsWith(expectedOrigin) || u.includes("accounts.google.com");
+    };
+
     const current = await this.tabs.get(tabId);
-    if (
-      current.status === "complete" &&
-      (!expectedUrlPrefix || (current.url ?? "").startsWith(expectedUrlPrefix))
-    ) {
+    if (current.status === "complete" && matchesUrl(current.url)) {
       return;
     }
 
@@ -63,9 +85,9 @@ export class TabLifecycleController {
 
       const listener = (updatedId: number, info: { status?: string; url?: string }) => {
         if (updatedId !== tabId || info.status !== "complete") return;
-        if (expectedUrlPrefix) {
+        if (expectedOrigin) {
           void this.tabs.get(tabId).then((t) => {
-            if ((t.url ?? "").startsWith(expectedUrlPrefix) || (info.url ?? "").startsWith(expectedUrlPrefix)) {
+            if (matchesUrl(t.url) || matchesUrl(info.url)) {
               clearTimeout(timer);
               this.tabs.onUpdated.removeListener(listener);
               resolve();
@@ -86,32 +108,95 @@ export class TabLifecycleController {
       this.client.setState("WAKING");
     }
 
-    if (this.workerTabId !== null) {
+    try {
+      if (this.workerTabId !== null) {
+        try {
+          await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
+        } catch {
+          this.workerTabId = null;
+        }
+      }
+
+      if (this.workerTabId === null) {
+        try {
+          const created = await this.tabs.create({ url: targetUrl, active: true });
+          this.workerTabId = created.id ?? null;
+        } catch (tabErr) {
+          if (this.windows) {
+            const win = await this.windows.create({
+              url: targetUrl,
+              focused: false,
+              width: 1280,
+              height: 720,
+            });
+            this.workerTabId = win?.tabs?.[0]?.id ?? null;
+          } else {
+            throw tabErr;
+          }
+        }
+      }
+
+      if (this.workerTabId !== null) {
+        const origin = expectedOriginOf(targetUrl);
+        await this.waitForTabComplete(this.workerTabId, origin);
+
+        const loaded = await this.tabs.get(this.workerTabId);
+        if ((loaded.url ?? "").includes("accounts.google.com")) {
+          const slotId = this.client.getSlotId();
+          this.client.setState("QUARANTINED", null);
+          if (slotId) {
+            this.client.send({
+              type: "SLOT_ALERT",
+              slot_id: slotId,
+              job_id: preserveBusyJobId,
+              reason: "SESSION_EXPIRED",
+              detail: "Google login required on worker profile",
+            });
+          }
+          return;
+        }
+
+        // Wait briefly for SPA (Angular rich-textarea) hydration if content script is reachable
+        await this.waitForDomHydration(6_000);
+
+        if (preserveBusyJobId) {
+          this.client.setState("BUSY", preserveBusyJobId);
+        } else {
+          this.client.setState("IDLE", null);
+          await this.client.emitHeartbeat();
+          await this.runDomHealthCheck();
+        }
+      }
+    } catch (err) {
+      const slotId = this.client.getSlotId();
+      this.client.setState("QUARANTINED", null);
+      if (slotId) {
+        this.client.send({
+          type: "SLOT_ALERT",
+          slot_id: slotId,
+          job_id: preserveBusyJobId,
+          reason: "DOM_ERROR",
+          detail: `WAKE_TAB failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+  }
+
+  private async waitForDomHydration(maxWaitMs: number): Promise<void> {
+    if (this.workerTabId === null) return;
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
       try {
-        await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
+        const report = (await this.tabs.sendMessage(this.workerTabId, {
+          type: "CHECK_DOM_HEALTH",
+        })) as DomHealthReport | undefined;
+        if (report?.ok) {
+          return;
+        }
       } catch {
-        this.workerTabId = null;
+        // content script may still be initializing
       }
-    }
-
-    if (this.workerTabId === null) {
-      const created = await this.tabs.create({ url: targetUrl, active: true });
-      this.workerTabId = created.id ?? null;
-    }
-
-    if (this.workerTabId !== null) {
-      const urlPrefix = targetUrl.startsWith("http")
-        ? targetUrl.split("?")[0]
-        : undefined;
-      await this.waitForTabComplete(this.workerTabId, urlPrefix);
-
-      if (preserveBusyJobId) {
-        this.client.setState("BUSY", preserveBusyJobId);
-      } else {
-        this.client.setState("IDLE", null);
-        await this.client.emitHeartbeat();
-        await this.runDomHealthCheck();
-      }
+      await new Promise((r) => setTimeout(r, 350));
     }
   }
 

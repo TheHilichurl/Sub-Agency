@@ -154,7 +154,7 @@ async function bootstrap(): Promise<void> {
     getQuota: () => queryTabQuota(lifecycle?.getWorkerTabId() ?? null),
   });
 
-  lifecycle = new TabLifecycleController(client, chrome.tabs);
+  lifecycle = new TabLifecycleController(client, chrome.tabs, chrome.windows);
 
   chrome.tabs.onRemoved.addListener((closedTabId) => {
     lifecycle?.handleTabRemoved(closedTabId);
