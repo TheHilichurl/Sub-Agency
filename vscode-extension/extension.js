@@ -219,10 +219,15 @@ class OrbitChatViewProvider {
           planRes.completed && planRes.completed[0] ? planRes.completed[0].output_ref : null;
         if (outRef && fs.existsSync(outRef)) {
           try {
-            const parsed = JSON.parse(fs.readFileSync(outRef, "utf8").trim());
+            let rawPlan = fs.readFileSync(outRef, "utf8").trim();
+            const fenceMatch = rawPlan.match(/```(?:json)?\s*([\s\S]*?)```/i);
+            if (fenceMatch) rawPlan = fenceMatch[1].trim();
+            const parsed = JSON.parse(rawPlan);
             if (Array.isArray(parsed) && parsed.length > 0) {
-              agentsToRun = parsed.map((item) => ({
+              agentsToRun = parsed.map((item, idx) => ({
                 ...item,
+                name: item.name || `worker_${idx + 1}`,
+                role: "coder",
                 verify_cmd: item.verify_cmd || (verifyCmd.trim() || undefined),
               }));
             }

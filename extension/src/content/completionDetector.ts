@@ -39,7 +39,11 @@ export async function waitForCompletion(
 
     const container = adapter.getResponseContainer();
     const observer = new ObserverCtor(() => {
-      lastMutationAt = Date.now();
+      const nextText = adapter.getLatestResponseText();
+      if (nextText !== lastObservedText) {
+        lastObservedText = nextText;
+        lastMutationAt = Date.now();
+      }
     });
 
     const finish = (outcome: CompletionOutcome) => {
@@ -55,7 +59,6 @@ export async function waitForCompletion(
       childList: true,
       subtree: true,
       characterData: true,
-      attributes: true,
     });
 
     const evaluate = () => {
