@@ -1104,32 +1104,79 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 export function extractResponsePreservingCode(root: HTMLElement): string {
   const TEXT_NODE = 3;
   const ELEMENT_NODE = 1;
-  const BLOCK_TAGS = new Set([
-    "P",
-    "DIV",
-    "LI",
-    "UL",
-    "OL",
-    "H1",
-    "H2",
-    "H3",
-    "H4",
-    "H5",
-    "H6",
-    "BLOCKQUOTE",
-    "SECTION",
-    "ARTICLE",
+  const SKIP_TAGS = new Set([
+    "BUTTON",
+    "MAT-ICON",
+    "SVG",
+    "SCRIPT",
+    "STYLE",
+    "NOSCRIPT",
+    "MODEL-THOUGHTS",
+    "THOUGHTS-CONTAINER",
+    "MESSAGE-ACTIONS",
+    "TTS-CONTROL",
+    "RESPONSE-FOOTER",
   ]);
 
+  // Prefer the inner message-content / markdown body when present so we skip Gemini header/thought/action chrome
+  const contentRoot =
+    root.querySelector<HTMLElement>("message-content, .model-response-text, .markdown-main-panel") ??
+    root;
+
+  const isSkippedEl = (el: HTMLElement): boolean => {
+    const tag = el.tagName?.toUpperCase() ?? "";
+    if (SKIP_TAGS.has(tag)) return true;
+    if (el.getAttribute("aria-hidden") === "true") return true;
+    const cls = typeof el.className === "string" ? el.className : "";
+    if (
+      /\b(code-block-decoration|buttons|action-buttons|response-footer|thought-header|copy-button|feedback-buttons)\b/i.test(
+        cls
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const hasBlindboxTag = (s: string): boolean => /<\/?blindbox_/i.test(s);
+
+  const detectCodeLang = (preEl: HTMLElement, codeEl: HTMLElement | null): string => {
+    const cls = `${codeEl?.className ?? ""} ${preEl.className ?? ""}`;
+    const m = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+    if (m) return m[1];
+    const dec = preEl.parentElement?.querySelector?.(".code-block-decoration span, .code-block-decoration");
+    const decTxt = (dec?.textContent ?? "").replace(/copy code|sao chép.*/gi, "").trim();
+    if (decTxt && decTxt.length <= 16 && /^[a-zA-Z0-9_+-]+$/.test(decTxt)) {
+      return decTxt.toLowerCase();
+    }
+    return "";
+  };
+
   let out = "";
-  const walk = (node: Node): void => {
+  const ensureNewline = (count = 1): void => {
+    if (out.length === 0) return;
+    let trailing = 0;
+    for (let i = out.length - 1; i >= 0 && out[i] === "\n"; i--) trailing++;
+    while (trailing < count) {
+      out += "\n";
+      trailing++;
+    }
+  };
+
+  const walk = (node: Node, listCtx?: { ordered: boolean; index: number }): void => {
     if (node.nodeType === TEXT_NODE) {
-      out += node.textContent ?? "";
+      const raw = node.textContent ?? "";
+      // Preserve intentional newlines in raw text nodes (used by plain-text/jsdom tests) while collapsing pure indentation noise
+      if (raw.includes("\n") && raw.trim() === "") {
+        return;
+      }
+      out += raw;
       return;
     }
     if (node.nodeType !== ELEMENT_NODE) return;
 
     const el = node as HTMLElement;
+    if (isSkippedEl(el)) return;
     const tag = el.tagName?.toUpperCase() ?? "";
 
     if (tag === "BR") {
@@ -1137,27 +1184,128 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       return;
     }
 
-    if (tag === "PRE") {
-      const codeEl = el.querySelector("code");
-      const rawCode = (codeEl ? codeEl.textContent : el.textContent) ?? "";
-      if (!out.endsWith("\n") && out.length > 0) out += "\n";
-      out += rawCode;
-      if (!out.endsWith("\n")) out += "\n";
+    if (tag === "HR") {
+      ensureNewline(2);
+      out += "---\n\n";
       return;
     }
 
-    const isBlock = BLOCK_TAGS.has(tag);
-    if (isBlock && out.length > 0 && !out.endsWith("\n")) {
-      out += "\n";
+    if (tag === "PRE") {
+      const codeEl = el.querySelector<HTMLElement>("code");
+      const rawCode = ((codeEl ? codeEl.textContent : el.textContent) ?? "").replace(/\r\n/g, "\n");
+      ensureNewline(1);
+      if (hasBlindboxTag(rawCode) || rawCode.trimStart().startsWith("```")) {
+        out += rawCode;
+      } else {
+        const lang = detectCodeLang(el, codeEl);
+        out += `\`\`\`${lang}\n${rawCode.replace(/\n$/, "")}\n\`\`\``;
+      }
+      ensureNewline(2);
+      return;
+    }
+
+    if (tag === "CODE") {
+      const txt = el.textContent ?? "";
+      if (!txt) return;
+      if (hasBlindboxTag(txt) || txt.includes("\n")) {
+        out += txt;
+      } else {
+        out += `\`${txt}\``;
+      }
+      return;
+    }
+
+    if (tag === "STRONG" || tag === "B") {
+      const startLen = out.length;
+      for (const child of Array.from(el.childNodes)) walk(child, listCtx);
+      const inner = out.slice(startLen);
+      if (inner.trim() && !hasBlindboxTag(inner) && !inner.includes("\n")) {
+        out = out.slice(0, startLen) + `**${inner}**`;
+      }
+      return;
+    }
+
+    if (tag === "H1" || tag === "H2" || tag === "H3" || tag === "H4") {
+      const lvl = Number(tag[1]);
+      ensureNewline(2);
+      out += "#".repeat(lvl) + " ";
+      for (const child of Array.from(el.childNodes)) walk(child);
+      ensureNewline(2);
+      return;
+    }
+
+    if (tag === "UL" || tag === "OL") {
+      ensureNewline(1);
+      let idx = 1;
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === ELEMENT_NODE && (child as HTMLElement).tagName?.toUpperCase() === "LI") {
+          walk(child, { ordered: tag === "OL", index: idx++ });
+        } else {
+          walk(child);
+        }
+      }
+      ensureNewline(2);
+      return;
+    }
+
+    if (tag === "LI") {
+      ensureNewline(1);
+      const prefix = listCtx?.ordered ? `${listCtx.index}. ` : "- ";
+      out += prefix;
+      for (const child of Array.from(el.childNodes)) walk(child);
+      ensureNewline(1);
+      return;
+    }
+
+    if (tag === "TABLE") {
+      ensureNewline(2);
+      const rows = Array.from(el.querySelectorAll("tr"));
+      let headerDone = false;
+      for (const row of rows) {
+        const cells = Array.from(row.querySelectorAll("th, td")).map((c) =>
+          (c.textContent ?? "").replace(/\s+/g, " ").trim().replace(/\|/g, "\\|")
+        );
+        if (cells.length === 0) continue;
+        out += `| ${cells.join(" | ")} |\n`;
+        if (!headerDone) {
+          out += `| ${cells.map(() => "---").join(" | ")} |\n`;
+          headerDone = true;
+        }
+      }
+      ensureNewline(2);
+      return;
+    }
+
+    if (tag === "P" || tag === "BLOCKQUOTE") {
+      ensureNewline(2);
+      if (tag === "BLOCKQUOTE") out += "> ";
+      for (const child of Array.from(el.childNodes)) walk(child);
+      ensureNewline(2);
+      return;
+    }
+
+    // Generic container (DIV, SECTION, ARTICLE, SPAN, custom Angular tags):
+    // Do NOT force mid-sentence line breaks unless the container is a top-level block with direct text
+    const isGenericBlock = tag === "DIV" || tag === "SECTION" || tag === "ARTICLE";
+    const hasBlockChildren =
+      isGenericBlock &&
+      Array.from(el.children).some((c) =>
+        ["P", "DIV", "PRE", "UL", "OL", "H1", "H2", "H3", "H4", "TABLE", "BLOCKQUOTE"].includes(
+          c.tagName?.toUpperCase() ?? ""
+        )
+      );
+
+    if (isGenericBlock && !hasBlockChildren) {
+      ensureNewline(1);
     }
     for (const child of Array.from(el.childNodes)) {
-      walk(child);
+      walk(child, listCtx);
     }
-    if (isBlock && !out.endsWith("\n")) {
-      out += "\n";
+    if (isGenericBlock && !hasBlockChildren) {
+      ensureNewline(1);
     }
   };
 
-  walk(root);
-  return out.trim();
+  walk(contentRoot);
+  return out.replace(/\n{3,}/g, "\n\n").trim();
 }

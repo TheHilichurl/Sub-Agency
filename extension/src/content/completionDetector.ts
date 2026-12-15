@@ -35,6 +35,7 @@ export async function waitForCompletion(
   return await new Promise<CompletionOutcome>((resolve) => {
     let settled = false;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
     const container = adapter.getResponseContainer();
@@ -51,6 +52,7 @@ export async function waitForCompletion(
       settled = true;
       observer.disconnect();
       if (pollTimer !== null) clearInterval(pollTimer);
+      if (keepaliveTimer !== null) clearInterval(keepaliveTimer);
       if (timeoutTimer !== null) clearTimeout(timeoutTimer);
       resolve(outcome);
     };
@@ -120,6 +122,16 @@ export async function waitForCompletion(
     };
 
     pollTimer = setInterval(evaluate, pollIntervalMs);
+    // Keep MV3 Service Worker awake & emitting Native Messaging heartbeats during long Gemini streaming/thinking
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      keepaliveTimer = setInterval(() => {
+        try {
+          void chrome.runtime.sendMessage({ type: "CONTENT_KEEPALIVE", job_id: opts.jobId });
+        } catch {
+          // ignore if runtime unavailable
+        }
+      }, 10_000);
+    }
     timeoutTimer = setTimeout(() => {
       finish({ kind: "timeout" });
     }, timeoutMs);

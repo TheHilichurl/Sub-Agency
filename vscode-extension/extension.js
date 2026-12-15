@@ -4,6 +4,8 @@ const path = require("path");
 const fs = require("fs");
 
 const PIPE_PATH = "\\\\.\\pipe\\blindbox_bridge_mcp";
+const MAX_ATTACHED_FILES = 10;
+const HISTORY_STORAGE_KEY = "orbitagents.savedConversations.v1";
 
 function getWorkspaceRoot() {
   const folders = vscode.workspace.workspaceFolders;
@@ -135,7 +137,6 @@ function readFullJobOutput(job) {
     }
   }
 
-  // Strip raw <blindbox_ops> XML if files were already applied cleanly
   let displayMarkdown = fullText;
   if (displayMarkdown && /<blindbox_ops\b/i.test(displayMarkdown)) {
     const stripped = displayMarkdown
@@ -154,6 +155,91 @@ function readFullJobOutput(job) {
   };
 }
 
+function computeLineDiffStats(beforeText, afterText) {
+  const a = beforeText ? beforeText.replace(/\r\n/g, "\n").split("\n") : [];
+  const b = afterText ? afterText.replace(/\r\n/g, "\n").split("\n") : [];
+  if (a.length === 0) return { added: b.length, removed: 0 };
+  if (b.length === 0) return { added: 0, removed: a.length };
+
+  // Fast prefix/suffix trim + multiset line delta
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  const counts = new Map();
+  for (const line of midA) counts.set(line, (counts.get(line) || 0) + 1);
+  let shared = 0;
+  for (const line of midB) {
+    const c = counts.get(line) || 0;
+    if (c > 0) {
+      shared++;
+      counts.set(line, c - 1);
+    }
+  }
+  return {
+    added: Math.max(0, midB.length - shared),
+    removed: Math.max(0, midA.length - shared),
+  };
+}
+
+function collectChangeStats(wsRoot, completedJobs) {
+  const files = [];
+  const seen = new Set();
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  for (const job of completedJobs || []) {
+    const jobId = job.job_id || "";
+    const backupFilesDir = jobId
+      ? path.join(wsRoot, "agent-workspace", "backups", jobId, "files")
+      : "";
+    for (const raw of job.applied_files || []) {
+      const badge = String(raw || "").trim();
+      const opChar = badge[0] || "~";
+      const rel = badge.replace(/^[+~PR-]\s+/, "").trim();
+      if (!rel || seen.has(rel)) continue;
+      seen.add(rel);
+
+      const curAbs = path.join(wsRoot, rel);
+      const bakAbs = backupFilesDir ? path.join(backupFilesDir, rel) : "";
+      const hasBackup = Boolean(bakAbs && fs.existsSync(bakAbs) && fs.statSync(bakAbs).isFile());
+      const hasCurrent = Boolean(fs.existsSync(curAbs) && fs.statSync(curAbs).isFile());
+
+      let beforeTxt = "";
+      let afterTxt = "";
+      try {
+        if (hasBackup) beforeTxt = fs.readFileSync(bakAbs, "utf8");
+      } catch {}
+      try {
+        if (hasCurrent) afterTxt = fs.readFileSync(curAbs, "utf8");
+      } catch {}
+
+      const stats = computeLineDiffStats(beforeTxt, afterTxt);
+      totalAdded += stats.added;
+      totalRemoved += stats.removed;
+
+      files.push({
+        rel,
+        op: opChar,
+        jobId,
+        backupPath: hasBackup ? bakAbs : "",
+        added: stats.added,
+        removed: stats.removed,
+      });
+    }
+  }
+
+  return { files, totalAdded, totalRemoved };
+}
+
 class OrbitChatController {
   constructor(context) {
     this._context = context;
@@ -162,9 +248,10 @@ class OrbitChatController {
     this._sessionKey = makeSessionKey();
     this._turnCount = 0;
     this._conversationTitle = "New OrbitAgents Chat";
+    this._messages = []; // persisted conversation entries for History & Export
     this._activeSocket = null;
     this._cancelledRun = false;
-    this._attachedFiles = []; // workspace-relative paths
+    this._attachedFiles = []; // { label, readPath, isExternal }
     this._pollTimer = setInterval(() => {
       if (this._sidebarView || this._rightPanel) {
         void this.pushStatus(true);
@@ -176,11 +263,41 @@ class OrbitChatController {
     if (this._pollTimer) clearInterval(this._pollTimer);
   }
 
+  _loadHistoryList() {
+    return this._context.workspaceState.get(HISTORY_STORAGE_KEY, []);
+  }
+
+  async _saveCurrentConversation() {
+    if (this._messages.length === 0) return;
+    const list = [...this._loadHistoryList()];
+    const item = {
+      sessionKey: this._sessionKey,
+      title: this._conversationTitle,
+      updatedAt: Date.now(),
+      messages: this._messages.slice(-40),
+    };
+    const idx = list.findIndex((c) => c.sessionKey === this._sessionKey);
+    if (idx >= 0) list[idx] = item;
+    else list.unshift(item);
+    await this._context.workspaceState.update(HISTORY_STORAGE_KEY, list.slice(0, 20));
+    this._broadcast({ type: "historyList", items: this._summarizeHistory(list.slice(0, 20)) });
+  }
+
+  _summarizeHistory(list) {
+    return (list || []).map((c) => ({
+      sessionKey: c.sessionKey,
+      title: c.title || "Untitled Chat",
+      updatedAt: c.updatedAt || Date.now(),
+      count: (c.messages || []).length,
+    }));
+  }
+
   attachSidebar(webviewView) {
     this._sidebarView = webviewView;
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = this._getHtml(false);
     this._wireWebview(webviewView.webview, false);
+    this._syncFullStateTo(webviewView.webview);
     void this.pushStatus(false);
   }
 
@@ -204,6 +321,7 @@ class OrbitChatController {
     panel.webview.html = this._getHtml(true);
     this._rightPanel = panel;
     this._wireWebview(panel.webview, true);
+    this._syncFullStateTo(panel.webview);
 
     panel.onDidDispose(() => {
       this._rightPanel = null;
@@ -218,14 +336,33 @@ class OrbitChatController {
     void this.pushStatus(false);
   }
 
+  _syncFullStateTo(webview) {
+    const hist = this._loadHistoryList();
+    webview.postMessage({ type: "historyList", items: this._summarizeHistory(hist) });
+    webview.postMessage({
+      type: "attachedFiles",
+      files: this._attachedFiles.map((f) => f.label),
+      max: MAX_ATTACHED_FILES,
+    });
+    if (this._messages.length > 0) {
+      webview.postMessage({
+        type: "hydrateConversation",
+        title: this._conversationTitle,
+        messages: this._messages,
+      });
+    }
+  }
+
   async resetConversation() {
+    await this._saveCurrentConversation();
     const oldKey = this._sessionKey;
     this._sessionKey = makeSessionKey();
     this._turnCount = 0;
+    this._messages = [];
     this._conversationTitle = "New OrbitAgents Chat";
     this._attachedFiles = [];
     this._broadcast({ type: "resetChat", title: this._conversationTitle });
-    this._broadcast({ type: "attachedFiles", files: [] });
+    this._broadcast({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
     if (oldKey) {
       try {
         await callOrbitPipe("reset_session", { session_key: oldKey }, 5000);
@@ -233,6 +370,48 @@ class OrbitChatController {
         // ignore if offline
       }
     }
+  }
+
+  async openHistoryConversation(sessionKey) {
+    const list = this._loadHistoryList();
+    const found = list.find((c) => c.sessionKey === sessionKey);
+    if (!found) return;
+    await this._saveCurrentConversation();
+    this._sessionKey = found.sessionKey;
+    this._conversationTitle = found.title || "OrbitAgents Chat";
+    this._messages = Array.isArray(found.messages) ? [...found.messages] : [];
+    this._turnCount = this._messages.filter((m) => m.kind === "assistant").length;
+    this._broadcast({
+      type: "hydrateConversation",
+      title: this._conversationTitle,
+      messages: this._messages,
+    });
+  }
+
+  async clearHistory() {
+    await this._context.workspaceState.update(HISTORY_STORAGE_KEY, []);
+    this._broadcast({ type: "historyList", items: [] });
+    vscode.window.setStatusBarMessage("Cleared OrbitAgents chat history", 2000);
+  }
+
+  async exportConversationMarkdown() {
+    if (this._messages.length === 0) {
+      vscode.window.showInformationMessage("No messages to export yet.");
+      return;
+    }
+    const md =
+      `# ${this._conversationTitle}\n\n` +
+      this._messages
+        .map((m) => {
+          if (m.kind === "user") return `## User\n\n${m.text}\n`;
+          return `## OrbitAgents\n\n${m.markdown || ""}\n`;
+        })
+        .join("\n---\n\n");
+    const doc = await vscode.workspace.openTextDocument({
+      language: "markdown",
+      content: md,
+    });
+    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
   }
 
   async cancelActiveRun() {
@@ -252,48 +431,131 @@ class OrbitChatController {
   }
 
   async pickFilesToAttach() {
+    if (this._attachedFiles.length >= MAX_ATTACHED_FILES) {
+      vscode.window.showWarningMessage(
+        `Maximum ${MAX_ATTACHED_FILES} files can be attached per message.`
+      );
+      return;
+    }
+
     const ws = getWorkspaceRoot();
     const activeEditor = vscode.window.activeTextEditor;
-    const quickItems = [];
-
+    const modeOptions = [
+      {
+        label: "$(file-code) Select Workspace File(s)...",
+        description: `Pick code/text files inside ${path.basename(ws)}`,
+        action: "workspace",
+      },
+      {
+        label: "$(folder-opened) Browse Any File from Computer...",
+        description: "Attach images, PDF, Word, JSON, CSV, code, etc. (max 10 files)",
+        action: "disk",
+      },
+    ];
     if (activeEditor && activeEditor.document && activeEditor.document.uri.scheme === "file") {
       const rel = path.relative(ws, activeEditor.document.uri.fsPath).replace(/\\/g, "/");
       if (rel && !rel.startsWith("..")) {
-        quickItems.push({
-          label: `$(file-code) ${rel}`,
-          description: "Currently open file",
+        modeOptions.unshift({
+          label: `$(file) Attach Active File: ${rel}`,
+          description: "Currently open in editor",
+          action: "active",
           relPath: rel,
         });
       }
     }
 
-    const uris = await vscode.workspace.findFiles(
-      "**/*",
-      "**/{.git,node_modules,target,dist,agent-workspace,.blindbox}/**",
-      250
-    );
-    for (const uri of uris) {
-      const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
-      if (!rel || rel.startsWith("..")) continue;
-      if (quickItems.some((q) => q.relPath === rel)) continue;
-      quickItems.push({
-        label: rel,
-        relPath: rel,
-      });
+    const chosen = await vscode.window.showQuickPick(modeOptions, {
+      placeHolder: `Attach files (${this._attachedFiles.length}/${MAX_ATTACHED_FILES} attached)`,
+    });
+    if (!chosen) return;
+
+    if (chosen.action === "active" && chosen.relPath) {
+      this._addAttachedItem({ label: chosen.relPath, readPath: chosen.relPath, isExternal: false });
+      return;
     }
 
-    const picked = await vscode.window.showQuickPick(quickItems, {
-      canPickMany: true,
-      placeHolder: "Select workspace file(s) to attach to your message",
-    });
-    if (!picked || picked.length === 0) return;
+    if (chosen.action === "workspace") {
+      const uris = await vscode.workspace.findFiles(
+        "**/*",
+        "**/{.git,node_modules,target,dist,agent-workspace,.blindbox}/**",
+        300
+      );
+      const quickItems = uris
+        .map((uri) => path.relative(ws, uri.fsPath).replace(/\\/g, "/"))
+        .filter((rel) => rel && !rel.startsWith(".."))
+        .sort()
+        .map((rel) => ({ label: rel, relPath: rel }));
 
-    for (const item of picked) {
-      if (!this._attachedFiles.includes(item.relPath)) {
-        this._attachedFiles.push(item.relPath);
+      const picked = await vscode.window.showQuickPick(quickItems, {
+        canPickMany: true,
+        placeHolder: `Select up to ${MAX_ATTACHED_FILES - this._attachedFiles.length} workspace file(s)`,
+      });
+      if (!picked) return;
+      for (const item of picked) {
+        if (this._attachedFiles.length >= MAX_ATTACHED_FILES) break;
+        this._addAttachedItem({ label: item.relPath, readPath: item.relPath, isExternal: false });
+      }
+      return;
+    }
+
+    if (chosen.action === "disk") {
+      const uris = await vscode.window.showOpenDialog({
+        canSelectMany: true,
+        canSelectFiles: true,
+        canSelectFolders: false,
+        openLabel: "Attach to OrbitAgents",
+        filters: {
+          "All Supported Files": [
+            "ts", "tsx", "js", "jsx", "py", "rs", "lua", "go", "java", "c", "cpp", "h", "cs",
+            "html", "css", "scss", "json", "toml", "yaml", "yml", "xml", "md", "txt", "csv",
+            "sql", "sh", "ps1", "png", "jpg", "jpeg", "webp", "gif", "pdf", "docx", "xlsx"
+          ],
+          "All Files": ["*"],
+        },
+      });
+      if (!uris || uris.length === 0) return;
+
+      const attachDir = path.join(ws, "agent-workspace", "attachments");
+      let truncated = false;
+      for (const uri of uris) {
+        if (this._attachedFiles.length >= MAX_ATTACHED_FILES) {
+          truncated = true;
+          break;
+        }
+        const fsPath = uri.fsPath;
+        const relInside = path.relative(ws, fsPath).replace(/\\/g, "/");
+        if (relInside && !relInside.startsWith("..") && !path.isAbsolute(relInside)) {
+          this._addAttachedItem({ label: relInside, readPath: relInside, isExternal: false });
+        } else {
+          try {
+            fs.mkdirSync(attachDir, { recursive: true });
+            const base = path.basename(fsPath);
+            const destAbs = path.join(attachDir, base);
+            fs.copyFileSync(fsPath, destAbs);
+            const relStaged = `agent-workspace/attachments/${base}`;
+            this._addAttachedItem({ label: base, readPath: relStaged, isExternal: true });
+          } catch (err) {
+            vscode.window.showErrorMessage(`Failed to attach ${path.basename(fsPath)}: ${err.message}`);
+          }
+        }
+      }
+      if (truncated) {
+        vscode.window.showWarningMessage(
+          `Only the first ${MAX_ATTACHED_FILES} files were attached (limit: ${MAX_ATTACHED_FILES}).`
+        );
       }
     }
-    this._broadcast({ type: "attachedFiles", files: this._attachedFiles });
+  }
+
+  _addAttachedItem(item) {
+    if (this._attachedFiles.length >= MAX_ATTACHED_FILES) return;
+    if (this._attachedFiles.some((f) => f.label === item.label)) return;
+    this._attachedFiles.push(item);
+    this._broadcast({
+      type: "attachedFiles",
+      files: this._attachedFiles.map((f) => f.label),
+      max: MAX_ATTACHED_FILES,
+    });
   }
 
   _broadcast(payload) {
@@ -322,11 +584,21 @@ class OrbitChatController {
         }
       } else if (msg.type === "newChat") {
         await this.resetConversation();
+      } else if (msg.type === "openHistory") {
+        await this.openHistoryConversation(msg.sessionKey);
+      } else if (msg.type === "clearHistory") {
+        await this.clearHistory();
+      } else if (msg.type === "exportMarkdown") {
+        await this.exportConversationMarkdown();
       } else if (msg.type === "pickFiles") {
         await this.pickFilesToAttach();
       } else if (msg.type === "removeFile") {
-        this._attachedFiles = this._attachedFiles.filter((f) => f !== msg.path);
-        this._broadcast({ type: "attachedFiles", files: this._attachedFiles });
+        this._attachedFiles = this._attachedFiles.filter((f) => f.label !== msg.path);
+        this._broadcast({
+          type: "attachedFiles",
+          files: this._attachedFiles.map((f) => f.label),
+          max: MAX_ATTACHED_FILES,
+        });
       } else if (msg.type === "stopRun") {
         await this.cancelActiveRun();
       } else if (msg.type === "sendPrompt") {
@@ -335,11 +607,54 @@ class OrbitChatController {
         await this.handleRollback(msg.jobId);
       } else if (msg.type === "openFile") {
         await this.openWorkspaceFile(msg.path || "");
+      } else if (msg.type === "reviewFiles") {
+        await this.openReviewDiff(msg.files || []);
+      } else if (msg.type === "copyText") {
+        await vscode.env.clipboard.writeText(String(msg.text || ""));
+        vscode.window.setStatusBarMessage("Copied to clipboard", 2000);
       } else if (msg.type === "copyCode") {
         await vscode.env.clipboard.writeText(String(msg.code || ""));
         vscode.window.setStatusBarMessage("Copied code to clipboard", 2000);
       }
     });
+  }
+
+  async openReviewDiff(files) {
+    const ws = getWorkspaceRoot();
+    if (!Array.isArray(files) || files.length === 0) return;
+
+    let target = files[0];
+    if (files.length > 1) {
+      const picked = await vscode.window.showQuickPick(
+        files.map((f) => ({
+          label: f.rel,
+          description: `+${f.added} -${f.removed}`,
+          file: f,
+        })),
+        { placeHolder: "Select changed file to review diff" }
+      );
+      if (!picked) return;
+      target = picked.file;
+    }
+
+    const curAbs = path.join(ws, target.rel);
+    if (target.backupPath && fs.existsSync(target.backupPath) && fs.existsSync(curAbs)) {
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        vscode.Uri.file(target.backupPath),
+        vscode.Uri.file(curAbs),
+        `${path.basename(target.rel)} (Before ↔ OrbitAgents)`,
+        { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
+      );
+    } else if (fs.existsSync(curAbs)) {
+      const doc = await vscode.workspace.openTextDocument(curAbs);
+      await vscode.window.showTextDocument(doc, {
+        viewColumn: vscode.ViewColumn.One,
+        preserveFocus: false,
+      });
+    } else {
+      vscode.window.showWarningMessage(`File no longer exists: ${target.rel}`);
+    }
   }
 
   async openWorkspaceFile(rawPath) {
@@ -361,7 +676,7 @@ class OrbitChatController {
     }
   }
 
-  async pushStatus(silent) {
+  async pushStatus() {
     try {
       const caps = await callOrbitPipe("list_capabilities", {}, 4000);
       this._broadcast({
@@ -372,15 +687,13 @@ class OrbitChatController {
         title: this._conversationTitle,
       });
     } catch (err) {
-      if (!silent || true) {
-        this._broadcast({
-          type: "status",
-          online: false,
-          error: err.message,
-          workspace: path.basename(getWorkspaceRoot()),
-          title: this._conversationTitle,
-        });
-      }
+      this._broadcast({
+        type: "status",
+        online: false,
+        error: err.message,
+        workspace: path.basename(getWorkspaceRoot()),
+        title: this._conversationTitle,
+      });
     }
   }
 
@@ -411,14 +724,22 @@ class OrbitChatController {
     this._cancelledRun = false;
     const attachedNow = [...this._attachedFiles];
     this._attachedFiles = [];
-    this._broadcast({ type: "attachedFiles", files: [] });
+    this._broadcast({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
 
     const startedAt = Date.now();
     if (this._turnCount === 0) {
       this._conversationTitle = prompt.length > 38 ? prompt.slice(0, 38) + "..." : prompt;
       this._broadcast({ type: "setTitle", title: this._conversationTitle });
     }
-    this._broadcast({ type: "userMessage", text: prompt, files: attachedNow });
+
+    const userMsg = {
+      kind: "user",
+      text: prompt,
+      files: attachedNow.map((f) => f.label),
+      timestamp: startedAt,
+    };
+    this._messages.push(userMsg);
+    this._broadcast({ type: "userMessage", ...userMsg });
     this._broadcast({ type: "busy", label: "Connecting to Lead Orchestrator..." });
 
     try {
@@ -436,7 +757,6 @@ class OrbitChatController {
       const isOrches = mode !== "direct";
       let fullTask = prompt;
 
-      // On Turn 1 of a Persistent Lead Orchestrator conversation, give it the lightweight workspace tree right away
       if (isOrches && this._turnCount === 0) {
         this._broadcast({
           type: "busy",
@@ -461,7 +781,7 @@ class OrbitChatController {
         type: "busy",
         label: isOrches
           ? subCount > 0
-            ? `Lead Orchestrator working (+ ${subCount} sub-workers ready)...`
+            ? `Lead Orchestrator working (+ ${subCount} parallel workers)...`
             : "Lead Orchestrator working..."
           : "Running direct Chrome worker...",
       });
@@ -470,15 +790,13 @@ class OrbitChatController {
         name: isOrches ? "lead_orchestrator" : "direct_worker",
         role: "coder",
         task: fullTask,
-        read_files: attachedNow,
+        read_files: attachedNow.map((f) => f.readPath),
         write_files: ["*"],
         verify_cmd: verifyCmd.trim() || undefined,
         session_key: isOrches ? this._sessionKey : undefined,
         is_orchestrator: isOrches,
       };
 
-      // Use ONE single Named Pipe connection with wait: true so Daemon never auto-cancels on disconnect;
-      // destroying this._activeSocket on Stop cleanly cancels the running job & releases locks!
       const runRes = await callOrbitPipe(
         "spawn_agents",
         {
@@ -506,16 +824,34 @@ class OrbitChatController {
         };
       });
 
+      const wsRoot = getWorkspaceRoot();
+      const changeStats = collectChangeStats(wsRoot, enrichedCompleted);
+      const combinedMarkdown = enrichedCompleted
+        .map((j) => j.full_markdown || j.full_summary || "")
+        .filter(Boolean)
+        .join("\n\n");
+
+      const assistantPayload = {
+        kind: "assistant",
+        timestamp: Date.now(),
+        elapsedSec,
+        promptText: prompt,
+        isOrchestrator: isOrches,
+        completed: enrichedCompleted,
+        failed: runRes.failed || [],
+        markdown: combinedMarkdown,
+        changeStats,
+      };
+
       if (enrichedCompleted.length > 0) {
         this._turnCount += 1;
+        this._messages.push(assistantPayload);
+        await this._saveCurrentConversation();
       }
 
       this._broadcast({
         type: "assistantResult",
-        elapsedSec,
-        isOrchestrator: isOrches,
-        completed: enrichedCompleted,
-        failed: runRes.failed || [],
+        ...assistantPayload,
       });
       await this.pushStatus(true);
     } catch (err) {
@@ -567,57 +903,60 @@ class OrbitChatController {
     flex-direction: column;
     height: 100vh;
     overflow: hidden;
+    position: relative;
   }
 
-  /* Antigravity clean top bar */
+  /* Antigravity-exact Header Bar (History | Search | Title | Menu | + | Dock) */
   .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 7px 12px;
+    gap: 4px;
+    padding: 6px 8px;
     border-bottom: 1px solid var(--border-soft);
     background: #16161b;
+    flex-shrink: 0;
+  }
+  .top-left, .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
     flex-shrink: 0;
   }
   .title-wrap {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     min-width: 0;
     flex: 1;
+    padding: 0 4px;
   }
   .dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--muted);
     flex-shrink: 0;
   }
   .dot.on {
     background: var(--ok);
-    box-shadow: 0 0 8px rgba(52, 211, 153, 0.55);
+    box-shadow: 0 0 7px rgba(52, 211, 153, 0.55);
   }
   .conv-title {
-    font-size: 13px;
+    font-size: 12.8px;
     font-weight: 600;
     color: var(--text);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .top-actions {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    flex-shrink: 0;
-  }
   .icon-btn {
     background: transparent;
     color: var(--text-soft);
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 3px 7px;
+    width: 26px;
+    height: 26px;
     font-size: 13px;
     cursor: pointer;
     display: inline-flex;
@@ -629,12 +968,17 @@ class OrbitChatController {
     border-color: var(--border);
     color: var(--text);
   }
+  .icon-btn.active {
+    background: rgba(139, 92, 246, 0.18);
+    border-color: rgba(139, 92, 246, 0.45);
+    color: var(--accent-soft);
+  }
   .subbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 4px 12px;
+    padding: 3px 10px;
     font-size: 11px;
     color: var(--muted);
     background: #141419;
@@ -647,6 +991,81 @@ class OrbitChatController {
     text-overflow: ellipsis;
   }
 
+  /* Search & History overlays */
+  .search-bar {
+    display: none;
+    padding: 6px 10px;
+    background: #16161d;
+    border-bottom: 1px solid var(--border);
+    gap: 6px;
+    align-items: center;
+  }
+  .search-bar.show { display: flex; }
+  .search-bar input {
+    flex: 1;
+    background: #111116;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+    outline: none;
+  }
+  .search-bar input:focus { border-color: var(--accent); }
+
+  .history-drawer {
+    display: none;
+    max-height: 230px;
+    overflow-y: auto;
+    background: #17171f;
+    border-bottom: 1px solid var(--border);
+    padding: 6px 8px;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .history-drawer.show { display: flex; }
+  .hist-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-soft);
+  }
+  .hist-item:hover { background: var(--surface-2); color: #fff; }
+  .hist-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .hist-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+
+  .more-menu {
+    display: none;
+    position: absolute;
+    top: 38px;
+    right: 10px;
+    background: #1c1c25;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px;
+    z-index: 30;
+    min-width: 175px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    flex-direction: column;
+  }
+  .more-menu.show { display: flex; }
+  .more-menu button {
+    background: transparent;
+    border: none;
+    color: var(--text-soft);
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: 5px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .more-menu button:hover { background: var(--surface-2); color: #fff; }
+
   /* Messages area */
   .messages {
     flex: 1;
@@ -658,6 +1077,7 @@ class OrbitChatController {
   }
   .messages::-webkit-scrollbar { width: 6px; }
   .messages::-webkit-scrollbar-thumb { background: #2c2c38; border-radius: 3px; }
+  .hidden-search { display: none !important; }
 
   .welcome {
     margin: auto 0;
@@ -665,24 +1085,9 @@ class OrbitChatController {
     text-align: center;
     color: var(--text-soft);
   }
-  .welcome h2 {
-    margin: 0 0 6px;
-    font-size: 16.5px;
-    font-weight: 600;
-    color: var(--text);
-  }
-  .welcome p {
-    margin: 0 auto 14px;
-    max-width: 340px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .quick-chips {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
-  }
+  .welcome h2 { margin: 0 0 6px; font-size: 16.5px; font-weight: 600; color: var(--text); }
+  .welcome p { margin: 0 auto 14px; max-width: 340px; font-size: 12px; color: var(--muted); }
+  .quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
   .quick-chip {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -692,10 +1097,7 @@ class OrbitChatController {
     font-size: 11.5px;
     cursor: pointer;
   }
-  .quick-chip:hover {
-    border-color: var(--accent);
-    color: var(--text);
-  }
+  .quick-chip:hover { border-color: var(--accent); color: var(--text); }
 
   /* User message */
   .user-row {
@@ -715,14 +1117,9 @@ class OrbitChatController {
     word-break: break-word;
     font-size: 13px;
   }
-  .user-files {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 4px;
-  }
+  .user-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
   .mini-chip {
-    font-size: 11px;
+    font-size: 10.8px;
     background: #1c1a27;
     border: 1px solid #322c4a;
     color: var(--accent-soft);
@@ -730,12 +1127,8 @@ class OrbitChatController {
     padding: 1px 6px;
   }
 
-  /* Assistant response (Antigravity clean full-width Markdown) */
-  .assistant-turn {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
+  /* Assistant response */
+  .assistant-turn { display: flex; flex-direction: column; gap: 8px; }
   .worked-toggle {
     display: inline-flex;
     align-items: center;
@@ -759,34 +1152,15 @@ class OrbitChatController {
     gap: 5px;
   }
   .worked-details.open { display: flex; }
-  .worker-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 3px 0;
-  }
+  .worker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 0; }
 
-  .md-body {
-    color: var(--text);
-    font-size: 13.5px;
-    line-height: 1.65;
-    word-break: break-word;
-  }
-  .md-body h1, .md-body h2, .md-body h3 {
-    margin: 12px 0 6px;
-    font-weight: 600;
-    color: #f3f3fa;
-    line-height: 1.35;
-  }
+  .md-body { color: var(--text); font-size: 13.5px; line-height: 1.65; word-break: break-word; }
+  .md-body h1, .md-body h2, .md-body h3 { margin: 12px 0 6px; font-weight: 600; color: #f3f3fa; line-height: 1.35; }
   .md-body h1 { font-size: 16px; }
   .md-body h2 { font-size: 14.5px; }
   .md-body h3 { font-size: 13.5px; color: var(--accent-soft); }
   .md-body p { margin: 5px 0 9px; }
-  .md-body ul, .md-body ol {
-    margin: 5px 0 9px;
-    padding-left: 19px;
-  }
+  .md-body ul, .md-body ol { margin: 5px 0 9px; padding-left: 19px; }
   .md-body li { margin: 3px 0; }
   .md-body strong { color: #ffffff; font-weight: 600; }
   .md-body code.inline {
@@ -798,103 +1172,132 @@ class OrbitChatController {
     border-radius: 4px;
     padding: 1px 4px;
   }
-  .code-wrap {
-    margin: 8px 0;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
-    background: #0e0e12;
-  }
+  .code-wrap { margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0e0e12; }
   .code-hdr {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 4px 9px;
-    background: #191922;
-    border-bottom: 1px solid var(--border);
-    font-size: 11px;
-    color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 4px 9px; background: #191922; border-bottom: 1px solid var(--border);
+    font-size: 11px; color: var(--muted);
   }
   .copy-btn {
-    background: transparent;
-    border: 1px solid var(--border);
-    color: var(--text-soft);
-    border-radius: 4px;
-    padding: 1px 6px;
-    font-size: 10.5px;
-    cursor: pointer;
+    background: transparent; border: 1px solid var(--border); color: var(--text-soft);
+    border-radius: 4px; padding: 1px 6px; font-size: 10.5px; cursor: pointer;
   }
   .copy-btn:hover { background: var(--surface-2); color: var(--text); }
   .code-wrap pre {
-    margin: 0;
-    padding: 9px 11px;
-    overflow-x: auto;
-    font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 12px;
-    line-height: 1.5;
-    color: #dcdcf0;
+    margin: 0; padding: 9px 11px; overflow-x: auto;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; color: #dcdcf0;
   }
-  .md-body table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 8px 0;
-    font-size: 12px;
-  }
-  .md-body th, .md-body td {
-    border: 1px solid var(--border);
-    padding: 5px 7px;
-    text-align: left;
-  }
-  .md-body th {
-    background: var(--surface);
-    color: var(--accent-soft);
-  }
+  .md-body table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px; }
+  .md-body th, .md-body td { border: 1px solid var(--border); padding: 5px 7px; text-align: left; }
+  .md-body th { background: var(--surface); color: var(--accent-soft); }
 
-  .files-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
+  /* Antigravity-exact "N files changed +21 -32 >  [ Review ]" bar */
+  .change-card {
+    background: #18181f;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
     margin-top: 2px;
   }
-  .file-pill {
+  .change-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+  }
+  .change-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.2px;
+    color: var(--text-soft);
+    cursor: pointer;
+    user-select: none;
+    min-width: 0;
+  }
+  .change-left:hover { color: #fff; }
+  .diff-add { color: #4ade80; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
+  .diff-del { color: #f87171; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
+  .review-btn {
+    background: #22222c;
+    border: 1px solid #353546;
+    color: var(--text);
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    background: #1d1d26;
-    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .review-btn:hover { background: #2d2b40; border-color: var(--accent); }
+  .change-list {
+    display: none;
+    border-top: 1px solid var(--border-soft);
+    padding: 6px 8px;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .change-list.open { display: flex; }
+  .change-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px;
     border-radius: 6px;
-    padding: 2px 7px;
-    font-size: 11.5px;
-    color: #7cc4fa;
+    font-size: 12px;
     cursor: pointer;
   }
-  .file-pill:hover { border-color: var(--accent); background: #252336; }
+  .change-item:hover { background: var(--surface-2); }
+  .change-item-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: #7cc4fa;
+  }
+  .change-item-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ext-badge {
     font-family: "Cascadia Code", Consolas, monospace;
     font-size: 9.5px;
     font-weight: 700;
-    padding: 1px 3px;
+    padding: 1px 4px;
     border-radius: 3px;
     background: rgba(226, 184, 107, 0.16);
     color: var(--amber);
+    flex-shrink: 0;
   }
-  .undo-btn {
-    background: rgba(248, 113, 113, 0.12);
-    border: 1px solid rgba(248, 113, 113, 0.35);
-    color: #fca5a5;
-    border-radius: 6px;
-    padding: 2px 8px;
-    font-size: 11px;
+
+  /* Antigravity-exact message footer action row (Copy | Undo | Retry | Thumbs | Timestamp) */
+  .msg-footer {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .foot-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    border-radius: 5px;
+    padding: 2px 5px;
+    font-size: 12.5px;
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
-  .undo-btn:hover { background: rgba(248, 113, 113, 0.24); }
-  .badge {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 1px 5px;
-    border-radius: 4px;
-  }
+  .foot-btn:hover { background: var(--surface-2); color: var(--text); }
+  .foot-btn.voted { color: var(--accent-soft); }
+  .foot-time { margin-left: 4px; font-size: 11px; color: var(--muted); }
+
+  .badge { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; }
   .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
   .badge.err { background: rgba(248, 113, 113, 0.14); color: var(--err); }
   .error-box {
@@ -920,8 +1323,7 @@ class OrbitChatController {
   }
   .busy-bar.show { display: flex; }
   .spinner {
-    width: 11px;
-    height: 11px;
+    width: 11px; height: 11px;
     border: 2px solid rgba(196, 181, 253, 0.28);
     border-top-color: var(--accent-soft);
     border-radius: 50%;
@@ -930,179 +1332,97 @@ class OrbitChatController {
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Antigravity-grade responsive bottom composer (ZERO overflow at any width!) */
-  .composer-wrap {
-    padding: 8px 10px 10px;
-    border-top: 1px solid var(--border-soft);
-    background: #141419;
-    flex-shrink: 0;
-  }
+  /* Antigravity responsive composer with 10-file attachment bar */
+  .composer-wrap { padding: 8px 10px 10px; border-top: 1px solid var(--border-soft); background: #141419; flex-shrink: 0; }
   .composer-box {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 8px 10px 7px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 8px 10px 7px; display: flex; flex-direction: column; gap: 6px;
   }
   .composer-box:focus-within { border-color: var(--accent); }
-  .attached-row {
-    display: none;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
+  .attached-row { display: none; flex-wrap: wrap; align-items: center; gap: 5px; }
   .attached-row.show { display: flex; }
+  .att-count { font-size: 10.5px; color: var(--muted); margin-right: 2px; }
   .att-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    background: #252236;
-    border: 1px solid #3c3460;
-    color: var(--accent-soft);
-    border-radius: 6px;
-    padding: 2px 6px;
-    font-size: 11px;
+    display: inline-flex; align-items: center; gap: 4px;
+    background: #252236; border: 1px solid #3c3460; color: var(--accent-soft);
+    border-radius: 6px; padding: 2px 6px; font-size: 11px;
   }
-  .att-chip button {
-    background: none;
-    border: none;
-    color: var(--muted);
-    cursor: pointer;
-    padding: 0 2px;
-    font-size: 12px;
-  }
+  .att-chip button { background: none; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 12px; }
   .att-chip button:hover { color: #fff; }
   textarea {
-    width: 100%;
-    min-height: 40px;
-    max-height: 160px;
-    resize: none;
-    background: transparent;
-    color: var(--text);
-    border: none;
-    outline: none;
-    font-family: inherit;
-    font-size: 13px;
-    line-height: 1.45;
+    width: 100%; min-height: 40px; max-height: 160px; resize: none;
+    background: transparent; color: var(--text); border: none; outline: none;
+    font-family: inherit; font-size: 13px; line-height: 1.45;
   }
   textarea::placeholder { color: var(--muted); }
-  .verify-row {
-    display: none;
-  }
+  .verify-row { display: none; }
   .verify-row.show { display: flex; }
   .verify-in {
-    width: 100%;
-    background: #14141b;
-    color: var(--text-soft);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 11.5px;
-    outline: none;
+    width: 100%; background: #14141b; color: var(--text-soft); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font-size: 11.5px; outline: none;
   }
   .verify-in:focus { border-color: var(--accent); }
-  .composer-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    min-width: 0;
-  }
-  .composer-left {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-    flex: 1;
-  }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+  .composer-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
   .tool-btn {
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--text-soft);
-    border-radius: 6px;
-    width: 26px;
-    height: 26px;
-    font-size: 14px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+    background: transparent; border: 1px solid transparent; color: var(--text-soft);
+    border-radius: 6px; width: 26px; height: 26px; font-size: 14px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .tool-btn:hover {
-    background: var(--surface-2);
-    border-color: var(--border);
-    color: #fff;
-  }
-  .tool-btn.active {
-    background: rgba(139, 92, 246, 0.18);
-    border-color: rgba(139, 92, 246, 0.45);
-    color: var(--accent-soft);
-  }
+  .tool-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
+  .tool-btn.active { background: rgba(139, 92, 246, 0.18); border-color: rgba(139, 92, 246, 0.45); color: var(--accent-soft); }
   select.mode-sel {
-    background: transparent;
-    color: var(--text-soft);
-    border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 3px 5px;
-    font-size: 11.5px;
-    outline: none;
-    cursor: pointer;
-    min-width: 0;
-    max-width: 100%;
-    text-overflow: ellipsis;
+    background: transparent; color: var(--text-soft); border: 1px solid transparent;
+    border-radius: 6px; padding: 3px 5px; font-size: 11.5px; outline: none; cursor: pointer;
+    min-width: 0; max-width: 100%; text-overflow: ellipsis;
   }
-  select.mode-sel:hover {
-    background: var(--surface-2);
-    border-color: var(--border);
-    color: #fff;
-  }
-  select.mode-sel option {
-    background: #1b1b22;
-    color: #e6e6ee;
-  }
+  select.mode-sel:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
+  select.mode-sel option { background: #1b1b22; color: #e6e6ee; }
   .action-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 50%;
-    border: none;
-    background: var(--accent);
-    color: #fff;
-    font-size: 14px;
-    font-weight: 700;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+    width: 28px; height: 28px; border-radius: 50%; border: none;
+    background: var(--accent); color: #fff; font-size: 14px; font-weight: 700;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
   .action-btn:hover { background: var(--accent-hover); }
-  .action-btn.stop {
-    background: #dc2626;
-    border-radius: 7px;
-    font-size: 11px;
-  }
+  .action-btn.stop { background: #dc2626; border-radius: 7px; font-size: 11px; }
   .action-btn.stop:hover { background: #b91c1c; }
 </style>
 </head>
 <body>
 <div class="app">
   <div class="topbar">
+    <div class="top-left">
+      <button class="icon-btn" id="historyBtn" title="Conversation History">☰</button>
+      <button class="icon-btn" id="searchBtn" title="Search in Conversation">⌕</button>
+    </div>
     <div class="title-wrap">
       <span id="dot" class="dot"></span>
       <span id="convTitle" class="conv-title">New OrbitAgents Chat</span>
     </div>
     <div class="top-actions">
+      <button class="icon-btn" id="moreBtn" title="More Options">⋮</button>
+      <button class="icon-btn" id="newChatBtn" title="New Conversation">＋</button>
       ${
         isRightPanel
           ? ""
-          : `<button class="icon-btn" id="dockRightBtn" title="Open as dedicated Right Panel">◨</button>`
+          : `<button class="icon-btn" id="dockRightBtn" title="Open as Dedicated Right Panel">◨</button>`
       }
-      <button class="icon-btn" id="newChatBtn" title="New conversation (resets Lead Orchestrator chat)">＋</button>
-      <button class="icon-btn" id="refreshBtn" title="Refresh status">↻</button>
     </div>
   </div>
+
+  <div id="moreMenu" class="more-menu">
+    <button id="menuExport">Export Chat as Markdown</button>
+    <button id="menuRefresh">Refresh Connection</button>
+    <button id="menuClearHist">Clear Saved History</button>
+  </div>
+
+  <div id="searchBar" class="search-bar">
+    <input id="searchInput" placeholder="Filter messages in this chat..." />
+    <button class="icon-btn" id="searchClose" title="Close Search">×</button>
+  </div>
+
+  <div id="historyDrawer" class="history-drawer"></div>
+
   <div class="subbar">
     <span id="statusText">Connecting to OrbitAgents...</span>
     <span id="wsText"></span>
@@ -1111,9 +1431,9 @@ class OrbitChatController {
   <div id="messages" class="messages">
     <div id="welcome" class="welcome">
       <h2>OrbitAgents</h2>
-      <p>Persistent Lead Orchestrator + parallel Chrome Sub-Workers with terminal commands, Autonomous CRUD &amp; 1-click Undo.</p>
+      <p>Persistent Lead Orchestrator + parallel Chrome Sub-Workers with terminal commands, Autonomous CRUD, Review Diff &amp; 1-click Undo.</p>
       <div class="quick-chips">
-        <button class="quick-chip" data-q="Hãy khảo sát toàn bộ cấu trúc dự án này và giải thích chi tiết chức năng từng file">Phân tích cấu trúc dự án</button>
+        <button class="quick-chip" data-q="Hãy chia các file trong dự án cho các sub-worker đọc song song rồi tổng hợp chi tiết cấu trúc và chức năng từng file">Phân tích song song dự án</button>
         <button class="quick-chip" data-q="Review codebase hiện tại, tìm bug tiềm ẩn và đề xuất phương án sửa">Review &amp; tìm lỗi</button>
         <button class="quick-chip" data-q="Tạo file README.md chuyên nghiệp mô tả đầy đủ kiến trúc và cách sử dụng dự án này">Tạo README.md</button>
       </div>
@@ -1128,13 +1448,13 @@ class OrbitChatController {
   <div class="composer-wrap">
     <div class="composer-box">
       <div id="attachedRow" class="attached-row"></div>
-      <textarea id="prompt" rows="2" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+      <textarea id="prompt" rows="2" placeholder="Ask anything... (＋ attach up to 10 files, Enter to send)"></textarea>
       <div id="verifyRow" class="verify-row">
         <input id="verifyCmd" class="verify-in" placeholder="Optional verify command (e.g. npm test, cargo check)" />
       </div>
       <div class="composer-footer">
         <div class="composer-left">
-          <button id="attachBtn" class="tool-btn" title="Attach workspace file(s)">＋</button>
+          <button id="attachBtn" class="tool-btn" title="Attach any file(s) — up to 10 files">＋</button>
           <select id="mode" class="mode-sel" title="Agent Mode">
             <option value="orchestrator">Lead Orchestrator</option>
             <option value="direct">Fast Direct (1 Worker)</option>
@@ -1164,31 +1484,96 @@ class OrbitChatController {
   const convTitleEl = document.getElementById("convTitle");
   const statusText = document.getElementById("statusText");
   const wsText = document.getElementById("wsText");
+  const historyBtn = document.getElementById("historyBtn");
+  const historyDrawer = document.getElementById("historyDrawer");
+  const searchBtn = document.getElementById("searchBtn");
+  const searchBar = document.getElementById("searchBar");
+  const searchInput = document.getElementById("searchInput");
+  const moreBtn = document.getElementById("moreBtn");
+  const moreMenu = document.getElementById("moreMenu");
   let isBusy = false;
 
   const dockBtn = document.getElementById("dockRightBtn");
   if (dockBtn) dockBtn.onclick = () => vscode.postMessage({ type: "dockRight" });
   document.getElementById("newChatBtn").onclick = () => vscode.postMessage({ type: "newChat" });
-  document.getElementById("refreshBtn").onclick = () => vscode.postMessage({ type: "refreshStatus" });
   attachBtn.onclick = () => vscode.postMessage({ type: "pickFiles" });
+
+  historyBtn.onclick = () => {
+    const on = historyDrawer.classList.toggle("show");
+    historyBtn.classList.toggle("active", on);
+  };
+  searchBtn.onclick = () => {
+    const on = searchBar.classList.toggle("show");
+    searchBtn.classList.toggle("active", on);
+    if (on) searchInput.focus();
+    else { searchInput.value = ""; applySearchFilter(""); }
+  };
+  document.getElementById("searchClose").onclick = () => {
+    searchBar.classList.remove("show");
+    searchBtn.classList.remove("active");
+    searchInput.value = "";
+    applySearchFilter("");
+  };
+  searchInput.addEventListener("input", () => applySearchFilter(searchInput.value));
+
+  moreBtn.onclick = (e) => {
+    e.stopPropagation();
+    moreMenu.classList.toggle("show");
+  };
+  document.addEventListener("click", () => moreMenu.classList.remove("show"));
+  document.getElementById("menuExport").onclick = () => vscode.postMessage({ type: "exportMarkdown" });
+  document.getElementById("menuRefresh").onclick = () => vscode.postMessage({ type: "refreshStatus" });
+  document.getElementById("menuClearHist").onclick = () => vscode.postMessage({ type: "clearHistory" });
+
   verifyToggle.onclick = () => {
     const on = verifyRow.classList.toggle("show");
     verifyToggle.classList.toggle("active", on);
     if (on) verifyEl.focus();
   };
 
-  // Auto-grow textarea like Antigravity
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
     promptEl.style.height = Math.min(promptEl.scrollHeight, 160) + "px";
   });
 
-  document.querySelectorAll(".quick-chip").forEach((btn) => {
-    btn.onclick = () => {
-      promptEl.value = btn.getAttribute("data-q") || "";
-      sendCurrent();
-    };
-  });
+  function wireQuickChips() {
+    document.querySelectorAll(".quick-chip").forEach((btn) => {
+      btn.onclick = () => {
+        promptEl.value = btn.getAttribute("data-q") || "";
+        sendCurrent();
+      };
+    });
+  }
+  wireQuickChips();
+
+  function applySearchFilter(query) {
+    const q = String(query || "").trim().toLowerCase();
+    messagesEl.querySelectorAll(".user-row, .assistant-turn").forEach((el) => {
+      if (!q) {
+        el.classList.remove("hidden-search");
+      } else {
+        const hit = (el.textContent || "").toLowerCase().includes(q);
+        el.classList.toggle("hidden-search", !hit);
+      }
+    });
+  }
+
+  function formatRelTime(ts) {
+    if (!ts) return "just now";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return "just now";
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60) return mins + "m ago";
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + "h ago";
+    return Math.floor(hrs / 24) + "d ago";
+  }
+
+  setInterval(() => {
+    document.querySelectorAll(".foot-time[data-ts]").forEach((el) => {
+      el.textContent = formatRelTime(Number(el.getAttribute("data-ts")));
+    });
+  }, 30000);
 
   function escHtml(s) {
     return String(s || "")
@@ -1198,11 +1583,10 @@ class OrbitChatController {
       .replace(/"/g, "&quot;");
   }
 
-  function fileBadge(filePath) {
+  function fileExt(filePath) {
     const clean = String(filePath || "").replace(/^[+~PR-]\\s+/, "").trim();
     const parts = clean.split(".");
-    const ext = parts.length > 1 ? parts.pop().toUpperCase().slice(0, 4) : "FILE";
-    return { clean, ext };
+    return parts.length > 1 ? parts.pop().toUpperCase().slice(0, 4) : "FILE";
   }
 
   function renderMarkdown(md) {
@@ -1271,10 +1655,10 @@ class OrbitChatController {
         inTable = false;
       }
 
-      const hMatch = trimmed.match(/^(#{1,3})\\s+(.*)$/);
+      const hMatch = trimmed.match(/^(#{1,4})\\s+(.*)$/);
       if (hMatch) {
         closeLists();
-        const lvl = hMatch[1].length;
+        const lvl = Math.min(3, hMatch[1].length);
         html += "<h" + lvl + ">" + inlineFormat(hMatch[2]) + "</h" + lvl + ">";
         continue;
       }
@@ -1327,6 +1711,232 @@ class OrbitChatController {
     scrollBottom();
   }
 
+  function renderUserMessage(msg) {
+    hideWelcome();
+    const row = document.createElement("div");
+    row.className = "user-row";
+    if (Array.isArray(msg.files) && msg.files.length > 0) {
+      const fDiv = document.createElement("div");
+      fDiv.className = "user-files";
+      msg.files.forEach((f) => {
+        const mc = document.createElement("span");
+        mc.className = "mini-chip";
+        mc.textContent = "@" + f;
+        fDiv.appendChild(mc);
+      });
+      row.appendChild(fDiv);
+    }
+    const bubble = document.createElement("div");
+    bubble.className = "user-bubble";
+    bubble.textContent = msg.text;
+    row.appendChild(bubble);
+    messagesEl.appendChild(row);
+  }
+
+  function renderAssistantTurn(msg) {
+    hideWelcome();
+    const turn = document.createElement("div");
+    turn.className = "assistant-turn";
+
+    const completed = msg.completed || [];
+    const failed = msg.failed || [];
+    const secs = msg.elapsedSec || 1;
+    const turnsUsed = completed.reduce((acc, j) => acc + (j.tool_turns || 0), 0);
+    const stepTxt = turnsUsed > 0 ? " • " + turnsUsed + " tool steps" : "";
+
+    const toggle = document.createElement("div");
+    toggle.className = "worked-toggle";
+    toggle.textContent = "Worked for " + secs + "s" + stepTxt + " ▸";
+
+    const details = document.createElement("div");
+    details.className = "worked-details";
+    toggle.onclick = () => {
+      const open = details.classList.toggle("open");
+      toggle.textContent = "Worked for " + secs + "s" + stepTxt + (open ? " ▾" : " ▸");
+    };
+
+    completed.forEach((job) => {
+      const wRow = document.createElement("div");
+      wRow.className = "worker-row";
+      const left = document.createElement("span");
+      const slot = job.assigned_slot_id ? " (" + job.assigned_slot_id + ")" : "";
+      const vStatus =
+        job.verify_status && job.verify_status !== "skipped"
+          ? " • Verify: " + job.verify_status
+          : "";
+      left.innerHTML =
+        '<span class="badge ok">DONE</span> ' +
+        escHtml(job.task_name || "OrbitAgent") +
+        escHtml(slot + vStatus);
+      wRow.appendChild(left);
+      details.appendChild(wRow);
+    });
+
+    failed.forEach((job) => {
+      const wRow = document.createElement("div");
+      wRow.className = "worker-row";
+      wRow.innerHTML =
+        '<span class="badge err">FAILED</span> ' +
+        escHtml(job.error_code || job.status || "Error");
+      details.appendChild(wRow);
+    });
+
+    turn.appendChild(toggle);
+    turn.appendChild(details);
+
+    const fullMd =
+      msg.markdown ||
+      completed.map((j) => j.full_markdown || j.full_summary || "").filter(Boolean).join("\\n\\n");
+
+    const mdContainer = document.createElement("div");
+    mdContainer.className = "md-body";
+    if (fullMd) {
+      mdContainer.innerHTML = renderMarkdown(fullMd);
+    } else if (failed.length > 0) {
+      mdContainer.innerHTML =
+        '<div class="error-box">' +
+        failed
+          .map((f) => escHtml((f.error_code || "FAILED") + (f.summary ? ": " + f.summary : "")))
+          .join("<br/>") +
+        "</div>";
+    } else {
+      mdContainer.innerHTML = "<p>Done.</p>";
+    }
+
+    mdContainer.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const b64 = btn.getAttribute("data-code-b64") || "";
+        const code = decodeURIComponent(escape(atob(b64)));
+        vscode.postMessage({ type: "copyCode", code });
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+      };
+    });
+    turn.appendChild(mdContainer);
+
+    // Antigravity-exact "N file(s) changed +A -R >   [ Review ]" bar!
+    const stats = msg.changeStats || { files: [], totalAdded: 0, totalRemoved: 0 };
+    if (stats.files && stats.files.length > 0) {
+      const card = document.createElement("div");
+      card.className = "change-card";
+
+      const bar = document.createElement("div");
+      bar.className = "change-bar";
+
+      const left = document.createElement("div");
+      left.className = "change-left";
+      const n = stats.files.length;
+      left.innerHTML =
+        "<span>" + n + (n === 1 ? " file changed" : " files changed") + "</span>" +
+        '<span class="diff-add">+' + (stats.totalAdded || 0) + "</span>" +
+        '<span class="diff-del">-' + (stats.totalRemoved || 0) + "</span>" +
+        '<span class="chev">▸</span>';
+
+      const reviewBtn = document.createElement("button");
+      reviewBtn.className = "review-btn";
+      reviewBtn.innerHTML = "📄 Review";
+      reviewBtn.title = "Open side-by-side diff in VS Code";
+      reviewBtn.onclick = () => vscode.postMessage({ type: "reviewFiles", files: stats.files });
+
+      bar.appendChild(left);
+      bar.appendChild(reviewBtn);
+      card.appendChild(bar);
+
+      const listEl = document.createElement("div");
+      listEl.className = "change-list";
+      stats.files.forEach((f) => {
+        const row = document.createElement("div");
+        row.className = "change-item";
+        row.innerHTML =
+          '<span class="change-item-left"><span class="ext-badge">' +
+          escHtml(fileExt(f.rel)) +
+          '</span><span class="change-item-name">' +
+          escHtml(f.rel) +
+          '</span></span><span><span class="diff-add">+' +
+          (f.added || 0) +
+          '</span> <span class="diff-del">-' +
+          (f.removed || 0) +
+          "</span></span>";
+        row.onclick = () => vscode.postMessage({ type: "reviewFiles", files: [f] });
+        listEl.appendChild(row);
+      });
+      left.onclick = () => {
+        const open = listEl.classList.toggle("open");
+        const ch = left.querySelector(".chev");
+        if (ch) ch.textContent = open ? "▾" : "▸";
+      };
+
+      card.appendChild(listEl);
+      turn.appendChild(card);
+    }
+
+    // Antigravity-exact message footer action row (Copy | Undo | Retry | 👍 | 👎 | Timestamp)
+    const footer = document.createElement("div");
+    footer.className = "msg-footer";
+
+    const copyAllBtn = document.createElement("button");
+    copyAllBtn.className = "foot-btn";
+    copyAllBtn.textContent = "⧉";
+    copyAllBtn.title = "Copy response";
+    copyAllBtn.onclick = () => {
+      vscode.postMessage({ type: "copyText", text: fullMd });
+      copyAllBtn.textContent = "✓";
+      setTimeout(() => { copyAllBtn.textContent = "⧉"; }, 1400);
+    };
+    footer.appendChild(copyAllBtn);
+
+    const undoJob = completed.find((j) => j.backup_id && j.job_id);
+    if (undoJob) {
+      const undoBtn = document.createElement("button");
+      undoBtn.className = "foot-btn";
+      undoBtn.textContent = "↩";
+      undoBtn.title = "Undo / Revert file changes from this turn";
+      undoBtn.onclick = () => vscode.postMessage({ type: "rollback", jobId: undoJob.job_id });
+      footer.appendChild(undoBtn);
+    }
+
+    if (msg.promptText) {
+      const retryBtn = document.createElement("button");
+      retryBtn.className = "foot-btn";
+      retryBtn.textContent = "↻";
+      retryBtn.title = "Retry this prompt";
+      retryBtn.onclick = () => {
+        if (!isBusy) {
+          vscode.postMessage({
+            type: "sendPrompt",
+            text: msg.promptText,
+            mode: modeEl.value,
+            verifyCmd: verifyEl.value,
+          });
+        }
+      };
+      footer.appendChild(retryBtn);
+    }
+
+    const upBtn = document.createElement("button");
+    upBtn.className = "foot-btn";
+    upBtn.textContent = "👍";
+    upBtn.title = "Good response";
+    const downBtn = document.createElement("button");
+    downBtn.className = "foot-btn";
+    downBtn.textContent = "👎";
+    downBtn.title = "Needs improvement";
+    upBtn.onclick = () => { upBtn.classList.toggle("voted"); downBtn.classList.remove("voted"); };
+    downBtn.onclick = () => { downBtn.classList.toggle("voted"); upBtn.classList.remove("voted"); };
+    footer.appendChild(upBtn);
+    footer.appendChild(downBtn);
+
+    const timeSpan = document.createElement("span");
+    timeSpan.className = "foot-time";
+    const ts = msg.timestamp || Date.now();
+    timeSpan.setAttribute("data-ts", String(ts));
+    timeSpan.textContent = formatRelTime(ts);
+    footer.appendChild(timeSpan);
+
+    turn.appendChild(footer);
+    messagesEl.appendChild(turn);
+  }
+
   function sendCurrent() {
     if (isBusy) {
       vscode.postMessage({ type: "stopRun" });
@@ -1370,10 +1980,45 @@ class OrbitChatController {
         dotEl.classList.remove("on");
         statusText.textContent = "OFFLINE — waiting for OrbitAgents.exe...";
       }
+    } else if (msg.type === "historyList") {
+      const items = msg.items || [];
+      historyDrawer.innerHTML = "";
+      if (items.length === 0) {
+        historyDrawer.innerHTML = '<div class="hist-meta" style="padding:6px 8px;">No saved conversations yet.</div>';
+      } else {
+        items.forEach((it) => {
+          const row = document.createElement("div");
+          row.className = "hist-item";
+          row.innerHTML =
+            '<span class="hist-title">' + escHtml(it.title) + '</span>' +
+            '<span class="hist-meta">' + formatRelTime(it.updatedAt) + "</span>";
+          row.onclick = () => {
+            historyDrawer.classList.remove("show");
+            historyBtn.classList.remove("active");
+            vscode.postMessage({ type: "openHistory", sessionKey: it.sessionKey });
+          };
+          historyDrawer.appendChild(row);
+        });
+      }
+    } else if (msg.type === "hydrateConversation") {
+      convTitleEl.textContent = msg.title || "OrbitAgents Chat";
+      messagesEl.innerHTML = "";
+      (msg.messages || []).forEach((m) => {
+        if (m.kind === "user") renderUserMessage(m);
+        else if (m.kind === "assistant") renderAssistantTurn(m);
+      });
+      scrollBottom();
     } else if (msg.type === "attachedFiles") {
       const files = msg.files || [];
+      const maxF = msg.max || 10;
       attachedRow.innerHTML = "";
       attachedRow.classList.toggle("show", files.length > 0);
+      if (files.length > 0) {
+        const cnt = document.createElement("span");
+        cnt.className = "att-count";
+        cnt.textContent = files.length + "/" + maxF;
+        attachedRow.appendChild(cnt);
+      }
       files.forEach((f) => {
         const chip = document.createElement("span");
         chip.className = "att-chip";
@@ -1395,25 +2040,7 @@ class OrbitChatController {
         '<p>Persistent Lead Orchestrator ready for a fresh conversation.</p></div>';
       setBusy(false);
     } else if (msg.type === "userMessage") {
-      hideWelcome();
-      const row = document.createElement("div");
-      row.className = "user-row";
-      if (Array.isArray(msg.files) && msg.files.length > 0) {
-        const fDiv = document.createElement("div");
-        fDiv.className = "user-files";
-        msg.files.forEach((f) => {
-          const mc = document.createElement("span");
-          mc.className = "mini-chip";
-          mc.textContent = "@" + f;
-          fDiv.appendChild(mc);
-        });
-        row.appendChild(fDiv);
-      }
-      const bubble = document.createElement("div");
-      bubble.className = "user-bubble";
-      bubble.textContent = msg.text;
-      row.appendChild(bubble);
-      messagesEl.appendChild(row);
+      renderUserMessage(msg);
       scrollBottom();
     } else if (msg.type === "busy") {
       setBusy(true, msg.label);
@@ -1426,126 +2053,8 @@ class OrbitChatController {
       messagesEl.appendChild(box);
       scrollBottom();
     } else if (msg.type === "assistantResult") {
-      hideWelcome();
       setBusy(false);
-      const turn = document.createElement("div");
-      turn.className = "assistant-turn";
-
-      const completed = msg.completed || [];
-      const failed = msg.failed || [];
-      const secs = msg.elapsedSec || 1;
-      const turnsUsed = completed.reduce((acc, j) => acc + (j.tool_turns || 0), 0);
-      const stepTxt = turnsUsed > 0 ? " • " + turnsUsed + " tool steps" : "";
-
-      const toggle = document.createElement("div");
-      toggle.className = "worked-toggle";
-      toggle.textContent = "Worked for " + secs + "s" + stepTxt + " ▸";
-
-      const details = document.createElement("div");
-      details.className = "worked-details";
-      toggle.onclick = () => {
-        const open = details.classList.toggle("open");
-        toggle.textContent = "Worked for " + secs + "s" + stepTxt + (open ? " ▾" : " ▸");
-      };
-
-      completed.forEach((job) => {
-        const wRow = document.createElement("div");
-        wRow.className = "worker-row";
-        const left = document.createElement("span");
-        const slot = job.assigned_slot_id ? " (" + job.assigned_slot_id + ")" : "";
-        const vStatus =
-          job.verify_status && job.verify_status !== "skipped"
-            ? " • Verify: " + job.verify_status
-            : "";
-        left.innerHTML =
-          '<span class="badge ok">DONE</span> ' +
-          escHtml(job.task_name || "OrbitAgent") +
-          escHtml(slot + vStatus);
-        wRow.appendChild(left);
-        if (job.backup_id && job.job_id) {
-          const uBtn = document.createElement("button");
-          uBtn.className = "undo-btn";
-          uBtn.textContent = "Undo";
-          uBtn.onclick = () => vscode.postMessage({ type: "rollback", jobId: job.job_id });
-          wRow.appendChild(uBtn);
-        }
-        details.appendChild(wRow);
-      });
-
-      failed.forEach((job) => {
-        const wRow = document.createElement("div");
-        wRow.className = "worker-row";
-        wRow.innerHTML =
-          '<span class="badge err">FAILED</span> ' +
-          escHtml(job.error_code || job.status || "Error");
-        details.appendChild(wRow);
-      });
-
-      turn.appendChild(toggle);
-      turn.appendChild(details);
-
-      const mdContainer = document.createElement("div");
-      mdContainer.className = "md-body";
-      let combinedHtml = "";
-      completed.forEach((job) => {
-        combinedHtml += renderMarkdown(job.full_markdown || job.full_summary || "Done.");
-      });
-      if (completed.length === 0 && failed.length > 0) {
-        combinedHtml =
-          '<div class="error-box">' +
-          failed
-            .map((f) => escHtml((f.error_code || "FAILED") + ": " + (f.summary || "")))
-            .join("<br/>") +
-          "</div>";
-      }
-      mdContainer.innerHTML = combinedHtml;
-
-      mdContainer.querySelectorAll(".copy-btn").forEach((btn) => {
-        btn.onclick = () => {
-          const b64 = btn.getAttribute("data-code-b64") || "";
-          const code = decodeURIComponent(escape(atob(b64)));
-          vscode.postMessage({ type: "copyCode", code });
-          btn.textContent = "Copied!";
-          setTimeout(() => { btn.textContent = "Copy"; }, 1500);
-        };
-      });
-      turn.appendChild(mdContainer);
-
-      const allApplied = [];
-      const undoJobs = [];
-      completed.forEach((job) => {
-        if (Array.isArray(job.applied_files)) {
-          job.applied_files.forEach((f) => {
-            if (!allApplied.includes(f)) allApplied.push(f);
-          });
-        }
-        if (job.backup_id && job.job_id) undoJobs.push(job.job_id);
-      });
-
-      if (allApplied.length > 0 || undoJobs.length > 0) {
-        const fBar = document.createElement("div");
-        fBar.className = "files-bar";
-        allApplied.forEach((f) => {
-          const info = fileBadge(f);
-          const pill = document.createElement("span");
-          pill.className = "file-pill";
-          pill.innerHTML =
-            '<span class="ext-badge">' + escHtml(info.ext) + "</span>" + escHtml(info.clean);
-          pill.title = "Open in left editor without covering OrbitAgents";
-          pill.onclick = () => vscode.postMessage({ type: "openFile", path: info.clean });
-          fBar.appendChild(pill);
-        });
-        undoJobs.forEach((jid) => {
-          const uBtn = document.createElement("button");
-          uBtn.className = "undo-btn";
-          uBtn.textContent = "↩ Undo Changes";
-          uBtn.onclick = () => vscode.postMessage({ type: "rollback", jobId: jid });
-          fBar.appendChild(uBtn);
-        });
-        turn.appendChild(fBar);
-      }
-
-      messagesEl.appendChild(turn);
+      renderAssistantTurn(msg);
       scrollBottom();
     } else if (msg.type === "rollbackResult") {
       const box = document.createElement("div");

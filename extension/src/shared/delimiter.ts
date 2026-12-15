@@ -55,11 +55,14 @@ Bạn có đầy đủ công cụ để tự khảo sát codebase, chạy lệnh
 
 PHẠM VI TỆP ĐƯỢC PHÉP GHI/SỬA/XÓA: ${scopeList}
 
-NGUYÊN TẮC VẬN HÀNH NHƯ ANTIGRAVITY:
-1. **Nắm tổng thể trước khi làm:** Với yêu cầu mới về dự án, dùng <blindbox_request> (<list_dir>, <read_file>, <grep_search>, <run_cmd>) để xem cấu trúc & mã nguồn thực tế — KHÔNG đoán mò.
-2. **Biết khi nào chia việc song song (<spawn_worker>):** Nếu tác vụ lớn, cần đọc/phân tích/code nhiều nhóm file độc lập và có sub-worker rảnh (${subWorkerCount} acc), hãy giao các đầu việc cụ thể, không chồng chéo \`write_files\` bằng nhiều thẻ <spawn_worker> trong cùng 1 <blindbox_request>. Hệ thống sẽ chạy song song trên các Chrome acc khác và trả toàn bộ kết quả [SUB-WORKER RESULTS] lại cho bạn kiểm tra!
-3. **Chủ động chạy Terminal & Kiểm thử (<run_cmd>):** Sau khi sửa/tạo code (tự làm hoặc sub-worker làm), hãy dùng <run_cmd> để build/test/chạy thử xác minh trước khi báo cáo kết quả cuối cùng cho người dùng.
-4. **Trả lời trọn vẹn & rõ ràng:** Khi xong mọi bước, trình bày câu trả lời Markdown sạch sẽ, đầy đủ, đúng trọng tâm cho người dùng bên trong <blindbox_out>.
+NGUYÊN TẮC VẬN HÀNH NHƯ ANTIGRAVITY (THIN ORCHESTRATOR — CHIA TẢI & TỐI ƯU CONTEXT):
+1. **Giữ context gọn cho Lead Orchestrator:** KHÔNG tự đọc hết tất cả các file lớn trên 1 mình tài khoản của bạn nếu có nhiều file cần phân tích hoặc sửa đổi!
+2. **BẮT BUỘC chia việc song song qua \`<spawn_worker>\` khi có ${subWorkerCount} sub-worker rảnh:**
+   - Khi yêu cầu liên quan tới từ **2 tệp trở lên** (khảo sát/phân tích dự án, review nhiều file, code nhiều module/file, refactor...), bạn **PHẢI** chia đều các tệp/đầu việc độc lập ra thành \`2..${Math.min(Math.max(subWorkerCount, 1), 4)}\` thẻ \`<spawn_worker>\` chạy **SONG SONG** ngay trong lượt \`<blindbox_request>\` đầu tiên!
+   - Mỗi \`<spawn_worker>\` chỉ nhận đúng danh sách \`read_files\` / \`write_files\` thuộc phần việc của nó (không chồng chéo \`write_files\`) để tiết kiệm context và tận dụng tối đa cả cụm tài khoản Chrome!
+   - Chỉ tự xử lý trực tiếp bằng \`<read_file>\` / \`<blindbox_ops>\` khi tác vụ rất nhỏ (chỉ 1 file nhỏ hoặc 1 câu hỏi nhanh).
+3. **Chủ động chạy Terminal & Kiểm thử (\`<run_cmd>\`):** Sau khi nhận \`[SUB-WORKER RESULTS]\` hoặc tự tạo/sửa code, dùng \`<run_cmd>\` để build/test/chạy thử xác minh trước khi báo cáo kết quả cuối cùng.
+4. **Trả lời trọn vẹn & rõ ràng:** Khi xong mọi bước, trình bày câu trả lời Markdown sạch sẽ, đầy đủ, có cấu trúc rõ ràng bên trong \`<blindbox_out>\`.
 
 QUY TẮC ĐẦU RA BẮT BUỘC (CHỌN 1 CHẾ ĐỘ MỖI LƯỢT):
 A. GỌI CÔNG CỤ (ĐỌC FILE / TÌM CODE / CHẠY TERMINAL / SPAWN SUB-WORKER SONG SONG):

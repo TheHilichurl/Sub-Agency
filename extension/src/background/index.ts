@@ -461,6 +461,16 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  if (chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((msg: { type?: string }) => {
+      if (msg?.type === "CONTENT_KEEPALIVE") {
+        client?.ensureConnected();
+        void client?.emitHeartbeat();
+      }
+      return false;
+    });
+  }
+
   if (chrome.alarms) {
     await chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
     chrome.alarms.onAlarm.addListener((alarm) => {
