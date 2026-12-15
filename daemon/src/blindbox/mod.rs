@@ -87,6 +87,32 @@ impl BlindboxPackager {
         self.jobs_root.join(job_id)
     }
 
+    pub fn ensure_hidden_agent_workspace(workspace_root: &Path) -> Result<PathBuf, BlindboxError> {
+        let aw_dir = workspace_root.join("agent-workspace");
+        let jobs_dir = aw_dir.join("jobs");
+        std::fs::create_dir_all(&jobs_dir)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+                INVALID_FILE_ATTRIBUTES,
+            };
+            let wide: Vec<u16> = aw_dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let attrs = GetFileAttributesW(wide.as_ptr());
+                if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN) == 0 {
+                    let _ = SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_HIDDEN);
+                }
+            }
+        }
+        Ok(jobs_dir)
+    }
+
     pub fn package_job(
         &self,
         envelope: &Envelope,
@@ -104,6 +130,17 @@ impl BlindboxPackager {
         target_files: &TargetFiles,
     ) -> Result<PathBuf, BlindboxError> {
         let job_dir = self.job_dir(&envelope.job_id);
+        self.package_job_in_dir(workspace_root, &job_dir, envelope, instruction, target_files)
+    }
+
+    pub fn package_job_in_dir(
+        &self,
+        workspace_root: &Path,
+        job_dir: &Path,
+        envelope: &Envelope,
+        instruction: &str,
+        target_files: &TargetFiles,
+    ) -> Result<PathBuf, BlindboxError> {
         let context_dir = job_dir.join("context");
         let output_dir = job_dir.join("output");
         std::fs::create_dir_all(&context_dir)?;
@@ -138,11 +175,18 @@ impl BlindboxPackager {
             std::fs::copy(&src, &dst)?;
         }
 
-        Ok(job_dir)
+        Ok(job_dir.to_path_buf())
     }
 
     pub fn update_manifest(&self, envelope: &Envelope) -> Result<(), BlindboxError> {
-        let job_dir = self.job_dir(&envelope.job_id);
+        self.update_manifest_in_dir(&self.job_dir(&envelope.job_id), envelope)
+    }
+
+    pub fn update_manifest_in_dir(
+        &self,
+        job_dir: &Path,
+        envelope: &Envelope,
+    ) -> Result<(), BlindboxError> {
         if job_dir.exists() {
             let manifest_bytes = serde_json::to_vec_pretty(envelope)?;
             let tmp = job_dir.join("manifest.json.tmp");
@@ -159,7 +203,24 @@ impl BlindboxPackager {
         summary: &str,
         expected_sha256: Option<&str>,
     ) -> Result<OutputWriteResult, BlindboxError> {
-        let output_dir = self.job_dir(job_id).join("output");
+        self.write_output_once_in_dir(
+            &self.job_dir(job_id),
+            job_id,
+            artifact,
+            summary,
+            expected_sha256,
+        )
+    }
+
+    pub fn write_output_once_in_dir(
+        &self,
+        job_dir: &Path,
+        job_id: &str,
+        artifact: &[u8],
+        summary: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<OutputWriteResult, BlindboxError> {
+        let output_dir = job_dir.join("output");
         std::fs::create_dir_all(&output_dir)?;
 
         let output_path = output_dir.join("artifact.md");
@@ -196,7 +257,15 @@ impl BlindboxPackager {
     }
 
     pub fn read_summary(&self, job_id: &str) -> Result<SummaryRead, BlindboxError> {
-        let output_dir = self.job_dir(job_id).join("output");
+        self.read_summary_in_dir(&self.job_dir(job_id), job_id)
+    }
+
+    pub fn read_summary_in_dir(
+        &self,
+        job_dir: &Path,
+        job_id: &str,
+    ) -> Result<SummaryRead, BlindboxError> {
+        let output_dir = job_dir.join("output");
         let output_path = output_dir.join("artifact.md");
         let summary_path = output_dir.join("summary.txt");
         if !output_path.exists() || !summary_path.exists() {

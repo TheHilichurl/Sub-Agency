@@ -109,8 +109,10 @@ impl BrowserLauncher {
             format!("--user-data-dir={}", user_data_dir.display()),
             format!("--profile-directory={}", slot.profile_directory),
             format!("--window-size={width},{height}"),
+            "--new-window".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
+            "--hide-crash-restore-bubble".to_string(),
         ];
         if sys.use_load_extension_flag {
             args.push(format!("--load-extension={}", extension_dir.display()));
@@ -157,8 +159,10 @@ impl BrowserLauncher {
             format!("--user-data-dir={}", user_data_dir.display()),
             format!("--profile-directory={}", profile_directory.trim()),
             format!("--window-size={width},{height}"),
+            "--new-window".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
+            "--hide-crash-restore-bubble".to_string(),
         ];
         for url in urls {
             if !url.trim().is_empty() {

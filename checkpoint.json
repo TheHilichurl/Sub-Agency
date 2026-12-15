@@ -1,6 +1,6 @@
 {
   "project": "blindbox-broker",
-  "current_phase": 10,
+  "current_phase": 11,
   "phases": {
     "1": { "name": "Core Daemon, Config, File Lock, Blindbox Packager & MCP Server", "status": "COMPLETED", "commit": "b7dd767" },
     "2": { "name": "Native Messaging Host, IPC Multiplexer & Extension MV3 Skeleton", "status": "COMPLETED", "commit": "8c75efb" },
@@ -19,8 +19,14 @@
     "10": {
       "name": "Visible Launch Fix, Auto-MCP Sub-Agents (spawn_agents), Standby Shim & Single-App C:\\ First-Run Auto-Setup",
       "status": "COMPLETED",
-      "commit": "phase-10",
+      "commit": "4d897e1",
       "verification": "extension 17/17 passed; rust 28/28 passed; dist/Sub-Agents_Bridge.exe 6.03 MB WINDOWS_GUI=2; live GUI visible=true + standby/live MCP probe passed"
+    },
+    "11": {
+      "name": "Frameless Purple Onyx UI, Gemini 4 Model+Effort Picker, Safe 10s Usage Polling, Highest-Usage Round-Robin, Hidden agent-workspace & Auto-Close Onboarding",
+      "status": "COMPLETED",
+      "commit": "phase-11",
+      "verification": "extension 20/20 passed; rust 30/30 passed; dist/Sub-Agents_Bridge.exe 6.07 MB WINDOWS_GUI=2; live --background auto-start + frameless GUI visible=true"
     }
   }
 }

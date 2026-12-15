@@ -12,10 +12,11 @@
 | Phase 7 | Single Self-Configuring Executable | COMPLETED | c20d5bd |
 | Phase 8 | Chrome-Only, Guided Add Profile & Live Quota Meter | COMPLETED | 6c3293e |
 | Phase 9 | Native Desktop UI (3/7 × 6/4), Fair Round-Robin, Model Picker & Auto Quota Refresh | COMPLETED | phase-9 |
-| Phase 10 | Visible Launch Fix, Auto-MCP Sub-Agents (`spawn_agents`), Standby Shim & Single-App `C:\` First-Run Auto-Setup | COMPLETED | phase-10 |
+| Phase 10 | Visible Launch Fix, Auto-MCP Sub-Agents (`spawn_agents`), Standby Shim & Single-App `C:\` First-Run Auto-Setup | COMPLETED | 4d897e1 |
+| Phase 11 | Frameless Purple Onyx UI, Gemini 4 Model+Effort Picker, Safe 10s Usage Polling, Highest-Usage Round-Robin, Hidden `agent-workspace/`, & Auto-Close Onboarding | COMPLETED | phase-11 |
 
-## Phase 10 Verification Summary
-- `extension`: `npm run typecheck; npm run build; npm test` — **17/17 tests passed**.
-- `daemon`: `cargo test` — **28/28 tests passed** (6 unit + 22 integration, gồm `mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens`, `sync_global_auto_mcp_rule_preserves_user_rules_and_cleans_up`, `validate_c_drive_folder_enforces_c_drive_subdir`).
-- `scripts/build_single_exe.ps1`: built strictly 1 file `dist/Sub-Agents_Bridge.exe` (`6318080 bytes` / `6.03 MB`, `WINDOWS_GUI = 2`).
-- Live Windows 11 probe: Standby `--mcp-shim` trả về `app_active=false` với `0` tiến trình nền ẩn; mở trực tiếp `dist/Sub-Agents_Bridge.exe` hiển thị cửa sổ (`Visible=True`); sandbox dashboard trả về `app_active=true` & `auto_mcp_delegation=true`.
+## Phase 11 Verification Summary
+- `extension`: `npm run typecheck; npm run build; npm test` — **20/20 tests passed** (bao gồm chọn model 2 bước `4 Neon` + `Thinking level High`, bảo toàn `/**` + backtick trong `<pre><code>` & HTML fenced code).
+- `daemon`: `cargo test` — **30/30 tests passed** (6 unit + 24 integration, gồm `round_robin_prioritizes_highest_remaining_usage_first`, hidden `agent-workspace` check, `4 Neon (High)` broadcast).
+- `scripts/build_single_exe.ps1`: built strictly 1 file `dist/Sub-Agents_Bridge.exe` (`6368256 bytes` / `6.07 MB`, `WINDOWS_GUI = 2`).
+- Live Windows 11 probe: Always-On `--mcp-shim` auto-start trả về `app_active=True` dù chưa mở GUI; mở exe khi `--background` đang chạy hiển thị cửa sổ frameless Purple Onyx (`BG_TO_FRAMELESS_GUI_VISIBLE=True`).

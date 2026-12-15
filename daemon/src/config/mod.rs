@@ -73,6 +73,7 @@ pub struct SystemConfig {
     pub storage_mode: StorageMode,
     pub load_balancing_mode: LoadBalancingMode,
     pub selected_model: String,
+    pub thinking_level: String,
     pub auto_mcp_delegation: bool,
     pub slot_models: BTreeMap<String, String>,
     pub asset_diet_enabled: bool,
@@ -112,12 +113,13 @@ impl Default for SystemConfig {
             storage_mode: StorageMode::LocalDirect,
             load_balancing_mode: LoadBalancingMode::RoundRobin,
             selected_model: "Auto".to_string(),
+            thinking_level: "High".to_string(),
             auto_mcp_delegation: true,
             slot_models: BTreeMap::new(),
             asset_diet_enabled: true,
             auto_launch_chrome: true,
             default_slot_quota_limit: 50,
-            quota_refresh_interval_sec: 60,
+            quota_refresh_interval_sec: 10,
             use_load_extension_flag: false,
             target_workspace: String::new(),
             dashboard_port: 0,
@@ -142,6 +144,31 @@ impl Default for SystemConfig {
             window_height: 720,
             virtual_desktop_index: 1,
         }
+    }
+}
+
+impl SystemConfig {
+    pub fn effective_global_model(&self) -> String {
+        let base = self.selected_model.trim();
+        if base.eq_ignore_ascii_case("4 neon") || base.eq_ignore_ascii_case("neon") {
+            let lvl = self.thinking_level.trim();
+            if !lvl.is_empty() {
+                return format!("4 Neon ({lvl})");
+            }
+            return "4 Neon".to_string();
+        }
+        if base.is_empty() {
+            "Auto".to_string()
+        } else {
+            base.to_string()
+        }
+    }
+
+    pub fn effective_model_for_slot(&self, slot_id: &str) -> String {
+        if let Some(ov) = self.slot_models.get(slot_id) {
+            return ov.clone();
+        }
+        self.effective_global_model()
     }
 }
 

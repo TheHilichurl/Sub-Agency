@@ -169,13 +169,21 @@ async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
     );
 
     let snap_a = std::fs::read_to_string(
-        app_data
-            .join("blindbox/jobs")
+        repo_a
+            .join("agent-workspace/jobs")
             .join(&job_a)
             .join("context/src/shared.rs"),
     )
     .unwrap();
     assert!(snap_a.contains("\"A\""));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = std::fs::metadata(repo_a.join("agent-workspace"))
+            .unwrap()
+            .file_attributes();
+        assert_ne!(attrs & 0x2, 0, "agent-workspace must be marked hidden");
+    }
 
     let mut shim_b = Command::new(&single_exe)
         .arg("--mcp-shim")
@@ -225,8 +233,8 @@ async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
         .unwrap()
         .to_string();
     let snap_b = std::fs::read_to_string(
-        app_data
-            .join("blindbox/jobs")
+        repo_b
+            .join("agent-workspace/jobs")
             .join(&job_b)
             .join("context/src/shared.rs"),
     )
@@ -449,10 +457,12 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
     assert_eq!(q.remaining_percent, Some(18.0));
     assert_eq!(q.active_model.as_deref(), Some("2.5 Pro"));
 
-    assert!(AVAILABLE_MODELS.contains(&"Neon High"));
+    assert!(AVAILABLE_MODELS.contains(&"4 Neon"));
     let svc_neon = svc.clone();
     tokio::task::spawn_blocking(move || {
-        svc_neon.set_selected_model("Neon High").unwrap();
+        svc_neon
+            .set_selected_model_and_effort("4 Neon", "High")
+            .unwrap();
     })
     .await
     .unwrap();
@@ -461,8 +471,8 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
         .unwrap()
         .unwrap();
     match serde_json::from_slice::<DaemonToExtMessage>(&neon_frame).unwrap() {
-        DaemonToExtMessage::SetModel { model, .. } => assert_eq!(model, "Neon High"),
-        other => panic!("expected SetModel Neon High, got {other:?}"),
+        DaemonToExtMessage::SetModel { model, .. } => assert_eq!(model, "4 Neon (High)"),
+        other => panic!("expected SetModel 4 Neon (High), got {other:?}"),
     }
 
     // Close IDLE Chrome pipe -> transitions to OFFLINE (NOT QUARANTINED)
@@ -772,6 +782,7 @@ async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
         .current_dir(&repo)
         .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
         .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_STANDBY_ONLY", "1")
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_NO_TRAY", "1")
@@ -823,6 +834,7 @@ async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
         .arg(&mutex_name)
         .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
         .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_STANDBY_ONLY", "1")
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_NO_TRAY", "1")
@@ -1021,4 +1033,77 @@ async fn register_slot_with_queued_job_sends_ack_before_wake_without_quarantine(
         SlotState::Quarantined,
         "slot must NOT be quarantined when RegisterSlot arrives with queued jobs"
     );
+}
+
+#[test]
+fn round_robin_prioritizes_highest_remaining_usage_first() {
+    use blindbox_broker::broker::lifecycle::select_fair_slot;
+
+    let make_slot = |id: &str, pct: f64, rem: u32, dispatched: u64| SlotRuntime {
+        slot_id: id.into(),
+        profile_directory: id.into(),
+        role: "coder".into(),
+        priority: 10,
+        enabled: true,
+        proxy_url: None,
+        target_url: "https://gemini.google.com/app".into(),
+        state: SlotState::Idle,
+        active_job_id: None,
+        tab_id: Some(1),
+        heap_mb: None,
+        browser_pid: Some(1),
+        last_heartbeat: Some(Utc::now()),
+        idle_since: Some(Utc::now()),
+        quarantine_reason: None,
+        jobs_dispatched: dispatched,
+        last_dispatched_at: None,
+        quota: Some(QuotaInfo {
+            status: QuotaStatus::Ok,
+            remaining_percent: Some(pct),
+            remaining_requests: Some(rem),
+            limit_requests: Some(50),
+            used_in_window: 50 - rem,
+            reset_at: None,
+            plan_tier: None,
+            active_model: None,
+            source: "usage_estimate".into(),
+            raw_label: None,
+            updated_at: Utc::now(),
+        }),
+    };
+
+    let s_40 = make_slot("slot_low", 40.0, 20, 0);
+    let s_95 = make_slot("slot_high", 95.0, 48, 0);
+    let s_70 = make_slot("slot_mid", 70.0, 35, 0);
+
+    // Job 1 goes to highest remaining usage (95%)
+    let first = select_fair_slot([&s_40, &s_95, &s_70].into_iter(), "coder", LoadBalancingMode::PriorityFirst, false)
+        .unwrap()
+        .slot_id
+        .clone();
+    assert_eq!(first, "slot_high");
+
+    // Once slot_high has 1 dispatched job, Job 2 goes to 70% (second-highest remaining)
+    let s_95_used = make_slot("slot_high", 95.0, 48, 1);
+    let second = select_fair_slot([&s_40, &s_95_used, &s_70].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
+        .unwrap()
+        .slot_id
+        .clone();
+    assert_eq!(second, "slot_mid");
+
+    // Once slot_mid also has 1, Job 3 goes to 40%
+    let s_70_used = make_slot("slot_mid", 70.0, 35, 1);
+    let third = select_fair_slot([&s_40, &s_95_used, &s_70_used].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
+        .unwrap()
+        .slot_id
+        .clone();
+    assert_eq!(third, "slot_low");
+
+    // Next round starts again at highest remaining usage (slot_high)
+    let s_40_used = make_slot("slot_low", 40.0, 20, 1);
+    let fourth = select_fair_slot([&s_40_used, &s_95_used, &s_70_used].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
+        .unwrap()
+        .slot_id
+        .clone();
+    assert_eq!(fourth, "slot_high");
 }

@@ -38,6 +38,16 @@ async function tryBindProfileFromUrl(url?: string): Promise<void> {
 
 async function queryTabQuota(tabId: number | null): Promise<QuotaInfo | null> {
   let targetTabId = tabId;
+  if (targetTabId !== null && chrome.tabs?.get) {
+    try {
+      const tab = await chrome.tabs.get(targetTabId);
+      if (!(tab.url ?? "").includes("gemini.google.com")) {
+        targetTabId = null;
+      }
+    } catch {
+      targetTabId = null;
+    }
+  }
   if (targetTabId === null && chrome.tabs?.query) {
     try {
       const tabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
@@ -137,6 +147,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       }
       break;
     }
+    case "CLOSE_SETUP_WINDOW":
+      await lifecycle.closeSetupWindow();
+      break;
     case "ERROR":
       console.warn("[blindbox-broker] daemon error:", cmd.message);
       break;

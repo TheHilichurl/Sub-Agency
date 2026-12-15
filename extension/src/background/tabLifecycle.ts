@@ -7,6 +7,7 @@ import { NativeClient } from "./nativeClient";
 
 export interface TabLike {
   id?: number;
+  windowId?: number;
   status?: string;
   url?: string;
   active?: boolean;
@@ -18,6 +19,7 @@ export interface TabsApiLike {
   update(tabId: number, props: { url?: string; active?: boolean }): Promise<TabLike>;
   reload(tabId: number): Promise<void>;
   discard(tabId: number): Promise<unknown>;
+  remove?(tabId: number): Promise<void>;
   sendMessage(tabId: number, message: unknown): Promise<unknown>;
   query?(queryInfo: { url?: string }): Promise<TabLike[]>;
   onUpdated: {
@@ -32,7 +34,12 @@ export interface WindowsApiLike {
     focused?: boolean;
     width?: number;
     height?: number;
-  }): Promise<{ tabs?: TabLike[] } | undefined>;
+  }): Promise<{ id?: number; tabs?: TabLike[] } | undefined>;
+  update?(
+    windowId: number,
+    updateInfo: { focused?: boolean; state?: string }
+  ): Promise<unknown>;
+  remove?(windowId: number): Promise<void>;
 }
 
 function expectedOriginOf(targetUrl: string): string | undefined {
@@ -157,6 +164,25 @@ export class TabLifecycleController {
         await this.waitForTabComplete(this.workerTabId, origin);
 
         const loaded = await this.tabs.get(this.workerTabId);
+        // Clean up any anchor blank tab & bring conversation window to normal visible state
+        if (this.anchorTabId !== null && this.anchorTabId !== this.workerTabId && this.tabs.remove) {
+          const aid = this.anchorTabId;
+          this.anchorTabId = null;
+          try {
+            await this.tabs.remove(aid);
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          await this.tabs.update(this.workerTabId, { active: true });
+          if (typeof loaded.windowId === "number" && this.windows?.update) {
+            await this.windows.update(loaded.windowId, { state: "normal", focused: false });
+          }
+        } catch {
+          // ignore non-critical window activation error
+        }
+
         if ((loaded.url ?? "").includes("accounts.google.com")) {
           const slotId = this.client.getSlotId();
           this.client.setState("QUARANTINED", null);
@@ -296,6 +322,43 @@ export class TabLifecycleController {
     }
     this.client.setState("IDLE", null);
     await this.client.emitHeartbeat();
+  }
+
+  public async closeSetupWindow(): Promise<void> {
+    const tid = this.workerTabId;
+    if (tid !== null) {
+      try {
+        const tab = await this.tabs.get(tid);
+        if (typeof tab.windowId === "number" && this.windows?.remove) {
+          await this.windows.remove(tab.windowId);
+          this.workerTabId = null;
+          this.anchorTabId = null;
+          return;
+        }
+      } catch {
+        // fall through to tab removal
+      }
+      if (this.tabs.remove) {
+        try {
+          await this.tabs.remove(tid);
+        } catch {
+          // ignore
+        }
+      }
+      this.workerTabId = null;
+      return;
+    }
+    if (this.tabs.query && this.windows?.remove) {
+      try {
+        const tabs = await this.tabs.query({ url: "*://gemini.google.com/*" });
+        const wid = tabs[0]?.windowId;
+        if (typeof wid === "number") {
+          await this.windows.remove(wid);
+        }
+      } catch {
+        // ignore
+      }
+    }
   }
 
   public async dispatchJob(cmd: DispatchJobCommand): Promise<void> {

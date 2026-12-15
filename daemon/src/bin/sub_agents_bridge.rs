@@ -302,8 +302,10 @@ async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Er
         .unwrap_or_else(|| DEFAULT_MCP_PIPE_NAME.to_string());
 
     let session_ws = resolve_session_workspace(args);
-    let auto_start_bridge =
-        std::env::var("BLINDBOX_AUTO_START_BRIDGE").ok().as_deref() == Some("1");
+    let standby_only =
+        std::env::var("BLINDBOX_STANDBY_ONLY").ok().as_deref() == Some("1");
+    let auto_start_bridge = !standby_only
+        || std::env::var("BLINDBOX_AUTO_START_BRIDGE").ok().as_deref() == Some("1");
 
     #[cfg(windows)]
     {
@@ -636,7 +638,7 @@ fn start_core_bridge_runtime(
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
 
     let (reaper_handle, gc_handle, cfg_sync_handle) = rt.block_on(async {
-        let reaper_handle = broker.spawn_reaper_task(5_000);
+        let reaper_handle = broker.spawn_reaper_task(2_000);
         let gc_handle = BlindboxGc::spawn_gc_task(
             Arc::clone(&packager),
             Arc::clone(&locks),

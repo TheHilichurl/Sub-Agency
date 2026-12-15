@@ -296,11 +296,7 @@ impl NativeMessagingMultiplexer {
                     .insert(runtime.slot_id.clone(), tx.clone());
 
                 let sys = broker.config_manager().get().system;
-                let slot_model = sys
-                    .slot_models
-                    .get(&runtime.slot_id)
-                    .cloned()
-                    .or_else(|| Some(sys.selected_model.clone()));
+                let slot_model = Some(sys.effective_model_for_slot(&runtime.slot_id));
                 let _ = tx.send(DaemonToExtMessage::RegisterAck {
                     slot_id: runtime.slot_id.clone(),
                     role: runtime.role,
@@ -472,6 +468,16 @@ impl NativeMessagingMultiplexer {
         .await
     }
 
+    pub async fn request_close_setup_window(&self, slot_id: &str) -> Result<(), String> {
+        self.send_to_slot(
+            slot_id,
+            DaemonToExtMessage::CloseSetupWindow {
+                slot_id: slot_id.to_string(),
+            },
+        )
+        .await
+    }
+
     async fn send_to_slot(&self, slot_id: &str, msg: DaemonToExtMessage) -> Result<(), String> {
         let tx = {
             let guard = self.connections.read().await;
@@ -612,6 +618,11 @@ impl WorkerTransport for NativeMessagingMultiplexer {
             )
             .await
         })
+    }
+
+    fn send_close_setup_window<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        Box::pin(async move { self.request_close_setup_window(&sid).await })
     }
 }
 

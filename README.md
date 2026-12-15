@@ -3,15 +3,13 @@
 Actor-based Local Broker & Native Desktop Control Plane for **Google Chrome** + **Antigravity IDE**, packaged as **a single self-configuring Windows executable (`dist/Sub-Agents_Bridge.exe`)**.
 
 ## Tính năng chính
-- **Giao diện Desktop rời (`eframe`/`egui` Native Window, không Web UI):** Chạy độc lập dưới dạng ứng dụng Windows GUI (`WINDOWS_GUI`), thu xuống System Tray khi đóng cửa sổ.
+- **Giao diện Frameless Purple Onyx (`eframe`/`egui`, không thanh viền ngoài):** Tích hợp nút `—` / `□` / `×` ngay bên trong góc phải, cỡ chữ lớn dễ đọc, hiển thị tên & email tài khoản Google kèm trạng thái `[Đã xong]` / `[Chưa xong]`.
 - **Bố cục chuẩn Ngang 3/7 × Dọc 6/4:**
-  - **Cột trái (30%):** Điều khiển (Master Switch, **Chọn Model**, chiến lược **Chia đều Round-Robin**, chu kỳ tự đo Quota, Auto Chrome, Asset Diet, IDE/Web-led) ở 60% trên; Thiết lập cầu nối Chrome HKCU + Antigravity MCP ở 40% dưới.
-  - **Cột phải (70%):** Danh sách **Chrome Profiles & Thanh đo Hạn mức còn lại (Quota)** kèm nút **"+ Thêm Profile Chrome"** ở 60% trên; Giám sát phân bổ job & Nhật ký hoạt động ở 40% dưới.
-- **Chia đều tự động cho mọi tài khoản (Round-Robin):** Luân phiên phân bổ task đều cho tất cả profile Chrome đang cấu hình thay vì dồn 1 tài khoản.
-- **Tự động làm mới Quota định kỳ:** Tự động thăm dò DOM Gemini Web (EN/VI) và theo dõi lượt dùng theo `quota_refresh_interval_sec` (mặc định 60s) + sau mỗi job.
-- **Chọn Model ngay trên UI:** Hỗ trợ chọn model chung (`Auto`, `Gemini 2.5 Pro`, `Gemini 2.5 Flash`, `Thinking`) hoặc ghi đè riêng từng profile, tự đồng bộ xuống Gemini Web trước khi gửi prompt.
-- **Tự động MCP Sub-Agents (`auto_mcp_delegation` + `spawn_agents`):** Khi mở ứng dụng, Antigravity tự động nhận diện `app_active == true` và chia việc / spawn 1 hoặc nhiều sub-agent song song qua MCP (`spawn_agents` / `dispatch_blindbox`). Khi đóng ứng dụng, `--mcp-shim` nằm ở chế độ Standby (`app_active: false`), không chạy tiến trình nền ẩn.
-- **Tự động Setup 1-App & Cấp thư mục ổ `C:\`:** Lần đầu chạy yêu cầu chọn 1 thư mục trên ổ `C:\` (mặc định `C:\SubAgentsBridge`, lưu tại `HKCU\Software\SubAgentsBridge\InstallRoot`), tự di chuyển cấu hình cũ từ `%LOCALAPPDATA%\Sub-Agents_Bridge`, tự giải nén Extension Chrome, đăng ký HKCU Native Messaging, vá Antigravity MCP và bật quy tắc Auto-MCP trong `~/.gemini/GEMINI.md`.
+  - **Cột trái (30%):** Điều khiển (Master Switch, **Model Gemini 4 (`Auto`, `4 Hydrogen`, `4 Neon`) + Thinking level (`Low`, `Medium`, `High`)**, chu kỳ tự đo Quota mặc định **10s**, Auto Chrome, Asset Diet, IDE/Web-led, Auto MCP) ở 60% trên; Thiết lập cầu nối Chrome & Antigravity MCP ở 40% dưới.
+  - **Cột phải (70%):** Danh sách **Tài khoản Google Chrome & Thanh đo Quota** kèm nút **"+ Thêm Profile"** ở 60% trên; Giám sát chia tải & Nhật ký hoạt động ở 40% dưới.
+- **Chia đều tự động (Round-Robin ưu tiên Usage cao nhất):** Luôn chia đều lượt chạy cho mọi tài khoản, ưu tiên giao việc trước cho tài khoản còn nhiều hạn mức nhất.
+- **Tự động chạy ngầm & Auto-Setup thông minh:** Antigravity gọi MCP tự động khởi chạy `--background` ngay cả khi chưa mở giao diện (bật app chỉ để cấu hình hoặc theo dõi). Khi thêm/setup profile, Chrome chỉ mở đúng 1 cửa sổ Gemini và **tự động đóng** sau khi nạp Extension + đăng nhập Google xong.
+- **Kho lưu trữ ẩn `agent-workspace/`:** Dữ liệu trung gian & blindbox job được cất trong thư mục ẩn `<workspace>/agent-workspace/`, giữ workspace sạch sẽ chỉ chứa kết quả bàn giao cuối cùng.
 - **Chrome-Only & Zero-CDP:** Không dùng Edge, không Playwright/Puppeteer/CDP.
 
 ## Cách dùng nhanh

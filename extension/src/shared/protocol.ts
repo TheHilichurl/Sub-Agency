@@ -207,6 +207,11 @@ export interface UpdateSelectorsCommand {
   selectors: ExternalSelectorConfig;
 }
 
+export interface CloseSetupWindowCommand {
+  type: "CLOSE_SETUP_WINDOW";
+  slot_id: string;
+}
+
 export interface ErrorCommand {
   type: "ERROR";
   message: string;
@@ -223,4 +228,5 @@ export type DaemonToExtMessage =
   | SetModelCommand
   | SetAssetDietCommand
   | UpdateSelectorsCommand
+  | CloseSetupWindowCommand
   | ErrorCommand;

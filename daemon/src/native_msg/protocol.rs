@@ -122,6 +122,8 @@ pub enum DaemonToExtMessage {
     ProbeQuota { slot_id: String },
     #[serde(rename = "SET_MODEL")]
     SetModel { slot_id: String, model: String },
+    #[serde(rename = "CLOSE_SETUP_WINDOW")]
+    CloseSetupWindow { slot_id: String },
     #[serde(rename = "ERROR")]
     Error { message: String },
 }

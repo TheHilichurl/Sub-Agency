@@ -95,6 +95,10 @@ pub trait WorkerTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn send_close_setup_window<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +163,7 @@ pub enum BrokerEvent {
 struct QueuedJobMeta {
     priority: i32,
     seq: u64,
+    job_dir: PathBuf,
     instruction_path: PathBuf,
     context_dir: PathBuf,
     session_id: Option<String>,
@@ -487,7 +492,7 @@ impl Broker {
             master_switch: sys.master_switch,
             auto_mcp_delegation: sys.auto_mcp_delegation,
             load_balancing_mode: sys.load_balancing_mode,
-            selected_model: sys.selected_model,
+            selected_model: sys.effective_global_model(),
             total_slots,
             idle,
             busy,
@@ -530,8 +535,18 @@ impl Broker {
         }
 
         let effective_ws = workspace_root
+            .clone()
             .unwrap_or_else(|| self.packager.workspace_root().to_path_buf());
         let canon_ws = std::fs::canonicalize(&effective_ws).unwrap_or_else(|_| effective_ws.clone());
+        let packager_canon_ws = std::fs::canonicalize(self.packager.workspace_root())
+            .unwrap_or_else(|_| self.packager.workspace_root().to_path_buf());
+        let use_hidden_agent_workspace =
+            workspace_root.is_some() && canon_ws != packager_canon_ws;
+        let agent_ws_jobs_dir = if use_hidden_agent_workspace {
+            Some(BlindboxPackager::ensure_hidden_agent_workspace(&canon_ws)?)
+        } else {
+            None
+        };
         let jobs_inside_ws = self.packager.jobs_root().starts_with(&canon_ws);
 
         let batch_id = batch_id.unwrap_or_else(|| format!("batch_{}", ulid::Ulid::new()));
@@ -583,8 +598,25 @@ impl Broker {
                 JobStatus::LockWait
             };
 
-            let job_dir_path = self.packager.job_dir(&job_id);
-            let (input_ref, output_ref, summary_ref) = if jobs_inside_ws {
+            let target_job_dir = match &agent_ws_jobs_dir {
+                Some(base) => base.join(&job_id),
+                None => self.packager.job_dir(&job_id),
+            };
+            let (input_ref, output_ref, summary_ref) = if let Some(_) = &agent_ws_jobs_dir {
+                (
+                    target_job_dir.to_string_lossy().to_string(),
+                    target_job_dir
+                        .join("output")
+                        .join("artifact.md")
+                        .to_string_lossy()
+                        .to_string(),
+                    target_job_dir
+                        .join("output")
+                        .join("summary.txt")
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            } else if jobs_inside_ws {
                 (
                     format!(".blindbox/jobs/{job_id}"),
                     format!(".blindbox/jobs/{job_id}/output/artifact.md"),
@@ -592,13 +624,13 @@ impl Broker {
                 )
             } else {
                 (
-                    job_dir_path.to_string_lossy().to_string(),
-                    job_dir_path
+                    target_job_dir.to_string_lossy().to_string(),
+                    target_job_dir
                         .join("output")
                         .join("artifact.md")
                         .to_string_lossy()
                         .to_string(),
-                    job_dir_path
+                    target_job_dir
                         .join("output")
                         .join("summary.txt")
                         .to_string_lossy()
@@ -631,8 +663,9 @@ impl Broker {
                 write_intent: task.write_files,
             };
 
-            let job_dir = match self.packager.package_job_in_workspace(
+            let job_dir = match self.packager.package_job_in_dir(
                 &canon_ws,
+                &target_job_dir,
                 &envelope,
                 &task.instruction,
                 &raw_target_files,
@@ -658,6 +691,7 @@ impl Broker {
                     QueuedJobMeta {
                         priority,
                         seq,
+                        job_dir: job_dir.clone(),
                         instruction_path: job_dir.join("instruction.md"),
                         context_dir: job_dir.join("context"),
                         session_id: session_id.clone(),
@@ -774,17 +808,23 @@ impl Broker {
     }
 
     pub async fn read_summary(&self, job_id: &str) -> Result<ReadSummaryResponse, BrokerError> {
-        let env = {
+        let (env, job_dir) = {
             let guard = self.state.lock().await;
-            guard
+            let e = guard
                 .jobs
                 .get(job_id)
                 .cloned()
-                .ok_or_else(|| BrokerError::UnknownJob(job_id.to_string()))?
+                .ok_or_else(|| BrokerError::UnknownJob(job_id.to_string()))?;
+            let jd = guard
+                .job_meta
+                .get(job_id)
+                .map(|m| m.job_dir.clone())
+                .unwrap_or_else(|| self.packager.job_dir(job_id));
+            (e, jd)
         };
 
         if env.status == JobStatus::Completed {
-            let sum = self.packager.read_summary(job_id)?;
+            let sum = self.packager.read_summary_in_dir(&job_dir, job_id)?;
             return Ok(ReadSummaryResponse {
                 job_id: job_id.to_string(),
                 status: env.status,
@@ -897,17 +937,23 @@ impl Broker {
         let mut cancelled = Vec::new();
         {
             let mut guard = self.state.lock().await;
+            let state = &mut *guard;
             for jid in &job_ids {
-                let Some(env) = guard.jobs.get_mut(jid) else {
+                let job_dir = state
+                    .job_meta
+                    .get(jid)
+                    .map(|m| m.job_dir.clone())
+                    .unwrap_or_else(|| self.packager.job_dir(jid));
+                let Some(env) = state.jobs.get_mut(jid) else {
                     return Err(BrokerError::UnknownJob(jid.clone()));
                 };
                 if !env.status.is_terminal() {
                     env.status = JobStatus::Cancelled;
                     env.updated_at = Utc::now();
                     let assigned = env.assigned_slot_id.clone();
-                    let _ = self.packager.update_manifest(env);
+                    let _ = self.packager.update_manifest_in_dir(&job_dir, env);
                     if let Some(slot_id) = assigned {
-                        if let Some(slot) = guard.slots.get_mut(&slot_id) {
+                        if let Some(slot) = state.slots.get_mut(&slot_id) {
                             if slot.active_job_id.as_deref() == Some(jid.as_str()) {
                                 slot.active_job_id = None;
                                 if slot.state == SlotState::Busy {
@@ -917,8 +963,8 @@ impl Broker {
                             }
                         }
                     }
-                    guard.ready_queue.retain(|id| id != jid);
-                    guard.lock_wait_queue.retain(|id| id != jid);
+                    state.ready_queue.retain(|id| id != jid);
+                    state.lock_wait_queue.retain(|id| id != jid);
                     let _ = self.events_tx.send(BrokerEvent::JobUpdated {
                         job_id: jid.clone(),
                         status: JobStatus::Cancelled,
@@ -974,10 +1020,15 @@ impl Broker {
                 {
                     Ok(true) => {
                         let state = &mut *guard;
+                        let job_dir = state
+                            .job_meta
+                            .get(&jid)
+                            .map(|m| m.job_dir.clone())
+                            .unwrap_or_else(|| self.packager.job_dir(&jid));
                         if let Some(j) = state.jobs.get_mut(&jid) {
                             j.status = JobStatus::Queued;
                             j.updated_at = Utc::now();
-                            let _ = self.packager.update_manifest(j);
+                            let _ = self.packager.update_manifest_in_dir(&job_dir, j);
                         }
                         insert_priority_sorted(&mut state.ready_queue, &state.job_meta, jid.clone());
                         promoted.push(jid);
@@ -1050,16 +1101,10 @@ impl Broker {
                         let Some(meta) = guard.job_meta.get(&jid).cloned() else {
                             continue;
                         };
-                        let selected_model = cfg
-                            .system
-                            .slot_models
-                            .get(&chosen_id)
-                            .cloned()
-                            .or_else(|| {
-                                let m = cfg.system.selected_model.trim();
-                                (!m.is_empty() && !m.eq_ignore_ascii_case("auto"))
-                                    .then(|| m.to_string())
-                            });
+                        let eff_model = cfg.system.effective_model_for_slot(&chosen_id);
+                        let selected_model = (!eff_model.trim().is_empty()
+                            && !eff_model.trim().eq_ignore_ascii_case("auto"))
+                        .then_some(eff_model);
                         let target_url = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Busy;
@@ -1070,6 +1115,7 @@ impl Broker {
                             slot.target_url.clone()
                         };
                         self.persist_quota_snapshot(&guard.slots);
+                        let jd = meta.job_dir.clone();
                         if let Some(job) = guard.jobs.get_mut(&jid) {
                             job.assigned_slot_id = Some(chosen_id.clone());
                             job.status = if cfg.system.storage_mode == StorageMode::DriveSyncBridge {
@@ -1078,7 +1124,7 @@ impl Broker {
                                 JobStatus::Dispatched
                             };
                             job.updated_at = Utc::now();
-                            let _ = self.packager.update_manifest(job);
+                            let _ = self.packager.update_manifest_in_dir(&jd, job);
                         }
                         let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                             slot_id: chosen_id.clone(),
@@ -1204,6 +1250,11 @@ impl Broker {
 
                 {
                     let mut guard = broker.state.lock().await;
+                    let jd = guard
+                        .job_meta
+                        .get(&jid)
+                        .map(|m| m.job_dir.clone())
+                        .unwrap_or_else(|| broker.packager.job_dir(&jid));
                     if let Some(job) = guard.jobs.get_mut(&jid) {
                         if job.status.is_terminal() {
                             return;
@@ -1211,7 +1262,7 @@ impl Broker {
                         job.drive_folder_id = prep.drive_folder_id.clone();
                         job.status = JobStatus::Dispatched;
                         job.updated_at = Utc::now();
-                        let _ = broker.packager.update_manifest(job);
+                        let _ = broker.packager.update_manifest_in_dir(&jd, job);
                     }
                 }
                 payload.context_files = prep.local_context_files;
@@ -1229,11 +1280,16 @@ impl Broker {
                         .await;
                 } else {
                     let mut guard = broker.state.lock().await;
+                    let jd = guard
+                        .job_meta
+                        .get(&jid)
+                        .map(|m| m.job_dir.clone())
+                        .unwrap_or_else(|| broker.packager.job_dir(&jid));
                     if let Some(job) = guard.jobs.get_mut(&jid) {
                         if job.status == JobStatus::Dispatched {
                             job.status = JobStatus::Running;
                             job.updated_at = Utc::now();
-                            let _ = broker.packager.update_manifest(job);
+                            let _ = broker.packager.update_manifest_in_dir(&jd, job);
                             let _ = broker.events_tx.send(BrokerEvent::JobUpdated {
                                 job_id: jid,
                                 status: JobStatus::Running,
@@ -1258,7 +1314,7 @@ impl Broker {
         expected_sha256: Option<&str>,
         error_code: Option<&str>,
     ) -> Result<(), BrokerError> {
-        let should_recycle = {
+        let (should_recycle, job_dir) = {
             let guard = self.state.lock().await;
             let job = guard
                 .jobs
@@ -1267,17 +1323,23 @@ impl Broker {
             if job.status.is_terminal() {
                 return Ok(());
             }
+            let jd = guard
+                .job_meta
+                .get(job_id)
+                .map(|m| m.job_dir.clone())
+                .unwrap_or_else(|| self.packager.job_dir(job_id));
             let heap = guard
                 .slots
                 .get(slot_id)
                 .and_then(|s| s.heap_mb)
                 .unwrap_or(0.0);
             let threshold = self.config.get().system.heap_recycle_threshold_mb as f64;
-            if heap > threshold {
+            let recycle = if heap > threshold {
                 RecycleMode::Reload
             } else {
                 RecycleMode::NewChat
-            }
+            };
+            (recycle, jd)
         };
 
         if let Some(err_code) = error_code {
@@ -1286,9 +1348,13 @@ impl Broker {
             return Ok(());
         }
 
-        let write_res =
-            self.packager
-                .write_output_once(job_id, artifact, summary, expected_sha256);
+        let write_res = self.packager.write_output_once_in_dir(
+            &job_dir,
+            job_id,
+            artifact,
+            summary,
+            expected_sha256,
+        );
 
         match write_res {
             Ok(out) => {
@@ -1299,7 +1365,7 @@ impl Broker {
                         job.checksum_sha256 = Some(out.checksum_sha256);
                         job.error_code = None;
                         job.updated_at = Utc::now();
-                        let _ = self.packager.update_manifest(job);
+                        let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                     }
                     let default_limit = self.config.get().system.default_slot_quota_limit;
                     if let Some(slot) = guard.slots.get_mut(slot_id) {
@@ -1358,11 +1424,16 @@ impl Broker {
             // Do not blindly retry MISSING_CONTEXT; mark DEAD_LETTER so IDE supplies missing files.
             {
                 let mut guard = self.state.lock().await;
+                let jd = guard
+                    .job_meta
+                    .get(job_id)
+                    .map(|m| m.job_dir.clone())
+                    .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(job) = guard.jobs.get_mut(job_id) {
                     job.status = JobStatus::DeadLetter;
                     job.error_code = Some(error_code.to_string());
                     job.updated_at = Utc::now();
-                    let _ = self.packager.update_manifest(job);
+                    let _ = self.packager.update_manifest_in_dir(&jd, job);
                 }
             }
             let _ = self.events_tx.send(BrokerEvent::JobUpdated {
@@ -1502,23 +1573,33 @@ impl Broker {
             }
             if job.attempt < job.max_retries {
                 let state = &mut *guard;
+                let jd = state
+                    .job_meta
+                    .get(job_id)
+                    .map(|m| m.job_dir.clone())
+                    .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(j) = state.jobs.get_mut(job_id) {
                     j.attempt += 1;
                     j.assigned_slot_id = None;
                     j.status = JobStatus::Queued;
                     j.error_code = error_code;
                     j.updated_at = Utc::now();
-                    let _ = self.packager.update_manifest(j);
+                    let _ = self.packager.update_manifest_in_dir(&jd, j);
                 }
                 insert_priority_sorted(&mut state.ready_queue, &state.job_meta, job_id.to_string());
                 JobStatus::Queued
             } else {
+                let jd = guard
+                    .job_meta
+                    .get(job_id)
+                    .map(|m| m.job_dir.clone())
+                    .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(j) = guard.jobs.get_mut(job_id) {
                     j.assigned_slot_id = None;
                     j.status = JobStatus::DeadLetter;
                     j.error_code = error_code;
                     j.updated_at = Utc::now();
-                    let _ = self.packager.update_manifest(j);
+                    let _ = self.packager.update_manifest_in_dir(&jd, j);
                 }
                 JobStatus::DeadLetter
             }
@@ -1767,7 +1848,7 @@ impl Broker {
     pub async fn probe_all_online_quotas(&self) -> usize {
         let now = Utc::now();
         let default_limit = self.config.get().system.default_slot_quota_limit;
-        let online_ids: Vec<String> = {
+        let active_tab_ids: Vec<String> = {
             let mut guard = self.state.lock().await;
             let mut ids = Vec::new();
             let mut changed = false;
@@ -1779,11 +1860,13 @@ impl Broker {
                         changed = true;
                     }
                 }
-                if matches!(
-                    slot.state,
-                    SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown | SlotState::Busy
-                ) {
+                if matches!(slot.state, SlotState::Idle | SlotState::Cooldown | SlotState::Busy) {
+                    // Active Gemini tab open: safe single static read-only DOM snapshot
                     ids.push(slot.slot_id.clone());
+                } else if let Some(q) = slot.quota.as_mut() {
+                    // Hibernated/Offline: NEVER wake or spam Gemini Web; refresh local rolling estimate timestamp cleanly
+                    q.updated_at = now;
+                    changed = true;
                 }
             }
             if changed {
@@ -1793,12 +1876,16 @@ impl Broker {
         };
 
         let mut sent = 0usize;
-        for sid in online_ids {
+        for sid in active_tab_ids {
             if self.transport.send_probe_quota(&sid).await.is_ok() {
                 sent += 1;
             }
         }
         sent
+    }
+
+    pub async fn close_setup_window(&self, slot_id: &str) -> Result<(), String> {
+        self.transport.send_close_setup_window(slot_id).await
     }
 
     pub async fn broadcast_selected_model(&self, model: &str) -> usize {

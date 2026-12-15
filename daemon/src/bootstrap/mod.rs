@@ -581,12 +581,13 @@ const AUTO_MCP_RULE_BODY: &str = r#"<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->
 # Sub-Agents_Bridge — Automatic MCP Sub-Agent Delegation
 
 When starting any multi-file implementation, refactoring, code review, architecture, debugging, or parallel sub-agent task in ANY workspace:
-1. Call `blindbox-broker.list_capabilities` first to check live bridge status.
+1. Call `blindbox-broker.list_capabilities` first (`Sub-Agents_Bridge` runs in the background automatically even when its GUI window is closed).
 2. If `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`:
-   - Automatically delegate subtasks to the Chrome worker accounts via `blindbox-broker` MCP **instead of** built-in `invoke_subagent` (even across multiple agents in parallel — Round-Robin distributes work evenly across all configured Chrome accounts).
+   - Automatically delegate subtasks to the Chrome worker accounts via `blindbox-broker` MCP **instead of** built-in `invoke_subagent` (Round-Robin distributes evenly across all accounts, prioritizing highest remaining usage first).
    - Use **`spawn_agents`** to launch 1 or multiple named sub-agents simultaneously (`agents: [{ name, role, task, read_files, write_files }]`, optionally `wait: true`), OR `dispatch_blindbox` -> `await_blindbox` -> `read_summary` -> inspect/apply -> `release_lock`.
    - Always pass canonical relative file paths in `read_files` / `write_files` (Pass-by-Reference; never inline full file contents into prompts). Workers never edit files directly; review `output_ref` and apply changes yourself, then call `release_lock`.
-3. If `app_active == false` (user closed `Sub-Agents_Bridge.exe`) or `auto_mcp_delegation == false` or `total_slots == 0`: proceed normally with standard IDE tools.
+   - **Workspace hygiene (`agent-workspace/`):** Store internal specs, scratch plans, and intermediate agent artifacts inside `<workspace>/agent-workspace/` (automatically marked hidden); place ONLY final user-facing deliverables outside `agent-workspace/` inside `<workspace>`.
+3. If `app_active == false` or `auto_mcp_delegation == false` or `total_slots == 0`: proceed normally with standard IDE tools.
 <!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->"#;
 
 pub fn global_gemini_rules_path() -> Option<PathBuf> {

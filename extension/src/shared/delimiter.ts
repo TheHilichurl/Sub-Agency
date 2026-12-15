@@ -25,7 +25,7 @@ Phản hồi của bạn sẽ được phân tích tự động bởi bộ tríc
 
 QUY TẮC ĐẦU RA BẮT BUỘC:
 1. Chỉ sử dụng thông tin từ yêu cầu bên dưới và các tệp ngữ cảnh đính kèm. KHÔNG bịa đặt tên hàm, đường dẫn tệp hoặc cấu trúc dữ liệu không có trong ngữ cảnh.
-2. Đặt TOÀN BỘ sản phẩm kỹ thuật bàn giao (code, patch, spec, hoặc phân tích) vào bên trong cặp thẻ sau (giữ nguyên tuyệt đối \`job_id\` và \`nonce\`, không đặt văn bản giao tiếp thừa bên trong thẻ):
+2. Đặt TOÀN BỘ sản phẩm kỹ thuật bàn giao (code, patch, spec, hoặc phân tích) vào bên trong cặp thẻ sau (giữ nguyên tuyệt đối \`job_id\` và \`nonce\`, không đặt văn bản giao tiếp thừa bên trong thẻ). Nếu đầu ra là mã nguồn (HTML/CSS/JS/TS/Rust/JSON...), BẮT BUỘC bọc trong 1 khối \`\`\`lang ... \`\`\` bên trong thẻ \`<blindbox_out>\` để trình duyệt không làm mất \`/**\` hoặc backtick:
 
 <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">
 [Nội dung kết quả bàn giao hoàn chỉnh]
@@ -152,11 +152,22 @@ export function parseWorkerResponse(
   // Suppress unused helper warning if any
   void escapeRegExp;
 
+  const rawArtifact = normalized.slice(matchedOutStart, outCloseIdx).trim();
+  const artifact = unwrapSingleOuterCodeFence(rawArtifact);
+
   return {
     kind: "success",
-    artifact: normalized.slice(matchedOutStart, outCloseIdx).trim(),
+    artifact,
     summary: matchedSummary.text,
   };
+}
+
+function unwrapSingleOuterCodeFence(text: string): string {
+  const m = text.match(/^```[a-zA-Z0-9_+-]*[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/);
+  if (m && typeof m[1] === "string") {
+    return m[1].trim();
+  }
+  return text;
 }
 
 export async function computeSha256Hex(content: string | Uint8Array): Promise<string> {

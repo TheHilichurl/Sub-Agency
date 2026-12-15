@@ -160,3 +160,65 @@ test("selectModel supports Neon High, Neon Low, and Carbon tiers accurately", as
   assert.equal(await adapter.selectModel("Carbon"), true);
   assert.equal(adapter.getActiveModelName(), "Gemini 4 Carbon");
 });
+
+test("selectModel supports 2-step Gemini 4 UI (Deeper analysis 4 Neon + Thinking level High)", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <bard-mode-switcher>
+          <button data-test-id="bard-mode-menu-button">Auto</button>
+        </bard-mode-switcher>
+        <div class="cdk-overlay-container" id="overlay"></div>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const picker = doc.querySelector("button[data-test-id='bard-mode-menu-button']");
+  const overlay = doc.getElementById("overlay");
+  let selectedModelText = "Auto";
+  let selectedLevel = "Low";
+
+  function openMainMenu() {
+    overlay.innerHTML = `
+      <div role="menu">
+        <div role="menuitem" id="m-auto">Auto Adapts to your needs</div>
+        <div role="menuitem" id="m-hydro">Everyday help 4 Hydrogen</div>
+        <div role="menuitem" id="m-neon">Deeper analysis New 4 Neon</div>
+        <div role="menuitem" id="m-level">Thinking level ${selectedLevel}</div>
+      </div>`;
+    doc.getElementById("m-hydro").addEventListener("click", () => {
+      selectedModelText = "4 Hydrogen";
+      picker.textContent = selectedModelText;
+      overlay.innerHTML = "";
+    });
+    doc.getElementById("m-neon").addEventListener("click", () => {
+      selectedModelText = `4 Neon (${selectedLevel})`;
+      picker.textContent = selectedModelText;
+    });
+    doc.getElementById("m-level").addEventListener("click", () => {
+      overlay.innerHTML = `
+        <div role="menu">
+          <div role="menuitemradio" id="lvl-low">Low Fast and efficient</div>
+          <div role="menuitemradio" id="lvl-med">Medium Balanced depth</div>
+          <div role="menuitemradio" id="lvl-high">High Extra thorough</div>
+        </div>`;
+      doc.getElementById("lvl-high").addEventListener("click", () => {
+        selectedLevel = "High";
+        selectedModelText = "4 Neon (High)";
+        picker.textContent = selectedModelText;
+        overlay.innerHTML = "";
+      });
+    });
+  }
+
+  picker.addEventListener("click", openMainMenu);
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+
+  assert.equal(await adapter.selectModel("4 Neon (High)"), true);
+  assert.equal(selectedModelText, "4 Neon (High)");
+  assert.equal(selectedLevel, "High");
+  assert.equal(adapter.getActiveModelName(), "4 Neon (High)");
+});

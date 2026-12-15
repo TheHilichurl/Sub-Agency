@@ -29,11 +29,23 @@ try {
 
 Write-Output "[3/4] Cleaning dist/ so only Sub-Agents_Bridge.exe exists..."
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-Get-Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -and $_.Path.StartsWith($DistDir, [System.StringComparison]::OrdinalIgnoreCase) } |
-    Stop-Process -Force
+Get-CimInstance Win32_Process -Filter "Name='Sub-Agents_Bridge.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.ExecutablePath -and
+        $_.ExecutablePath.StartsWith($DistDir, [System.StringComparison]::OrdinalIgnoreCase) -and
+        $_.CommandLine -notlike "*--mcp-shim*"
+    } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 300
-Get-ChildItem -Path $DistDir -Force | Remove-Item -Recurse -Force
+foreach ($item in (Get-ChildItem -Path $DistDir -Force)) {
+    try {
+        Remove-Item -Path $item.FullName -Recurse -Force -ErrorAction Stop
+    } catch {
+        # If locked by an active --mcp-shim or Chrome native host, rename out of dist/ into TEMP
+        $stale = Join-Path $env:TEMP ("Sub-Agents_Bridge.stale." + [guid]::NewGuid().ToString("N") + ".exe")
+        Move-Item -Path $item.FullName -Destination $stale -Force
+    }
+}
 
 $BuiltExe = Join-Path $DaemonDir "target\release\Sub-Agents_Bridge.exe"
 Copy-Item $BuiltExe $OutExe -Force

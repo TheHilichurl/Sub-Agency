@@ -76,3 +76,40 @@ test("computeSha256Hex matches standard SHA-256 vector", async () => {
     "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
   );
 });
+
+test("parseWorkerResponse unwraps outer code fence and DOM extractor preserves /** & backticks", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { extractResponsePreservingCode } = await import("../dist/lib/domAdapter.mjs");
+
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <model-response><message-content>
+        <p>&lt;blindbox_out job_id="job_code" nonce="bbx_cc11"&gt;</p>
+        <pre><code class="language-js">/** JSDoc preserved */\nconst fn = (x) =&gt; \`val:\${x}\`;</code></pre>
+        <p>&lt;/blindbox_out&gt;</p>
+        <p>&lt;blindbox_summary nonce="bbx_cc11"&gt;</p>
+        <p>- Code preserved</p>
+        <p>&lt;/blindbox_summary&gt;</p>
+      </message-content></model-response>
+    </body></html>`);
+
+  const msgEl = dom.window.document.querySelector("model-response message-content");
+  const extracted = extractResponsePreservingCode(msgEl);
+  const parsed = parseWorkerResponse(extracted, "job_code", "bbx_cc11");
+  assert.equal(parsed.kind, "success");
+  assert.ok(parsed.artifact.includes("/** JSDoc preserved */"));
+  assert.ok(parsed.artifact.includes("`val:${x}`"));
+
+  const fencedRaw = `<blindbox_out job_id="job_html" nonce="bbx_hh22">
+\`\`\`html
+<!DOCTYPE html>
+<html><body><h1>OK</h1></body></html>
+\`\`\`
+</blindbox_out>
+<blindbox_summary nonce="bbx_hh22">
+- Wrapped HTML unwrapped cleanly
+</blindbox_summary>`;
+  const parsedHtml = parseWorkerResponse(fencedRaw, "job_html", "bbx_hh22");
+  assert.equal(parsedHtml.kind, "success");
+  assert.equal(parsedHtml.artifact, "<!DOCTYPE html>\n<html><body><h1>OK</h1></body></html>");
+});

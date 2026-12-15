@@ -17,6 +17,13 @@ fn remaining_pct(s: &SlotRuntime) -> f64 {
         .unwrap_or(100.0)
 }
 
+fn remaining_requests_count(s: &SlotRuntime) -> u32 {
+    s.quota
+        .as_ref()
+        .and_then(|q| q.remaining_requests)
+        .unwrap_or(50)
+}
+
 fn state_rank(state: SlotState) -> u8 {
     match state {
         SlotState::Idle => 0,
@@ -49,17 +56,19 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
                 .partial_cmp(&remaining_pct(a))
                 .unwrap_or(Ordering::Equal)
         })
+        .then_with(|| remaining_requests_count(b).cmp(&remaining_requests_count(a)))
         .then_with(|| a.last_dispatched_at.cmp(&b.last_dispatched_at))
         .then_with(|| b.priority.cmp(&a.priority))
         .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| a.slot_id.cmp(&b.slot_id))
 }
 
-/// Selects the fairest ready/wakeable/launchable slot according to `LoadBalancingMode`.
+/// Selects the fairest ready/wakeable/launchable slot:
+/// Always distributes equally (Round-Robin across `jobs_dispatched`), prioritizing highest remaining usage first.
 pub fn select_fair_slot<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
-    mode: LoadBalancingMode,
+    _mode: LoadBalancingMode,
     allow_offline: bool,
 ) -> Option<&'a SlotRuntime> {
     let mut candidates: Vec<&SlotRuntime> = slots
@@ -71,10 +80,7 @@ pub fn select_fair_slot<'a>(
         })
         .collect();
 
-    candidates.sort_by(|a, b| match mode {
-        LoadBalancingMode::RoundRobin => sort_slot_round_robin(a, b),
-        LoadBalancingMode::PriorityFirst => sort_slot_priority_first(a, b),
-    });
+    candidates.sort_by(|a, b| sort_slot_round_robin(a, b));
     candidates.into_iter().next()
 }
 

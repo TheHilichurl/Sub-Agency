@@ -9,6 +9,8 @@ pub struct DiscoveredProfile {
     pub profile_directory: String,
     pub display_name: String,
     pub user_name: Option<String>,
+    #[serde(default)]
+    pub gaia_name: Option<String>,
 }
 
 pub fn parse_local_state_profiles(
@@ -40,12 +42,23 @@ pub fn parse_local_state_profiles(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let gaia_name = meta
+            .get("gaia_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                meta.get("gaia_given_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string);
         out.push(DiscoveredProfile {
             browser: browser.to_string(),
             user_data_dir: ud.clone(),
             profile_directory: dir_name.clone(),
             display_name,
             user_name,
+            gaia_name,
         });
     }
     out.sort_by(|a, b| {
