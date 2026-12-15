@@ -1444,7 +1444,10 @@ impl Broker {
 
         let artifact_str = String::from_utf8_lossy(artifact).to_string();
         let resolved_kind = result_kind.unwrap_or_else(|| {
-            if artifact_str.contains("<read_file path=") || artifact_str.contains("<list_dir path=")
+            if artifact_str.contains("<read_file path=")
+                || artifact_str.contains("<list_dir path=")
+                || artifact_str.contains("<grep_search query=")
+                || artifact_str.contains("<run_cmd cmd=")
             {
                 "request"
             } else if artifact_str.contains("<file_write path=")
@@ -1466,8 +1469,13 @@ impl Broker {
                 if meta.tool_turns < sys_cfg.max_worker_tool_turns {
                     match crud::parse_blindbox_requests(&artifact_str) {
                         Ok(reqs) => {
-                            let context_block =
-                                crud::fulfill_worker_requests(&meta.workspace_root, &reqs, 96 * 1024);
+                            let context_block = crud::fulfill_worker_requests_async(
+                                &meta.workspace_root,
+                                &reqs,
+                                sys_cfg.allow_worker_shell,
+                                96 * 1024,
+                            )
+                            .await;
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;

@@ -48,11 +48,13 @@ Phản hồi của bạn sẽ được hệ thống phân tích và áp dụng t
 PHẠM VI TỆP ĐƯỢC PHÉP GHI/SỬA/XÓA: ${scopeList}
 
 QUY TẮC ĐẦU RA BẮT BUỘC (CHỌN 1 TRONG 3 CHẾ ĐỘ SAU):
-A. NẾU THIẾU FILE THAM CHIẾU / CẦN XEM CẤU TRÚC THƯ MỤC TRƯỚC KHI CODE:
+A. NẾU THIẾU FILE THAM CHIẾU, CẦN TÌM CODE, HOẶC CẦN CHẠY LỆNH TERMINAL/TEST TRƯỚC KHI CHỐT:
 Không đoán mò. Xuất chính xác thẻ yêu cầu ngữ cảnh rồi DỪNG LẠI chờ vòng tiếp theo:
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
 <read_file path="relative/path/to/file.ts" />
 <list_dir path="relative/dir" />
+<grep_search query="searchText" path="src" />
+<run_cmd cmd="npm test" />
 </blindbox_request>
 
 B. KHI THỰC HIỆN TẠO / SỬA / VÁ / ĐỔI TÊN / XÓA TỆP (ƯU TIÊN):
@@ -159,7 +161,7 @@ function normalizeSanitizedTags(raw: string): string {
     return raw
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename)|search|replace|read_file|list_dir)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename)|search|replace|read_file|list_dir|grep_search|run_cmd)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }

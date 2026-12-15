@@ -116,6 +116,7 @@ pub struct BridgeSnapshot {
     pub storage_mode: StorageMode,
     pub load_balancing_mode: LoadBalancingMode,
     pub worker_write_mode: WorkerWriteMode,
+    pub allow_worker_shell: bool,
     pub hide_chrome_windows: bool,
     pub start_with_windows: bool,
     pub chrome_detected: bool,
@@ -172,6 +173,7 @@ impl BridgeUiService {
             storage_mode: sys.storage_mode,
             load_balancing_mode: sys.load_balancing_mode,
             worker_write_mode: sys.worker_write_mode,
+            allow_worker_shell: sys.allow_worker_shell,
             hide_chrome_windows: sys.hide_chrome_windows,
             start_with_windows: sys.start_with_windows,
             chrome_detected,
@@ -486,6 +488,14 @@ impl BridgeUiService {
             WorkerWriteMode::Staged => WorkerWriteMode::AutonomousCrud,
         };
         sys.worker_write_mode = next;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    pub fn toggle_allow_worker_shell(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.allow_worker_shell = !sys.allow_worker_shell;
+        let next = sys.allow_worker_shell;
         self.config.save_system(sys).map_err(|e| e.to_string())?;
         Ok(next)
     }
@@ -1723,6 +1733,40 @@ impl RunningState {
                                         });
 
                                         ui.add_space(2.0);
+                                        let shell_on = self.snapshot.allow_worker_shell;
+                                        if ui
+                                            .add_sized(
+                                                [inner_w, 26.0],
+                                                egui::Button::new(if shell_on {
+                                                    "Worker Shell & UI Test: ON"
+                                                } else {
+                                                    "Worker Shell & UI Test: OFF"
+                                                })
+                                                .fill(if shell_on {
+                                                    STATUS_OK_DARK
+                                                } else {
+                                                    BTN_IDLE
+                                                }),
+                                            )
+                                            .on_hover_text(
+                                                "Allows Chrome workers to run local terminal commands & UI test scripts (<run_cmd>) inside the workspace (destructive system commands are blocked)",
+                                            )
+                                            .clicked()
+                                        {
+                                            match self.svc.toggle_allow_worker_shell() {
+                                                Ok(v) => {
+                                                    self.toast = if v {
+                                                        "Worker Shell & UI Test enabled".into()
+                                                    } else {
+                                                        "Worker Shell & UI Test disabled".into()
+                                                    };
+                                                    self.reload_now();
+                                                }
+                                                Err(e) => self.toast = format!("Shell toggle error: {e}"),
+                                            }
+                                        }
+
+                                        ui.add_space(2.0);
                                         let auto_mcp_on = self.snapshot.auto_mcp_delegation;
                                         let auto_mcp_btn = egui::Button::new(
                                             egui::RichText::new(if auto_mcp_on {
@@ -1784,6 +1828,14 @@ impl RunningState {
                                             .color(TEXT_MUTED),
                                         )
                                         .on_hover_text(dir_str);
+                                        ui.label(
+                                            egui::RichText::new("VS Code Terminal CLI: orbit \"<task>\"")
+                                                .small()
+                                                .color(ACCENT_VIOLET_SOFT),
+                                        )
+                                        .on_hover_text(
+                                            "Open any VS Code Terminal and run: orbit \"your task\" (auto-added to User PATH)",
+                                        );
 
                                         if !self.toast.is_empty() {
                                             ui.label(

@@ -659,6 +659,104 @@ pub fn sync_windows_startup(_exe_path: &Path, _enabled: bool) -> std::io::Result
     Ok(())
 }
 
+/// Installs `<app_data_dir>/orbit.cmd` (live-streaming CLI wrapper for VS Code Terminal / PowerShell)
+/// and ensures `<app_data_dir>` is on the current user's PATH (`HKCU\Environment\Path`).
+pub fn install_cli_wrapper_and_path(app_data_dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(app_data_dir)?;
+    let cmd_path = app_data_dir.join("orbit.cmd");
+    let wrapper = "@echo off\r\n\
+setlocal\r\n\
+set \"ORBIT_CLI_ARGS=%*\"\r\n\
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$p = New-Object System.Diagnostics.ProcessStartInfo; $p.FileName = '%~dp0OrbitAgents.exe'; $p.Arguments = '--cli ' + $env:ORBIT_CLI_ARGS; $p.UseShellExecute = $false; $p.RedirectStandardOutput = $true; $p.RedirectStandardError = $true; $p.StandardOutputEncoding = [System.Text.Encoding]::UTF8; $p.StandardErrorEncoding = [System.Text.Encoding]::UTF8; $proc = [System.Diagnostics.Process]::Start($p); while (-not $proc.StandardOutput.EndOfStream) { Write-Host $proc.StandardOutput.ReadLine() }; $err = $proc.StandardError.ReadToEnd(); if ($err) { [Console]::Error.Write($err) }; $proc.WaitForExit(); exit $proc.ExitCode\"\r\n";
+    std::fs::write(&cmd_path, wrapper.as_bytes())?;
+
+    #[cfg(windows)]
+    {
+        let _ = ensure_dir_in_user_path_win32(app_data_dir);
+    }
+    Ok(cmd_path)
+}
+
+#[cfg(windows)]
+fn ensure_dir_in_user_path_win32(dir: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        REG_EXPAND_SZ,
+    };
+
+    let dir_str = dir.to_string_lossy().trim_end_matches('\\').to_string();
+    let subkey: Vec<u16> = OsStr::new("Environment")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new("Path")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey) != 0 {
+            return Ok(());
+        }
+        let mut reg_type: u32 = 0;
+        let mut bytes_len: u32 = 0;
+        let mut current = String::new();
+        if RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut bytes_len,
+        ) == 0
+            && bytes_len >= 2
+        {
+            let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bytes_len,
+            ) == 0
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                current = String::from_utf16_lossy(&buf[..end]);
+            }
+        }
+
+        let already_in = current
+            .split(';')
+            .any(|seg| seg.trim().trim_end_matches('\\').eq_ignore_ascii_case(&dir_str));
+        if !already_in {
+            let next = if current.trim().is_empty() {
+                dir_str
+            } else {
+                format!("{};{}", current.trim_end_matches(';'), dir_str)
+            };
+            let wide: Vec<u16> = OsStr::new(&next)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let _ = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_EXPAND_SZ,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+        }
+        let _ = RegCloseKey(hkey);
+    }
+    Ok(())
+}
+
 pub fn check_profile_extension_installed(
     user_data_dir: &Path,
     profile_dir: &str,
@@ -853,6 +951,7 @@ pub fn run_zero_touch_bootstrap(
             let _ = sync_global_auto_mcp_rule(&rules_path, auto_mcp_enabled);
         }
         let _ = sync_windows_startup(&effective_exe, start_with_win);
+        let _ = install_cli_wrapper_and_path(app_data_dir);
     }
 
     Ok(BootstrapSummary {

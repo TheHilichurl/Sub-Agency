@@ -529,6 +529,321 @@ async fn run_status_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+#[cfg(windows)]
+async fn cli_mcp_call(
+    reader: &mut BufReader<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+    writer: &mut tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
+    id: u64,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments
+        }
+    });
+    let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    writer.write_all(&line).await.map_err(|e| e.to_string())?;
+    writer.flush().await.map_err(|e| e.to_string())?;
+
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await.map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("OrbitAgents bridge closed connection unexpectedly".into());
+    }
+    let val: serde_json::Value = serde_json::from_str(resp_line.trim()).map_err(|e| e.to_string())?;
+    if let Some(err) = val.get("error") {
+        return Err(err.to_string());
+    }
+    if val["result"]["isError"].as_bool() == Some(true) {
+        let msg = val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("tool call failed");
+        return Err(msg.to_string());
+    }
+    Ok(val["result"]["structuredContent"].clone())
+}
+
+fn print_cli_help() {
+    println!("OrbitAgents CLI — Plug & Play Multi-Account Token Pool for VS Code Terminal");
+    println!();
+    println!("Usage:");
+    println!("  orbit \"<your task>\"                  Run with Web Orchestrator (auto-splits across Chrome accounts)");
+    println!("  orbit run \"<task>\" [--direct] [--write \"src/**\"] [--verify \"npm test\"]");
+    println!("  orbit status                         Show live OrbitAgents status & enabled Chrome accounts");
+    println!("  orbit rollback <job_id>              Undo all file changes made by a job");
+    println!("  orbit help                           Show this guide");
+}
+
+async fn run_cli_mode(cli_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if cli_args.is_empty()
+        || matches!(cli_args[0].as_str(), "help" | "-h" | "--help")
+    {
+        print_cli_help();
+        return Ok(());
+    }
+
+    let pipe_name = std::env::var("BLINDBOX_MCP_PIPE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MCP_PIPE_NAME.to_string());
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    #[cfg(windows)]
+    {
+        let Some((mut reader, mut writer)) = try_connect_live_pipe(&pipe_name, &cwd).await else {
+            println!("[OrbitAgents] Bridge is not running.");
+            println!("  -> Please open OrbitAgents.exe first and turn ON at least 1 Chrome account.");
+            return Ok(());
+        };
+
+        let first = cli_args[0].as_str();
+        if first == "status" {
+            let caps = cli_mcp_call(&mut reader, &mut writer, 1, "list_capabilities", json!({}))
+                .await
+                .map_err(std::io::Error::other)?;
+            println!("OrbitAgents Status : ONLINE");
+            println!("  Workspace        : {}", cwd.display());
+            println!(
+                "  Chrome Accounts  : {} enabled (idle: {}, busy: {}, hibernated: {}, quarantined: {})",
+                caps["total_slots"].as_u64().unwrap_or(0),
+                caps["idle"].as_u64().unwrap_or(0),
+                caps["busy"].as_u64().unwrap_or(0),
+                caps["hibernated"].as_u64().unwrap_or(0),
+                caps["quarantined"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "  Model            : {}",
+                caps["selected_model"].as_str().unwrap_or("4 Neon")
+            );
+            println!(
+                "  Worker Mode      : {}",
+                caps["worker_write_mode"].as_str().unwrap_or("autonomous_crud")
+            );
+            println!(
+                "  Hide Chrome      : {}",
+                caps["hide_chrome_windows"].as_bool().unwrap_or(true)
+            );
+            return Ok(());
+        }
+
+        if first == "rollback" {
+            let Some(jid) = cli_args.get(1) else {
+                println!("Usage: orbit rollback <job_id>");
+                return Ok(());
+            };
+            let res = cli_mcp_call(
+                &mut reader,
+                &mut writer,
+                1,
+                "rollback_blindbox",
+                json!({ "job_id": jid }),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+            println!("[OrbitAgents] Rolled back job {jid}:");
+            if let Some(arr) = res["restored_files"].as_array() {
+                for f in arr {
+                    if let Some(s) = f.as_str() {
+                        println!("  {s}");
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Parse: orbit ["run"] <task...> [--direct] [--write <glob>] [--verify <cmd>]
+        let start_idx = if first == "run" { 1 } else { 0 };
+        let mut task_parts: Vec<String> = Vec::new();
+        let mut write_files: Vec<String> = Vec::new();
+        let mut verify_cmd: Option<String> = None;
+        let mut direct = false;
+
+        let mut i = start_idx;
+        while i < cli_args.len() {
+            match cli_args[i].as_str() {
+                "--direct" => {
+                    direct = true;
+                    i += 1;
+                }
+                "--write" => {
+                    if let Some(v) = cli_args.get(i + 1) {
+                        write_files.push(v.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                "--verify" => {
+                    if let Some(v) = cli_args.get(i + 1) {
+                        verify_cmd = Some(v.clone());
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                other => {
+                    task_parts.push(other.to_string());
+                    i += 1;
+                }
+            }
+        }
+        let task = task_parts.join(" ").trim().to_string();
+        if task.is_empty() {
+            print_cli_help();
+            return Ok(());
+        }
+        if write_files.is_empty() {
+            write_files.push("*".to_string());
+        }
+
+        let caps = cli_mcp_call(&mut reader, &mut writer, 1, "list_capabilities", json!({}))
+            .await
+            .map_err(std::io::Error::other)?;
+        let total_slots = caps["total_slots"].as_u64().unwrap_or(0);
+        if total_slots == 0 || caps["master_switch"].as_bool() != Some(true) {
+            println!("[OrbitAgents] No active Chrome accounts ready (total_slots={total_slots}).");
+            println!("  -> Open OrbitAgents and turn ON at least 1 Chrome account, then try again.");
+            return Ok(());
+        }
+
+        let use_web_orches = !direct && total_slots >= 2;
+        println!(
+            "[OrbitAgents] Workspace: {} | Accounts: {} | Mode: {}",
+            cwd.display(),
+            total_slots,
+            if use_web_orches {
+                "Web Orchestrator (Parallel)"
+            } else {
+                "Direct Autonomous Worker"
+            }
+        );
+
+        let mut agents_to_run: Vec<serde_json::Value> = Vec::new();
+        if use_web_orches {
+            println!("[1/2] Scanning workspace & planning subtasks via Web Architect...");
+            let scan = cli_mcp_call(
+                &mut reader,
+                &mut writer,
+                2,
+                "scan_workspace",
+                json!({ "max_depth": 4, "max_entries": 250 }),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+            let tree = scan["tree_text"].as_str().unwrap_or("");
+            let plan_prompt = format!(
+                "You are a Web Orchestrator Architect. Decompose the user goal into 1 to {} independent parallel subtasks with NON-OVERLAPPING write_files.\n\
+                 Output ONLY a valid JSON array inside <blindbox_out>:\n\
+                 [{{\"name\":\"sub1\",\"role\":\"coder\",\"task\":\"...\",\"read_files\":[],\"write_files\":[\"...\"]}}]\n\n\
+                 Workspace tree:\n{tree}\n\nUser goal:\n{task}",
+                total_slots.min(5)
+            );
+            let plan_res = cli_mcp_call(
+                &mut reader,
+                &mut writer,
+                3,
+                "spawn_agents",
+                json!({
+                    "wait": true,
+                    "timeout_sec": 300,
+                    "agents": [{
+                        "name": "web_architect",
+                        "role": "coder",
+                        "task": plan_prompt,
+                        "read_files": [],
+                        "write_files": []
+                    }]
+                }),
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+
+            if let Some(out_ref) = plan_res["completed"][0]["output_ref"].as_str() {
+                if let Ok(raw_plan) = std::fs::read_to_string(out_ref) {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(raw_plan.trim())
+                    {
+                        for mut item in parsed {
+                            if let Some(obj) = item.as_object_mut() {
+                                if let Some(ref vc) = verify_cmd {
+                                    obj.entry("verify_cmd").or_insert_with(|| json!(vc));
+                                }
+                                agents_to_run.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if agents_to_run.is_empty() {
+            agents_to_run.push(json!({
+                "name": "worker_1",
+                "role": "coder",
+                "task": task,
+                "read_files": [],
+                "write_files": write_files,
+                "verify_cmd": verify_cmd,
+            }));
+        }
+
+        println!(
+            "[2/2] Running {} autonomous Chrome worker(s) in parallel...",
+            agents_to_run.len()
+        );
+        let run_res = cli_mcp_call(
+            &mut reader,
+            &mut writer,
+            4,
+            "spawn_agents",
+            json!({
+                "wait": true,
+                "timeout_sec": 300,
+                "agents": agents_to_run
+            }),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+
+        println!("\n=== OrbitAgents Result ===");
+        if let Some(done) = run_res["completed"].as_array() {
+            for item in done {
+                let jid = item["job_id"].as_str().unwrap_or("");
+                let vstat = item["verify_status"].as_str().unwrap_or("DONE");
+                let summary = item["summary"].as_str().unwrap_or("");
+                println!("  [OK] {jid} | Verify: {vstat}");
+                if let Some(files) = item["applied_files"].as_array() {
+                    for f in files {
+                        if let Some(fs) = f.as_str() {
+                            println!("       {fs}");
+                        }
+                    }
+                }
+                if !summary.trim().is_empty() {
+                    println!("       Summary: {}", summary.replace('\n', " "));
+                }
+            }
+        }
+        if let Some(failed) = run_res["failed"].as_array() {
+            for item in failed {
+                let jid = item["job_id"].as_str().unwrap_or("");
+                let err = item["error_code"].as_str().unwrap_or("FAILED");
+                println!("  [FAIL] {jid} | Error: {err}");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_name, cwd);
+    }
+    Ok(())
+}
+
 struct StartedBridgeGuard {
     rt: tokio::runtime::Runtime,
     tray: Option<SystemTrayHandle>,
@@ -867,6 +1182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_mcp_shim = args.iter().skip(1).any(|a| a == "--mcp-shim");
     let is_uninstall = args.iter().skip(1).any(|a| a == "--uninstall");
     let is_status = args.iter().skip(1).any(|a| a == "--status");
+    let is_cli = args.iter().skip(1).any(|a| a == "--cli");
 
     if is_native_host {
         let rt = tokio::runtime::Runtime::new()?;
@@ -879,6 +1195,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(err) = rt.block_on(run_mcp_shim_mode(&args)) {
             tracing::error!(error = %err, "mcp shim mode failed");
             return Err(err);
+        }
+    } else if is_cli {
+        let rt = tokio::runtime::Runtime::new()?;
+        let cli_args: Vec<String> = args
+            .iter()
+            .skip(1)
+            .filter(|a| *a != "--cli")
+            .cloned()
+            .collect();
+        if let Err(err) = rt.block_on(run_cli_mode(&cli_args)) {
+            eprintln!("[OrbitAgents] Error: {err}");
+            std::process::exit(1);
         }
     } else if is_uninstall {
         run_uninstall_mode(&resolve_app_data_dir())?;

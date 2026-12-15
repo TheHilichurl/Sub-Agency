@@ -43,6 +43,13 @@ pub enum WorkerContextRequest {
     ListDir {
         path: String,
     },
+    GrepSearch {
+        query: String,
+        path: Option<String>,
+    },
+    RunCmd {
+        cmd: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,7 +202,12 @@ fn strip_edge_single_newline(raw: &str) -> String {
 }
 
 fn unescape_crud_tags(raw: &str) -> String {
-    if raw.contains("&lt;file_") || raw.contains("&lt;read_file") || raw.contains("&lt;list_dir") {
+    if raw.contains("&lt;file_")
+        || raw.contains("&lt;read_file")
+        || raw.contains("&lt;list_dir")
+        || raw.contains("&lt;grep_search")
+        || raw.contains("&lt;run_cmd")
+    {
         let mut out = raw.replace("&quot;", "\"");
         for tag in [
             "blindbox_ops",
@@ -208,6 +220,8 @@ fn unescape_crud_tags(raw: &str) -> String {
             "replace",
             "read_file",
             "list_dir",
+            "grep_search",
+            "run_cmd",
         ] {
             let open_pat = format!("&lt;{tag}");
             let open_rep = format!("<{tag}");
@@ -366,7 +380,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
     let text = unescape_crud_tags(raw_xml);
     let mut requests = Vec::new();
     let mut cursor = 0usize;
-    let tags = ["<read_file", "<list_dir"];
+    let tags = ["<read_file", "<list_dir", "<grep_search", "<run_cmd"];
 
     while cursor < text.len() {
         let next = tags
@@ -405,13 +419,33 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     requests.push(WorkerContextRequest::ListDir { path });
                 }
             }
+            "<grep_search" => {
+                if let Some(query) = attrs.get("query").cloned() {
+                    if !query.trim().is_empty() {
+                        requests.push(WorkerContextRequest::GrepSearch {
+                            query,
+                            path: attrs.get("path").cloned().filter(|p| !p.trim().is_empty()),
+                        });
+                    }
+                }
+            }
+            "<run_cmd" => {
+                if let Some(cmd) = attrs.get("cmd").cloned() {
+                    if !cmd.trim().is_empty() {
+                        requests.push(WorkerContextRequest::RunCmd { cmd });
+                    }
+                }
+            }
             _ => {}
         }
         cursor = gt_idx + 1;
     }
 
     if requests.is_empty() {
-        return Err("no valid <read_file> or <list_dir> tags found in <blindbox_request>".into());
+        return Err(
+            "no valid <read_file>, <list_dir>, <grep_search>, or <run_cmd> tags found in <blindbox_request>"
+                .into(),
+        );
     }
     Ok(requests)
 }
@@ -1061,9 +1095,173 @@ pub fn fulfill_worker_requests(
                     }
                 }
             }
+            WorkerContextRequest::GrepSearch { query, path } => {
+                let res = grep_workspace_files(&canon_ws, query, path.as_deref(), 60);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::RunCmd { cmd } => {
+                out.push_str(&format!(
+                    "\n--- RUN_CMD `{cmd}` SKIPPED (use async fulfill_worker_requests_async) ---\n"
+                ));
+            }
         }
     }
 
+    out
+}
+
+pub fn is_dangerous_shell_command(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.to_ascii_lowercase();
+    let blocked: &[(&str, &str)] = &[
+        ("format ", "disk formatting is forbidden"),
+        ("diskpart", "diskpart is forbidden"),
+        ("bcdedit", "bcdedit is forbidden"),
+        ("shutdown", "system shutdown/restart is forbidden"),
+        ("restart-computer", "system restart is forbidden"),
+        ("stop-computer", "system shutdown is forbidden"),
+        ("rm -rf /", "root filesystem deletion is forbidden"),
+        ("del /s /q c:\\", "recursive C:\\ deletion is forbidden"),
+        ("rd /s /q c:\\", "recursive C:\\ removal is forbidden"),
+        ("remove-item -recurse -force c:\\", "recursive C:\\ removal is forbidden"),
+        ("reg delete", "registry deletion is forbidden"),
+        ("cipher /w", "disk wiping is forbidden"),
+    ];
+    for (pat, reason) in blocked {
+        if lower.contains(pat) {
+            return Some(*reason);
+        }
+    }
+    None
+}
+
+fn grep_workspace_files(
+    canon_ws: &Path,
+    query: &str,
+    subpath: Option<&str>,
+    max_matches: usize,
+) -> String {
+    let q_lower = query.to_ascii_lowercase();
+    if q_lower.trim().is_empty() {
+        return "\n--- GREP ERROR: empty query ---\n".to_string();
+    }
+    let start_dir = match subpath {
+        Some(p) if !p.trim().is_empty() => match normalize_rel_path(p, true) {
+            Ok(rel) if rel.is_empty() => canon_ws.to_path_buf(),
+            Ok(rel) if !is_sensitive_or_reserved_path(&rel) => canon_ws.join(rel),
+            Ok(rel) => {
+                return format!("\n--- GREP '{query}' ERROR: path '{rel}' blocked ---\n");
+            }
+            Err(e) => return format!("\n--- GREP '{query}' ERROR: {e} ---\n"),
+        },
+        _ => canon_ws.to_path_buf(),
+    };
+
+    let mut matches = Vec::new();
+    fn walk_grep(
+        ws: &Path,
+        dir: &Path,
+        q_lower: &str,
+        max_matches: usize,
+        out: &mut Vec<String>,
+    ) {
+        if out.len() >= max_matches {
+            return;
+        }
+        if dir.is_file() {
+            if let Ok(rel) = dir.strip_prefix(ws) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if !is_sensitive_or_reserved_path(&rel_s) {
+                    if let Ok(bytes) = std::fs::read(dir) {
+                        if bytes.len() <= 512 * 1024 && !bytes.iter().take(512).any(|b| *b == 0) {
+                            let txt = String::from_utf8_lossy(&bytes);
+                            for (idx, line) in txt.lines().enumerate() {
+                                if line.to_ascii_lowercase().contains(q_lower) {
+                                    let trimmed: String = line.trim().chars().take(180).collect();
+                                    out.push(format!("{rel_s}:{}: {trimmed}", idx + 1));
+                                    if out.len() >= max_matches {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if out.len() >= max_matches {
+                return;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_dir() {
+                if should_skip_scan_dir(name) {
+                    continue;
+                }
+                walk_grep(ws, &p, q_lower, max_matches, out);
+            } else {
+                walk_grep(ws, &p, q_lower, max_matches, out);
+            }
+        }
+    }
+
+    walk_grep(canon_ws, &start_dir, &q_lower, max_matches, &mut matches);
+    if matches.is_empty() {
+        format!("\n--- GREP '{query}': 0 matches ---\n")
+    } else {
+        format!(
+            "\n--- GREP '{query}' ({} match(es)) ---\n{}\n",
+            matches.len(),
+            matches.join("\n")
+        )
+    }
+}
+
+pub async fn fulfill_worker_requests_async(
+    workspace_root: &Path,
+    requests: &[WorkerContextRequest],
+    allow_shell: bool,
+    max_total_bytes: usize,
+) -> String {
+    let mut non_cmd = Vec::new();
+    let mut cmds = Vec::new();
+    for r in requests {
+        match r {
+            WorkerContextRequest::RunCmd { cmd } => cmds.push(cmd.clone()),
+            other => non_cmd.push(other.clone()),
+        }
+    }
+    let mut out = if non_cmd.is_empty() {
+        String::from("[REQUESTED CONTEXT]\n")
+    } else {
+        fulfill_worker_requests(workspace_root, &non_cmd, max_total_bytes)
+    };
+
+    for cmd in cmds {
+        if !allow_shell {
+            out.push_str(&format!(
+                "\n--- RUN_CMD `{cmd}` BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n"
+            ));
+            continue;
+        }
+        if let Some(reason) = is_dangerous_shell_command(&cmd) {
+            out.push_str(&format!(
+                "\n--- RUN_CMD `{cmd}` BLOCKED: {reason} ---\n"
+            ));
+            continue;
+        }
+        let res = run_verify_command(workspace_root, &cmd, 45).await;
+        out.push_str(&format!(
+            "\n--- RUN_CMD `{}` (exit {}, {}ms) ---\n{}\n",
+            res.command, res.exit_code, res.duration_ms, res.output_excerpt
+        ));
+    }
     out
 }
 
