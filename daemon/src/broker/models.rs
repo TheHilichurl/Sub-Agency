@@ -108,6 +108,37 @@ impl SlotState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum QuotaStatus {
+    Ok,
+    Low,
+    Exhausted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaInfo {
+    pub status: QuotaStatus,
+    #[serde(default)]
+    pub remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub remaining_requests: Option<u32>,
+    #[serde(default)]
+    pub limit_requests: Option<u32>,
+    #[serde(default)]
+    pub used_in_window: u32,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub raw_label: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotRuntime {
     pub slot_id: String,
@@ -125,6 +156,8 @@ pub struct SlotRuntime {
     pub last_heartbeat: Option<DateTime<Utc>>,
     pub idle_since: Option<DateTime<Utc>>,
     pub quarantine_reason: Option<String>,
+    #[serde(default)]
+    pub quota: Option<QuotaInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

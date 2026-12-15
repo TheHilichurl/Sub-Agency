@@ -2,7 +2,7 @@ pub mod assets;
 
 use crate::bootstrap::assets::{extract_embedded_assets, AssetExtractReport};
 use crate::config::{SlotDefinition, SlotsConfig};
-use crate::desktop::profiles::{discover_browser_profiles, DiscoveredProfile};
+use crate::desktop::launcher::BrowserLauncher;
 use crate::native_msg::{install_native_host_manifest, PINNED_EXTENSION_ID};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -47,7 +47,7 @@ pub fn resolve_app_data_dir() -> PathBuf {
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local.trim()).join("BlindboxBridge");
+            return PathBuf::from(local.trim()).join("Sub-Agents_Bridge");
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
@@ -74,58 +74,21 @@ pub fn provision_native_messaging(
     )
 }
 
+/// Initializes an empty `slots.toml` if none exists yet.
+/// Profiles are added one-by-one via the guided Dashboard flow rather than bulk-dumped.
 pub fn provision_initial_slots(config_dir: &Path) -> Result<usize, std::io::Error> {
     let slots_path = config_dir.join("slots.toml");
     if slots_path.is_file() {
-        if let Ok(existing_str) = std::fs::read_to_string(&slots_path) {
-            if let Ok(parsed) = toml::from_str::<SlotsConfig>(&existing_str) {
-                if !parsed.slots.is_empty() {
-                    return Ok(0);
-                }
-            }
-        }
+        return Ok(0);
     }
 
-    let discovered = discover_browser_profiles();
-    let mut seen_dirs = std::collections::HashSet::new();
-    let slots: Vec<SlotDefinition> = discovered
-        .iter()
-        .filter(|p| seen_dirs.insert(p.profile_directory.clone()))
-        .enumerate()
-        .map(|(idx, p)| {
-            let lower_name = p.display_name.to_ascii_lowercase();
-            let lower_dir = p.profile_directory.to_ascii_lowercase();
-            let auto_enable = lower_name.contains("worker")
-                || lower_name.contains("blindbox")
-                || lower_dir.contains("worker")
-                || lower_dir.contains("blindbox");
-
-            let clean_dir: String = p
-                .profile_directory
-                .to_ascii_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            SlotDefinition {
-                slot_id: format!("slot_{}_{}_{}", p.browser, clean_dir, idx + 1),
-                profile_directory: p.profile_directory.clone(),
-                role: "coder".to_string(),
-                proxy_url: None,
-                priority: 10,
-                enabled: auto_enable,
-                target_url: Some("https://gemini.google.com/app".to_string()),
-            }
-        })
-        .collect();
-
-    let count = slots.len();
-    let cfg = SlotsConfig { slots };
+    let cfg = SlotsConfig { slots: Vec::new() };
     let toml_str = toml::to_string_pretty(&cfg).map_err(std::io::Error::other)?;
     std::fs::create_dir_all(config_dir)?;
     let tmp = slots_path.with_extension("toml.tmp");
     std::fs::write(&tmp, toml_str)?;
     std::fs::rename(tmp, &slots_path)?;
-    Ok(count)
+    Ok(0)
 }
 
 pub fn build_single_exe_mcp_entry(exe_path: &Path) -> Value {
@@ -323,39 +286,33 @@ pub fn check_profile_extension_installed(
 }
 
 pub fn check_extension_readiness(slots: &[SlotDefinition]) -> Vec<ProfileExtensionReadiness> {
-    let discovered: Vec<DiscoveredProfile> = discover_browser_profiles();
+    check_extension_readiness_in_dir(
+        slots,
+        BrowserLauncher::default_chrome_user_data_dir().as_deref(),
+    )
+}
+
+pub fn check_extension_readiness_in_dir(
+    slots: &[SlotDefinition],
+    user_data_dir: Option<&Path>,
+) -> Vec<ProfileExtensionReadiness> {
+    let ud_str = user_data_dir.map(|p| p.to_string_lossy().to_string());
     slots
         .iter()
         .map(|slot| {
-            let matching: Vec<&DiscoveredProfile> = discovered
-                .iter()
-                .filter(|d| d.profile_directory == slot.profile_directory)
-                .collect();
-
-            let mut installed = false;
-            let mut browser = "chrome".to_string();
-            let mut user_data_dir = None;
-
-            if let Some(first) = matching.first() {
-                browser = first.browser.clone();
-                user_data_dir = Some(first.user_data_dir.clone());
-            }
-            for d in matching {
-                if check_profile_extension_installed(
-                    Path::new(&d.user_data_dir),
-                    &d.profile_directory,
-                    PINNED_EXTENSION_ID,
-                ) {
-                    installed = true;
-                    browser = d.browser.clone();
-                    user_data_dir = Some(d.user_data_dir.clone());
-                    break;
-                }
-            }
+            let installed = user_data_dir
+                .map(|ud| {
+                    check_profile_extension_installed(
+                        ud,
+                        &slot.profile_directory,
+                        PINNED_EXTENSION_ID,
+                    )
+                })
+                .unwrap_or(false);
 
             ProfileExtensionReadiness {
                 slot_id: slot.slot_id.clone(),
-                browser,
+                browser: "chrome".to_string(),
                 profile_directory: slot.profile_directory.clone(),
                 enabled: slot.enabled,
                 installed,
@@ -364,7 +321,7 @@ pub fn check_extension_readiness(slots: &[SlotDefinition]) -> Vec<ProfileExtensi
                 } else {
                     "Needs 1-Time Load".to_string()
                 },
-                user_data_dir,
+                user_data_dir: ud_str.clone(),
             }
         })
         .collect()

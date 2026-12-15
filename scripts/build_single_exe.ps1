@@ -3,9 +3,9 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ExtDir = Join-Path $RepoRoot "extension"
 $DaemonDir = Join-Path $RepoRoot "daemon"
 $DistDir = Join-Path $RepoRoot "dist"
-$OutExe = Join-Path $DistDir "BlindboxBridge.exe"
+$OutExe = Join-Path $DistDir "Sub-Agents_Bridge.exe"
 
-Write-Output "[1/3] Typechecking, building, and testing Extension MV3..."
+Write-Output "[1/4] Typechecking, building, and testing Extension MV3..."
 Push-Location $ExtDir
 try {
     npm run typecheck
@@ -18,18 +18,32 @@ try {
     Pop-Location
 }
 
-Write-Output "[2/3] Building single consolidated release binary BlindboxBridge.exe..."
+Write-Output "[2/4] Building single consolidated release binary Sub-Agents_Bridge.exe..."
 Push-Location $DaemonDir
 try {
-    cargo build --release --bin BlindboxBridge
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release --bin BlindboxBridge failed" }
+    cargo build --release --bin Sub-Agents_Bridge
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release --bin Sub-Agents_Bridge failed" }
 } finally {
     Pop-Location
 }
 
+Write-Output "[3/4] Cleaning dist/ so only Sub-Agents_Bridge.exe exists..."
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-$BuiltExe = Join-Path $DaemonDir "target\release\BlindboxBridge.exe"
+Get-Process -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path.StartsWith($DistDir, [System.StringComparison]::OrdinalIgnoreCase) } |
+    Stop-Process -Force
+Start-Sleep -Milliseconds 300
+Get-ChildItem -Path $DistDir -Force | Remove-Item -Recurse -Force
+
+$BuiltExe = Join-Path $DaemonDir "target\release\Sub-Agents_Bridge.exe"
 Copy-Item $BuiltExe $OutExe -Force
+
+# Verify dist/ contains strictly 1 file
+$distItems = Get-ChildItem -Path $DistDir -Force
+if ($distItems.Count -ne 1 -or $distItems[0].Name -ne "Sub-Agents_Bridge.exe") {
+    Write-Error "dist/ must contain strictly Sub-Agents_Bridge.exe"
+    exit 1
+}
 
 # Verify PE Subsystem == 2 (WINDOWS_GUI)
 $bytes = [System.IO.File]::ReadAllBytes($OutExe)
@@ -42,7 +56,7 @@ if ($subsystem -ne 2) {
 }
 
 $info = Get-Item $OutExe
-Write-Output "[3/3] Single executable ready:"
+Write-Output "[4/4] Single executable ready:"
 Write-Output ("  Path      : " + $info.FullName)
 Write-Output ("  Size      : " + $info.Length + " bytes (" + [math]::Round($info.Length / 1MB, 2) + " MB)")
 Write-Output ("  Subsystem : " + $subsystem + " (WINDOWS_GUI)")

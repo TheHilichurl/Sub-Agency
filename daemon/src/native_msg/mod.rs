@@ -258,14 +258,7 @@ impl NativeMessagingMultiplexer {
         if let Some(slot_id) = bound_slot_id {
             self.connections.write().await.remove(&slot_id);
             if let Some(broker) = self.broker() {
-                let _ = broker
-                    .handle_slot_alert(
-                        &slot_id,
-                        None,
-                        "SESSION_EXPIRED",
-                        "Native Messaging connection closed unexpectedly",
-                    )
-                    .await;
+                let _ = broker.handle_slot_disconnected(&slot_id).await;
             }
         }
         writer_task.abort();
@@ -326,9 +319,17 @@ impl NativeMessagingMultiplexer {
                 tab_id,
                 active_job_id: _,
                 heap_mb,
+                quota,
             } => {
                 broker
-                    .record_heartbeat(&slot_id, state, tab_id, heap_mb)
+                    .record_heartbeat_with_quota(&slot_id, state, tab_id, heap_mb, quota)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            ExtToDaemonMessage::QuotaUpdate { slot_id, quota } => {
+                broker
+                    .record_quota_update(&slot_id, quota)
                     .await
                     .map_err(|e| e.to_string())?;
                 Ok(())
@@ -451,6 +452,16 @@ impl NativeMessagingMultiplexer {
                 Ok(())
             }
         }
+    }
+
+    pub async fn request_quota_probe(&self, slot_id: &str) -> Result<(), String> {
+        self.send_to_slot(
+            slot_id,
+            DaemonToExtMessage::ProbeQuota {
+                slot_id: slot_id.to_string(),
+            },
+        )
+        .await
     }
 
     async fn send_to_slot(&self, slot_id: &str, msg: DaemonToExtMessage) -> Result<(), String> {
@@ -632,7 +643,7 @@ pub fn build_native_host_manifest(
 ) -> NativeHostManifest {
     NativeHostManifest {
         name: "com.blindbox.broker".to_string(),
-        description: "Blindbox Broker Local Native Messaging Host".to_string(),
+        description: "Sub-Agents Bridge Local Native Messaging Host".to_string(),
         path: exe_path.to_string_lossy().to_string(),
         host_type: "stdio".to_string(),
         allowed_origins: vec![format!("chrome-extension://{extension_id}/")],
@@ -670,10 +681,7 @@ pub fn uninstall_native_host_registry() -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
 
-    let subkeys = [
-        r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker",
-        r"Software\Microsoft\Edge\NativeMessagingHosts\com.blindbox.broker",
-    ];
+    let subkeys = [r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker"];
     for subkey in subkeys {
         let subkey_wide: Vec<u16> = OsStr::new(subkey)
             .encode_wide()
@@ -699,10 +707,7 @@ fn register_host_in_windows_registry(manifest_path: &Path) -> std::io::Result<()
         RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
     };
 
-    let subkeys = [
-        r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker",
-        r"Software\Microsoft\Edge\NativeMessagingHosts\com.blindbox.broker",
-    ];
+    let subkeys = [r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker"];
     let value_wide: Vec<u16> = manifest_path
         .as_os_str()
         .encode_wide()

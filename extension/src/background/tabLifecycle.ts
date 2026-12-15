@@ -234,6 +234,7 @@ export class TabLifecycleController {
           res.summary,
           res.checksum_sha256
         );
+        void this.client.emitHeartbeat();
       } else if (res.alert_reason) {
         this.client.setState("QUARANTINED", null);
         this.client.send({

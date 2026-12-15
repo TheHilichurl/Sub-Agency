@@ -46,9 +46,9 @@ async fn mcp_pipe_call(
 #[tokio::test]
 async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
     let shim_exe = PathBuf::from(env!("CARGO_BIN_EXE_blindbox-mcp-shim"));
-    let bridge_exe = PathBuf::from(env!("CARGO_BIN_EXE_BlindboxBridge"));
+    let bridge_exe = PathBuf::from(env!("CARGO_BIN_EXE_Sub-Agents_Bridge"));
     assert!(shim_exe.is_file(), "blindbox-mcp-shim.exe must be built");
-    assert!(bridge_exe.is_file(), "BlindboxBridge.exe must be built");
+    assert!(bridge_exe.is_file(), "Sub-Agents_Bridge.exe must be built");
 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
@@ -82,6 +82,7 @@ async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_MUTEX_NAME", &mutex_name)
         .env("BLINDBOX_NO_TRAY", "1")
+        .env("BLINDBOX_NO_AUTO_LAUNCH", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -133,6 +134,7 @@ async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_MUTEX_NAME", &mutex_name)
         .env("BLINDBOX_NO_TRAY", "1")
+        .env("BLINDBOX_NO_AUTO_LAUNCH", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

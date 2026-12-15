@@ -1,4 +1,4 @@
-import { DaemonToExtMessage } from "../shared/protocol";
+import { DaemonToExtMessage, QuotaInfo } from "../shared/protocol";
 import { applyProfileProxy, NativeClient } from "./nativeClient";
 import { TabLifecycleController } from "./tabLifecycle";
 
@@ -13,6 +13,46 @@ async function resolveProfileDir(): Promise<string> {
     return stored.profile_dir;
   }
   return "Profile 1";
+}
+
+async function tryBindProfileFromUrl(url?: string): Promise<void> {
+  if (!url) return;
+  try {
+    const parsed = new URL(url);
+    if (
+      parsed.hostname !== "127.0.0.1" ||
+      parsed.pathname !== "/bind-profile"
+    ) {
+      return;
+    }
+    const profileDir = parsed.searchParams.get("profile_dir")?.trim();
+    if (!profileDir) return;
+    await chrome.storage.local.set({ profile_dir: profileDir });
+    client?.rebindProfile(profileDir);
+  } catch {
+    // ignore malformed URL
+  }
+}
+
+async function queryTabQuota(tabId: number | null): Promise<QuotaInfo | null> {
+  let targetTabId = tabId;
+  if (targetTabId === null && chrome.tabs?.query) {
+    try {
+      const tabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
+      targetTabId = tabs[0]?.id ?? null;
+    } catch {
+      targetTabId = null;
+    }
+  }
+  if (targetTabId === null) return null;
+  try {
+    const res = (await chrome.tabs.sendMessage(targetTabId, {
+      type: "GET_QUOTA_METRICS",
+    })) as { quota?: QuotaInfo } | undefined;
+    return res?.quota ?? null;
+  } catch {
+    return null;
+  }
 }
 
 async function applyAssetDiet(enabled: boolean): Promise<void> {
@@ -43,6 +83,13 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     case "HIBERNATE_TAB":
       await lifecycle.hibernateTab();
       break;
+    case "PROBE_QUOTA": {
+      const quota = await queryTabQuota(lifecycle.getWorkerTabId());
+      if (quota) {
+        client?.sendQuotaUpdate(quota);
+      }
+      break;
+    }
     case "SET_ASSET_DIET":
       await applyAssetDiet(cmd.enabled);
       break;
@@ -67,6 +114,19 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
+  if (chrome.tabs?.query) {
+    try {
+      const allTabs = await chrome.tabs.query({});
+      for (const tab of allTabs) {
+        if (tab.url) {
+          await tryBindProfileFromUrl(tab.url);
+        }
+      }
+    } catch {
+      // ignore initial tab scan failures
+    }
+  }
+
   const profileDir = await resolveProfileDir();
   client = new NativeClient({
     profileDir,
@@ -91,12 +151,20 @@ async function bootstrap(): Promise<void> {
         return null;
       }
     },
+    getQuota: () => queryTabQuota(lifecycle?.getWorkerTabId() ?? null),
   });
 
   lifecycle = new TabLifecycleController(client, chrome.tabs);
 
   chrome.tabs.onRemoved.addListener((closedTabId) => {
     lifecycle?.handleTabRemoved(closedTabId);
+  });
+
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    const candidateUrl = changeInfo.url ?? tab.url;
+    if (candidateUrl && candidateUrl.includes("/bind-profile?")) {
+      void tryBindProfileFromUrl(candidateUrl);
+    }
   });
 
   if (chrome.alarms) {

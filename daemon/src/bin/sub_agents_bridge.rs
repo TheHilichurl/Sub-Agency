@@ -6,12 +6,15 @@ use blindbox_broker::bootstrap::{
     candidate_antigravity_mcp_paths, resolve_app_data_dir, run_zero_touch_bootstrap,
     unpatch_mcp_config_file,
 };
-use blindbox_broker::broker::Broker;
-use blindbox_broker::config::{ConfigManager, SlotsConfig};
+use blindbox_broker::broker::models::SlotRuntime;
+use blindbox_broker::broker::{BoxFuture, Broker, SlotLauncher};
+use blindbox_broker::config::{ConfigManager, SlotDefinition, SlotsConfig};
 use blindbox_broker::desktop::dashboard::start_dashboard_server;
+use blindbox_broker::desktop::launcher::BrowserLauncher;
 use blindbox_broker::desktop::tray::{
     open_url_in_default_browser, OperatorController, SingleInstanceGuard, SystemTrayHandle,
 };
+use blindbox_broker::desktop::virtual_desktop::VirtualDesktopManager;
 use blindbox_broker::lock::FileLockManager;
 use blindbox_broker::mcp::{start_mcp_named_pipe_server, DEFAULT_MCP_PIPE_NAME};
 use blindbox_broker::native_msg::framing::{
@@ -27,6 +30,60 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MAX_BRIDGE_DOWNSTREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+struct ChromeSlotLauncher {
+    config: Arc<ConfigManager>,
+    extension_dir: PathBuf,
+}
+
+impl SlotLauncher for ChromeSlotLauncher {
+    fn can_launch(&self) -> bool {
+        std::env::var("BLINDBOX_NO_AUTO_LAUNCH").ok().as_deref() != Some("1")
+            && std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() != Some("1")
+    }
+
+    fn launch_slot<'a>(&'a self, slot: &'a SlotRuntime) -> BoxFuture<'a, Result<(), String>> {
+        let cfg = Arc::clone(&self.config);
+        let ext_dir = self.extension_dir.clone();
+        let slot_def = SlotDefinition {
+            slot_id: slot.slot_id.clone(),
+            profile_directory: slot.profile_directory.clone(),
+            role: slot.role.clone(),
+            proxy_url: slot.proxy_url.clone(),
+            priority: slot.priority,
+            enabled: slot.enabled,
+            target_url: Some(slot.target_url.clone()),
+        };
+
+        Box::pin(async move {
+            let sys = cfg.get().system;
+            let user_data_dir = if !sys.browser_user_data_dir.trim().is_empty() {
+                PathBuf::from(sys.browser_user_data_dir.trim())
+            } else {
+                BrowserLauncher::default_chrome_user_data_dir()
+                    .ok_or_else(|| "Google Chrome User Data directory not found".to_string())?
+            };
+
+            let child = BrowserLauncher::launch_single_profile(
+                &sys,
+                &user_data_dir,
+                &ext_dir,
+                &slot_def,
+                &[],
+            )
+            .map_err(|e| e.to_string())?;
+            let pid = child.id();
+            let width = sys.window_width;
+            let height = sys.window_height;
+            let vd_idx = sys.virtual_desktop_index;
+            tokio::spawn(async move {
+                tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
+                let _ = VirtualDesktopManager::isolate_process_windows(pid, width, height, vd_idx);
+            });
+            Ok(())
+        })
+    }
+}
 
 fn init_logging(app_data_dir: &Path) {
     let logs_dir = app_data_dir.join("logs");
@@ -78,8 +135,9 @@ async fn connect_or_autostart_pipe(
                     spawned = true;
                     let exe = std::env::current_exe()?;
                     let mut cmd = std::process::Command::new(exe);
-                    // Spawn self with ZERO args -> Core Bridge mode, zero console flash
-                    cmd.stdin(Stdio::null())
+                    // Spawn self in silent background Core Bridge mode
+                    cmd.arg("--background")
+                        .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
@@ -88,7 +146,7 @@ async fn connect_or_autostart_pipe(
                 if tokio::time::Instant::now() >= deadline {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("Timed out waiting for BlindboxBridge pipe {pipe_name}"),
+                        format!("Timed out waiting for Sub-Agents_Bridge pipe {pipe_name}"),
                     ));
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(70)).await;
@@ -299,13 +357,13 @@ async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error:
                 .ok()
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or_else(|| r"Local\BlindboxBridgeSingleInstance".to_string());
+        .unwrap_or_else(|| r"Local\SubAgentsBridgeSingleInstance".to_string());
 
     let no_tray = args.iter().any(|a| a == "--no-tray")
         || std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() == Some("1");
+    let is_background = args.iter().any(|a| a == "--background");
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
-        // Already running -> open Local Control Dashboard in user's browser instead of failing silently
         if !no_tray {
             let dash_file = app_data_dir.join("dashboard.json");
             if let Ok(txt) = std::fs::read_to_string(&dash_file) {
@@ -370,6 +428,13 @@ async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error:
         Arc::clone(&packager),
         Arc::clone(&mux) as _,
     );
+    broker.set_launcher(Arc::new(ChromeSlotLauncher {
+        config: Arc::clone(&cfg),
+        extension_dir: app_data_dir.join("extension"),
+    }));
+    broker
+        .attach_quota_store(app_data_dir.join("config").join("quota_state.json"))
+        .await;
     mux.attach_broker(Arc::clone(&broker));
 
     if let Ok(stale) = broker.recover_stale_locks_on_startup().await {
@@ -419,6 +484,10 @@ async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error:
             "token": dash_info.token,
         }))?,
     );
+
+    if !is_background && !no_tray {
+        open_url_in_default_browser(&dash_info.url);
+    }
 
     let reaper_handle = broker.spawn_reaper_task(5_000);
     let gc_handle = BlindboxGc::spawn_gc_task(
@@ -492,16 +561,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_uninstall_mode(&resolve_app_data_dir())?;
     } else if is_status {
         run_status_mode(&resolve_app_data_dir()).await?;
-    } else {
-        if let Err(err) = run_core_bridge_mode(&args).await {
-            let app_data_dir = resolve_app_data_dir();
-            let _ = std::fs::create_dir_all(app_data_dir.join("logs"));
-            let _ = std::fs::write(
-                app_data_dir.join("logs").join("startup_error.log"),
-                format!("{err}\n"),
-            );
-            return Err(err);
-        }
+    } else if let Err(err) = run_core_bridge_mode(&args).await {
+        let app_data_dir = resolve_app_data_dir();
+        let _ = std::fs::create_dir_all(app_data_dir.join("logs"));
+        let _ = std::fs::write(
+            app_data_dir.join("logs").join("startup_error.log"),
+            format!("{err}\n"),
+        );
+        return Err(err);
     }
 
     Ok(())

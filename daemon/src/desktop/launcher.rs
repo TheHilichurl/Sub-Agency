@@ -14,7 +14,7 @@ const FORBIDDEN_CDP_FLAGS: &[&str] = &[
 pub enum LauncherError {
     #[error("forbidden CDP/WebDriver flag detected: {0}")]
     ForbiddenCdpFlag(String),
-    #[error("no Chromium/Chrome/Edge executable found; configure browser_executable in system.toml")]
+    #[error("no Google Chrome executable found; configure browser_executable in system.toml")]
     BrowserNotFound,
     #[error("failed to launch browser process: {0}")]
     Spawn(#[from] std::io::Error),
@@ -43,8 +43,6 @@ impl BrowserLauncher {
             let candidates = [
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             ];
             for c in candidates {
                 let p = PathBuf::from(c);
@@ -62,7 +60,7 @@ impl BrowserLauncher {
 
         #[cfg(not(windows))]
         {
-            for c in ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"] {
+            for c in ["google-chrome", "chromium", "chromium-browser"] {
                 let p = PathBuf::from(format!("/usr/bin/{c}"));
                 if p.exists() {
                     return Ok(p);
@@ -71,6 +69,19 @@ impl BrowserLauncher {
         }
 
         Err(LauncherError::BrowserNotFound)
+    }
+
+    pub fn default_chrome_user_data_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local).join(r"Google\Chrome\User Data");
+            return Some(p);
+        }
+        #[cfg(not(windows))]
+        if let Ok(home) = std::env::var("HOME") {
+            return Some(PathBuf::from(home).join(".config/google-chrome"));
+        }
+        None
     }
 
     pub fn validate_launch_args(args: &[String]) -> Result<(), LauncherError> {
@@ -111,6 +122,51 @@ impl BrowserLauncher {
         }
         Self::validate_launch_args(&args)?;
         Ok(args)
+    }
+
+    /// Launches a single enabled Google Chrome profile into the shared Chrome user-data-dir process.
+    pub fn launch_single_profile(
+        sys: &SystemConfig,
+        user_data_dir: &Path,
+        extension_dir: &Path,
+        slot: &SlotDefinition,
+        extra_urls: &[String],
+    ) -> Result<Child, LauncherError> {
+        let exe = Self::detect_browser_executable(&sys.browser_executable)?;
+        let mut args = Self::build_launch_args(sys, user_data_dir, extension_dir, slot)?;
+        for url in extra_urls {
+            if !url.trim().is_empty() {
+                args.push(url.trim().to_string());
+            }
+        }
+        Self::validate_launch_args(&args)?;
+        Ok(Command::new(&exe).args(&args).spawn()?)
+    }
+
+    /// Launches a guided onboarding Chrome window for one profile (1280x720, zero CDP flags).
+    pub fn launch_setup_chrome(
+        sys: &SystemConfig,
+        user_data_dir: &Path,
+        profile_directory: &str,
+        urls: &[String],
+    ) -> Result<Child, LauncherError> {
+        let exe = Self::detect_browser_executable(&sys.browser_executable)?;
+        let width = sys.window_width.max(800);
+        let height = sys.window_height.max(600);
+        let mut args = vec![
+            format!("--user-data-dir={}", user_data_dir.display()),
+            format!("--profile-directory={}", profile_directory.trim()),
+            format!("--window-size={width},{height}"),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+        ];
+        for url in urls {
+            if !url.trim().is_empty() {
+                args.push(url.trim().to_string());
+            }
+        }
+        Self::validate_launch_args(&args)?;
+        Ok(Command::new(&exe).args(&args).spawn()?)
     }
 
     /// Launches the primary shared Chromium process for the first enabled slot,

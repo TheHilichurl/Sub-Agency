@@ -298,7 +298,7 @@ mod win32_tray {
                     CreateWindowExW(
                         0,
                         class_name.as_ptr(),
-                        to_wide("Blindbox Broker").as_ptr(),
+                        to_wide("Sub-Agents Bridge").as_ptr(),
                         WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT,
                         CW_USEDEFAULT,
@@ -322,7 +322,7 @@ mod win32_tray {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAYICON;
                 nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-                copy_wide(&mut nid.szTip, "Blindbox Broker");
+                copy_wide(&mut nid.szTip, "Sub-Agents Bridge");
 
                 let state = Box::new(TrayState {
                     controller: ctrl_thread,

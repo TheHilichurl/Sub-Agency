@@ -151,6 +151,7 @@ async fn phase2_two_profiles_shared_pid_native_messaging_and_manifest() {
             tab_id: Some(tid),
             active_job_id: None,
             heap_mb: Some(64.5),
+            quota: None,
         })
         .unwrap();
         write_native_frame(w, &hb).await.unwrap();

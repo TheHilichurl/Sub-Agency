@@ -1,0 +1,93 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import {
+  detectPlanTier,
+  detectQuotaFromDocument,
+  parseQuotaFromText,
+} from "../dist/lib/quotaDetector.mjs";
+
+test("parseQuotaFromText detects EN exhausted message and reset time", () => {
+  const q = parseQuotaFromText(
+    "You've reached your usage limit for Gemini Pro. Resets at 14:30 PM.",
+    "Gemini Pro"
+  );
+  assert.ok(q);
+  assert.equal(q.status, "EXHAUSTED");
+  assert.equal(q.remaining_percent, 0);
+  assert.equal(q.remaining_requests, 0);
+  assert.equal(q.reset_at, "14:30 PM");
+  assert.equal(q.plan_tier, "Gemini Pro");
+  assert.equal(q.source, "dom_signal");
+});
+
+test("parseQuotaFromText detects VI exhausted message and reset time", () => {
+  const q = parseQuotaFromText(
+    "Bạn đã đạt đến giới hạn sử dụng. Đặt lại lúc 22:00 hôm nay.",
+    "Gemini Free"
+  );
+  assert.ok(q);
+  assert.equal(q.status, "EXHAUSTED");
+  assert.equal(q.remaining_percent, 0);
+  assert.equal(q.reset_at, "22:00 hôm nay");
+});
+
+test("parseQuotaFromText parses percentage and ratios (used vs remaining)", () => {
+  const pct = parseQuotaFromText("20% remaining");
+  assert.ok(pct);
+  assert.equal(pct.status, "LOW");
+  assert.equal(pct.remaining_percent, 20);
+
+  const usedRatio = parseQuotaFromText("45/50 prompts used");
+  assert.ok(usedRatio);
+  assert.equal(usedRatio.remaining_requests, 5);
+  assert.equal(usedRatio.limit_requests, 50);
+  assert.equal(usedRatio.remaining_percent, 10);
+  assert.equal(usedRatio.status, "LOW");
+
+  const remRatio = parseQuotaFromText("42/50 lượt còn lại");
+  assert.ok(remRatio);
+  assert.equal(remRatio.remaining_requests, 42);
+  assert.equal(remRatio.limit_requests, 50);
+  assert.equal(remRatio.remaining_percent, 84);
+  assert.equal(remRatio.status, "OK");
+});
+
+test("detectQuotaFromDocument detects banner and tier, ignoring assistant response code", () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <header>
+          <button aria-label="Gemini Advanced tier">Gemini Advanced</button>
+        </header>
+        <main>
+          <infinite-scroller class="chat-history">
+            <model-response>
+              <message-content>
+                <div role="alert">You've reached your limit (inside model response — must ignore!)</div>
+              </message-content>
+            </model-response>
+          </infinite-scroller>
+        </main>
+      </body>
+    </html>`);
+
+  assert.equal(detectPlanTier(dom.window.document), "Gemini Advanced");
+
+  const cleanQuota = detectQuotaFromDocument(dom.window.document);
+  assert.equal(cleanQuota.status, "OK");
+  assert.equal(cleanQuota.source, "dom_clean");
+  assert.equal(cleanQuota.plan_tier, "Gemini Advanced");
+
+  // Add a real top-level quota banner outside model-response
+  const banner = dom.window.document.createElement("div");
+  banner.setAttribute("role", "status");
+  banner.textContent = "4 prompts remaining. Resets in 2 hours.";
+  dom.window.document.body.appendChild(banner);
+
+  const detected = detectQuotaFromDocument(dom.window.document);
+  assert.equal(detected.status, "LOW");
+  assert.equal(detected.remaining_requests, 4);
+  assert.equal(detected.reset_at, "2 hours");
+  assert.equal(detected.source, "dom_signal");
+});

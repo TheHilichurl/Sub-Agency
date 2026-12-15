@@ -1,4 +1,4 @@
-use crate::broker::models::SlotState;
+use crate::broker::models::{QuotaInfo, SlotState};
 use crate::broker::RecycleMode;
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,13 @@ pub enum ExtToDaemonMessage {
         tab_id: Option<i64>,
         active_job_id: Option<String>,
         heap_mb: Option<f64>,
+        #[serde(default)]
+        quota: Option<QuotaInfo>,
+    },
+    #[serde(rename = "QUOTA_UPDATE")]
+    QuotaUpdate {
+        slot_id: String,
+        quota: QuotaInfo,
     },
     #[serde(rename = "JOB_RESULT")]
     JobResult {
@@ -107,6 +114,8 @@ pub enum DaemonToExtMessage {
     RecycleTab { slot_id: String, mode: RecycleMode },
     #[serde(rename = "HIBERNATE_TAB")]
     HibernateTab { slot_id: String },
+    #[serde(rename = "PROBE_QUOTA")]
+    ProbeQuota { slot_id: String },
     #[serde(rename = "ERROR")]
     Error { message: String },
 }

@@ -1,8 +1,39 @@
-use crate::broker::models::SlotRuntime;
+use crate::broker::models::{QuotaStatus, SlotRuntime, SlotState};
 use crate::config::SlotDefinition;
 use chrono::{DateTime, Utc};
+use std::cmp::Ordering;
 
-/// Selects eligible idle or hibernated slots ordered by priority desc, then slot_id asc.
+fn sort_slot_candidates(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
+    let a_exhausted = a
+        .quota
+        .as_ref()
+        .map(|q| q.status == QuotaStatus::Exhausted)
+        .unwrap_or(false);
+    let b_exhausted = b
+        .quota
+        .as_ref()
+        .map(|q| q.status == QuotaStatus::Exhausted)
+        .unwrap_or(false);
+    a_exhausted
+        .cmp(&b_exhausted)
+        .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| {
+            let ap = a
+                .quota
+                .as_ref()
+                .and_then(|q| q.remaining_percent)
+                .unwrap_or(100.0);
+            let bp = b
+                .quota
+                .as_ref()
+                .and_then(|q| q.remaining_percent)
+                .unwrap_or(100.0);
+            bp.partial_cmp(&ap).unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| a.slot_id.cmp(&b.slot_id))
+}
+
+/// Selects eligible idle or hibernated slots ordered by quota health, priority desc, remaining% desc, then slot_id asc.
 pub fn select_best_slot<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
@@ -12,18 +43,26 @@ pub fn select_best_slot<'a>(
         .filter(|s| s.enabled && s.role == role)
         .filter(|s| {
             if prefer_idle {
-                s.state == crate::broker::models::SlotState::Idle
+                s.state == SlotState::Idle
             } else {
-                s.state == crate::broker::models::SlotState::Hibernated
+                s.state == SlotState::Hibernated
             }
         })
         .collect();
 
-    candidates.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| a.slot_id.cmp(&b.slot_id))
-    });
+    candidates.sort_by(|a, b| sort_slot_candidates(a, b));
+    candidates.into_iter().next()
+}
+
+/// Selects eligible OFFLINE slots for on-demand Chrome auto-launch.
+pub fn select_best_offline_slot<'a>(
+    slots: impl Iterator<Item = &'a SlotRuntime>,
+    role: &str,
+) -> Option<&'a SlotRuntime> {
+    let mut candidates: Vec<&SlotRuntime> = slots
+        .filter(|s| s.enabled && s.role == role && s.state == SlotState::Offline)
+        .collect();
+    candidates.sort_by(|a, b| sort_slot_candidates(a, b));
     candidates.into_iter().next()
 }
 
@@ -39,7 +78,7 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
             .target_url
             .clone()
             .unwrap_or_else(|| "https://example.invalid/worker".to_string()),
-        state: crate::broker::models::SlotState::Offline,
+        state: SlotState::Offline,
         active_job_id: None,
         tab_id: None,
         heap_mb: None,
@@ -47,6 +86,7 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
         last_heartbeat: None,
         idle_since: None,
         quarantine_reason: None,
+        quota: None,
     }
 }
 

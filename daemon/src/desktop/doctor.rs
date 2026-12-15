@@ -40,16 +40,10 @@ fn probe_registry(workspace_root: &Path) -> Result<(), Box<dyn std::error::Error
     let mut entries = Vec::new();
     #[cfg(windows)]
     {
-        for (browser, subkey) in [
-            (
-                "chrome",
-                r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker",
-            ),
-            (
-                "edge",
-                r"Software\Microsoft\Edge\NativeMessagingHosts\com.blindbox.broker",
-            ),
-        ] {
+        for (browser, subkey) in [(
+            "chrome",
+            r"Software\Google\Chrome\NativeMessagingHosts\com.blindbox.broker",
+        )] {
             let reg_val = read_hkcu_default_sz(subkey);
             let mut manifest_exists = false;
             let mut exe_exists = false;
@@ -248,6 +242,7 @@ async fn probe_framing() -> Result<(), Box<dyn std::error::Error>> {
         tab_id: Some(1),
         active_job_id: None,
         heap_mb: Some(42.0),
+        quota: None,
     })?;
     write_native_frame(&mut c_stdin, &hb).await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;

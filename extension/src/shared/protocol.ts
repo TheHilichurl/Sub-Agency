@@ -22,6 +22,21 @@ export type AlertReason =
   | "DOM_ERROR"
   | "RATE_LIMITED";
 
+export type QuotaStatus = "OK" | "LOW" | "EXHAUSTED" | "UNKNOWN";
+
+export interface QuotaInfo {
+  status: QuotaStatus;
+  remaining_percent: number | null;
+  remaining_requests: number | null;
+  limit_requests: number | null;
+  used_in_window: number;
+  reset_at: string | null;
+  plan_tier: string | null;
+  source: string;
+  raw_label: string | null;
+  updated_at: string;
+}
+
 export interface ContextFilePayload {
   path: string;
   content_base64: string;
@@ -48,6 +63,8 @@ export interface ExternalSelectorConfig {
   sessionExpiredSelectors: string[];
   rateLimitSelectors: string[];
   alertBannerSelectors: string[];
+  quotaBannerSelectors?: string[];
+  tierBadgeSelectors?: string[];
 }
 
 export interface RegisterSlotMessage {
@@ -65,6 +82,13 @@ export interface HeartbeatMessage {
   tab_id: number | null;
   active_job_id: string | null;
   heap_mb: number | null;
+  quota?: QuotaInfo | null;
+}
+
+export interface QuotaUpdateMessage {
+  type: "QUOTA_UPDATE";
+  slot_id: string;
+  quota: QuotaInfo;
 }
 
 export interface JobResultMessage {
@@ -102,6 +126,7 @@ export interface SlotAlertMessage {
 export type ExtToDaemonMessage =
   | RegisterSlotMessage
   | HeartbeatMessage
+  | QuotaUpdateMessage
   | JobResultMessage
   | JobResultChunkMessage
   | SlotAlertMessage;
@@ -156,6 +181,11 @@ export interface HibernateTabCommand {
   slot_id: string;
 }
 
+export interface ProbeQuotaCommand {
+  type: "PROBE_QUOTA";
+  slot_id: string;
+}
+
 export interface SetAssetDietCommand {
   type: "SET_ASSET_DIET";
   enabled: boolean;
@@ -178,6 +208,7 @@ export type DaemonToExtMessage =
   | DispatchJobChunkCommand
   | RecycleTabCommand
   | HibernateTabCommand
+  | ProbeQuotaCommand
   | SetAssetDietCommand
   | UpdateSelectorsCommand
   | ErrorCommand;

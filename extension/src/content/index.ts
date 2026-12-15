@@ -5,6 +5,7 @@ import {
   ExternalSelectorConfig,
 } from "../shared/protocol";
 import { waitForCompletion } from "./completionDetector";
+import { detectQuotaFromDocument } from "./quotaDetector";
 import {
   DEFAULT_EXTERNAL_SELECTORS,
   DefaultDomAdapter,
@@ -154,6 +155,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         ? Math.round((perf.memory.usedJSHeapSize / (1024 * 1024)) * 100) / 100
         : null;
       sendResponse({ heap_mb: heapMb });
+      return false;
+    }
+
+    if (message?.type === "GET_QUOTA_METRICS") {
+      const quota = detectQuotaFromDocument(document, activeSelectorConfig);
+      sendResponse({ quota });
       return false;
     }
 

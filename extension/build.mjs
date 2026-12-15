@@ -54,4 +54,12 @@ await Promise.all([
     platform: "neutral",
     target: "es2022",
   }),
+  build({
+    entryPoints: ["src/content/quotaDetector.ts"],
+    outfile: "dist/lib/quotaDetector.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
 ]);

@@ -2,11 +2,11 @@ pub mod lifecycle;
 pub mod models;
 
 use crate::blindbox::{BlindboxError, BlindboxPackager};
-use crate::broker::lifecycle::{new_slot_runtime, select_best_slot};
+use crate::broker::lifecycle::{new_slot_runtime, select_best_offline_slot, select_best_slot};
 use crate::broker::models::{
     AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
-    DispatchedJobInfo, Envelope, JobStatus, ReadSummaryResponse, RoleCapabilitySummary, SlotRuntime,
-    SlotState, TargetFiles,
+    DispatchedJobInfo, Envelope, JobStatus, QuotaInfo, QuotaStatus, ReadSummaryResponse,
+    RoleCapabilitySummary, SlotRuntime, SlotState, TargetFiles,
 };
 use crate::config::{ConfigManager, RuntimeConfig, StorageMode};
 use crate::lock::{resolve_workspace_target, FileLockManager, LockError};
@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use thiserror::Error;
 use tokio::sync::{broadcast, Mutex};
 
@@ -86,6 +86,25 @@ pub trait WorkerTransport: Send + Sync {
 #[derive(Debug, Default)]
 pub struct NoopTransport;
 
+pub trait SlotLauncher: Send + Sync {
+    fn can_launch(&self) -> bool {
+        true
+    }
+    fn launch_slot<'a>(&'a self, slot: &'a SlotRuntime) -> BoxFuture<'a, Result<(), String>>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopSlotLauncher;
+
+impl SlotLauncher for NoopSlotLauncher {
+    fn can_launch(&self) -> bool {
+        false
+    }
+    fn launch_slot<'a>(&'a self, _slot: &'a SlotRuntime) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl WorkerTransport for NoopTransport {
     fn send_wake_tab<'a>(
         &'a self,
@@ -150,6 +169,8 @@ pub struct Broker {
     packager: Arc<BlindboxPackager>,
     storage: Arc<dyn StorageBridge>,
     transport: Arc<dyn WorkerTransport>,
+    launcher: StdMutex<Arc<dyn SlotLauncher>>,
+    quota_store_path: StdMutex<Option<PathBuf>>,
     state: Arc<Mutex<BrokerState>>,
     events_tx: broadcast::Sender<BrokerEvent>,
 }
@@ -173,9 +194,12 @@ impl Broker {
         transport: Arc<dyn WorkerTransport>,
     ) -> Arc<Self> {
         let runtime = config.get();
+        let default_limit = runtime.system.default_slot_quota_limit;
         let mut slots = BTreeMap::new();
         for def in &runtime.slots.slots {
-            slots.insert(def.slot_id.clone(), new_slot_runtime(def));
+            let mut rt = new_slot_runtime(def);
+            rt.quota = Some(compute_estimated_quota(0, default_limit, None));
+            slots.insert(def.slot_id.clone(), rt);
         }
         let (events_tx, _) = broadcast::channel(512);
         Arc::new(Self {
@@ -184,6 +208,8 @@ impl Broker {
             packager,
             storage,
             transport,
+            launcher: StdMutex::new(Arc::new(NoopSlotLauncher)),
+            quota_store_path: StdMutex::new(None),
             state: Arc::new(Mutex::new(BrokerState {
                 jobs: HashMap::new(),
                 job_meta: HashMap::new(),
@@ -194,6 +220,57 @@ impl Broker {
             })),
             events_tx,
         })
+    }
+
+    pub fn set_launcher(&self, launcher: Arc<dyn SlotLauncher>) {
+        *self.launcher.lock().expect("launcher lock poisoned") = launcher;
+    }
+
+    pub async fn attach_quota_store(&self, path: PathBuf) {
+        *self.quota_store_path.lock().expect("quota_store_path lock poisoned") = Some(path.clone());
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(saved) = serde_json::from_str::<HashMap<String, QuotaInfo>>(&raw) {
+                let mut guard = self.state.lock().await;
+                for (sid, q) in saved {
+                    if let Some(slot) = guard.slots.get_mut(&sid) {
+                        slot.quota = Some(q);
+                    }
+                }
+            }
+        }
+    }
+
+    fn current_launcher(&self) -> Arc<dyn SlotLauncher> {
+        self.launcher
+            .lock()
+            .expect("launcher lock poisoned")
+            .clone()
+    }
+
+    fn persist_quota_snapshot(&self, slots: &BTreeMap<String, SlotRuntime>) {
+        let path_opt = self
+            .quota_store_path
+            .lock()
+            .expect("quota_store_path lock poisoned")
+            .clone();
+        let Some(path) = path_opt else {
+            return;
+        };
+        let mut map: BTreeMap<String, QuotaInfo> = BTreeMap::new();
+        for (sid, s) in slots {
+            if let Some(q) = &s.quota {
+                map.insert(sid.clone(), q.clone());
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(tmp, path);
+            }
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<BrokerEvent> {
@@ -221,6 +298,7 @@ impl Broker {
             .slots
             .retain(|id, _| configured_ids.contains(id.as_str()));
 
+        let default_limit = cfg.system.default_slot_quota_limit;
         for def in &cfg.slots.slots {
             if let Some(existing) = guard.slots.get_mut(&def.slot_id) {
                 existing.profile_directory = def.profile_directory.clone();
@@ -231,10 +309,13 @@ impl Broker {
                 if let Some(url) = &def.target_url {
                     existing.target_url = url.clone();
                 }
+                if existing.quota.is_none() {
+                    existing.quota = Some(compute_estimated_quota(0, default_limit, None));
+                }
             } else {
-                guard
-                    .slots
-                    .insert(def.slot_id.clone(), new_slot_runtime(def));
+                let mut rt = new_slot_runtime(def);
+                rt.quota = Some(compute_estimated_quota(0, default_limit, None));
+                guard.slots.insert(def.slot_id.clone(), rt);
             }
         }
     }
@@ -883,6 +964,9 @@ impl Broker {
 
         let mut dispatches: Vec<(DispatchPayload, String)> = Vec::new();
         let mut wakes: Vec<(String, String)> = Vec::new();
+        let mut auto_launches: Vec<SlotRuntime> = Vec::new();
+        let launcher = self.current_launcher();
+        let allow_auto_launch = cfg.system.auto_launch_chrome && launcher.can_launch();
 
         {
             let mut guard = self.state.lock().await;
@@ -939,7 +1023,7 @@ impl Broker {
                         jid,
                     ));
                 } else {
-                    // Lazy scaling: wake one HIBERNATED slot if available, leave job queued
+                    // Lazy scaling: wake one HIBERNATED slot if available, else auto-launch an OFFLINE Chrome profile
                     if let Some((wake_id, target_url)) =
                         select_best_slot(guard.slots.values(), &env.role_required, false)
                             .map(|s| (s.slot_id.clone(), s.target_url.clone()))
@@ -952,6 +1036,23 @@ impl Broker {
                             state: SlotState::Waking,
                         });
                         wakes.push((wake_id, target_url));
+                    } else if allow_auto_launch {
+                        if let Some(launch_id) =
+                            select_best_offline_slot(guard.slots.values(), &env.role_required)
+                                .map(|s| s.slot_id.clone())
+                        {
+                            let launched_snap = {
+                                let slot = guard.slots.get_mut(&launch_id).expect("slot exists");
+                                slot.state = SlotState::Waking;
+                                slot.last_heartbeat = Some(Utc::now());
+                                slot.clone()
+                            };
+                            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                slot_id: launch_id.clone(),
+                                state: SlotState::Waking,
+                            });
+                            auto_launches.push(launched_snap);
+                        }
                     }
                     unscheduled.push_back(jid);
                 }
@@ -977,6 +1078,22 @@ impl Broker {
                 let _ = self
                     .handle_slot_alert(&slot_id, None, "DOM_ERROR", &format!("WAKE_TAB failed: {err}"))
                     .await;
+            }
+        }
+
+        for slot_snap in auto_launches {
+            if let Err(err) = launcher.launch_slot(&slot_snap).await {
+                tracing::warn!(slot_id = %slot_snap.slot_id, error = %err, "auto-launch Chrome profile failed");
+                let mut guard = self.state.lock().await;
+                if let Some(s) = guard.slots.get_mut(&slot_snap.slot_id) {
+                    if s.state == SlotState::Waking {
+                        s.state = SlotState::Offline;
+                        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                            slot_id: s.slot_id.clone(),
+                            state: SlotState::Offline,
+                        });
+                    }
+                }
             }
         }
 
@@ -1110,12 +1227,25 @@ impl Broker {
                         job.updated_at = Utc::now();
                         let _ = self.packager.update_manifest(job);
                     }
+                    let default_limit = self.config.get().system.default_slot_quota_limit;
                     if let Some(slot) = guard.slots.get_mut(slot_id) {
                         slot.active_job_id = None;
                         if slot.state != SlotState::Quarantined {
                             slot.state = SlotState::Recycling;
                         }
+                        let prev_used = slot.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0);
+                        let limit = slot
+                            .quota
+                            .as_ref()
+                            .and_then(|q| q.limit_requests)
+                            .unwrap_or(default_limit);
+                        slot.quota = Some(compute_estimated_quota(
+                            prev_used.saturating_add(1),
+                            limit,
+                            slot.quota.as_ref(),
+                        ));
                     }
+                    self.persist_quota_snapshot(&guard.slots);
                 }
                 let _ = self.events_tx.send(BrokerEvent::JobUpdated {
                     job_id: job_id.to_string(),
@@ -1242,8 +1372,24 @@ impl Broker {
                 .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
             slot.state = SlotState::Quarantined;
             slot.quarantine_reason = Some(format!("{reason}: {detail}"));
+            if reason == "RATE_LIMITED" {
+                let mut q = slot.quota.clone().unwrap_or_else(|| {
+                    compute_estimated_quota(0, self.config.get().system.default_slot_quota_limit, None)
+                });
+                q.status = QuotaStatus::Exhausted;
+                q.remaining_percent = Some(0.0);
+                q.remaining_requests = Some(0);
+                q.source = "rate_limit_alert".to_string();
+                q.raw_label = Some(detail.to_string());
+                q.updated_at = Utc::now();
+                slot.quota = Some(q);
+            }
             let active = slot.active_job_id.take();
-            job_id.map(str::to_string).or(active)
+            let jid_out = job_id.map(str::to_string).or(active);
+            if reason == "RATE_LIMITED" {
+                self.persist_quota_snapshot(&guard.slots);
+            }
+            jid_out
         };
 
         let _ = self.events_tx.send(BrokerEvent::SlotQuarantined {
@@ -1323,6 +1469,66 @@ impl Broker {
         Ok(())
     }
 
+    /// Handles Native Messaging pipe closure gracefully:
+    /// if a job is actively running on this slot, quarantines & re-queues it;
+    /// if the user closed Chrome cleanly while idle/hibernated, transitions slot to OFFLINE so it can auto-launch later.
+    pub async fn handle_slot_disconnected(
+        self: &Arc<Self>,
+        slot_id: &str,
+    ) -> Result<(), BrokerError> {
+        let should_quarantine = {
+            let mut guard = self.state.lock().await;
+            let slot = guard
+                .slots
+                .get_mut(slot_id)
+                .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+            if slot.active_job_id.is_some() || slot.state == SlotState::Busy {
+                true
+            } else {
+                if slot.state != SlotState::Quarantined {
+                    slot.state = SlotState::Offline;
+                    slot.tab_id = None;
+                    slot.idle_since = None;
+                }
+                false
+            }
+        };
+
+        if should_quarantine {
+            self.handle_slot_alert(
+                slot_id,
+                None,
+                "SESSION_EXPIRED",
+                "Native Messaging connection closed unexpectedly",
+            )
+            .await
+        } else {
+            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                slot_id: slot_id.to_string(),
+                state: SlotState::Offline,
+            });
+            Ok(())
+        }
+    }
+
+    pub async fn record_quota_update(
+        &self,
+        slot_id: &str,
+        reported: QuotaInfo,
+    ) -> Result<QuotaInfo, BrokerError> {
+        let default_limit = self.config.get().system.default_slot_quota_limit;
+        let mut guard = self.state.lock().await;
+        let slot = guard
+            .slots
+            .get_mut(slot_id)
+            .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
+
+        let merged = merge_quota_report(slot.quota.as_ref(), reported, default_limit);
+        slot.quota = Some(merged.clone());
+        self.persist_quota_snapshot(&guard.slots);
+        Ok(merged)
+    }
+
     pub async fn record_heartbeat(
         self: &Arc<Self>,
         slot_id: &str,
@@ -1330,7 +1536,21 @@ impl Broker {
         tab_id: Option<i64>,
         heap_mb: Option<f64>,
     ) -> Result<(), BrokerError> {
-        let heap_threshold = self.config.get().system.heap_recycle_threshold_mb as f64;
+        self.record_heartbeat_with_quota(slot_id, reported_state, tab_id, heap_mb, None)
+            .await
+    }
+
+    pub async fn record_heartbeat_with_quota(
+        self: &Arc<Self>,
+        slot_id: &str,
+        reported_state: SlotState,
+        tab_id: Option<i64>,
+        heap_mb: Option<f64>,
+        quota: Option<QuotaInfo>,
+    ) -> Result<(), BrokerError> {
+        let sys = self.config.get().system;
+        let heap_threshold = sys.heap_recycle_threshold_mb as f64;
+        let default_limit = sys.default_slot_quota_limit;
         let (became_idle, needs_heap_recycle) = {
             let mut guard = self.state.lock().await;
             let slot = guard
@@ -1343,6 +1563,10 @@ impl Broker {
             }
             if let Some(h) = heap_mb {
                 slot.heap_mb = Some(h);
+            }
+            if let Some(q) = quota {
+                let merged = merge_quota_report(slot.quota.as_ref(), q, default_limit);
+                slot.quota = Some(merged);
             }
             let became_idle = if slot.state == SlotState::Offline
                 || (slot.state == SlotState::Waking && reported_state == SlotState::Idle)
@@ -1503,4 +1727,80 @@ fn insert_priority_sorted(
         })
         .unwrap_or(queue.len());
     queue.insert(pos, job_id);
+}
+
+pub fn compute_estimated_quota(
+    used_in_window: u32,
+    limit_requests: u32,
+    existing: Option<&QuotaInfo>,
+) -> QuotaInfo {
+    let limit = limit_requests.max(1);
+    let remaining = limit.saturating_sub(used_in_window);
+    let pct = ((remaining as f64 / limit as f64) * 1000.0).round() / 10.0;
+    let status = if remaining == 0 {
+        QuotaStatus::Exhausted
+    } else if pct <= 25.0 || remaining <= 5 {
+        QuotaStatus::Low
+    } else {
+        QuotaStatus::Ok
+    };
+
+    QuotaInfo {
+        status,
+        remaining_percent: Some(pct),
+        remaining_requests: Some(remaining),
+        limit_requests: Some(limit),
+        used_in_window,
+        reset_at: existing.and_then(|e| e.reset_at.clone()),
+        plan_tier: existing.and_then(|e| e.plan_tier.clone()),
+        source: "usage_estimate".to_string(),
+        raw_label: Some(format!("{remaining}/{limit} est. remaining")),
+        updated_at: Utc::now(),
+    }
+}
+
+fn merge_quota_report(
+    existing: Option<&QuotaInfo>,
+    reported: QuotaInfo,
+    default_limit: u32,
+) -> QuotaInfo {
+    let prev_used = existing.map(|e| e.used_in_window).unwrap_or(0);
+    if reported.source == "dom_clean" {
+        let mut est = compute_estimated_quota(
+            prev_used,
+            existing
+                .and_then(|e| e.limit_requests)
+                .unwrap_or(default_limit),
+            existing,
+        );
+        if reported.plan_tier.is_some() {
+            est.plan_tier = reported.plan_tier;
+        }
+        // Keep recent EXHAUSTED flag if alert triggered within last 30 minutes
+        if let Some(prev) = existing {
+            if prev.status == QuotaStatus::Exhausted
+                && (Utc::now() - prev.updated_at).num_minutes() < 30
+            {
+                est.status = QuotaStatus::Exhausted;
+                est.remaining_percent = Some(0.0);
+                est.remaining_requests = Some(0);
+                est.source = prev.source.clone();
+                est.raw_label = prev.raw_label.clone();
+            }
+        }
+        est
+    } else {
+        // Explicit dom_signal or alert report from Extension
+        let mut out = reported;
+        if out.used_in_window == 0 {
+            out.used_in_window = prev_used;
+        }
+        if out.limit_requests.is_none() {
+            out.limit_requests = existing.and_then(|e| e.limit_requests).or(Some(default_limit));
+        }
+        if out.plan_tier.is_none() {
+            out.plan_tier = existing.and_then(|e| e.plan_tier.clone());
+        }
+        out
+    }
 }

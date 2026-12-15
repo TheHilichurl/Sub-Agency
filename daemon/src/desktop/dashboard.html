@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>BlindboxBridge — Local Control Dashboard</title>
+<title>Sub-Agents_Bridge — Control Dashboard</title>
 <style>
   :root {
     --bg: #0b0d10;
@@ -21,46 +21,64 @@
     margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     background: var(--bg); color: var(--text); padding: 24px; line-height: 1.45;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 18px; }
+  .wrap { max-width: 1180px; margin: 0 auto; display: grid; gap: 18px; }
   header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 14px; }
   h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
   .sub { color: var(--muted); font-size: 12px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-  .card h2 { margin: 0 0 12px 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .card h2 { margin: 0 0 12px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
   .btn {
     background: #1f2630; color: var(--text); border: 1px solid var(--border);
-    border-radius: 7px; padding: 8px 13px; cursor: pointer; font-size: 13px; font-weight: 500;
+    border-radius: 7px; padding: 7px 12px; cursor: pointer; font-size: 12px; font-weight: 500;
   }
   .btn:hover { border-color: var(--accent); }
   .btn.on { background: rgba(46,160,67,0.18); border-color: var(--ok); color: #7ee787; }
   .btn.off { background: rgba(248,81,73,0.16); border-color: var(--err); color: #ff7b72; }
   .btn.primary { background: rgba(56,189,248,0.16); border-color: var(--accent); color: #7dd3fc; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
   th { color: var(--muted); font-weight: 500; font-size: 12px; }
   input, select {
     background: #0d1117; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 8px; font-size: 12px; width: 100%;
+    border-radius: 6px; padding: 7px 9px; font-size: 13px; width: 100%;
   }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
   .st-IDLE { background: rgba(46,160,67,0.18); color: #7ee787; }
-  .st-BUSY, .st-WAKING, .st-RECYCLING { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+  .st-BUSY, .st-WAKING, .st-RECYCLING, .st-COOLDOWN { background: rgba(56,189,248,0.18); color: #7dd3fc; }
   .st-HIBERNATED, .st-OFFLINE { background: rgba(139,148,158,0.18); color: var(--muted); }
   .st-QUARANTINED { background: rgba(248,81,73,0.22); color: #ff7b72; }
+  .q-wrap { min-width: 190px; }
+  .q-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; margin-bottom: 4px; }
+  .q-bar { height: 7px; background: #0d1117; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+  .q-fill { height: 100%; transition: width 0.25s ease; }
+  .q-OK { background: var(--ok); }
+  .q-LOW { background: var(--warn); }
+  .q-EXHAUSTED { background: var(--err); }
+  .q-UNKNOWN { background: var(--muted); }
+  .pill { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: #1f2630; color: var(--muted); border: 1px solid var(--border); }
+  .empty { padding: 24px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 8px; }
   pre {
     background: #0d1117; border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; font-size: 12px; overflow-x: auto; margin: 8px 0 0 0; color: #a5d6ff;
   }
-  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   #toast { font-size: 12px; color: var(--accent); min-height: 18px; }
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px; width: min(520px, 94vw);
+  }
+  dialog::backdrop { background: rgba(0,0,0,0.68); }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div>
-      <h1>BlindboxBridge Control Dashboard</h1>
+      <h1>Sub-Agents_Bridge Control Dashboard</h1>
       <div class="sub" id="bridgeRoot">Loading...</div>
     </div>
     <div id="toast"></div>
@@ -83,35 +101,40 @@
       <h2>Asset Diet</h2>
       <button class="btn" id="btnDiet" onclick="toggleCfg('asset_diet_enabled')">...</button>
     </div>
+    <div class="card">
+      <h2>Auto-Launch Chrome</h2>
+      <button class="btn" id="btnAutoLaunch" onclick="toggleCfg('auto_launch_chrome')">...</button>
+    </div>
   </div>
 
   <div class="card">
-    <h2>Live Worker Pool</h2>
-    <table>
+    <div class="row" style="justify-content: space-between; margin-bottom: 12px;">
+      <div>
+        <h2 style="margin:0;">Chrome Worker Profiles &amp; Hạn mức còn lại (Quota)</h2>
+        <div class="sub" id="extDirLine">Extension ID cố định: ...</div>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="copyExtDir()">Copy Extension Path</button>
+        <button class="btn" onclick="refreshStatus()">Refresh</button>
+        <button class="btn primary" onclick="openAddModal()">+ Thêm Profile Chrome</button>
+      </div>
+    </div>
+
+    <div id="emptyProfiles" class="empty" style="display:none;">
+      Chưa cấu hình profile Chrome nào. Nhấn <b>"+ Thêm Profile Chrome"</b> để cấu hình từng tài khoản một (chỉ cần load extension + đăng nhập Gemini 1 lần rồi đóng trình duyệt; hệ thống sẽ tự động hóa toàn bộ về sau).
+    </div>
+
+    <table id="slotsTable">
       <thead>
         <tr>
-          <th>Slot ID</th><th>Profile</th><th>Role</th><th>State</th><th>Heap (MB)</th><th>Active Job / Note</th><th>Action</th>
+          <th>Profile / Slot</th>
+          <th>Trạng thái &amp; Extension</th>
+          <th>Hạn mức còn lại (Quota)</th>
+          <th>RAM / Job</th>
+          <th>Thao tác</th>
         </tr>
       </thead>
       <tbody id="slotsBody"></tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-      <h2 style="margin:0;">Profile Auto-Discovery &amp; slots.toml</h2>
-      <div class="row">
-        <button class="btn" onclick="loadProfiles()">Refresh Local State</button>
-        <button class="btn primary" onclick="saveSlots()">Save slots.toml</button>
-      </div>
-    </div>
-    <table>
-      <thead>
-        <tr>
-          <th>Use</th><th>Browser</th><th>Profile Dir</th><th>Display Name</th><th>Slot ID</th><th>Role</th><th>Proxy URL</th><th>Priority</th>
-        </tr>
-      </thead>
-      <tbody id="profilesBody"></tbody>
     </table>
   </div>
 
@@ -126,26 +149,9 @@
   </div>
 
   <div class="card">
-    <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
-      <h2 style="margin:0;">Extension Readiness (1-Time Load)</h2>
-      <div class="row">
-        <button class="btn" onclick="copyExtDir()">Copy Extension Path</button>
-        <button class="btn" onclick="refreshReadiness()">Refresh Readiness</button>
-      </div>
-    </div>
-    <div class="sub" id="extDirLine" style="margin-bottom: 10px;"></div>
-    <table>
-      <thead>
-        <tr><th>Slot ID</th><th>Browser</th><th>Profile</th><th>Enabled</th><th>Status</th><th>Action</th></tr>
-      </thead>
-      <tbody id="readinessBody"></tbody>
-    </table>
-  </div>
-
-  <div class="card">
-    <h2>One-Click Bridge Setup</h2>
+    <h2>One-Click Bridge Setup (Google Chrome &amp; Antigravity)</h2>
     <div class="row">
-      <button class="btn primary" onclick="setupReg('register')">Register Native Host (Chrome &amp; Edge HKCU)</button>
+      <button class="btn primary" onclick="setupReg('register')">Register Google Chrome Native Host (HKCU)</button>
       <button class="btn primary" onclick="patchMcp()">Auto-Patch Antigravity MCP</button>
       <button class="btn off" onclick="setupReg('unregister')">Unregister Native Host</button>
       <button class="btn" onclick="copyMcp()">Copy Antigravity MCP JSON</button>
@@ -154,15 +160,86 @@
   </div>
 </div>
 
+<dialog id="addProfileDialog">
+  <h2 style="margin:0 0 12px 0; font-size:16px;">+ Thêm Chrome Worker Profile</h2>
+  <div class="field">
+    <label>Nguồn Profile Chrome</label>
+    <div class="row">
+      <button type="button" class="btn primary" id="modeExistingBtn" onclick="setAddMode('existing')">Chọn Profile sẵn có</button>
+      <button type="button" class="btn" id="modeNewBtn" onclick="setAddMode('new')">Tạo Profile mới</button>
+    </div>
+  </div>
+
+  <div class="field" id="existingWrap">
+    <label>Chrome Profile (từ Local State)</label>
+    <select id="existingSelect" onchange="syncSuggestedSlotId()"></select>
+  </div>
+
+  <div class="field" id="newWrap" style="display:none;">
+    <label>Tên thư mục Profile mới (VD: Worker 1, Gemini_Pro_2)</label>
+    <input type="text" id="newProfileInput" placeholder="Worker_1" oninput="syncSuggestedSlotId()" />
+  </div>
+
+  <div class="two">
+    <div class="field">
+      <label>Slot ID</label>
+      <input type="text" id="addSlotId" placeholder="slot_chrome_worker_1" />
+    </div>
+    <div class="field">
+      <label>Role</label>
+      <select id="addRole">
+        <option value="coder">coder</option>
+        <option value="architect">architect</option>
+        <option value="debugger">debugger</option>
+        <option value="reviewer">reviewer</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="two">
+    <div class="field">
+      <label>Priority</label>
+      <input type="number" id="addPriority" value="10" />
+    </div>
+    <div class="field">
+      <label>Proxy URL (tùy chọn)</label>
+      <input type="text" id="addProxy" placeholder="http://127.0.0.1:8080" />
+    </div>
+  </div>
+
+  <div class="field">
+    <label>Target URL</label>
+    <input type="text" id="addTargetUrl" value="https://gemini.google.com/app" />
+  </div>
+
+  <div class="sub" style="margin-bottom: 14px; background:#0d1117; border:1px solid var(--border); padding:9px; border-radius:7px;">
+    Sau khi nhấn <b>"Lưu &amp; Mở Chrome thiết lập"</b>, cửa sổ Chrome riêng cho profile này sẽ mở sẵn <code>chrome://extensions</code> và <b>Gemini</b>. Bạn chỉ cần Load Unpacked extension 1 lần + đăng nhập tài khoản xong rồi <b>đóng Chrome</b>; khi có task hệ thống sẽ tự động bật và điều phối.
+  </div>
+
+  <div class="row" style="justify-content: flex-end;">
+    <button type="button" class="btn" onclick="closeAddModal()">Hủy</button>
+    <button type="button" class="btn" onclick="submitAddProfile(false)">Chỉ lưu</button>
+    <button type="button" class="btn primary" onclick="submitAddProfile(true)">Lưu &amp; Mở Chrome thiết lập</button>
+  </div>
+</dialog>
+
 <script>
 const params = new URLSearchParams(location.search);
 const TOKEN = params.get("token") || "";
 let latestStatus = null;
-let discoveredProfiles = [];
-let currentSlots = [];
+let extensionDirPath = "";
+let addMode = "existing";
 
 function toast(msg) {
   document.getElementById("toast").textContent = msg;
+}
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 async function api(path, method = "GET", body = null) {
@@ -177,12 +254,40 @@ async function api(path, method = "GET", body = null) {
   return await res.json();
 }
 
+function renderQuotaCell(slot) {
+  const q = slot.quota;
+  if (!q) {
+    return `<div class="q-wrap"><div class="q-top"><span class="badge st-OFFLINE">UNKNOWN</span><span class="sub">Chưa đo</span></div><div class="q-bar"><div class="q-fill q-UNKNOWN" style="width:100%"></div></div></div>`;
+  }
+  const pct = q.remaining_percent != null ? Math.max(0, Math.min(100, q.remaining_percent)) : (q.status === "EXHAUSTED" ? 0 : 100);
+  const pctTxt = q.remaining_percent != null ? `${Math.round(q.remaining_percent)}%` : q.status;
+  const countTxt = (q.remaining_requests != null && q.limit_requests != null)
+    ? `${q.remaining_requests}/${q.limit_requests}`
+    : (q.remaining_requests != null ? `${q.remaining_requests} left` : `${q.used_in_window} used`);
+  const tierHtml = q.plan_tier ? `<span class="pill">${esc(q.plan_tier)}</span>` : "";
+  const resetHtml = q.reset_at ? `<div class="sub">Reset: ${esc(q.reset_at)}</div>` : "";
+  const srcLabel = q.source === "dom_signal" ? "DOM" : (q.source === "rate_limit_alert" ? "Limit Alert" : "Tracked");
+  return `
+    <div class="q-wrap">
+      <div class="q-top">
+        <span><b>${esc(pctTxt)}</b> <span class="sub">(${esc(countTxt)})</span></span>
+        <span>${tierHtml} <span class="pill">${esc(srcLabel)}</span></span>
+      </div>
+      <div class="q-bar"><div class="q-fill q-${esc(q.status)}" style="width:${pct}%"></div></div>
+      ${resetHtml}
+    </div>
+  `;
+}
+
 async function refreshStatus() {
   try {
     const data = await api("/api/status");
     latestStatus = data;
+    extensionDirPath = data.extension_dir || "";
     document.getElementById("bridgeRoot").textContent =
-      `Root: ${data.bridge_root} | Pinned Ext ID: ${data.pinned_extension_id}`;
+      `Root: ${data.bridge_root} | Chrome-Only | Ext ID: ${data.pinned_extension_id}`;
+    document.getElementById("extDirLine").textContent =
+      `Thư mục Extension: ${extensionDirPath} (ID: ${data.pinned_extension_id})`;
 
     const bm = document.getElementById("btnMaster");
     bm.textContent = data.master_switch ? "ON (Dispatching)" : "OFF (Paused)";
@@ -196,30 +301,59 @@ async function refreshStatus() {
     bd.textContent = data.asset_diet_enabled ? "ENABLED" : "DISABLED";
     bd.className = "btn " + (data.asset_diet_enabled ? "on" : "off");
 
+    const bal = document.getElementById("btnAutoLaunch");
+    bal.textContent = data.auto_launch_chrome ? "ON (Tự mở Chrome)" : "OFF";
+    bal.className = "btn " + (data.auto_launch_chrome ? "on" : "off");
+
+    const readinessMap = new Map((data.readiness || []).map((r) => [r.slot_id, r]));
+    const slots = data.slots || [];
+    document.getElementById("emptyProfiles").style.display = slots.length === 0 ? "block" : "none";
+    document.getElementById("slotsTable").style.display = slots.length === 0 ? "none" : "table";
+
     const sb = document.getElementById("slotsBody");
-    sb.innerHTML = data.slots.map((s) => `
-      <tr>
-        <td><code>${s.slot_id}</code></td>
-        <td>${s.profile_directory}</td>
-        <td>${s.role}</td>
-        <td><span class="badge st-${s.state}">${s.state}</span></td>
-        <td>${s.heap_mb != null ? s.heap_mb.toFixed(1) : "-"}</td>
-        <td>${s.active_job_id || s.quarantine_reason || "-"}</td>
-        <td>${s.state === "QUARANTINED"
-          ? `<button class="btn primary" onclick="releaseSlot('${s.slot_id}')">Release Quarantine</button>`
-          : "-"}</td>
-      </tr>
-    `).join("");
+    sb.innerHTML = slots.map((s) => {
+      const r = readinessMap.get(s.slot_id);
+      const extOk = r ? r.installed : false;
+      const extPill = `<span class="badge ${extOk ? "st-IDLE" : "st-QUARANTINED"}">${extOk ? "Ext Ready" : "Needs 1-Time Load"}</span>`;
+      const enPill = `<span class="pill">${s.enabled ? "Enabled" : "Disabled"}</span>`;
+      const isOnline = s.state !== "OFFLINE";
+      return `
+        <tr>
+          <td>
+            <div><b><code>${esc(s.slot_id)}</code></b></div>
+            <div class="sub">Profile: <code>${esc(s.profile_directory)}</code> • Role: <b>${esc(s.role)}</b></div>
+          </td>
+          <td>
+            <div style="margin-bottom:4px;"><span class="badge st-${esc(s.state)}">${esc(s.state)}</span> ${enPill}</div>
+            <div>${extPill}</div>
+          </td>
+          <td>${renderQuotaCell(s)}</td>
+          <td>
+            <div>${s.heap_mb != null ? s.heap_mb.toFixed(1) + " MB" : "-"}</div>
+            <div class="sub">${esc(s.active_job_id || s.quarantine_reason || "Idle/Ready")}</div>
+          </td>
+          <td>
+            <div class="row">
+              <button class="btn primary" onclick="launchSetup('${esc(s.profile_directory)}','${esc(s.slot_id)}','${esc(s.target_url)}')">Setup Chrome</button>
+              ${isOnline ? `<button class="btn" onclick="probeQuota('${esc(s.slot_id)}')">Đo hạn mức</button>` : ""}
+              <button class="btn" onclick="toggleSlot('${esc(s.slot_id)}')">${s.enabled ? "Tắt" : "Bật"}</button>
+              ${s.state === "QUARANTINED" ? `<button class="btn primary" onclick="releaseSlot('${esc(s.slot_id)}')">Gỡ Quarantine</button>` : ""}
+              <button class="btn off" onclick="deleteSlot('${esc(s.slot_id)}')">Xóa</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join("");
 
     const jb = document.getElementById("jobsBody");
     jb.innerHTML = (data.jobs || []).slice(0, 20).map((j) => `
       <tr>
-        <td><code>${j.job_id}</code></td>
-        <td>${j.role_required}</td>
-        <td>${j.assigned_slot_id || "-"}</td>
-        <td>${j.status}</td>
+        <td><code>${esc(j.job_id)}</code></td>
+        <td>${esc(j.role_required)}</td>
+        <td>${esc(j.assigned_slot_id || "-")}</td>
+        <td>${esc(j.status)}</td>
         <td>${j.attempt}/${j.max_retries}</td>
-        <td>${j.error_code || "-"}</td>
+        <td>${esc(j.error_code || "-")}</td>
       </tr>
     `).join("");
   } catch (e) {
@@ -232,6 +366,7 @@ async function toggleCfg(field) {
   const payload = {};
   if (field === "master_switch") payload.master_switch = !latestStatus.master_switch;
   if (field === "asset_diet_enabled") payload.asset_diet_enabled = !latestStatus.asset_diet_enabled;
+  if (field === "auto_launch_chrome") payload.auto_launch_chrome = !latestStatus.auto_launch_chrome;
   if (field === "architect_mode") {
     payload.architect_mode = latestStatus.architect_mode === "ide_led" ? "web_led" : "ide_led";
   }
@@ -243,116 +378,123 @@ async function toggleCfg(field) {
   await refreshStatus();
 }
 
+function setAddMode(mode) {
+  addMode = mode;
+  document.getElementById("existingWrap").style.display = mode === "existing" ? "block" : "none";
+  document.getElementById("newWrap").style.display = mode === "new" ? "block" : "none";
+  document.getElementById("modeExistingBtn").className = "btn " + (mode === "existing" ? "primary" : "");
+  document.getElementById("modeNewBtn").className = "btn " + (mode === "new" ? "primary" : "");
+  syncSuggestedSlotId();
+}
+
+function syncSuggestedSlotId() {
+  const dir = addMode === "existing"
+    ? (document.getElementById("existingSelect").value || "")
+    : (document.getElementById("newProfileInput").value || "");
+  const clean = dir.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  document.getElementById("addSlotId").value = clean ? `slot_chrome_${clean}` : "slot_chrome_worker";
+}
+
+async function openAddModal() {
+  const data = await api("/api/profiles");
+  const configuredDirs = new Set((data.configured_slots || []).map((s) => s.profile_directory));
+  const available = (data.discovered || []).filter((p) => !configuredDirs.has(p.profile_directory));
+
+  const sel = document.getElementById("existingSelect");
+  if (available.length > 0) {
+    sel.innerHTML = available.map((p) =>
+      `<option value="${esc(p.profile_directory)}">${esc(p.profile_directory)} — ${esc(p.display_name)}${p.user_name ? " (" + esc(p.user_name) + ")" : ""}</option>`
+    ).join("");
+    setAddMode("existing");
+  } else {
+    sel.innerHTML = `<option value="">(Không còn profile Chrome chưa cấu hình)</option>`;
+    document.getElementById("newProfileInput").value = `Worker_${(data.configured_slots || []).length + 1}`;
+    setAddMode("new");
+  }
+  syncSuggestedSlotId();
+  document.getElementById("addProfileDialog").showModal();
+}
+
+function closeAddModal() {
+  document.getElementById("addProfileDialog").close();
+}
+
+async function submitAddProfile(andLaunchChrome) {
+  const profile_directory = (addMode === "existing"
+    ? document.getElementById("existingSelect").value
+    : document.getElementById("newProfileInput").value
+  ).trim();
+  if (!profile_directory) {
+    toast("Vui lòng nhập hoặc chọn Profile Chrome");
+    return;
+  }
+  const slot_id = document.getElementById("addSlotId").value.trim();
+  const role = document.getElementById("addRole").value;
+  const priority = Number(document.getElementById("addPriority").value) || 10;
+  const proxy_url = document.getElementById("addProxy").value.trim() || null;
+  const target_url = document.getElementById("addTargetUrl").value.trim() || "https://gemini.google.com/app";
+
+  const res = await api("/api/profiles/add", "POST", {
+    profile_directory,
+    slot_id,
+    role,
+    priority,
+    proxy_url,
+    target_url,
+    enabled: true,
+  });
+  closeAddModal();
+  toast(`Đã thêm profile ${profile_directory} (${res.slot.slot_id})`);
+  await refreshStatus();
+
+  if (andLaunchChrome) {
+    await launchSetup(profile_directory, res.slot.slot_id, target_url);
+  }
+}
+
+async function launchSetup(profileDir, slotId, targetUrl) {
+  await copyExtDir();
+  await api("/api/profiles/launch-setup", "POST", {
+    profile_directory: profileDir,
+    slot_id: slotId,
+    target_url: targetUrl,
+  });
+  toast(`Đã mở Chrome thiết lập cho ${profileDir} (đã copy đường dẫn extension vào Clipboard).`);
+}
+
+async function probeQuota(slotId) {
+  try {
+    await api(`/api/slots/${encodeURIComponent(slotId)}/probe-quota`, "POST", {});
+    toast(`Đã gửi yêu cầu đo hạn mức cho ${slotId}`);
+    setTimeout(refreshStatus, 800);
+  } catch (e) {
+    toast("Không đo được hạn mức: " + e.message);
+  }
+}
+
+async function toggleSlot(slotId) {
+  await api(`/api/slots/${encodeURIComponent(slotId)}/toggle`, "POST", {});
+  toast(`Đã đổi trạng thái bật/tắt của ${slotId}`);
+  await refreshStatus();
+}
+
+async function deleteSlot(slotId) {
+  await api(`/api/slots/${encodeURIComponent(slotId)}`, "DELETE");
+  toast(`Đã xóa slot ${slotId}`);
+  await refreshStatus();
+}
+
 async function releaseSlot(slotId) {
   await api(`/api/slots/${encodeURIComponent(slotId)}/release`, "POST", {});
-  toast("Released quarantine for " + slotId);
+  toast("Đã gỡ Quarantine cho " + slotId);
   await refreshStatus();
-}
-
-async function loadProfiles() {
-  const data = await api("/api/profiles");
-  discoveredProfiles = data.discovered || [];
-  currentSlots = data.configured_slots || [];
-  const byDir = new Map(currentSlots.map((s) => [s.profile_directory, s]));
-
-  // Merge configured slots that might not be in Local State yet
-  const rows = [...discoveredProfiles];
-  for (const s of currentSlots) {
-    if (!rows.some((r) => r.profile_directory === s.profile_directory)) {
-      rows.push({
-        browser: "custom",
-        profile_directory: s.profile_directory,
-        display_name: s.profile_directory,
-        user_name: null,
-      });
-    }
-  }
-
-  const pb = document.getElementById("profilesBody");
-  pb.innerHTML = rows.map((p, idx) => {
-    const ex = byDir.get(p.profile_directory);
-    const enabled = ex ? ex.enabled : false;
-    const slotId = ex ? ex.slot_id : `slot_${p.profile_directory.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
-    const role = ex ? ex.role : "coder";
-    const proxy = ex?.proxy_url || "";
-    const prio = ex ? ex.priority : 10;
-    return `
-      <tr data-dir="${p.profile_directory}">
-        <td><input type="checkbox" class="p-en" ${enabled ? "checked" : ""} /></td>
-        <td>${p.browser}</td>
-        <td><code>${p.profile_directory}</code></td>
-        <td>${p.display_name}${p.user_name ? ` (${p.user_name})` : ""}</td>
-        <td><input type="text" class="p-id" value="${slotId}" /></td>
-        <td><input type="text" class="p-role" value="${role}" /></td>
-        <td><input type="text" class="p-proxy" value="${proxy}" placeholder="http://127.0.0.1:8080" /></td>
-        <td><input type="number" class="p-prio" value="${prio}" style="width:70px;" /></td>
-      </tr>
-    `;
-  }).join("");
-}
-
-async function saveSlots() {
-  const trs = Array.from(document.querySelectorAll("#profilesBody tr"));
-  const slots = [];
-  for (const tr of trs) {
-    const enabled = tr.querySelector(".p-en").checked;
-    const slot_id = tr.querySelector(".p-id").value.trim();
-    const role = tr.querySelector(".p-role").value.trim() || "coder";
-    const proxy_url = tr.querySelector(".p-proxy").value.trim() || null;
-    const priority = Number(tr.querySelector(".p-prio").value) || 10;
-    const profile_directory = tr.getAttribute("data-dir");
-    if (enabled || currentSlots.some((s) => s.profile_directory === profile_directory)) {
-      slots.push({
-        slot_id,
-        profile_directory,
-        role,
-        proxy_url,
-        priority,
-        enabled,
-        target_url: "https://gemini.google.com/app",
-      });
-    }
-  }
-  await api("/api/slots", "POST", { slots });
-  toast("Saved slots.toml and reloaded Worker Pool");
-  await refreshStatus();
-}
-
-let extensionDirPath = "";
-
-async function refreshReadiness() {
-  try {
-    const data = await api("/api/readiness");
-    extensionDirPath = data.extension_dir || "";
-    document.getElementById("extDirLine").textContent =
-      `Unpacked folder: ${extensionDirPath} (Pinned ID: ${data.extension_id})`;
-    const rb = document.getElementById("readinessBody");
-    rb.innerHTML = (data.profiles || []).map((p) => `
-      <tr>
-        <td><code>${p.slot_id}</code></td>
-        <td>${p.browser}</td>
-        <td><code>${p.profile_directory}</code></td>
-        <td>${p.enabled ? "Yes" : "No"}</td>
-        <td><span class="badge ${p.installed ? "st-IDLE" : "st-QUARANTINED"}">${p.status_label}</span></td>
-        <td><button class="btn primary" onclick="openExtensions('${p.browser}','${p.profile_directory}')">1-Click Open Extensions</button></td>
-      </tr>
-    `).join("");
-  } catch (e) {
-    toast("Readiness error: " + e.message);
-  }
 }
 
 async function copyExtDir() {
   if (extensionDirPath) {
-    await navigator.clipboard.writeText(extensionDirPath);
-    toast("Copied extension folder path: " + extensionDirPath);
+    try { await navigator.clipboard.writeText(extensionDirPath); } catch {}
+    toast("Đã copy đường dẫn Extension: " + extensionDirPath);
   }
-}
-
-async function openExtensions(browser, profileDir) {
-  await copyExtDir();
-  await api("/api/setup/open-extensions", "POST", { browser, profile_directory: profileDir });
-  toast(`Opened ${browser}://extensions for ${profileDir} (extension path copied to clipboard)`);
 }
 
 async function patchMcp() {
@@ -373,12 +515,10 @@ async function loadSnippet() {
 async function copyMcp() {
   const txt = document.getElementById("mcpSnippet").textContent;
   await navigator.clipboard.writeText(txt);
-  toast("Copied Antigravity MCP JSON snippet");
+  toast("Đã copy Antigravity MCP JSON");
 }
 
 refreshStatus();
-loadProfiles();
-refreshReadiness();
 loadSnippet();
 setInterval(refreshStatus, 3000);
 </script>

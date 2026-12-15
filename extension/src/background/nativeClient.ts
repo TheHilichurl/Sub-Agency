@@ -7,6 +7,7 @@ import {
   JobResultMessage,
   MAX_SAFE_JSON_BYTES,
   NATIVE_HOST_NAME,
+  QuotaInfo,
   RegisterAckCommand,
   SlotState,
 } from "../shared/protocol";
@@ -26,6 +27,7 @@ export interface NativeClientDeps {
   onRegistered?: (ack: RegisterAckCommand) => Promise<void> | void;
   getTabId?: () => number | null;
   getHeapMb?: () => Promise<number | null>;
+  getQuota?: () => Promise<QuotaInfo | null>;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
 }
@@ -37,6 +39,7 @@ interface IncomingChunkAssembly {
 
 export class NativeClient {
   private port: NativePortLike | null = null;
+  private profileDir: string;
   private slotId: string | null = null;
   private state: SlotState = "OFFLINE";
   private activeJobId: string | null = null;
@@ -46,7 +49,9 @@ export class NativeClient {
   private stopped = false;
   private incomingJobChunks = new Map<string, IncomingChunkAssembly>();
 
-  constructor(private readonly deps: NativeClientDeps) {}
+  constructor(private readonly deps: NativeClientDeps) {
+    this.profileDir = deps.profileDir;
+  }
 
   public start(): void {
     this.stopped = false;
@@ -71,6 +76,42 @@ export class NativeClient {
       this.port = null;
     }
     this.state = "OFFLINE";
+  }
+
+  public getProfileDir(): string {
+    return this.profileDir;
+  }
+
+  public rebindProfile(newProfileDir: string): boolean {
+    const trimmed = newProfileDir.trim();
+    if (!trimmed || trimmed === this.profileDir) {
+      return false;
+    }
+    this.profileDir = trimmed;
+    this.slotId = null;
+    this.reconnectAttempt = 0;
+    this.clearTimers();
+    if (this.port) {
+      try {
+        this.port.disconnect();
+      } catch {
+        // ignore disconnect error on rebind
+      }
+      this.port = null;
+    }
+    if (!this.stopped) {
+      this.connect();
+    }
+    return true;
+  }
+
+  public sendQuotaUpdate(quota: QuotaInfo): boolean {
+    if (!this.slotId) return false;
+    return this.send({
+      type: "QUOTA_UPDATE",
+      slot_id: this.slotId,
+      quota,
+    });
   }
 
   public getSlotId(): string | null {
@@ -151,6 +192,7 @@ export class NativeClient {
       return;
     }
     const heapMb = this.deps.getHeapMb ? await this.deps.getHeapMb() : null;
+    const quota = this.deps.getQuota ? await this.deps.getQuota() : null;
     const tabId = this.deps.getTabId ? this.deps.getTabId() : null;
     this.send({
       type: "HEARTBEAT",
@@ -159,6 +201,7 @@ export class NativeClient {
       tab_id: tabId,
       active_job_id: this.activeJobId,
       heap_mb: heapMb,
+      quota,
     });
   }
 
@@ -183,7 +226,7 @@ export class NativeClient {
 
     this.send({
       type: "REGISTER_SLOT",
-      profile_dir: this.deps.profileDir,
+      profile_dir: this.profileDir,
       extension_version: EXTENSION_VERSION,
       browser_pid: this.deps.browserPid ?? 0,
       initial_state: "HIBERNATED",

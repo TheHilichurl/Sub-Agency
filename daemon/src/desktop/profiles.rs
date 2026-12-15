@@ -56,24 +56,22 @@ pub fn parse_local_state_profiles(
     out
 }
 
+pub fn discover_chrome_profiles_in(user_data_dir: &Path) -> Vec<DiscoveredProfile> {
+    let ls = user_data_dir.join("Local State");
+    if ls.is_file() {
+        if let Ok(txt) = std::fs::read_to_string(&ls) {
+            return parse_local_state_profiles("chrome", user_data_dir, &txt);
+        }
+    }
+    Vec::new()
+}
+
 pub fn discover_browser_profiles() -> Vec<DiscoveredProfile> {
     let mut results = Vec::new();
-    let mut roots: Vec<(&str, PathBuf)> = Vec::new();
-
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
-        roots.push(("chrome", base.join(r"Google\Chrome\User Data")));
-        roots.push(("edge", base.join(r"Microsoft\Edge\User Data")));
-    }
-
-    for (browser, ud) in roots {
-        let ls = ud.join("Local State");
-        if ls.is_file() {
-            if let Ok(txt) = std::fs::read_to_string(&ls) {
-                results.extend(parse_local_state_profiles(browser, &ud, &txt));
-            }
-        }
+        let chrome_ud = PathBuf::from(local).join(r"Google\Chrome\User Data");
+        results.extend(discover_chrome_profiles_in(&chrome_ud));
     }
     results
 }

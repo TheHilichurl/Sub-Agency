@@ -13,8 +13,8 @@ name = "blindbox-broker"
 path = "src/main.rs"
 
 [[bin]]
-name = "BlindboxBridge"
-path = "src/bin/blindbox_bridge.rs"
+name = "Sub-Agents_Bridge"
+path = "src/bin/sub_agents_bridge.rs"
 
 [[bin]]
 name = "blindbox-mcp-shim"

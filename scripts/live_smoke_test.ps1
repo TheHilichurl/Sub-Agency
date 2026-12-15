@@ -44,7 +44,7 @@ function Run-Test1 {
 
 function Run-Test2 {
     Write-Section "TEST 2 (MANUAL + LOG CHECK): Extension Handshake (REGISTER_SLOT + HEARTBEAT)"
-    Write-Output "Manual steps required on real Chrome/Edge:"
+    Write-Output "Manual steps required on real Chrome:"
     Write-Output "  1. Open chrome://extensions -> Enable Developer Mode -> Load unpacked: $RepoRoot\extension"
     Write-Output "  2. Copy the Extension ID and run:"
     if ($ExtensionId) {
@@ -63,14 +63,14 @@ function Run-Test3 {
     Write-Section "TEST 3 (LIVE): Win32 IVirtualDesktopManager Cross-Process Probe"
     $probePid = $TargetPid
     if ($probePid -eq 0) {
-        $proc = Get-Process chrome, msedge -ErrorAction SilentlyContinue |
+        $proc = Get-Process chrome -ErrorAction SilentlyContinue |
             Where-Object { $_.MainWindowHandle -ne 0 } |
             Select-Object -First 1
         if ($proc) {
             $probePid = $proc.Id
             Write-Output "Detected live browser window: $($proc.Name) PID=$probePid Title=`"$($proc.MainWindowTitle)`""
         } else {
-            Write-Output "No visible Chrome/Edge window found; probing any visible host window..."
+            Write-Output "No visible Chrome window found; probing any visible host window..."
         }
     }
 

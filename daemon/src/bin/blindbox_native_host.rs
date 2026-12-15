@@ -37,7 +37,8 @@ async fn connect_or_autostart_native_pipe(
                     spawned = true;
                     let bridge_exe = find_sibling_bridge()?;
                     let mut cmd = std::process::Command::new(&bridge_exe);
-                    cmd.stdin(Stdio::null())
+                    cmd.arg("--background")
+                        .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
@@ -46,7 +47,7 @@ async fn connect_or_autostart_native_pipe(
                 if tokio::time::Instant::now() >= deadline {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("Timed out waiting for BlindboxBridge native pipe {pipe_name}"),
+                        format!("Timed out waiting for Sub-Agents_Bridge native pipe {pipe_name}"),
                     ));
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
@@ -59,14 +60,14 @@ async fn connect_or_autostart_native_pipe(
 fn find_sibling_bridge() -> std::io::Result<PathBuf> {
     let cur = std::env::current_exe()?;
     if let Some(dir) = cur.parent() {
-        let candidate = dir.join("BlindboxBridge.exe");
+        let candidate = dir.join("Sub-Agents_Bridge.exe");
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        "BlindboxBridge.exe not found next to blindbox-native-host.exe",
+        "Sub-Agents_Bridge.exe not found next to blindbox-native-host.exe",
     ))
 }
 

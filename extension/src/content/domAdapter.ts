@@ -96,6 +96,26 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     ".cdk-overlay-container",
     "[data-blindbox-alert]",
   ],
+  quotaBannerSelectors: [
+    '[role="alert"]',
+    '[role="status"]',
+    '[role="dialog"]',
+    ".cdk-overlay-container",
+    ".mat-mdc-snack-bar-container",
+    ".usage-limit-banner",
+    "[data-blindbox-quota]",
+    "bard-sidenav-container .banner",
+    "upsell-banner",
+  ],
+  tierBadgeSelectors: [
+    "[data-blindbox-tier]",
+    'header button[aria-label*="Gemini"]',
+    "bard-mode-switcher",
+    ".pill-ui-logo-container",
+    'a[href*="one.google.com"]',
+    'button[aria-label*="Upgrade"]',
+    'button[aria-label*="Nâng cấp"]',
+  ],
 };
 
 export function compileSelectorProfile(cfg: ExternalSelectorConfig): DomSelectorProfile {
