@@ -56,6 +56,8 @@ pub struct DispatchPayload {
     #[serde(default)]
     pub selected_model: Option<String>,
     #[serde(default)]
+    pub gemini_mode: Option<String>,
+    #[serde(default)]
     pub crud_enabled: bool,
     #[serde(default)]
     pub write_files: Vec<String>,
@@ -97,6 +99,7 @@ pub trait WorkerTransport: Send + Sync {
         &'a self,
         _slot_id: &'a str,
         _model: &'a str,
+        _gemini_mode: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -1207,6 +1210,7 @@ impl Broker {
                                 delimiter_nonce: env.delimiter_nonce,
                                 target_url,
                                 selected_model,
+                                gemini_mode: Some(cfg.system.gemini_session_mode.as_str().to_string()),
                                 crud_enabled: !meta.write_patterns.is_empty(),
                                 write_files: meta.write_patterns.clone(),
                             },
@@ -2297,9 +2301,15 @@ impl Broker {
                 .map(|s| s.slot_id.clone())
                 .collect()
         };
+        let gmode = cfg.system.gemini_session_mode.as_str().to_string();
         let mut sent = 0usize;
         for sid in online_ids {
-            if self.transport.send_set_model(&sid, model).await.is_ok() {
+            if self
+                .transport
+                .send_set_model(&sid, model, Some(&gmode))
+                .await
+                .is_ok()
+            {
                 sent += 1;
             }
         }
@@ -2307,7 +2317,8 @@ impl Broker {
     }
 
     pub async fn apply_slot_model(&self, slot_id: &str, model: &str) -> Result<(), String> {
-        self.transport.send_set_model(slot_id, model).await
+        let gmode = self.config.get().system.gemini_session_mode.as_str().to_string();
+        self.transport.send_set_model(slot_id, model, Some(&gmode)).await
     }
 
     pub fn spawn_reaper_task(

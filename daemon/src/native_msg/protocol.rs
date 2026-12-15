@@ -89,6 +89,8 @@ pub enum DaemonToExtMessage {
         asset_diet_enabled: Option<bool>,
         #[serde(default)]
         selected_model: Option<String>,
+        #[serde(default)]
+        gemini_mode: Option<String>,
     },
     #[serde(rename = "WAKE_TAB")]
     WakeTab { slot_id: String, target_url: String },
@@ -107,6 +109,8 @@ pub enum DaemonToExtMessage {
         target_url: String,
         #[serde(default)]
         selected_model: Option<String>,
+        #[serde(default)]
+        gemini_mode: Option<String>,
         #[serde(default)]
         crud_enabled: bool,
         #[serde(default)]
@@ -137,7 +141,12 @@ pub enum DaemonToExtMessage {
     #[serde(rename = "PROBE_QUOTA")]
     ProbeQuota { slot_id: String },
     #[serde(rename = "SET_MODEL")]
-    SetModel { slot_id: String, model: String },
+    SetModel {
+        slot_id: String,
+        model: String,
+        #[serde(default)]
+        gemini_mode: Option<String>,
+    },
     #[serde(rename = "CLOSE_SETUP_WINDOW")]
     CloseSetupWindow { slot_id: String },
     #[serde(rename = "ERROR")]

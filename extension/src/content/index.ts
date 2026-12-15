@@ -79,6 +79,9 @@ export async function executeWorkerJob(
   }
 
   try {
+    if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
+      await adapter.selectSessionMode?.(cmd.gemini_mode);
+    }
     if (cmd.selected_model && cmd.selected_model.toLowerCase() !== "auto") {
       await adapter.selectModel(cmd.selected_model);
     }
@@ -109,6 +112,7 @@ export async function executeWorkerJob(
     malformedGraceMs: opts.malformedGraceMs,
     timeoutMs: opts.timeoutMs,
     pollIntervalMs: opts.pollIntervalMs,
+    autoApproveTask: cmd.gemini_mode === "task",
     MutationObserverCtor: win.MutationObserver,
   });
 
@@ -343,14 +347,22 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         document,
         compileSelectorProfile(activeSelectorConfig)
       );
-      void adapter.selectModelDetailed(message.model).then((res) => {
+      const targetMode =
+        message.gemini_mode === "task" || message.gemini_mode === "chat"
+          ? (message.gemini_mode as "chat" | "task")
+          : null;
+      void (async () => {
+        if (targetMode) {
+          await adapter.selectSessionMode(targetMode);
+        }
+        const res = await adapter.selectModelDetailed(message.model);
         if (res.verified_effort) {
           lastVerifiedEffort = { baseKind: "neon", effort: res.verified_effort };
         } else if (!message.model.toLowerCase().includes("neon")) {
           lastVerifiedEffort = null;
         }
         sendResponse(res);
-      });
+      })();
       return true;
     }
 

@@ -6,8 +6,8 @@ use crate::bootstrap::{
 };
 use crate::broker::models::{Envelope, QuotaStatus, SlotRuntime, SlotState};
 use crate::config::{
-    ArchitectMode, ConfigManager, LoadBalancingMode, SlotDefinition, SlotsConfig, StorageMode,
-    WorkerWriteMode,
+    ArchitectMode, ConfigManager, GeminiSessionMode, LoadBalancingMode, SlotDefinition,
+    SlotsConfig, StorageMode, WorkerWriteMode,
 };
 use crate::desktop::launcher::BrowserLauncher;
 use crate::desktop::profiles::{discover_chrome_profiles_in, DiscoveredProfile};
@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-pub const AVAILABLE_MODELS: &[&str] = &["Auto", "4 Hydrogen", "4 Neon"];
+pub const CHAT_MODELS: &[&str] = &["4 Hydrogen", "4 Neon", "4 Carbon"];
+pub const TASK_MODELS: &[&str] = &["4 Hydrogen", "4 Neon"];
+pub const AVAILABLE_MODELS: &[&str] = CHAT_MODELS;
 pub const AVAILABLE_THINKING_LEVELS: &[&str] = &["Low", "Medium", "High"];
 pub const AVAILABLE_ROLES: &[&str] = &["coder", "architect", "debugger", "reviewer"];
 
@@ -117,6 +119,7 @@ pub struct BridgeSnapshot {
     pub hide_chrome_windows: bool,
     pub start_with_windows: bool,
     pub chrome_detected: bool,
+    pub gemini_session_mode: GeminiSessionMode,
     pub selected_model: String,
     pub thinking_level: String,
     pub effective_model: String,
@@ -172,6 +175,7 @@ impl BridgeUiService {
             hide_chrome_windows: sys.hide_chrome_windows,
             start_with_windows: sys.start_with_windows,
             chrome_detected,
+            gemini_session_mode: sys.gemini_session_mode,
             selected_model: sys.selected_model,
             thinking_level: sys.thinking_level,
             effective_model,
@@ -334,6 +338,28 @@ impl BridgeUiService {
     pub fn set_selected_model(&self, model: &str) -> Result<(), String> {
         let cur = self.config.get().system.thinking_level;
         self.set_selected_model_and_effort(model, &cur)
+    }
+
+    pub fn set_gemini_session_mode(&self, mode: GeminiSessionMode) -> Result<(), String> {
+        let mut sys = self.config.get().system;
+        sys.gemini_session_mode = mode;
+        if mode == GeminiSessionMode::Task
+            && !sys.selected_model.eq_ignore_ascii_case("4 hydrogen")
+            && !sys.selected_model.eq_ignore_ascii_case("4 neon")
+        {
+            sys.selected_model = "4 Neon".to_string();
+        }
+        sys.slot_models.clear();
+        let effective = sys.effective_global_model();
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        self.runtime.block_on(async {
+            let _ = self
+                .controller
+                .broker()
+                .broadcast_selected_model(&effective)
+                .await;
+        });
+        Ok(())
     }
 
     pub fn set_selected_model_and_effort(&self, model: &str, effort: &str) -> Result<(), String> {
@@ -1340,23 +1366,86 @@ impl RunningState {
 
                                         ui.add_space(4.0);
                                         ui.label(
+                                            egui::RichText::new("Gemini Mode:")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let cur_gmode = self.snapshot.gemini_session_mode;
+                                        ui.horizontal(|ui| {
+                                            let chat_btn = egui::Button::new("Normal (Chat)").fill(
+                                                if cur_gmode == GeminiSessionMode::Chat {
+                                                    ACCENT_PURPLE
+                                                } else {
+                                                    BTN_IDLE
+                                                },
+                                            );
+                                            if ui
+                                                .add_sized([half_w, 26.0], chat_btn)
+                                                .on_hover_text(
+                                                    "Standard Gemini conversation mode (Hydrogen, Neon + Effort, Carbon Ultra)",
+                                                )
+                                                .clicked()
+                                                && cur_gmode != GeminiSessionMode::Chat
+                                            {
+                                                let _ = self
+                                                    .svc
+                                                    .set_gemini_session_mode(GeminiSessionMode::Chat);
+                                                self.toast = "Switched to Normal (Chat) mode".into();
+                                                self.reload_now();
+                                            }
+                                            let task_btn = egui::Button::new("Task (Remote)").fill(
+                                                if cur_gmode == GeminiSessionMode::Task {
+                                                    ACCENT_PURPLE
+                                                } else {
+                                                    BTN_IDLE
+                                                },
+                                            );
+                                            if ui
+                                                .add_sized([half_w, 26.0], task_btn)
+                                                .on_hover_text(
+                                                    "Gemini Task mode for remote computer execution (Hydrogen / Neon, auto-approves permission prompts)",
+                                                )
+                                                .clicked()
+                                                && cur_gmode != GeminiSessionMode::Task
+                                            {
+                                                let _ = self
+                                                    .svc
+                                                    .set_gemini_session_mode(GeminiSessionMode::Task);
+                                                self.toast = "Switched to Task (Remote) mode".into();
+                                                self.reload_now();
+                                            }
+                                        });
+
+                                        ui.add_space(4.0);
+                                        ui.label(
                                             egui::RichText::new("Gemini Model:")
                                                 .small()
                                                 .color(TEXT_MUTED),
                                         );
-                                        let mut chosen_model = self.snapshot.selected_model.clone();
+                                        let allowed_models = match self.snapshot.gemini_session_mode {
+                                            GeminiSessionMode::Chat => CHAT_MODELS,
+                                            GeminiSessionMode::Task => TASK_MODELS,
+                                        };
+                                        let mut chosen_model = if allowed_models
+                                            .iter()
+                                            .any(|m| m.eq_ignore_ascii_case(&self.snapshot.selected_model))
+                                        {
+                                            self.snapshot.selected_model.clone()
+                                        } else {
+                                            "4 Neon".to_string()
+                                        };
                                         let model_display = |m: &str| -> &'static str {
                                             match m {
                                                 "4 Hydrogen" => "Everyday help • 4 Hydrogen",
-                                                "4 Neon" => "Deeper analysis • 4 Neon",
-                                                _ => "Auto • Adapts to needs",
+                                                "4 Carbon" => "Code & complex • 4 Carbon (Ultra)",
+                                                _ => "Deeper analysis • 4 Neon",
                                             }
                                         };
                                         egui::ComboBox::from_id_salt("global_model_combo")
                                             .width(inner_w)
                                             .selected_text(model_display(&chosen_model))
                                             .show_ui(ui, |ui| {
-                                                for m in AVAILABLE_MODELS {
+                                                for m in allowed_models {
                                                     ui.selectable_value(
                                                         &mut chosen_model,
                                                         (*m).to_string(),
@@ -1378,42 +1467,41 @@ impl RunningState {
                                             }
                                         }
 
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new("Thinking Level (Effort):")
-                                                .small()
-                                                .color(TEXT_MUTED),
-                                        );
-                                        let mut chosen_effort = self.snapshot.thinking_level.clone();
-                                        ui.horizontal(|ui| {
-                                            for lvl in AVAILABLE_THINKING_LEVELS {
-                                                let active = chosen_effort.eq_ignore_ascii_case(lvl);
-                                                let btn = egui::Button::new(*lvl).fill(if active {
-                                                    ACCENT_PURPLE
-                                                } else {
-                                                    BTN_IDLE
-                                                });
-                                                if ui.add_sized([third_w, 26.0], btn).clicked() {
-                                                    chosen_effort = (*lvl).to_string();
+                                        if self.snapshot.gemini_session_mode == GeminiSessionMode::Chat
+                                            && chosen_model.eq_ignore_ascii_case("4 neon")
+                                        {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new("Thinking Level (Effort):")
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            let mut chosen_effort = self.snapshot.thinking_level.clone();
+                                            ui.horizontal(|ui| {
+                                                for lvl in AVAILABLE_THINKING_LEVELS {
+                                                    let active = chosen_effort.eq_ignore_ascii_case(lvl);
+                                                    let btn = egui::Button::new(*lvl).fill(if active {
+                                                        ACCENT_PURPLE
+                                                    } else {
+                                                        BTN_IDLE
+                                                    });
+                                                    if ui.add_sized([third_w, 26.0], btn).clicked() {
+                                                        chosen_effort = (*lvl).to_string();
+                                                    }
                                                 }
-                                            }
-                                        });
-                                        if chosen_effort != self.snapshot.thinking_level {
-                                            let next_model = if self.snapshot.selected_model == "Auto" {
-                                                "4 Neon".to_string()
-                                            } else {
-                                                self.snapshot.selected_model.clone()
-                                            };
-                                            match self
-                                                .svc
-                                                .set_selected_model_and_effort(&next_model, &chosen_effort)
-                                            {
-                                                Ok(_) => {
-                                                    self.toast =
-                                                        format!("Thinking level: {chosen_effort}");
-                                                    self.reload_now();
+                                            });
+                                            if chosen_effort != self.snapshot.thinking_level {
+                                                match self
+                                                    .svc
+                                                    .set_selected_model_and_effort("4 Neon", &chosen_effort)
+                                                {
+                                                    Ok(_) => {
+                                                        self.toast =
+                                                            format!("Thinking level: {chosen_effort}");
+                                                        self.reload_now();
+                                                    }
+                                                    Err(e) => self.toast = format!("Effort error: {e}"),
                                                 }
-                                                Err(e) => self.toast = format!("Effort error: {e}"),
                                             }
                                         }
 

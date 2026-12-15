@@ -9,6 +9,7 @@ export interface CompletionDetectorOptions {
   timeoutMs?: number;
   pollIntervalMs?: number;
   ignoreText?: string;
+  autoApproveTask?: boolean;
   MutationObserverCtor?: typeof MutationObserver;
 }
 
@@ -64,6 +65,10 @@ export async function waitForCompletion(
       if (alert) {
         finish({ kind: "alert", alert });
         return;
+      }
+
+      if (opts.autoApproveTask && adapter.tryAutoApproveTaskPrompt) {
+        adapter.tryAutoApproveTaskPrompt();
       }
 
       const currentText = adapter.getLatestResponseText();

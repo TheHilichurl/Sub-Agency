@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "0.3.0";
+export const EXTENSION_VERSION = "0.3.1";
 
 export type SlotState =
   | "OFFLINE"
@@ -147,6 +147,7 @@ export interface RegisterAckCommand {
   heartbeat_interval_sec: number;
   asset_diet_enabled?: boolean;
   selected_model?: string | null;
+  gemini_mode?: "chat" | "task" | null;
   selectors?: ExternalSelectorConfig;
 }
 
@@ -168,6 +169,7 @@ export interface DispatchJobCommand {
   delimiter_nonce: string;
   target_url: string;
   selected_model?: string | null;
+  gemini_mode?: "chat" | "task" | null;
   crud_enabled?: boolean;
   write_files?: string[];
 }
@@ -210,6 +212,7 @@ export interface SetModelCommand {
   type: "SET_MODEL";
   slot_id: string;
   model: string;
+  gemini_mode?: "chat" | "task" | null;
 }
 
 export interface SetAssetDietCommand {

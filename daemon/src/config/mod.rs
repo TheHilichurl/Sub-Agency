@@ -78,6 +78,28 @@ impl Default for WorkerWriteMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiSessionMode {
+    Chat,
+    Task,
+}
+
+impl Default for GeminiSessionMode {
+    fn default() -> Self {
+        Self::Chat
+    }
+}
+
+impl GeminiSessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Task => "task",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
@@ -90,6 +112,7 @@ pub struct SystemConfig {
     pub start_with_windows: bool,
     pub max_worker_tool_turns: u32,
     pub max_verify_retries: u32,
+    pub gemini_session_mode: GeminiSessionMode,
     pub selected_model: String,
     pub thinking_level: String,
     pub auto_mcp_delegation: bool,
@@ -137,7 +160,8 @@ impl Default for SystemConfig {
             start_with_windows: true,
             max_worker_tool_turns: 3,
             max_verify_retries: 2,
-            selected_model: "Auto".to_string(),
+            gemini_session_mode: GeminiSessionMode::Chat,
+            selected_model: "4 Neon".to_string(),
             thinking_level: "High".to_string(),
             auto_mcp_delegation: true,
             slot_models: BTreeMap::new(),
@@ -176,6 +200,12 @@ impl Default for SystemConfig {
 impl SystemConfig {
     pub fn effective_global_model(&self) -> String {
         let base = self.selected_model.trim();
+        if self.gemini_session_mode == GeminiSessionMode::Task {
+            if base.eq_ignore_ascii_case("4 hydrogen") || base.eq_ignore_ascii_case("hydrogen") {
+                return "4 Hydrogen".to_string();
+            }
+            return "4 Neon".to_string();
+        }
         if base.eq_ignore_ascii_case("4 neon") || base.eq_ignore_ascii_case("neon") {
             let lvl = self.thinking_level.trim();
             if !lvl.is_empty() {
@@ -183,8 +213,18 @@ impl SystemConfig {
             }
             return "4 Neon".to_string();
         }
-        if base.is_empty() {
-            "Auto".to_string()
+        if base.eq_ignore_ascii_case("4 hydrogen") || base.eq_ignore_ascii_case("hydrogen") {
+            return "4 Hydrogen".to_string();
+        }
+        if base.eq_ignore_ascii_case("4 carbon") || base.eq_ignore_ascii_case("carbon") {
+            return "4 Carbon".to_string();
+        }
+        if base.is_empty() || base.eq_ignore_ascii_case("auto") {
+            let lvl = self.thinking_level.trim();
+            if !lvl.is_empty() {
+                return format!("4 Neon ({lvl})");
+            }
+            "4 Neon".to_string()
         } else {
             base.to_string()
         }

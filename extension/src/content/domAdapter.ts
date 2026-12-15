@@ -277,7 +277,7 @@ export function findModelPickerElement(
       txt.length > 0 &&
       txt.length <= 64 &&
       !/^gemini$/i.test(txt) &&
-      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|4?\s*hydrogen|4?\s*neon|hydrogen|neon|fast|nhanh|pro|thinking|suy luận|2\.5)/i.test(
+      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*hydrogen|4?\s*neon|4?\s*carbon|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5)/i.test(
         txt
       )
     ) {
@@ -300,6 +300,8 @@ export interface WorkerDomAdapter {
   checkDomHealth(): DomHealthReport;
   getActiveModelName(): string | null;
   selectModel(targetModel: string): Promise<boolean>;
+  selectSessionMode?(mode: "chat" | "task"): Promise<boolean>;
+  tryAutoApproveTaskPrompt?(): boolean;
   updateProfile(cfg: ExternalSelectorConfig): void;
 }
 
@@ -311,6 +313,66 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     profile: DomSelectorProfile = DEFAULT_SELECTOR_PROFILE
   ) {
     this.profile = profile;
+  }
+
+  public async selectSessionMode(mode: "chat" | "task"): Promise<boolean> {
+    const candidates = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(
+        'button, [role="tab"], [role="radio"], [role="button"]'
+      )
+    );
+    const wantTask = mode === "task";
+    let targetBtn: HTMLElement | null = null;
+    for (const el of candidates) {
+      if (el.closest("model-response, message-content, nav, mat-sidenav")) continue;
+      const txt = extractCleanButtonText(el).toLowerCase();
+      if (!txt || txt.length > 32) continue;
+      if (wantTask) {
+        if (txt === "task" || txt === "nhiệm vụ" || txt === "tác vụ") {
+          targetBtn = el;
+          break;
+        }
+      } else if (txt === "chat" || txt === "trò chuyện" || txt === "cuộc trò chuyện") {
+        targetBtn = el;
+        break;
+      }
+    }
+    if (!targetBtn) {
+      return false;
+    }
+    const alreadySelected =
+      targetBtn.getAttribute("aria-selected") === "true" ||
+      targetBtn.getAttribute("aria-pressed") === "true" ||
+      targetBtn.getAttribute("aria-checked") === "true";
+    if (!alreadySelected) {
+      targetBtn.click();
+      await new Promise((r) => setTimeout(r, 220));
+    }
+    return true;
+  }
+
+  public tryAutoApproveTaskPrompt(): boolean {
+    const buttons = Array.from(
+      this.doc.querySelectorAll<HTMLButtonElement>("button, [role='button']")
+    );
+    for (const btn of buttons) {
+      if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+      if (btn.closest("header, nav, mat-sidenav, .input-area-container")) continue;
+      const txt = extractCleanButtonText(btn).toLowerCase();
+      if (
+        txt === "always allow" ||
+        txt === "allow" ||
+        txt === "allow once" ||
+        txt === "approve" ||
+        txt === "luôn cho phép" ||
+        txt === "cho phép" ||
+        txt === "đồng ý"
+      ) {
+        btn.click();
+        return true;
+      }
+    }
+    return false;
   }
 
   public updateProfile(cfg: ExternalSelectorConfig): void {

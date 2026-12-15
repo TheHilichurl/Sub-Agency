@@ -41,6 +41,7 @@ async function resolveProfileDir(): Promise<string> {
 }
 
 let activeSelectedModel: string | null = null;
+let activeGeminiMode: "chat" | "task" = "chat";
 let lastSyncDiag = "init";
 const syncingModelTabs = new Set<number>();
 const syncedTabModel = new Map<number, string>();
@@ -171,7 +172,11 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
     let setRes: { ok?: boolean; diag?: string } | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       setRes = (await chrome.tabs
-        .sendMessage(tabId, { type: "SET_MODEL", model: cleanModel })
+        .sendMessage(tabId, {
+          type: "SET_MODEL",
+          model: cleanModel,
+          gemini_mode: activeGeminiMode,
+        })
         .catch(() => undefined)) as { ok?: boolean; diag?: string } | undefined;
       if (setRes?.ok) {
         syncedTabModel.set(tabId, cleanModel);
@@ -282,6 +287,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       if (!cmd.selected_model && activeSelectedModel) {
         cmd.selected_model = activeSelectedModel;
       }
+      if (!cmd.gemini_mode) {
+        cmd.gemini_mode = activeGeminiMode;
+      }
       await lifecycle.dispatchJob(cmd);
       break;
     case "FOLLOWUP_PROMPT":
@@ -289,6 +297,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       break;
     case "SET_MODEL": {
       activeSelectedModel = cmd.model;
+      if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
+        activeGeminiMode = cmd.gemini_mode;
+      }
       syncedTabModel.clear();
       autoSyncAttempts.clear();
       await ensureGeminiTabSynced(true);
@@ -357,6 +368,9 @@ async function bootstrap(): Promise<void> {
       lastSyncDiag = `ack:${ack.selected_model ?? "null"}`;
       if (ack.selected_model) {
         activeSelectedModel = ack.selected_model;
+      }
+      if (ack.gemini_mode === "chat" || ack.gemini_mode === "task") {
+        activeGeminiMode = ack.gemini_mode;
       }
       try {
         await applyProfileProxy(ack.proxy_url);
