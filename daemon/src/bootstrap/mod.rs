@@ -923,6 +923,72 @@ pub fn install_vscode_sidebar_extension() -> std::io::Result<PathBuf> {
         )
     })?;
     let _ = crate::bootstrap::assets::extract_vscode_sidebar_extension(&dir)?;
+
+    // Modern VS Code (1.80+) only loads extensions registered in ~/.vscode/extensions/extensions.json
+    if let Some(extensions_root) = dir.parent() {
+        let registry_path = extensions_root.join("extensions.json");
+        let mut entries: Vec<Value> = if registry_path.is_file() {
+            std::fs::read_to_string(&registry_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let ext_id = "orbitagents.orbitagents-sidebar";
+        let rel_loc = "orbitagents.orbitagents-sidebar-0.1.0";
+        let norm_path = dir.to_string_lossy().replace('\\', "/");
+        let uri_path = if norm_path.starts_with('/') {
+            norm_path
+        } else {
+            format!("/{norm_path}")
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let entry = json!({
+            "identifier": { "id": ext_id },
+            "version": "0.1.0",
+            "location": {
+                "$mid": 1,
+                "path": uri_path,
+                "scheme": "file"
+            },
+            "relativeLocation": rel_loc,
+            "metadata": {
+                "isApplicationScoped": false,
+                "isMachineScoped": false,
+                "isBuiltin": false,
+                "installedTimestamp": now_ms,
+                "pinned": false,
+                "source": "vsix"
+            }
+        });
+
+        let already_idx = entries.iter().position(|item| {
+            item.get("identifier")
+                .and_then(|id| id.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case(ext_id))
+                .unwrap_or(false)
+        });
+        if let Some(idx) = already_idx {
+            entries[idx] = entry;
+        } else {
+            entries.push(entry);
+        }
+
+        if let Ok(serialized) = serde_json::to_string(&entries) {
+            let tmp = registry_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, &registry_path);
+            }
+        }
+    }
+
     Ok(dir)
 }
 
