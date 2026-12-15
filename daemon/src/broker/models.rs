@@ -253,6 +253,10 @@ pub struct DispatchTaskSpec {
     pub verify_cmd: Option<String>,
     #[serde(default)]
     pub auto_release_lock: Option<bool>,
+    #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub is_orchestrator: bool,
 }
 
 impl From<DispatchTaskInput> for DispatchTaskSpec {
@@ -262,6 +266,8 @@ impl From<DispatchTaskInput> for DispatchTaskSpec {
             apply_mode: None,
             verify_cmd: None,
             auto_release_lock: None,
+            session_key: None,
+            is_orchestrator: false,
         }
     }
 }

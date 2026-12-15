@@ -13,7 +13,11 @@ function getWorkspaceRoot() {
   return process.cwd();
 }
 
-function callOrbitPipe(toolName, argsObj, timeoutMs = 360000) {
+function makeSessionKey() {
+  return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function callOrbitPipe(toolName, argsObj, timeoutMs = 420000) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(PIPE_PATH);
     let buffer = "";
@@ -130,7 +134,7 @@ function readFullJobOutput(job) {
     }
   }
 
-  // Strip raw <blindbox_ops>...</blindbox_ops> XML if files were already applied cleanly
+  // Strip raw <blindbox_ops> XML if files were already applied cleanly
   let displayMarkdown = fullText;
   if (displayMarkdown && /<blindbox_ops\b/i.test(displayMarkdown)) {
     const stripped = displayMarkdown
@@ -154,9 +158,21 @@ class OrbitChatController {
     this._context = context;
     this._sidebarView = null;
     this._rightPanel = null;
-    this._history = []; // { role: 'user'|'assistant', text, summary }
+    this._sessionKey = makeSessionKey();
+    this._turnCount = 0;
     this._conversationTitle = "New OrbitAgents Chat";
-    this._lastStatus = null;
+    this._activeJobIds = [];
+    this._cancelledRun = false;
+    this._attachedFiles = []; // workspace-relative paths
+    this._pollTimer = setInterval(() => {
+      if (this._sidebarView || this._rightPanel) {
+        void this.pushStatus(true);
+      }
+    }, 5000);
+  }
+
+  dispose() {
+    if (this._pollTimer) clearInterval(this._pollTimer);
   }
 
   attachSidebar(webviewView) {
@@ -164,13 +180,13 @@ class OrbitChatController {
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = this._getHtml(false);
     this._wireWebview(webviewView.webview, false);
-    void this.pushStatus();
+    void this.pushStatus(false);
   }
 
   async openRightPanel() {
     if (this._rightPanel) {
       this._rightPanel.reveal(vscode.ViewColumn.Beside, false);
-      void this.pushStatus();
+      void this.pushStatus(false);
       return;
     }
 
@@ -192,20 +208,92 @@ class OrbitChatController {
       this._rightPanel = null;
     });
 
-    // Lock the right chat editor group so opening code files NEVER overwrites the chat panel!
     try {
       await vscode.commands.executeCommand("workbench.action.lockEditorGroup");
     } catch {
-      // ignore if unsupported
+      // ignore
     }
 
-    void this.pushStatus();
+    void this.pushStatus(false);
   }
 
-  resetConversation() {
-    this._history = [];
+  async resetConversation() {
+    const oldKey = this._sessionKey;
+    this._sessionKey = makeSessionKey();
+    this._turnCount = 0;
     this._conversationTitle = "New OrbitAgents Chat";
+    this._attachedFiles = [];
     this._broadcast({ type: "resetChat", title: this._conversationTitle });
+    this._broadcast({ type: "attachedFiles", files: [] });
+    if (oldKey) {
+      try {
+        await callOrbitPipe("reset_session", { session_key: oldKey }, 5000);
+      } catch {
+        // ignore if offline
+      }
+    }
+  }
+
+  async cancelActiveRun() {
+    this._cancelledRun = true;
+    const ids = [...this._activeJobIds];
+    this._activeJobIds = [];
+    if (ids.length > 0) {
+      try {
+        await callOrbitPipe("cancel_job", { job_ids: ids }, 5000);
+      } catch {
+        // ignore
+      }
+    }
+    this._broadcast({
+      type: "assistantError",
+      error: "Stopped by user.",
+    });
+  }
+
+  async pickFilesToAttach() {
+    const ws = getWorkspaceRoot();
+    const activeEditor = vscode.window.activeTextEditor;
+    const quickItems = [];
+
+    if (activeEditor && activeEditor.document && activeEditor.document.uri.scheme === "file") {
+      const rel = path.relative(ws, activeEditor.document.uri.fsPath).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..")) {
+        quickItems.push({
+          label: `$(file-code) ${rel}`,
+          description: "Currently open file",
+          relPath: rel,
+        });
+      }
+    }
+
+    const uris = await vscode.workspace.findFiles(
+      "**/*",
+      "**/{.git,node_modules,target,dist,agent-workspace,.blindbox}/**",
+      250
+    );
+    for (const uri of uris) {
+      const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
+      if (!rel || rel.startsWith("..")) continue;
+      if (quickItems.some((q) => q.relPath === rel)) continue;
+      quickItems.push({
+        label: rel,
+        relPath: rel,
+      });
+    }
+
+    const picked = await vscode.window.showQuickPick(quickItems, {
+      canPickMany: true,
+      placeHolder: "Select workspace file(s) to attach to your message",
+    });
+    if (!picked || picked.length === 0) return;
+
+    for (const item of picked) {
+      if (!this._attachedFiles.includes(item.relPath)) {
+        this._attachedFiles.push(item.relPath);
+      }
+    }
+    this._broadcast({ type: "attachedFiles", files: this._attachedFiles });
   }
 
   _broadcast(payload) {
@@ -224,19 +312,25 @@ class OrbitChatController {
   _wireWebview(webview, isRightPanel) {
     webview.onDidReceiveMessage(async (msg) => {
       if (msg.type === "refreshStatus") {
-        await this.pushStatus();
+        await this.pushStatus(false);
       } else if (msg.type === "dockRight") {
         await this.openRightPanel();
         if (!isRightPanel) {
-          // Restore Explorer on the left so user has Explorer (Left) + Code (Center) + OrbitAgents (Right)
           try {
             await vscode.commands.executeCommand("workbench.view.explorer");
           } catch {}
         }
       } else if (msg.type === "newChat") {
-        this.resetConversation();
+        await this.resetConversation();
+      } else if (msg.type === "pickFiles") {
+        await this.pickFilesToAttach();
+      } else if (msg.type === "removeFile") {
+        this._attachedFiles = this._attachedFiles.filter((f) => f !== msg.path);
+        this._broadcast({ type: "attachedFiles", files: this._attachedFiles });
+      } else if (msg.type === "stopRun") {
+        await this.cancelActiveRun();
       } else if (msg.type === "sendPrompt") {
-        await this.handleUserPrompt(msg.text || "", msg.mode || "auto", msg.verifyCmd || "");
+        await this.handleUserPrompt(msg.text || "", msg.mode || "orchestrator", msg.verifyCmd || "");
       } else if (msg.type === "rollback") {
         await this.handleRollback(msg.jobId);
       } else if (msg.type === "openFile") {
@@ -258,7 +352,6 @@ class OrbitChatController {
     const full = path.isAbsolute(clean) ? clean : path.join(ws, clean);
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
       const doc = await vscode.workspace.openTextDocument(full);
-      // Always open in Column One (left/center code editor), NEVER overwriting OrbitAgents on the right!
       await vscode.window.showTextDocument(doc, {
         viewColumn: vscode.ViewColumn.One,
         preserveFocus: false,
@@ -268,26 +361,26 @@ class OrbitChatController {
     }
   }
 
-  async pushStatus() {
+  async pushStatus(silent) {
     try {
-      const caps = await callOrbitPipe("list_capabilities", {}, 5000);
-      this._lastStatus = {
+      const caps = await callOrbitPipe("list_capabilities", {}, 4000);
+      this._broadcast({
         type: "status",
         online: true,
         caps,
         workspace: path.basename(getWorkspaceRoot()),
         title: this._conversationTitle,
-      };
-      this._broadcast(this._lastStatus);
+      });
     } catch (err) {
-      this._lastStatus = {
-        type: "status",
-        online: false,
-        error: err.message,
-        workspace: path.basename(getWorkspaceRoot()),
-        title: this._conversationTitle,
-      };
-      this._broadcast(this._lastStatus);
+      if (!silent || true) {
+        this._broadcast({
+          type: "status",
+          online: false,
+          error: err.message,
+          workspace: path.basename(getWorkspaceRoot()),
+          title: this._conversationTitle,
+        });
+      }
     }
   }
 
@@ -315,13 +408,18 @@ class OrbitChatController {
     const prompt = text.trim();
     if (!prompt) return;
 
+    this._cancelledRun = false;
+    const attachedNow = [...this._attachedFiles];
+    this._attachedFiles = [];
+    this._broadcast({ type: "attachedFiles", files: [] });
+
     const startedAt = Date.now();
-    if (this._history.length === 0) {
-      this._conversationTitle = prompt.length > 42 ? prompt.slice(0, 42) + "..." : prompt;
+    if (this._turnCount === 0) {
+      this._conversationTitle = prompt.length > 38 ? prompt.slice(0, 38) + "..." : prompt;
       this._broadcast({ type: "setTitle", title: this._conversationTitle });
     }
-    this._broadcast({ type: "userMessage", text: prompt });
-    this._broadcast({ type: "busy", label: "Checking OrbitAgents worker pool..." });
+    this._broadcast({ type: "userMessage", text: prompt, files: attachedNow });
+    this._broadcast({ type: "busy", label: "Connecting to Lead Orchestrator..." });
 
     try {
       const caps = await callOrbitPipe("list_capabilities", {}, 5000);
@@ -335,131 +433,105 @@ class OrbitChatController {
         return;
       }
 
-      // Build compact multi-turn conversation memory (last 4 turns)
-      const recentMemory =
-        this._history.length > 0
-          ? "Previous conversation context:\n" +
-            this._history
-              .slice(-4)
-              .map((h) => `- ${h.role.toUpperCase()}: ${h.summary}`)
-              .join("\n") +
-            "\n\n"
-          : "";
+      const isOrches = mode !== "direct";
+      let fullTask = prompt;
 
-      const useWebOrches = mode === "auto" && totalSlots >= 2;
-      let agentsToRun = [];
-
-      if (useWebOrches) {
+      // On Turn 1 of a Persistent Lead Orchestrator conversation, give it the lightweight workspace tree right away
+      if (isOrches && this._turnCount === 0) {
         this._broadcast({
           type: "busy",
-          label: `Planning with Web Orchestrator (${totalSlots} Chrome accounts)...`,
+          label: `Scanning workspace for Lead Orchestrator (${totalSlots} Chrome acc)...`,
         });
-        const scan = await callOrbitPipe(
-          "scan_workspace",
-          { max_depth: 4, max_entries: 250 },
-          15000
-        );
-        const planPrompt =
-          `You are a Web Orchestrator Architect. Decompose the user goal into 1 to ${Math.min(
-            totalSlots,
-            5
-          )} independent parallel subtasks with NON-OVERLAPPING write_files.\n` +
-          `For simple single-file creation/editing or quick questions, return ONLY 1 subtask.\n` +
-          `Output ONLY a valid JSON array inside <blindbox_out>:\n` +
-          `[{"name":"sub1","role":"coder","task":"...","read_files":[],"write_files":["..."]}]\n\n` +
-          `${recentMemory}Workspace tree:\n${scan.tree_text || ""}\n\nUser goal:\n${prompt}`;
-
-        const planRes = await callOrbitPipe("spawn_agents", {
-          wait: true,
-          timeout_sec: 300,
-          agents: [
-            {
-              name: "web_architect",
-              role: "coder",
-              task: planPrompt,
-              read_files: [],
-              write_files: [],
-            },
-          ],
-        });
-
-        const outRef =
-          planRes.completed && planRes.completed[0] ? planRes.completed[0].output_ref : null;
-        if (outRef && fs.existsSync(outRef)) {
-          try {
-            let rawPlan = fs.readFileSync(outRef, "utf8").trim();
-            const fenceMatch = rawPlan.match(/```(?:json)?\s*([\s\S]*?)```/i);
-            if (fenceMatch) rawPlan = fenceMatch[1].trim();
-            const parsed = JSON.parse(rawPlan);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              agentsToRun = parsed.map((item, idx) => ({
-                ...item,
-                name: item.name || `worker_${idx + 1}`,
-                role: "coder",
-                task: recentMemory ? `${recentMemory}${item.task || prompt}` : item.task || prompt,
-                verify_cmd: item.verify_cmd || (verifyCmd.trim() || undefined),
-              }));
-            }
-          } catch {
-            // fallback below
+        try {
+          const scan = await callOrbitPipe(
+            "scan_workspace",
+            { max_depth: 4, max_entries: 250 },
+            12000
+          );
+          if (scan && scan.tree_text) {
+            fullTask = `[WORKSPACE FILE TREE]\n${scan.tree_text}\n\n[USER REQUEST]\n${prompt}`;
           }
+        } catch {
+          // proceed without pre-scan
         }
       }
 
-      if (agentsToRun.length === 0) {
-        agentsToRun.push({
-          name: "worker_1",
-          role: "coder",
-          task: `${recentMemory}${prompt}`,
-          read_files: [],
-          write_files: ["*"],
-          verify_cmd: verifyCmd.trim() || undefined,
-        });
-      }
-
+      const subCount = Math.max(0, totalSlots - 1);
       this._broadcast({
         type: "busy",
-        label: `Running ${agentsToRun.length} autonomous Chrome worker(s)...`,
+        label: isOrches
+          ? subCount > 0
+            ? `Lead Orchestrator working (+ ${subCount} sub-workers ready)...`
+            : "Lead Orchestrator working..."
+          : "Running direct Chrome worker...",
       });
 
-      const runRes = await callOrbitPipe("spawn_agents", {
-        wait: true,
-        timeout_sec: 300,
-        agents: agentsToRun,
-      });
+      const agentSpec = {
+        name: isOrches ? "lead_orchestrator" : "direct_worker",
+        role: "coder",
+        task: fullTask,
+        read_files: attachedNow,
+        write_files: ["*"],
+        verify_cmd: verifyCmd.trim() || undefined,
+        session_key: isOrches ? this._sessionKey : undefined,
+        is_orchestrator: isOrches,
+      };
+
+      // Dispatch first so we capture job_id for the Stop button, then await!
+      const disp = await callOrbitPipe(
+        "spawn_agents",
+        {
+          wait: false,
+          agents: [agentSpec],
+        },
+        15000
+      );
+      const jobIds = (disp.agents || disp.jobs || []).map((j) => j.job_id).filter(Boolean);
+      this._activeJobIds = jobIds;
+
+      if (jobIds.length === 0) {
+        throw new Error("OrbitAgents did not return a valid job_id.");
+      }
+
+      const runRes = await callOrbitPipe(
+        "await_blindbox",
+        {
+          job_ids: jobIds,
+          mode: "all",
+          timeout_sec: 420,
+        },
+        430000
+      );
+      this._activeJobIds = [];
+
+      if (this._cancelledRun) return;
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const enrichedCompleted = (runRes.completed || []).map((job, idx) => {
         const extracted = readFullJobOutput(job);
-        const taskName =
-          (agentsToRun[idx] && agentsToRun[idx].name) || job.name || `worker_${idx + 1}`;
         return {
           ...job,
-          task_name: taskName,
+          task_name: isOrches ? "Lead Orchestrator" : `Worker ${idx + 1}`,
           full_markdown: extracted.markdown,
           full_summary: extracted.summary,
         };
       });
 
-      const memorySummary = enrichedCompleted
-        .map((j) => {
-          const files = (j.applied_files || []).join(", ");
-          const sum = (j.full_summary || j.full_markdown || "").slice(0, 260);
-          return files ? `[${files}] ${sum}` : sum;
-        })
-        .join(" | ");
-      this._history.push({ role: "user", summary: prompt.slice(0, 220) });
-      this._history.push({ role: "assistant", summary: memorySummary.slice(0, 320) });
+      if (enrichedCompleted.length > 0) {
+        this._turnCount += 1;
+      }
 
       this._broadcast({
         type: "assistantResult",
         elapsedSec,
-        workerCount: agentsToRun.length,
+        isOrchestrator: isOrches,
         completed: enrichedCompleted,
         failed: runRes.failed || [],
       });
-      await this.pushStatus();
+      await this.pushStatus(true);
     } catch (err) {
+      this._activeJobIds = [];
+      if (this._cancelledRun) return;
       this._broadcast({
         type: "assistantError",
         error: err.message || String(err),
@@ -477,10 +549,11 @@ class OrbitChatController {
   :root {
     --bg: #131317;
     --surface: #1b1b22;
-    --surface-2: #22222b;
-    --border: #2b2b36;
-    --border-soft: #24242e;
+    --surface-2: #23232d;
+    --border: #2c2c38;
+    --border-soft: #22222c;
     --accent: #8b5cf6;
+    --accent-hover: #7c3aed;
     --accent-soft: #c4b5fd;
     --amber: #e2b86b;
     --text: #e6e6ee;
@@ -507,13 +580,13 @@ class OrbitChatController {
     overflow: hidden;
   }
 
-  /* Antigravity-style clean top bar */
+  /* Antigravity clean top bar */
   .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 14px;
+    gap: 6px;
+    padding: 7px 12px;
     border-bottom: 1px solid var(--border-soft);
     background: #16161b;
     flex-shrink: 0;
@@ -521,8 +594,9 @@ class OrbitChatController {
   .title-wrap {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     min-width: 0;
+    flex: 1;
   }
   .dot {
     width: 8px;
@@ -546,7 +620,7 @@ class OrbitChatController {
   .top-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 2px;
     flex-shrink: 0;
   }
   .icon-btn {
@@ -554,63 +628,64 @@ class OrbitChatController {
     color: var(--text-soft);
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 12px;
+    padding: 3px 7px;
+    font-size: 13px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: center;
   }
   .icon-btn:hover {
     background: var(--surface-2);
     border-color: var(--border);
     color: var(--text);
   }
-  .icon-btn.highlight {
-    background: rgba(139, 92, 246, 0.16);
-    border-color: rgba(139, 92, 246, 0.35);
-    color: var(--accent-soft);
-  }
   .subbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 14px;
-    font-size: 11.5px;
+    gap: 6px;
+    padding: 4px 12px;
+    font-size: 11px;
     color: var(--muted);
     background: #141419;
     border-bottom: 1px solid var(--border-soft);
     flex-shrink: 0;
   }
+  .subbar span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
-  /* Chat scroll area */
+  /* Messages area */
   .messages {
     flex: 1;
     overflow-y: auto;
-    padding: 16px 18px 20px;
+    padding: 14px 14px 18px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 16px;
   }
   .messages::-webkit-scrollbar { width: 6px; }
   .messages::-webkit-scrollbar-thumb { background: #2c2c38; border-radius: 3px; }
 
   .welcome {
     margin: auto 0;
-    padding: 20px 14px;
+    padding: 16px 8px;
     text-align: center;
     color: var(--text-soft);
   }
   .welcome h2 {
-    margin: 0 0 8px;
-    font-size: 17px;
+    margin: 0 0 6px;
+    font-size: 16.5px;
     font-weight: 600;
     color: var(--text);
   }
   .welcome p {
     margin: 0 auto 14px;
-    max-width: 380px;
-    font-size: 12.5px;
+    max-width: 340px;
+    font-size: 12px;
     color: var(--muted);
   }
   .quick-chips {
@@ -623,9 +698,9 @@ class OrbitChatController {
     background: var(--surface);
     border: 1px solid var(--border);
     color: var(--text-soft);
-    border-radius: 16px;
-    padding: 5px 11px;
-    font-size: 12px;
+    border-radius: 14px;
+    padding: 5px 10px;
+    font-size: 11.5px;
     cursor: pointer;
   }
   .quick-chip:hover {
@@ -633,38 +708,53 @@ class OrbitChatController {
     color: var(--text);
   }
 
-  /* User message pill */
+  /* User message */
   .user-row {
     display: flex;
-    justify-content: flex-end;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
   }
   .user-bubble {
     background: #232032;
     border: 1px solid #393159;
     color: var(--text);
     border-radius: 12px;
-    padding: 9px 13px;
-    max-width: 90%;
+    padding: 8px 12px;
+    max-width: 92%;
     white-space: pre-wrap;
     word-break: break-word;
-    font-size: 13.5px;
+    font-size: 13px;
+  }
+  .user-files {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .mini-chip {
+    font-size: 11px;
+    background: #1c1a27;
+    border: 1px solid #322c4a;
+    color: var(--accent-soft);
+    border-radius: 5px;
+    padding: 1px 6px;
   }
 
-  /* Antigravity-style clean full-width assistant response */
+  /* Assistant response (Antigravity clean full-width Markdown) */
   .assistant-turn {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
   .worked-toggle {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--muted);
     cursor: pointer;
     user-select: none;
-    padding: 2px 0;
     width: fit-content;
   }
   .worked-toggle:hover { color: var(--text-soft); }
@@ -673,57 +763,54 @@ class OrbitChatController {
     background: var(--surface);
     border: 1px solid var(--border-soft);
     border-radius: 8px;
-    padding: 8px 10px;
-    font-size: 12px;
+    padding: 7px 10px;
+    font-size: 11.5px;
     color: var(--text-soft);
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
   }
   .worked-details.open { display: flex; }
   .worker-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 4px 0;
-    border-bottom: 1px solid var(--border-soft);
+    gap: 6px;
+    padding: 3px 0;
   }
-  .worker-row:last-child { border-bottom: none; }
 
-  /* Markdown typography matching Antigravity IDE */
   .md-body {
     color: var(--text);
     font-size: 13.5px;
-    line-height: 1.66;
+    line-height: 1.65;
     word-break: break-word;
   }
   .md-body h1, .md-body h2, .md-body h3 {
-    margin: 14px 0 6px;
+    margin: 12px 0 6px;
     font-weight: 600;
     color: #f3f3fa;
     line-height: 1.35;
   }
-  .md-body h1 { font-size: 16.5px; }
-  .md-body h2 { font-size: 15px; }
-  .md-body h3 { font-size: 14px; color: var(--accent-soft); }
-  .md-body p { margin: 6px 0 10px; }
+  .md-body h1 { font-size: 16px; }
+  .md-body h2 { font-size: 14.5px; }
+  .md-body h3 { font-size: 13.5px; color: var(--accent-soft); }
+  .md-body p { margin: 5px 0 9px; }
   .md-body ul, .md-body ol {
-    margin: 6px 0 10px;
-    padding-left: 20px;
+    margin: 5px 0 9px;
+    padding-left: 19px;
   }
-  .md-body li { margin: 4px 0; }
+  .md-body li { margin: 3px 0; }
   .md-body strong { color: #ffffff; font-weight: 600; }
   .md-body code.inline {
     font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 12.2px;
+    font-size: 12px;
     background: #23222b;
     color: var(--amber);
     border: 1px solid #302e3b;
     border-radius: 4px;
-    padding: 1px 5px;
+    padding: 1px 4px;
   }
   .code-wrap {
-    margin: 10px 0;
+    margin: 8px 0;
     border: 1px solid var(--border);
     border-radius: 8px;
     overflow: hidden;
@@ -733,7 +820,7 @@ class OrbitChatController {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 4px 10px;
+    padding: 4px 9px;
     background: #191922;
     border-bottom: 1px solid var(--border);
     font-size: 11px;
@@ -744,44 +831,42 @@ class OrbitChatController {
     border: 1px solid var(--border);
     color: var(--text-soft);
     border-radius: 4px;
-    padding: 1px 7px;
-    font-size: 11px;
+    padding: 1px 6px;
+    font-size: 10.5px;
     cursor: pointer;
   }
   .copy-btn:hover { background: var(--surface-2); color: var(--text); }
   .code-wrap pre {
     margin: 0;
-    padding: 10px 12px;
+    padding: 9px 11px;
     overflow-x: auto;
     font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 12.3px;
+    font-size: 12px;
     line-height: 1.5;
     color: #dcdcf0;
   }
   .md-body table {
     width: 100%;
     border-collapse: collapse;
-    margin: 10px 0;
-    font-size: 12.5px;
+    margin: 8px 0;
+    font-size: 12px;
   }
   .md-body th, .md-body td {
     border: 1px solid var(--border);
-    padding: 6px 8px;
+    padding: 5px 7px;
     text-align: left;
   }
   .md-body th {
     background: var(--surface);
     color: var(--accent-soft);
-    font-weight: 600;
   }
 
-  /* File pills like Antigravity (JS extension.js) */
   .files-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    margin-top: 4px;
+    gap: 5px;
+    margin-top: 2px;
   }
   .file-pill {
     display: inline-flex;
@@ -790,20 +875,17 @@ class OrbitChatController {
     background: #1d1d26;
     border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 3px 8px;
-    font-size: 12px;
+    padding: 2px 7px;
+    font-size: 11.5px;
     color: #7cc4fa;
     cursor: pointer;
   }
-  .file-pill:hover {
-    border-color: var(--accent);
-    background: #252336;
-  }
+  .file-pill:hover { border-color: var(--accent); background: #252336; }
   .ext-badge {
     font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
-    padding: 1px 4px;
+    padding: 1px 3px;
     border-radius: 3px;
     background: rgba(226, 184, 107, 0.16);
     color: var(--amber);
@@ -813,32 +895,26 @@ class OrbitChatController {
     border: 1px solid rgba(248, 113, 113, 0.35);
     color: #fca5a5;
     border-radius: 6px;
-    padding: 3px 9px;
-    font-size: 11.5px;
+    padding: 2px 8px;
+    font-size: 11px;
     cursor: pointer;
   }
   .undo-btn:hover { background: rgba(248, 113, 113, 0.24); }
   .badge {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
-    padding: 1px 6px;
+    padding: 1px 5px;
     border-radius: 4px;
   }
   .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
   .badge.err { background: rgba(248, 113, 113, 0.14); color: var(--err); }
-
   .error-box {
     background: rgba(248, 113, 113, 0.08);
     border: 1px solid rgba(248, 113, 113, 0.35);
     color: #fecaca;
     border-radius: 8px;
-    padding: 10px 12px;
-    font-size: 12.5px;
-  }
-  .section-divider {
-    border: none;
-    border-top: 1px solid var(--border-soft);
-    margin: 10px 0;
+    padding: 9px 11px;
+    font-size: 12px;
   }
 
   /* Busy progress bar */
@@ -846,8 +922,8 @@ class OrbitChatController {
     display: none;
     align-items: center;
     gap: 8px;
-    padding: 7px 14px;
-    font-size: 12px;
+    padding: 6px 12px;
+    font-size: 11.5px;
     color: var(--accent-soft);
     background: rgba(139, 92, 246, 0.08);
     border-top: 1px solid rgba(139, 92, 246, 0.22);
@@ -855,18 +931,19 @@ class OrbitChatController {
   }
   .busy-bar.show { display: flex; }
   .spinner {
-    width: 12px;
-    height: 12px;
+    width: 11px;
+    height: 11px;
     border: 2px solid rgba(196, 181, 253, 0.28);
     border-top-color: var(--accent-soft);
     border-radius: 50%;
     animation: spin 0.8s linear infinite;
+    flex-shrink: 0;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Antigravity-style bottom composer */
+  /* Antigravity-grade responsive bottom composer (ZERO overflow at any width!) */
   .composer-wrap {
-    padding: 10px 14px 12px;
+    padding: 8px 10px 10px;
     border-top: 1px solid var(--border-soft);
     background: #141419;
     flex-shrink: 0;
@@ -874,65 +951,150 @@ class OrbitChatController {
   .composer-box {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 11px;
-    padding: 8px 10px;
+    border-radius: 12px;
+    padding: 8px 10px 7px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
   }
-  .composer-box:focus-within {
-    border-color: var(--accent);
+  .composer-box:focus-within { border-color: var(--accent); }
+  .attached-row {
+    display: none;
+    flex-wrap: wrap;
+    gap: 5px;
   }
+  .attached-row.show { display: flex; }
+  .att-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: #252236;
+    border: 1px solid #3c3460;
+    color: var(--accent-soft);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+  .att-chip button {
+    background: none;
+    border: none;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 12px;
+  }
+  .att-chip button:hover { color: #fff; }
   textarea {
     width: 100%;
-    min-height: 46px;
-    max-height: 150px;
+    min-height: 40px;
+    max-height: 160px;
     resize: none;
     background: transparent;
     color: var(--text);
     border: none;
     outline: none;
     font-family: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     line-height: 1.45;
   }
   textarea::placeholder { color: var(--muted); }
+  .verify-row {
+    display: none;
+  }
+  .verify-row.show { display: flex; }
+  .verify-in {
+    width: 100%;
+    background: #14141b;
+    color: var(--text-soft);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    outline: none;
+  }
+  .verify-in:focus { border-color: var(--accent); }
   .composer-footer {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    flex-wrap: wrap;
+    min-width: 0;
   }
   .composer-left {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
+    min-width: 0;
     flex: 1;
-    min-width: 160px;
   }
-  select, .verify-in {
-    background: #16161d;
+  .tool-btn {
+    background: transparent;
+    border: 1px solid transparent;
     color: var(--text-soft);
-    border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 4px 7px;
+    width: 26px;
+    height: 26px;
+    font-size: 14px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .tool-btn:hover {
+    background: var(--surface-2);
+    border-color: var(--border);
+    color: #fff;
+  }
+  .tool-btn.active {
+    background: rgba(139, 92, 246, 0.18);
+    border-color: rgba(139, 92, 246, 0.45);
+    color: var(--accent-soft);
+  }
+  select.mode-sel {
+    background: transparent;
+    color: var(--text-soft);
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 5px;
     font-size: 11.5px;
     outline: none;
+    cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+    text-overflow: ellipsis;
   }
-  .verify-in { flex: 1; min-width: 90px; }
-  .send-btn {
+  select.mode-sel:hover {
+    background: var(--surface-2);
+    border-color: var(--border);
+    color: #fff;
+  }
+  select.mode-sel option {
+    background: #1b1b22;
+    color: #e6e6ee;
+  }
+  .action-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: none;
     background: var(--accent);
     color: #fff;
-    border: none;
-    border-radius: 7px;
-    padding: 5px 14px;
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: 14px;
+    font-weight: 700;
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
-  .send-btn:hover { background: #7c3aed; }
-  .send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .action-btn:hover { background: var(--accent-hover); }
+  .action-btn.stop {
+    background: #dc2626;
+    border-radius: 7px;
+    font-size: 11px;
+  }
+  .action-btn.stop:hover { background: #b91c1c; }
 </style>
 </head>
 <body>
@@ -946,9 +1108,9 @@ class OrbitChatController {
       ${
         isRightPanel
           ? ""
-          : `<button class="icon-btn highlight" id="dockRightBtn" title="Open OrbitAgents as a dedicated Right Panel so Explorer stays visible on the left">◨ Dock Right</button>`
+          : `<button class="icon-btn" id="dockRightBtn" title="Open as dedicated Right Panel">◨</button>`
       }
-      <button class="icon-btn" id="newChatBtn" title="New conversation">＋</button>
+      <button class="icon-btn" id="newChatBtn" title="New conversation (resets Lead Orchestrator chat)">＋</button>
       <button class="icon-btn" id="refreshBtn" title="Refresh status">↻</button>
     </div>
   </div>
@@ -960,11 +1122,11 @@ class OrbitChatController {
   <div id="messages" class="messages">
     <div id="welcome" class="welcome">
       <h2>OrbitAgents</h2>
-      <p>Multi-account Chrome workers with Autonomous CRUD, terminal verification, and 1-click Undo — right inside VS Code.</p>
+      <p>Persistent Lead Orchestrator + parallel Chrome Sub-Workers with terminal commands, Autonomous CRUD &amp; 1-click Undo.</p>
       <div class="quick-chips">
-        <button class="quick-chip" data-q="Hãy phân tích cấu trúc dự án này và chức năng từng file">Phân tích cấu trúc dự án</button>
-        <button class="quick-chip" data-q="Tìm các lỗi tiềm ẩn trong codebase hiện tại">Review &amp; tìm lỗi</button>
-        <button class="quick-chip" data-q="Tạo file README.md mô tả rõ cách cài đặt và sử dụng dự án này">Tạo README.md</button>
+        <button class="quick-chip" data-q="Hãy khảo sát toàn bộ cấu trúc dự án này và giải thích chi tiết chức năng từng file">Phân tích cấu trúc dự án</button>
+        <button class="quick-chip" data-q="Review codebase hiện tại, tìm bug tiềm ẩn và đề xuất phương án sửa">Review &amp; tìm lỗi</button>
+        <button class="quick-chip" data-q="Tạo file README.md chuyên nghiệp mô tả đầy đủ kiến trúc và cách sử dụng dự án này">Tạo README.md</button>
       </div>
     </div>
   </div>
@@ -976,16 +1138,21 @@ class OrbitChatController {
 
   <div class="composer-wrap">
     <div class="composer-box">
-      <textarea id="prompt" placeholder="Ask OrbitAgents anything... (Enter to send, Shift+Enter for newline)"></textarea>
+      <div id="attachedRow" class="attached-row"></div>
+      <textarea id="prompt" rows="2" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+      <div id="verifyRow" class="verify-row">
+        <input id="verifyCmd" class="verify-in" placeholder="Optional verify command (e.g. npm test, cargo check)" />
+      </div>
       <div class="composer-footer">
         <div class="composer-left">
-          <select id="mode" title="Execution Mode">
-            <option value="auto">Auto Parallel (Web Orchestrator)</option>
+          <button id="attachBtn" class="tool-btn" title="Attach workspace file(s)">＋</button>
+          <select id="mode" class="mode-sel" title="Agent Mode">
+            <option value="orchestrator">Lead Orchestrator</option>
             <option value="direct">Fast Direct (1 Worker)</option>
           </select>
-          <input id="verifyCmd" class="verify-in" placeholder="Verify cmd (optional)" />
+          <button id="verifyToggle" class="tool-btn" title="Toggle Verify Command">⌘</button>
         </div>
-        <button id="sendBtn" class="send-btn">Send</button>
+        <button id="actionBtn" class="action-btn" title="Send (Enter)">↑</button>
       </div>
     </div>
   </div>
@@ -995,9 +1162,13 @@ class OrbitChatController {
   const vscode = acquireVsCodeApi();
   const messagesEl = document.getElementById("messages");
   const promptEl = document.getElementById("prompt");
-  const sendBtn = document.getElementById("sendBtn");
+  const actionBtn = document.getElementById("actionBtn");
   const modeEl = document.getElementById("mode");
   const verifyEl = document.getElementById("verifyCmd");
+  const verifyRow = document.getElementById("verifyRow");
+  const verifyToggle = document.getElementById("verifyToggle");
+  const attachBtn = document.getElementById("attachBtn");
+  const attachedRow = document.getElementById("attachedRow");
   const busyBar = document.getElementById("busyBar");
   const busyLabel = document.getElementById("busyLabel");
   const dotEl = document.getElementById("dot");
@@ -1010,6 +1181,18 @@ class OrbitChatController {
   if (dockBtn) dockBtn.onclick = () => vscode.postMessage({ type: "dockRight" });
   document.getElementById("newChatBtn").onclick = () => vscode.postMessage({ type: "newChat" });
   document.getElementById("refreshBtn").onclick = () => vscode.postMessage({ type: "refreshStatus" });
+  attachBtn.onclick = () => vscode.postMessage({ type: "pickFiles" });
+  verifyToggle.onclick = () => {
+    const on = verifyRow.classList.toggle("show");
+    verifyToggle.classList.toggle("active", on);
+    if (on) verifyEl.focus();
+  };
+
+  // Auto-grow textarea like Antigravity
+  promptEl.addEventListener("input", () => {
+    promptEl.style.height = "auto";
+    promptEl.style.height = Math.min(promptEl.scrollHeight, 160) + "px";
+  });
 
   document.querySelectorAll(".quick-chip").forEach((btn) => {
     btn.onclick = () => {
@@ -1033,12 +1216,10 @@ class OrbitChatController {
     return { clean, ext };
   }
 
-  // Zero-dependency Markdown -> Antigravity-styled HTML renderer
   function renderMarkdown(md) {
     const codeBlocks = [];
     let src = String(md || "").replace(/\\r\\n/g, "\\n");
 
-    // Extract fenced code blocks first
     src = src.replace(/\`\`\`([a-zA-Z0-9_+-]*)\\n([\\s\\S]*?)\`\`\`/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: lang || "code", code: code.replace(/\\n$/, "") });
@@ -1066,9 +1247,7 @@ class OrbitChatController {
     };
 
     for (let i = 0; i < lines.length; i++) {
-      const raw = lines[i];
-      const trimmed = raw.trim();
-
+      const trimmed = lines[i].trim();
       const cbMatch = trimmed.match(/^@@CODEBLOCK_(\\d+)@@$/);
       if (cbMatch) {
         closeLists();
@@ -1083,12 +1262,8 @@ class OrbitChatController {
         continue;
       }
 
-      if (!trimmed) {
-        closeLists();
-        continue;
-      }
+      if (!trimmed) { closeLists(); continue; }
 
-      // Table row
       if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
         const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
         const nextLine = (lines[i + 1] || "").trim();
@@ -1096,7 +1271,7 @@ class OrbitChatController {
           closeLists();
           html += "<table><thead><tr>" + cells.map((c) => "<th>" + inlineFormat(c) + "</th>").join("") + "</tr></thead><tbody>";
           inTable = true;
-          i++; // skip separator line
+          i++;
           continue;
         } else if (inTable) {
           html += "<tr>" + cells.map((c) => "<td>" + inlineFormat(c) + "</td>").join("") + "</tr>";
@@ -1107,7 +1282,6 @@ class OrbitChatController {
         inTable = false;
       }
 
-      // Headings
       const hMatch = trimmed.match(/^(#{1,3})\\s+(.*)$/);
       if (hMatch) {
         closeLists();
@@ -1116,7 +1290,6 @@ class OrbitChatController {
         continue;
       }
 
-      // Unordered list
       const ulMatch = trimmed.match(/^[-*•]\\s+(.*)$/);
       if (ulMatch) {
         if (inOl) { html += "</ol>"; inOl = false; }
@@ -1125,7 +1298,6 @@ class OrbitChatController {
         continue;
       }
 
-      // Ordered list
       const olMatch = trimmed.match(/^\\d+\\.\\s+(.*)$/);
       if (olMatch) {
         if (inUl) { html += "</ul>"; inUl = false; }
@@ -1152,17 +1324,29 @@ class OrbitChatController {
 
   function setBusy(busy, label) {
     isBusy = busy;
-    sendBtn.disabled = busy;
     busyBar.classList.toggle("show", busy);
     if (label) busyLabel.textContent = label;
+    if (busy) {
+      actionBtn.classList.add("stop");
+      actionBtn.textContent = "■";
+      actionBtn.title = "Stop running task";
+    } else {
+      actionBtn.classList.remove("stop");
+      actionBtn.textContent = "↑";
+      actionBtn.title = "Send (Enter)";
+    }
     scrollBottom();
   }
 
   function sendCurrent() {
-    if (isBusy) return;
+    if (isBusy) {
+      vscode.postMessage({ type: "stopRun" });
+      return;
+    }
     const text = promptEl.value.trim();
     if (!text) return;
     promptEl.value = "";
+    promptEl.style.height = "auto";
     vscode.postMessage({
       type: "sendPrompt",
       text,
@@ -1171,11 +1355,11 @@ class OrbitChatController {
     });
   }
 
-  sendBtn.onclick = sendCurrent;
+  actionBtn.onclick = sendCurrent;
   promptEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      sendCurrent();
+      if (!isBusy) sendCurrent();
     }
   });
 
@@ -1187,24 +1371,55 @@ class OrbitChatController {
       if (msg.online && msg.caps) {
         dotEl.classList.add("on");
         const slots = msg.caps.total_slots || 0;
-        const model = msg.caps.active_model || msg.caps.default_model || "Gemini";
-        statusText.textContent = "ONLINE • " + slots + " Chrome acc • " + model;
+        const subs = Math.max(0, slots - 1);
+        const model = msg.caps.selected_model || msg.caps.active_model || "Gemini";
+        statusText.textContent =
+          slots >= 2
+            ? "1 Lead + " + subs + " Workers • " + model
+            : slots + " Chrome acc • " + model;
       } else {
         dotEl.classList.remove("on");
-        statusText.textContent = "OFFLINE — Start OrbitAgents.exe";
+        statusText.textContent = "OFFLINE — waiting for OrbitAgents.exe...";
       }
+    } else if (msg.type === "attachedFiles") {
+      const files = msg.files || [];
+      attachedRow.innerHTML = "";
+      attachedRow.classList.toggle("show", files.length > 0);
+      files.forEach((f) => {
+        const chip = document.createElement("span");
+        chip.className = "att-chip";
+        const lbl = document.createElement("span");
+        lbl.textContent = "@" + f;
+        const rm = document.createElement("button");
+        rm.textContent = "×";
+        rm.onclick = () => vscode.postMessage({ type: "removeFile", path: f });
+        chip.appendChild(lbl);
+        chip.appendChild(rm);
+        attachedRow.appendChild(chip);
+      });
     } else if (msg.type === "setTitle") {
       convTitleEl.textContent = msg.title || "OrbitAgents";
     } else if (msg.type === "resetChat") {
       convTitleEl.textContent = msg.title || "New OrbitAgents Chat";
       messagesEl.innerHTML =
         '<div id="welcome" class="welcome"><h2>OrbitAgents</h2>' +
-        '<p>Ready for a new conversation across your Chrome worker accounts.</p></div>';
+        '<p>Persistent Lead Orchestrator ready for a fresh conversation.</p></div>';
       setBusy(false);
     } else if (msg.type === "userMessage") {
       hideWelcome();
       const row = document.createElement("div");
       row.className = "user-row";
+      if (Array.isArray(msg.files) && msg.files.length > 0) {
+        const fDiv = document.createElement("div");
+        fDiv.className = "user-files";
+        msg.files.forEach((f) => {
+          const mc = document.createElement("span");
+          mc.className = "mini-chip";
+          mc.textContent = "@" + f;
+          fDiv.appendChild(mc);
+        });
+        row.appendChild(fDiv);
+      }
       const bubble = document.createElement("div");
       bubble.className = "user-bubble";
       bubble.textContent = msg.text;
@@ -1230,29 +1445,21 @@ class OrbitChatController {
       const completed = msg.completed || [];
       const failed = msg.failed || [];
       const secs = msg.elapsedSec || 1;
-      const wCount = msg.workerCount || completed.length || 1;
+      const turnsUsed = completed.reduce((acc, j) => acc + (j.tool_turns || 0), 0);
+      const stepTxt = turnsUsed > 0 ? " • " + turnsUsed + " tool steps" : "";
 
-      // Collapsible "Worked for Xs • N Chrome worker(s) >" drawer (just like Antigravity!)
       const toggle = document.createElement("div");
       toggle.className = "worked-toggle";
-      toggle.textContent =
-        "Worked for " + secs + "s • " + wCount + " Chrome worker" + (wCount > 1 ? "s" : "") + " ▸";
+      toggle.textContent = "Worked for " + secs + "s" + stepTxt + " ▸";
 
       const details = document.createElement("div");
       details.className = "worked-details";
       toggle.onclick = () => {
         const open = details.classList.toggle("open");
-        toggle.textContent =
-          "Worked for " +
-          secs +
-          "s • " +
-          wCount +
-          " Chrome worker" +
-          (wCount > 1 ? "s" : "") +
-          (open ? " ▾" : " ▸");
+        toggle.textContent = "Worked for " + secs + "s" + stepTxt + (open ? " ▾" : " ▸");
       };
 
-      completed.forEach((job, idx) => {
+      completed.forEach((job) => {
         const wRow = document.createElement("div");
         wRow.className = "worker-row";
         const left = document.createElement("span");
@@ -1263,10 +1470,9 @@ class OrbitChatController {
             : "";
         left.innerHTML =
           '<span class="badge ok">DONE</span> ' +
-          escHtml(job.task_name || "worker_" + (idx + 1)) +
+          escHtml(job.task_name || "OrbitAgent") +
           escHtml(slot + vStatus);
         wRow.appendChild(left);
-
         if (job.backup_id && job.job_id) {
           const uBtn = document.createElement("button");
           uBtn.className = "undo-btn";
@@ -1282,26 +1488,17 @@ class OrbitChatController {
         wRow.className = "worker-row";
         wRow.innerHTML =
           '<span class="badge err">FAILED</span> ' +
-          escHtml(job.error_code || job.status || "Error") +
-          (job.summary ? " — " + escHtml(job.summary) : "");
+          escHtml(job.error_code || job.status || "Error");
         details.appendChild(wRow);
       });
 
       turn.appendChild(toggle);
       turn.appendChild(details);
 
-      // Full rendered Markdown body for every completed worker (NEVER truncated!)
       const mdContainer = document.createElement("div");
       mdContainer.className = "md-body";
       let combinedHtml = "";
-      completed.forEach((job, idx) => {
-        if (completed.length > 1) {
-          combinedHtml +=
-            (idx > 0 ? '<hr class="section-divider" />' : "") +
-            "<h3>" +
-            escHtml(job.task_name || "Worker " + (idx + 1)) +
-            "</h3>";
-        }
+      completed.forEach((job) => {
         combinedHtml += renderMarkdown(job.full_markdown || job.full_summary || "Done.");
       });
       if (completed.length === 0 && failed.length > 0) {
@@ -1314,7 +1511,6 @@ class OrbitChatController {
       }
       mdContainer.innerHTML = combinedHtml;
 
-      // Wire Copy buttons on fenced code blocks
       mdContainer.querySelectorAll(".copy-btn").forEach((btn) => {
         btn.onclick = () => {
           const b64 = btn.getAttribute("data-code-b64") || "";
@@ -1324,15 +1520,15 @@ class OrbitChatController {
           setTimeout(() => { btn.textContent = "Copy"; }, 1500);
         };
       });
-
       turn.appendChild(mdContainer);
 
-      // Applied files bar with Antigravity-style clickable file pills + 1-click Undo
       const allApplied = [];
       const undoJobs = [];
       completed.forEach((job) => {
         if (Array.isArray(job.applied_files)) {
-          job.applied_files.forEach((f) => allApplied.push(f));
+          job.applied_files.forEach((f) => {
+            if (!allApplied.includes(f)) allApplied.push(f);
+          });
         }
         if (job.backup_id && job.job_id) undoJobs.push(job.job_id);
       });
@@ -1380,6 +1576,7 @@ class OrbitChatController {
 
 function activate(context) {
   const controller = new OrbitChatController(context);
+  context.subscriptions.push({ dispose: () => controller.dispose() });
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -1402,7 +1599,6 @@ function activate(context) {
     )
   );
 
-  // Persistent bottom-right Status Bar pill so 1 click ALWAYS opens OrbitAgents on the Right!
   const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusItem.text = "$(sparkle) OrbitAgents";
   statusItem.tooltip = "Open OrbitAgents Chat Panel on the Right (Ctrl+Alt+O)";

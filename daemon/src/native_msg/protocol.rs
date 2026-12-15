@@ -115,6 +115,10 @@ pub enum DaemonToExtMessage {
         crud_enabled: bool,
         #[serde(default)]
         write_files: Vec<String>,
+        #[serde(default)]
+        is_orchestrator: bool,
+        #[serde(default)]
+        available_sub_workers: usize,
     },
     #[serde(rename = "FOLLOWUP_PROMPT")]
     FollowupPrompt {

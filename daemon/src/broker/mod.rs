@@ -61,6 +61,10 @@ pub struct DispatchPayload {
     pub crud_enabled: bool,
     #[serde(default)]
     pub write_files: Vec<String>,
+    #[serde(default)]
+    pub is_orchestrator: bool,
+    #[serde(default)]
+    pub available_sub_workers: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +199,9 @@ struct QueuedJobMeta {
     auto_release_lock: bool,
     tool_turns: u32,
     verify_attempts: u32,
+    session_key: Option<String>,
+    is_orchestrator: bool,
+    sub_applied_files: Vec<String>,
 }
 
 struct BrokerState {
@@ -205,6 +212,8 @@ struct BrokerState {
     /// Jobs waiting on file locks (status == LockWait)
     lock_wait_queue: VecDeque<String>,
     slots: BTreeMap<String, SlotRuntime>,
+    /// Persistent Lead Orchestrator sessions: session_key -> (pinned_slot_id, has_started_chat)
+    pinned_sessions: HashMap<String, (String, bool)>,
     next_seq: u64,
 }
 
@@ -261,6 +270,7 @@ impl Broker {
                 ready_queue: VecDeque::new(),
                 lock_wait_queue: VecDeque::new(),
                 slots,
+                pinned_sessions: HashMap::new(),
                 next_seq: 1,
             })),
             events_tx,
@@ -766,6 +776,14 @@ impl Broker {
                         auto_release_lock,
                         tool_turns: 0,
                         verify_attempts: 0,
+                        session_key: spec
+                            .session_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        is_orchestrator: spec.is_orchestrator,
+                        sub_applied_files: Vec::new(),
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -1121,6 +1139,36 @@ impl Broker {
         }
     }
 
+    pub async fn reset_session(self: &Arc<Self>, session_key: &str) -> bool {
+        let removed = {
+            let mut guard = self.state.lock().await;
+            guard.pinned_sessions.remove(session_key)
+        };
+        if let Some((slot_id, _)) = removed {
+            let can_recycle = {
+                let mut guard = self.state.lock().await;
+                if let Some(slot) = guard.slots.get_mut(&slot_id) {
+                    if slot.state == SlotState::Idle {
+                        slot.state = SlotState::Recycling;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if can_recycle {
+                self.recycle_and_cooldown_slot(&slot_id, RecycleMode::NewChat)
+                    .await;
+            }
+            self.schedule_ready_jobs().await;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Core scheduler: pairs ready QUEUED jobs with IDLE slots, or wakes HIBERNATED slots (lazy scaling).
     pub fn schedule_ready_jobs(self: &Arc<Self>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -1130,6 +1178,7 @@ impl Broker {
         }
 
         let mut dispatches: Vec<(DispatchPayload, String)> = Vec::new();
+        let mut continuations: Vec<(String, String, String, PathBuf, PathBuf)> = Vec::new();
         let mut wakes: Vec<(String, String)> = Vec::new();
         let mut auto_launches: Vec<SlotRuntime> = Vec::new();
         let launcher = self.current_launcher();
@@ -1138,6 +1187,7 @@ impl Broker {
         {
             let mut guard = self.state.lock().await;
             let mut unscheduled = VecDeque::new();
+            let total_enabled_slots = guard.slots.values().filter(|s| s.enabled).count();
 
             while let Some(jid) = guard.ready_queue.pop_front() {
                 let Some(env) = guard.jobs.get(&jid).cloned() else {
@@ -1146,15 +1196,91 @@ impl Broker {
                 if env.status != JobStatus::Queued {
                     continue;
                 }
+                let Some(meta) = guard.job_meta.get(&jid).cloned() else {
+                    continue;
+                };
 
-                let Some(chosen_id) = select_fair_slot(
-                    guard.slots.values(),
-                    &env.role_required,
-                    cfg.system.load_balancing_mode,
-                    allow_auto_launch,
-                )
-                .map(|s| s.slot_id.clone())
-                else {
+                // Determine pinned Lead Orchestrator slot or pick a non-reserved slot
+                let mut is_continuation = false;
+                let chosen_id_opt: Option<String> = if let Some(skey) = meta.session_key.as_ref() {
+                    let existing = guard.pinned_sessions.get(skey).cloned();
+                    let valid_existing = existing.and_then(|(sid, started)| {
+                        guard.slots.get(&sid).and_then(|s| {
+                            if s.enabled && s.state != SlotState::Quarantined {
+                                Some((sid, started))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some((sid, started)) = valid_existing {
+                        is_continuation = started;
+                        Some(sid)
+                    } else {
+                        let other_reserved: HashSet<String> = guard
+                            .pinned_sessions
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != skey.as_str())
+                            .map(|(_, (sid, _))| sid.clone())
+                            .collect();
+                        let picked = select_fair_slot(
+                            guard
+                                .slots
+                                .values()
+                                .filter(|s| !other_reserved.contains(&s.slot_id)),
+                            &env.role_required,
+                            cfg.system.load_balancing_mode,
+                            allow_auto_launch,
+                        )
+                        .or_else(|| {
+                            select_fair_slot(
+                                guard.slots.values(),
+                                &env.role_required,
+                                cfg.system.load_balancing_mode,
+                                allow_auto_launch,
+                            )
+                        })
+                        .map(|s| s.slot_id.clone());
+                        if let Some(ref sid) = picked {
+                            guard
+                                .pinned_sessions
+                                .insert(skey.clone(), (sid.clone(), false));
+                        }
+                        picked
+                    }
+                } else {
+                    let reserved: HashSet<String> = guard
+                        .pinned_sessions
+                        .values()
+                        .map(|(sid, _)| sid.clone())
+                        .collect();
+                    let has_non_reserved = guard
+                        .slots
+                        .values()
+                        .any(|s| s.enabled && !reserved.contains(&s.slot_id));
+                    if has_non_reserved {
+                        select_fair_slot(
+                            guard
+                                .slots
+                                .values()
+                                .filter(|s| !reserved.contains(&s.slot_id)),
+                            &env.role_required,
+                            cfg.system.load_balancing_mode,
+                            allow_auto_launch,
+                        )
+                        .map(|s| s.slot_id.clone())
+                    } else {
+                        select_fair_slot(
+                            guard.slots.values(),
+                            &env.role_required,
+                            cfg.system.load_balancing_mode,
+                            allow_auto_launch,
+                        )
+                        .map(|s| s.slot_id.clone())
+                    }
+                };
+
+                let Some(chosen_id) = chosen_id_opt else {
                     unscheduled.push_back(jid);
                     continue;
                 };
@@ -1167,9 +1293,6 @@ impl Broker {
 
                 match chosen_state {
                     SlotState::Idle => {
-                        let Some(meta) = guard.job_meta.get(&jid).cloned() else {
-                            continue;
-                        };
                         let eff_model = cfg.system.effective_model_for_slot(&chosen_id);
                         let selected_model = (!eff_model.trim().is_empty()
                             && !eff_model.trim().eq_ignore_ascii_case("auto"))
@@ -1179,6 +1302,7 @@ impl Broker {
                             slot.state = SlotState::Busy;
                             slot.active_job_id = Some(jid.clone());
                             slot.idle_since = None;
+                            slot.last_heartbeat = Some(Utc::now());
                             slot.jobs_dispatched = slot.jobs_dispatched.saturating_add(1);
                             slot.last_dispatched_at = Some(Utc::now());
                             slot.target_url.clone()
@@ -1187,7 +1311,9 @@ impl Broker {
                         let jd = meta.job_dir.clone();
                         if let Some(job) = guard.jobs.get_mut(&jid) {
                             job.assigned_slot_id = Some(chosen_id.clone());
-                            job.status = if cfg.system.storage_mode == StorageMode::DriveSyncBridge {
+                            job.status = if cfg.system.storage_mode == StorageMode::DriveSyncBridge
+                                && !is_continuation
+                            {
                                 JobStatus::Syncing
                             } else {
                                 JobStatus::Dispatched
@@ -1199,25 +1325,49 @@ impl Broker {
                             slot_id: chosen_id.clone(),
                             state: SlotState::Busy,
                         });
-                        dispatches.push((
-                            DispatchPayload {
-                                slot_id: chosen_id,
-                                job_id: jid.clone(),
-                                instruction_path: meta.instruction_path,
-                                context_dir: meta.context_dir,
-                                context_files: Vec::new(),
-                                drive_refs: Vec::new(),
-                                delimiter_nonce: env.delimiter_nonce,
-                                target_url,
-                                selected_model,
-                                gemini_mode: Some(cfg.system.gemini_session_mode.as_str().to_string()),
-                                crud_enabled: !meta.write_patterns.is_empty(),
-                                write_files: meta.write_patterns.clone(),
-                            },
-                            jid,
-                        ));
+                        if is_continuation {
+                            continuations.push((
+                                chosen_id,
+                                jid.clone(),
+                                env.delimiter_nonce,
+                                meta.instruction_path,
+                                meta.context_dir,
+                            ));
+                        } else {
+                            let avail_subs = if meta.is_orchestrator {
+                                total_enabled_slots.saturating_sub(1)
+                            } else {
+                                0
+                            };
+                            dispatches.push((
+                                DispatchPayload {
+                                    slot_id: chosen_id,
+                                    job_id: jid.clone(),
+                                    instruction_path: meta.instruction_path,
+                                    context_dir: meta.context_dir,
+                                    context_files: Vec::new(),
+                                    drive_refs: Vec::new(),
+                                    delimiter_nonce: env.delimiter_nonce,
+                                    target_url,
+                                    selected_model,
+                                    gemini_mode: Some(
+                                        cfg.system.gemini_session_mode.as_str().to_string(),
+                                    ),
+                                    crud_enabled: !meta.write_patterns.is_empty(),
+                                    write_files: meta.write_patterns.clone(),
+                                    is_orchestrator: meta.is_orchestrator,
+                                    available_sub_workers: avail_subs,
+                                },
+                                jid,
+                            ));
+                        }
                     }
                     SlotState::Hibernated => {
+                        if let Some(skey) = meta.session_key.as_ref() {
+                            if let Some(entry) = guard.pinned_sessions.get_mut(skey) {
+                                entry.1 = false;
+                            }
+                        }
                         let target_url = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Waking;
@@ -1231,6 +1381,11 @@ impl Broker {
                         unscheduled.push_back(jid);
                     }
                     SlotState::Offline if allow_auto_launch => {
+                        if let Some(skey) = meta.session_key.as_ref() {
+                            if let Some(entry) = guard.pinned_sessions.get_mut(skey) {
+                                entry.1 = false;
+                            }
+                        }
                         let launched_snap = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Waking;
@@ -1371,6 +1526,72 @@ impl Broker {
                 }
             }));
         }
+        for (slot_id, jid, delimiter_nonce, instruction_path, context_dir) in continuations {
+            let broker = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let raw_instruction = std::fs::read_to_string(&instruction_path).unwrap_or_default();
+                let mut attached_ctx = String::new();
+                if let Ok(prep) = broker.storage.prepare_job_context(&jid, &context_dir).await {
+                    for rel in prep.local_context_files {
+                        if let Ok(text) = std::fs::read_to_string(context_dir.join(&rel)) {
+                            attached_ctx.push_str(&format!(
+                                "<<<FILE path=\"{rel}\">>>\n{text}\n<<<END_FILE>>>\n\n"
+                            ));
+                        }
+                    }
+                }
+                let followup_prompt = format!(
+                    "[NEW USER MESSAGE — PERSISTENT ORCHESTRATOR SESSION]\n\
+                     Continue inside this SAME conversation (you already hold full context of previous turns).\n\
+                     MANDATORY OUTPUT TAGS for this turn: job_id=\"{jid}\", nonce=\"{delimiter_nonce}\"\n\
+                     - Need to inspect files, run terminal commands, or delegate parallel subtasks to other Chrome workers? Output:\n\
+                       <blindbox_request job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
+                         <list_dir path=\".\" />\n\
+                         <read_file path=\"...\" />\n\
+                         <grep_search query=\"...\" />\n\
+                         <run_cmd cmd=\"...\" />\n\
+                         <spawn_worker name=\"w1\" read_files=\"...\" write_files=\"...\" verify_cmd=\"\">Detailed subtask</spawn_worker>\n\
+                       </blindbox_request>\n\
+                     - Ready to apply file changes directly? Output <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{delimiter_nonce}\">...</blindbox_summary>.\n\
+                     - Ready to answer the user? Output full clean Markdown inside <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_out> + <blindbox_summary nonce=\"{delimiter_nonce}\">...</blindbox_summary>.\n\n\
+                     {attached_ctx}[USER REQUEST]\n{raw_instruction}"
+                );
+
+                if let Err(err) = broker
+                    .transport
+                    .send_followup_prompt(&slot_id, &jid, &followup_prompt, &delimiter_nonce, 1)
+                    .await
+                {
+                    tracing::warn!(job_id = %jid, slot_id = %slot_id, error = %err, "persistent continuation FOLLOWUP_PROMPT failed");
+                    let _ = broker
+                        .handle_slot_alert(
+                            &slot_id,
+                            Some(&jid),
+                            "DOM_ERROR",
+                            &format!("FOLLOWUP_PROMPT failed: {err}"),
+                        )
+                        .await;
+                } else {
+                    let mut guard = broker.state.lock().await;
+                    let jd = guard
+                        .job_meta
+                        .get(&jid)
+                        .map(|m| m.job_dir.clone())
+                        .unwrap_or_else(|| broker.packager.job_dir(&jid));
+                    if let Some(job) = guard.jobs.get_mut(&jid) {
+                        if job.status == JobStatus::Dispatched {
+                            job.status = JobStatus::Running;
+                            job.updated_at = Utc::now();
+                            let _ = broker.packager.update_manifest_in_dir(&jd, job);
+                            let _ = broker.events_tx.send(BrokerEvent::JobUpdated {
+                                job_id: jid,
+                                status: JobStatus::Running,
+                            });
+                        }
+                    }
+                }
+            }));
+        }
         for h in handles {
             let _ = h.await;
         }
@@ -1448,6 +1669,7 @@ impl Broker {
                 || artifact_str.contains("<list_dir path=")
                 || artifact_str.contains("<grep_search query=")
                 || artifact_str.contains("<run_cmd cmd=")
+                || artifact_str.contains("<spawn_worker")
             {
                 "request"
             } else if artifact_str.contains("<file_write path=")
@@ -1463,24 +1685,183 @@ impl Broker {
 
         let sys_cfg = self.config.get().system;
 
-        // 1. Multi-turn self-context request (<blindbox_request>) handled locally without waking IDE
+        // 1. Multi-turn self-context / terminal / parallel sub-worker delegation (<blindbox_request>)
         if resolved_kind == "request" {
             if let Some(meta) = meta_opt.as_ref() {
                 if meta.tool_turns < sys_cfg.max_worker_tool_turns {
                     match crud::parse_blindbox_requests(&artifact_str) {
                         Ok(reqs) => {
-                            let context_block = crud::fulfill_worker_requests_async(
+                            let mut context_block = crud::fulfill_worker_requests_async(
                                 &meta.workspace_root,
                                 &reqs,
                                 sys_cfg.allow_worker_shell,
                                 96 * 1024,
                             )
                             .await;
+
+                            // Execute any <spawn_worker> sub-tasks in parallel across OTHER Chrome accounts!
+                            let spawn_reqs: Vec<(String, Vec<String>, Vec<String>, Option<String>, String)> =
+                                reqs.iter()
+                                    .filter_map(|r| match r {
+                                        crud::WorkerContextRequest::SpawnWorker {
+                                            name,
+                                            read_files,
+                                            write_files,
+                                            verify_cmd,
+                                            task,
+                                        } => Some((
+                                            name.clone(),
+                                            read_files.clone(),
+                                            write_files.clone(),
+                                            verify_cmd.clone(),
+                                            task.clone(),
+                                        )),
+                                        _ => None,
+                                    })
+                                    .collect();
+
+                            if !spawn_reqs.is_empty() {
+                                // Keep Lead Orchestrator's heartbeat fresh while sub-workers execute
+                                {
+                                    let mut guard = self.state.lock().await;
+                                    if let Some(slot) = guard.slots.get_mut(slot_id) {
+                                        slot.last_heartbeat = Some(Utc::now());
+                                    }
+                                }
+                                let sub_names: Vec<String> =
+                                    spawn_reqs.iter().map(|s| s.0.clone()).collect();
+                                let sub_specs: Vec<DispatchTaskSpec> = spawn_reqs
+                                    .into_iter()
+                                    .map(|(_, read_files, write_files, verify_cmd, task)| {
+                                        DispatchTaskSpec {
+                                            base: DispatchTaskInput {
+                                                role: "coder".to_string(),
+                                                instruction: task,
+                                                read_files,
+                                                write_files,
+                                                priority: Some(20),
+                                            },
+                                            apply_mode: Some(ApplyMode::Auto),
+                                            verify_cmd,
+                                            auto_release_lock: Some(true),
+                                            session_key: None,
+                                            is_orchestrator: false,
+                                        }
+                                    })
+                                    .collect();
+
+                                let broker_sub = Arc::clone(self);
+                                let sub_ws = Some(meta.workspace_root.clone());
+                                let sub_session = meta.session_id.clone();
+                                let parent_slot = slot_id.to_string();
+                                let sub_result_text = match broker_sub
+                                    .dispatch_blindbox_specs(None, sub_specs, sub_session, sub_ws)
+                                    .await
+                                {
+                                    Ok(disp) => {
+                                        let sub_ids: Vec<String> = disp
+                                            .jobs
+                                            .iter()
+                                            .map(|j| j.job_id.clone())
+                                            .collect();
+                                        let hb_broker = Arc::clone(&broker_sub);
+                                        let hb_slot = parent_slot.clone();
+                                        let hb_task = tokio::spawn(async move {
+                                            let mut tick = tokio::time::interval(
+                                                tokio::time::Duration::from_secs(15),
+                                            );
+                                            loop {
+                                                tick.tick().await;
+                                                let mut g = hb_broker.state.lock().await;
+                                                if let Some(s) = g.slots.get_mut(&hb_slot) {
+                                                    s.last_heartbeat = Some(Utc::now());
+                                                }
+                                            }
+                                        });
+                                        let awaited = broker_sub
+                                            .await_blindbox(sub_ids.clone(), AwaitMode::All, 240)
+                                            .await;
+                                        hb_task.abort();
+
+                                        match awaited {
+                                            Ok(aw) => {
+                                                let mut sub_out =
+                                                    String::from("\n[SUB-WORKER RESULTS]\n");
+                                                let mut all_sub_files: Vec<String> = Vec::new();
+                                                for (idx, sid_job) in sub_ids.iter().enumerate() {
+                                                    let wname = sub_names
+                                                        .get(idx)
+                                                        .map(String::as_str)
+                                                        .unwrap_or("sub_worker");
+                                                    if let Some(env) = aw
+                                                        .completed
+                                                        .iter()
+                                                        .find(|e| &e.job_id == sid_job)
+                                                    {
+                                                        all_sub_files.extend(
+                                                            env.applied_files.iter().cloned(),
+                                                        );
+                                                        let full_art = std::fs::read_to_string(
+                                                            &env.output_ref,
+                                                        )
+                                                        .unwrap_or_default();
+                                                        let excerpt: String =
+                                                            full_art.chars().take(20_000).collect();
+                                                        sub_out.push_str(&format!(
+                                                            "\n=== WORKER `{wname}` (slot={}, status=COMPLETED, applied_files={:?}, verify={:?}) ===\n{}\n",
+                                                            env.assigned_slot_id.as_deref().unwrap_or("?"),
+                                                            env.applied_files,
+                                                            env.verify_status,
+                                                            if excerpt.trim().is_empty() {
+                                                                env.summary_preview.as_deref().unwrap_or("(no output)")
+                                                            } else {
+                                                                excerpt.as_str()
+                                                            }
+                                                        ));
+                                                    } else if let Some(env) = aw
+                                                        .failed
+                                                        .iter()
+                                                        .find(|e| &e.job_id == sid_job)
+                                                    {
+                                                        sub_out.push_str(&format!(
+                                                            "\n=== WORKER `{wname}` (status=FAILED, error={:?}) ===\n",
+                                                            env.error_code
+                                                        ));
+                                                    } else {
+                                                        sub_out.push_str(&format!(
+                                                            "\n=== WORKER `{wname}` (status=TIMEOUT/PENDING) ===\n"
+                                                        ));
+                                                    }
+                                                }
+                                                if !all_sub_files.is_empty() {
+                                                    let mut g = self.state.lock().await;
+                                                    if let Some(m) = g.job_meta.get_mut(job_id) {
+                                                        m.sub_applied_files.extend(all_sub_files);
+                                                    }
+                                                }
+                                                sub_out
+                                            }
+                                            Err(err) => format!(
+                                                "\n[SUB-WORKER ERROR] await failed: {err}\n"
+                                            ),
+                                        }
+                                    }
+                                    Err(err) => {
+                                        format!("\n[SUB-WORKER ERROR] dispatch failed: {err}\n")
+                                    }
+                                };
+                                context_block.push_str(&sub_result_text);
+                            }
+
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
                             let followup_prompt = format!(
-                                "{context_block}\n\n[FOLLOW-UP TURN {next_turn}/{max}]\nTiếp tục hoàn thành tác vụ với job_id=\"{job_id}\" và nonce MỚI=\"{next_nonce}\" (xuất <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{next_nonce}\">, hoặc <blindbox_out> nếu không cần ghi tệp).",
+                                "{context_block}\n\n[FOLLOW-UP TURN {next_turn}/{max}]\n\
+                                 Tiếp tục hoàn thành tác vụ với job_id=\"{job_id}\" và nonce MỚI=\"{next_nonce}\":\n\
+                                 - Nếu cần đọc thêm tệp, chạy lệnh terminal (<run_cmd>), hoặc giao việc song song cho sub-worker (<spawn_worker>): xuất <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_request>.\n\
+                                 - Nếu sẵn sàng ghi/sửa tệp: xuất <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{next_nonce}\">...</blindbox_summary>.\n\
+                                 - Nếu đã đủ thông tin để trả lời người dùng: xuất câu trả lời Markdown đầy đủ, chi tiết bên trong <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out> + <blindbox_summary nonce=\"{next_nonce}\">...</blindbox_summary>.",
                                 max = sys_cfg.max_worker_tool_turns
                             );
 
@@ -1685,8 +2066,30 @@ impl Broker {
         match write_res {
             Ok(out) => {
                 let preview: String = summary.trim().chars().take(400).collect();
+                let persistent_session_key: Option<String>;
                 {
                     let mut guard = self.state.lock().await;
+                    let sub_files = guard
+                        .job_meta
+                        .get(job_id)
+                        .map(|m| m.sub_applied_files.clone())
+                        .unwrap_or_default();
+                    persistent_session_key = guard
+                        .job_meta
+                        .get(job_id)
+                        .and_then(|m| m.session_key.clone());
+                    for sf in sub_files {
+                        if !applied_badges.contains(&sf) {
+                            applied_badges.push(sf);
+                        }
+                    }
+                    if let Some(ref skey) = persistent_session_key {
+                        if let Some(entry) = guard.pinned_sessions.get_mut(skey) {
+                            if entry.0 == slot_id {
+                                entry.1 = true;
+                            }
+                        }
+                    }
                     if let Some(job) = guard.jobs.get_mut(job_id) {
                         job.status = JobStatus::Completed;
                         job.checksum_sha256 = Some(out.checksum_sha256);
@@ -1704,7 +2107,13 @@ impl Broker {
                     if let Some(slot) = guard.slots.get_mut(slot_id) {
                         slot.active_job_id = None;
                         if slot.state != SlotState::Quarantined {
-                            slot.state = SlotState::Recycling;
+                            if persistent_session_key.is_some() {
+                                // Persistent Lead Orchestrator: keep Gemini conversation ALIVE!
+                                slot.state = SlotState::Idle;
+                                slot.idle_since = Some(Utc::now());
+                            } else {
+                                slot.state = SlotState::Recycling;
+                            }
                         }
                         let prev_used = slot.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0);
                         let limit = slot
@@ -1728,7 +2137,15 @@ impl Broker {
                     job_id: job_id.to_string(),
                     status: JobStatus::Completed,
                 });
-                self.recycle_and_cooldown_slot(slot_id, should_recycle).await;
+                if persistent_session_key.is_some() {
+                    let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                        slot_id: slot_id.to_string(),
+                        state: SlotState::Idle,
+                    });
+                    self.schedule_ready_jobs().await;
+                } else {
+                    self.recycle_and_cooldown_slot(slot_id, should_recycle).await;
+                }
                 let _ = self.transport.send_probe_quota(slot_id).await;
                 Ok(())
             }
@@ -2173,14 +2590,31 @@ impl Broker {
         let mut to_hibernate = Vec::new();
         {
             let mut guard = self.state.lock().await;
+            let pinned_slots: HashSet<String> = guard
+                .pinned_sessions
+                .values()
+                .map(|(sid, _)| sid.clone())
+                .collect();
             for slot in guard.slots.values_mut() {
                 if slot.state == SlotState::Idle {
                     if let Some(since) = slot.idle_since {
-                        if (now - since).num_seconds() >= idle_ttl {
+                        let effective_ttl = if pinned_slots.contains(&slot.slot_id) {
+                            idle_ttl.max(900) // Keep Persistent Lead Orchestrator alive 15 min between turns
+                        } else {
+                            idle_ttl
+                        };
+                        if (now - since).num_seconds() >= effective_ttl {
                             slot.state = SlotState::Hibernated;
                             slot.idle_since = None;
                             to_hibernate.push(slot.slot_id.clone());
                         }
+                    }
+                }
+            }
+            for sid in &to_hibernate {
+                for entry in guard.pinned_sessions.values_mut() {
+                    if &entry.0 == sid {
+                        entry.1 = false;
                     }
                 }
             }

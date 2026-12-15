@@ -172,6 +172,8 @@ export interface DispatchJobCommand {
   gemini_mode?: "chat" | "task" | null;
   crud_enabled?: boolean;
   write_files?: string[];
+  is_orchestrator?: boolean;
+  available_sub_workers?: number;
 }
 
 export interface FollowupPromptCommand {

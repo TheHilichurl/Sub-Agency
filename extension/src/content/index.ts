@@ -101,6 +101,8 @@ export async function executeWorkerJob(
       {
         crudEnabled: cmd.crud_enabled,
         writeFiles: cmd.write_files,
+        isOrchestrator: cmd.is_orchestrator,
+        availableSubWorkers: cmd.available_sub_workers,
       }
     );
     await injectAndSubmitPrompt(adapter, wrappedPrompt, win);

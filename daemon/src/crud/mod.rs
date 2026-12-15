@@ -50,6 +50,13 @@ pub enum WorkerContextRequest {
     RunCmd {
         cmd: String,
     },
+    SpawnWorker {
+        name: String,
+        read_files: Vec<String>,
+        write_files: Vec<String>,
+        verify_cmd: Option<String>,
+        task: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -380,7 +387,13 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
     let text = unescape_crud_tags(raw_xml);
     let mut requests = Vec::new();
     let mut cursor = 0usize;
-    let tags = ["<read_file", "<list_dir", "<grep_search", "<run_cmd"];
+    let tags = [
+        "<read_file",
+        "<list_dir",
+        "<grep_search",
+        "<run_cmd",
+        "<spawn_worker",
+    ];
 
     while cursor < text.len() {
         let next = tags
@@ -436,6 +449,59 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     }
                 }
             }
+            "<spawn_worker" => {
+                let name = attrs
+                    .get("name")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("sub_worker_{}", requests.len() + 1));
+                let parse_csv = |key: &str| -> Vec<String> {
+                    attrs
+                        .get(key)
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let read_files = parse_csv("read_files");
+                let write_files = parse_csv("write_files");
+                let verify_cmd = attrs
+                    .get("verify_cmd")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let mut task = attrs.get("task").cloned().unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</spawn_worker>") {
+                        let body = text[gt_idx + 1..gt_idx + 1 + close_rel].trim();
+                        if !body.is_empty() {
+                            task = body.to_string();
+                        }
+                        cursor = gt_idx + 1 + close_rel + "</spawn_worker>".len();
+                        if !task.trim().is_empty() {
+                            requests.push(WorkerContextRequest::SpawnWorker {
+                                name,
+                                read_files,
+                                write_files,
+                                verify_cmd,
+                                task,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !task.trim().is_empty() {
+                    requests.push(WorkerContextRequest::SpawnWorker {
+                        name,
+                        read_files,
+                        write_files,
+                        verify_cmd,
+                        task,
+                    });
+                }
+            }
             _ => {}
         }
         cursor = gt_idx + 1;
@@ -443,7 +509,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
 
     if requests.is_empty() {
         return Err(
-            "no valid <read_file>, <list_dir>, <grep_search>, or <run_cmd> tags found in <blindbox_request>"
+            "no valid <read_file>, <list_dir>, <grep_search>, <run_cmd>, or <spawn_worker> tags found in <blindbox_request>"
                 .into(),
         );
     }
@@ -1105,6 +1171,7 @@ pub fn fulfill_worker_requests(
                     "\n--- RUN_CMD `{cmd}` SKIPPED (use async fulfill_worker_requests_async) ---\n"
                 ));
             }
+            WorkerContextRequest::SpawnWorker { .. } => {}
         }
     }
 
@@ -1234,6 +1301,7 @@ pub async fn fulfill_worker_requests_async(
     for r in requests {
         match r {
             WorkerContextRequest::RunCmd { cmd } => cmds.push(cmd.clone()),
+            WorkerContextRequest::SpawnWorker { .. } => {}
             other => non_cmd.push(other.clone()),
         }
     }

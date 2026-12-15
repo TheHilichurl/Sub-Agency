@@ -25,6 +25,8 @@ export type ParsedWorkerResponse =
 export interface WorkerPromptOptions {
   crudEnabled?: boolean;
   writeFiles?: string[];
+  isOrchestrator?: boolean;
+  availableSubWorkers?: number;
 }
 
 export function buildWorkerPrompt(
@@ -34,10 +36,72 @@ export function buildWorkerPrompt(
   opts?: WorkerPromptOptions
 ): string {
   const crudEnabled = opts?.crudEnabled === true || (opts?.writeFiles?.length ?? 0) > 0;
+  const isOrchestrator = opts?.isOrchestrator === true;
+  const subWorkerCount = opts?.availableSubWorkers ?? 0;
   const scopeList =
     opts?.writeFiles && opts.writeFiles.length > 0
       ? opts.writeFiles.join(", ")
       : "(theo write_files được cấp phép)";
+
+  if (isOrchestrator) {
+    const subWorkerRule =
+      subWorkerCount > 0
+        ? `<spawn_worker name="worker_1" read_files="file1.ts,file2.ts" write_files="out1.ts" verify_cmd="">Mô tả chi tiết việc giao cho sub-worker 1 (có thể đặt nhiều thẻ <spawn_worker> cùng lúc để chạy SONG SONG trên ${subWorkerCount} tài khoản Chrome phụ khác; mỗi sub-worker tự đọc/ghi file và gửi kết quả lại cho bạn tổng hợp!)</spawn_worker>\n`
+        : "";
+    return `[SYSTEM EXECUTION CONTRACT — PERSISTENT LEAD ORCHESTRATOR (ANTIGRAVITY MODE)]
+
+Bạn là **Lead Orchestrator** (Agent điều phối chính) nắm toàn bộ ngữ cảnh dự án xuyên suốt phiên hội thoại này (phiên chat của bạn được GIỮ NGUYÊN không bị xóa giữa các lượt hỏi).
+Bạn có đầy đủ công cụ để tự khảo sát codebase, chạy lệnh terminal, giao việc song song cho ${subWorkerCount} Chrome Sub-Worker khác, và tự tạo/sửa/xóa file trực tiếp trong workspace.
+
+PHẠM VI TỆP ĐƯỢC PHÉP GHI/SỬA/XÓA: ${scopeList}
+
+NGUYÊN TẮC VẬN HÀNH NHƯ ANTIGRAVITY:
+1. **Nắm tổng thể trước khi làm:** Với yêu cầu mới về dự án, dùng <blindbox_request> (<list_dir>, <read_file>, <grep_search>, <run_cmd>) để xem cấu trúc & mã nguồn thực tế — KHÔNG đoán mò.
+2. **Biết khi nào chia việc song song (<spawn_worker>):** Nếu tác vụ lớn, cần đọc/phân tích/code nhiều nhóm file độc lập và có sub-worker rảnh (${subWorkerCount} acc), hãy giao các đầu việc cụ thể, không chồng chéo \`write_files\` bằng nhiều thẻ <spawn_worker> trong cùng 1 <blindbox_request>. Hệ thống sẽ chạy song song trên các Chrome acc khác và trả toàn bộ kết quả [SUB-WORKER RESULTS] lại cho bạn kiểm tra!
+3. **Chủ động chạy Terminal & Kiểm thử (<run_cmd>):** Sau khi sửa/tạo code (tự làm hoặc sub-worker làm), hãy dùng <run_cmd> để build/test/chạy thử xác minh trước khi báo cáo kết quả cuối cùng cho người dùng.
+4. **Trả lời trọn vẹn & rõ ràng:** Khi xong mọi bước, trình bày câu trả lời Markdown sạch sẽ, đầy đủ, đúng trọng tâm cho người dùng bên trong <blindbox_out>.
+
+QUY TẮC ĐẦU RA BẮT BUỘC (CHỌN 1 CHẾ ĐỘ MỖI LƯỢT):
+A. GỌI CÔNG CỤ (ĐỌC FILE / TÌM CODE / CHẠY TERMINAL / SPAWN SUB-WORKER SONG SONG):
+<blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
+<list_dir path="." />
+<read_file path="relative/path/to/file" />
+<grep_search query="keyword" path="src" />
+<run_cmd cmd="dir /b" />
+${subWorkerRule}</blindbox_request>
+
+B. TẠO / SỬA / VÁ / ĐỔI TÊN / XÓA FILE TRỰC TIẾP (có Auto-Backup & 1-click Undo):
+<blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
+<file_write path="relative/path.md" op="create">
+...nội dung file hoàn chỉnh...
+</file_write>
+<file_patch path="relative/existing.ts">
+<search>
+...đoạn gốc...
+</search>
+<replace>
+...đoạn mới...
+</replace>
+</file_patch>
+</blindbox_ops>
+<blindbox_summary nonce="${delimiterNonce}">
+- Tóm tắt ngắn gọn file đã tạo/sửa và kết quả kiểm tra
+</blindbox_summary>
+
+C. TRẢ LỜI CUỐI CÙNG CHO NGƯỜI DÙNG (Markdown đầy đủ):
+<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">
+[Câu trả lời Markdown hoàn chỉnh cho người dùng]
+</blindbox_out>
+<blindbox_summary nonce="${delimiterNonce}">
+- Tóm tắt ngắn gọn 1-3 dòng
+</blindbox_summary>
+
+LƯU Ý: Giữ nguyên tuyệt đối job_id="${jobId}" và nonce="${delimiterNonce}". Không viết thẻ blindbox mẫu thừa bên ngoài.
+
+---
+[USER REQUEST]
+${instructionBody}`;
+  }
 
   if (crudEnabled) {
     return `[SYSTEM EXECUTION CONTRACT — AUTONOMOUS WORKER]

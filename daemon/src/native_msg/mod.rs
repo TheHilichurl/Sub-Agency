@@ -573,6 +573,8 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 gemini_mode: payload.gemini_mode,
                 crud_enabled: payload.crud_enabled,
                 write_files: payload.write_files,
+                is_orchestrator: payload.is_orchestrator,
+                available_sub_workers: payload.available_sub_workers,
             };
 
             let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;

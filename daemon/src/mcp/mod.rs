@@ -99,6 +99,11 @@ fn default_scan_entries() -> usize {
 }
 
 #[derive(Debug, Deserialize)]
+struct ResetSessionArgs {
+    session_key: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct SpawnAgentSpec {
     #[serde(default)]
     name: Option<String>,
@@ -117,6 +122,10 @@ struct SpawnAgentSpec {
     verify_cmd: Option<String>,
     #[serde(default)]
     auto_release_lock: Option<bool>,
+    #[serde(default)]
+    session_key: Option<String>,
+    #[serde(default)]
+    is_orchestrator: bool,
 }
 
 fn default_spawn_role() -> String {
@@ -285,10 +294,23 @@ pub fn mcp_tool_definitions() -> Value {
                                 "priority": { "type": "integer" },
                                 "apply_mode": { "type": "string", "enum": ["auto", "staged"] },
                                 "verify_cmd": { "type": "string" },
-                                "auto_release_lock": { "type": "boolean" }
+                                "auto_release_lock": { "type": "boolean" },
+                                "session_key": { "type": "string" },
+                                "is_orchestrator": { "type": "boolean" }
                             }
                         }
                     }
+                }
+            }
+        },
+        {
+            "name": "reset_session",
+            "description": "Release and recycle a persistent Lead Orchestrator chat session pinned by session_key.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_key"],
+                "properties": {
+                    "session_key": { "type": "string" }
                 }
             }
         }
@@ -770,6 +792,12 @@ async fn dispatch_tool_call(
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(json!({ "cancelled": cancelled }))
         }
+        "reset_session" => {
+            let args: ResetSessionArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let recycled = broker.reset_session(&args.session_key).await;
+            Ok(json!({ "session_key": args.session_key, "recycled": recycled }))
+        }
         "spawn_agents" => {
             let args: SpawnAgentsArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
@@ -815,6 +843,8 @@ async fn dispatch_tool_call(
                     apply_mode: a.apply_mode,
                     verify_cmd: a.verify_cmd,
                     auto_release_lock: a.auto_release_lock,
+                    session_key: a.session_key,
+                    is_orchestrator: a.is_orchestrator,
                 })
                 .collect();
 
