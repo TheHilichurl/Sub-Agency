@@ -989,14 +989,33 @@ fn start_core_bridge_runtime(
         let mut ev_rx = broker.subscribe_events();
         let cfg_for_ev = Arc::clone(&cfg);
         let quarantine_ui_handle = tokio::spawn(async move {
-            while let Ok(ev) = ev_rx.recv().await {
-                if let BrokerEvent::SlotQuarantined { .. } = ev {
-                    let s = cfg_for_ev.get().system;
-                    VirtualDesktopManager::set_all_gemini_windows_hidden(
-                        false,
-                        s.window_width,
-                        s.window_height,
-                    );
+            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    ev = ev_rx.recv() => {
+                        match ev {
+                            Ok(BrokerEvent::SlotQuarantined { .. }) => {
+                                let s = cfg_for_ev.get().system;
+                                VirtualDesktopManager::set_all_gemini_windows_hidden(
+                                    false,
+                                    s.window_width,
+                                    s.window_height,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                    _ = hide_sweep.tick() => {
+                        let s = cfg_for_ev.get().system;
+                        if s.hide_chrome_windows {
+                            VirtualDesktopManager::set_all_gemini_windows_hidden(
+                                true,
+                                s.window_width,
+                                s.window_height,
+                            );
+                        }
+                    }
                 }
             }
         });

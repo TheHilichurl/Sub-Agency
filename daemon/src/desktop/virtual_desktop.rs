@@ -179,12 +179,70 @@ mod win32 {
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow,
-        GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        EnumWindows, GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
+        ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
+
+    const CLSID_TASKBAR_LIST: Guid = Guid {
+        data1: 0x56fdf344,
+        data2: 0xfd6d,
+        data3: 0x11d0,
+        data4: [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90],
+    };
+
+    const IID_ITASKBAR_LIST: Guid = Guid {
+        data1: 0x56fdf342,
+        data2: 0xfd6d,
+        data3: 0x11d0,
+        data4: [0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90],
+    };
+
+    #[repr(C)]
+    struct ITaskbarListVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
+        add_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+        delete_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+        activate_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+        set_active_alt: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+    }
+
+    #[repr(C)]
+    struct ITaskbarListRaw {
+        vtbl: *const ITaskbarListVtbl,
+    }
+
+    unsafe fn set_taskbar_button_visible(hwnd: HWND, visible: bool) {
+        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TASKBAR_LIST as *const Guid as *const _,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_ITASKBAR_LIST as *const Guid as *const _,
+            &mut ptr,
+        );
+        if hr >= 0 && !ptr.is_null() {
+            let tbl = &*(ptr as *const ITaskbarListRaw);
+            let vtbl = &*tbl.vtbl;
+            if (vtbl.hr_init)(ptr) >= 0 {
+                if visible {
+                    let _ = (vtbl.add_tab)(ptr, hwnd);
+                } else {
+                    let _ = (vtbl.delete_tab)(ptr, hwnd);
+                }
+            }
+            (vtbl.release)(ptr);
+        }
+        if hr_init >= 0 {
+            CoUninitialize();
+        }
+    }
 
     const CLSID_VIRTUAL_DESKTOP_MANAGER: Guid = Guid {
         data1: 0xaa509086,
@@ -242,12 +300,27 @@ mod win32 {
         String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
     }
 
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
     fn is_gemini_worker_window(hwnd: HWND) -> bool {
         let title = window_title_lower(hwnd);
         if title.is_empty() || title.contains("orbitagents") || title.contains("sub-agents_bridge") {
             return false;
         }
-        title.contains("gemini") || title.contains("google ai")
+        let is_chrome_class = window_class_name(hwnd).eq_ignore_ascii_case("Chrome_WidgetWin_1");
+        if !is_chrome_class {
+            return false;
+        }
+        title.contains("gemini")
+            || title.contains("google ai")
+            || title.starts_with("about:blank")
     }
 
     unsafe extern "system" fn enum_gemini_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -259,35 +332,55 @@ mod win32 {
     }
 
     unsafe fn apply_hidden_style(hwnd: HWND, hidden: bool, width: i32, height: i32) -> bool {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-
         let w = width.max(800);
         let h = height.max(600);
         let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if hidden {
-            let next_ex =
-                (cur_ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW;
+            let already_hidden = (cur_ex & WS_EX_TOOLWINDOW) != 0
+                && (cur_ex & WS_EX_LAYERED) != 0
+                && (cur_ex & WS_EX_TRANSPARENT) != 0
+                && (cur_ex & WS_EX_APPWINDOW) == 0;
+            if already_hidden {
+                set_taskbar_button_visible(hwnd, false);
+                return true;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            // Hide first so Windows Shell (explorer.exe) removes the Taskbar button before applying WS_EX_TOOLWINDOW
+            ShowWindow(hwnd, SW_HIDE);
+            let next_ex = (cur_ex
+                | WS_EX_TOOLWINDOW
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE)
+                & !WS_EX_APPWINDOW;
             SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
             SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-            SetWindowPos(
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let ok = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
                 0,
                 0,
                 w,
                 h,
-                SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            ) != 0
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) != 0;
+            set_taskbar_button_visible(hwnd, false);
+            ok
         } else {
-            let next_ex =
-                (cur_ex & !(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) | WS_EX_APPWINDOW;
+            let was_tool = (cur_ex & WS_EX_TOOLWINDOW) != 0;
+            if was_tool {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            let next_ex = (cur_ex
+                & !(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE))
+                | WS_EX_APPWINDOW;
             SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
             SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            SetWindowPos(
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let ok = SetWindowPos(
                 hwnd,
                 HWND_TOP,
                 80,
@@ -295,7 +388,9 @@ mod win32 {
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            ) != 0
+            ) != 0;
+            set_taskbar_button_visible(hwnd, true);
+            ok
         }
     }
 

@@ -1,17 +1,19 @@
 {
   "name": "orbitagents-sidebar",
-  "displayName": "OrbitAgents",
-  "description": "Purple Onyx Chat Sidebar for OrbitAgents — Multi-Account Chrome Token Pool & Autonomous CRUD Workers inside VS Code.",
+  "displayName": "OrbitAgents Chat",
+  "description": "Antigravity-style Multi-Agent Chat Panel powered by OrbitAgents Chrome Worker Pool (no Copilot required).",
   "version": "0.1.0",
   "publisher": "orbitagents",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.80.0"
   },
   "categories": [
     "Other"
   ],
   "activationEvents": [
-    "onView:orbitagents.chatView"
+    "onStartupFinished",
+    "onView:orbitagents.chatView",
+    "onCommand:orbitagents.openRightPanel"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -29,15 +31,36 @@
         {
           "type": "webview",
           "id": "orbitagents.chatView",
-          "name": "OrbitAgents Chat"
+          "name": "OrbitAgents"
         }
       ]
     },
     "commands": [
       {
-        "command": "orbitagents.refreshStatus",
-        "title": "OrbitAgents: Refresh Status"
+        "command": "orbitagents.openRightPanel",
+        "title": "OrbitAgents: Open Chat on Right",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "orbitagents.newChat",
+        "title": "OrbitAgents: New Chat",
+        "icon": "$(add)"
       }
-    ]
+    ],
+    "keybindings": [
+      {
+        "command": "orbitagents.openRightPanel",
+        "key": "ctrl+alt+o",
+        "mac": "cmd+alt+o"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "orbitagents.openRightPanel",
+          "group": "navigation@100"
+        }
+      ]
+    }
   }
 }
