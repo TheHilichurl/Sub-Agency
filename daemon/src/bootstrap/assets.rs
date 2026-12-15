@@ -9,6 +9,37 @@ pub const EXT_CONTENT_JS: &[u8] = include_bytes!("../../../extension/dist/conten
 pub const CFG_SYSTEM_TOML: &[u8] = include_bytes!("../../../config/system.toml");
 pub const CFG_SELECTORS_JSON: &[u8] = include_bytes!("../../../config/selectors.json");
 
+pub const VSCODE_EXT_PACKAGE_JSON: &[u8] = include_bytes!("../../../vscode-extension/package.json");
+pub const VSCODE_EXT_ICON_SVG: &[u8] = include_bytes!("../../../vscode-extension/icon.svg");
+pub const VSCODE_EXT_EXTENSION_JS: &[u8] = include_bytes!("../../../vscode-extension/extension.js");
+
+pub fn extract_vscode_sidebar_extension(target_dir: &Path) -> Result<usize, std::io::Error> {
+    std::fs::create_dir_all(target_dir)?;
+    let files: &[(&str, &[u8])] = &[
+        ("package.json", VSCODE_EXT_PACKAGE_JSON),
+        ("icon.svg", VSCODE_EXT_ICON_SVG),
+        ("extension.js", VSCODE_EXT_EXTENSION_JS),
+    ];
+    let mut updated = 0usize;
+    for (name, bytes) in files {
+        let target = target_dir.join(name);
+        let expected_sha = compute_sha256_bytes(bytes);
+        let matches = target
+            .is_file()
+            .then(|| std::fs::read(&target).ok())
+            .flatten()
+            .map(|cur| compute_sha256_bytes(&cur) == expected_sha)
+            .unwrap_or(false);
+        if !matches {
+            let tmp = target.with_extension("tmp_extract");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(tmp, &target)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct AssetExtractReport {
     pub updated_files: Vec<String>,

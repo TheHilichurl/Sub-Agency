@@ -902,6 +902,30 @@ pub fn sync_global_auto_mcp_rule(path: &Path, enabled: bool) -> std::io::Result<
     Ok(true)
 }
 
+pub fn vscode_extensions_dir() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|home| {
+            PathBuf::from(home.trim())
+                .join(".vscode")
+                .join("extensions")
+                .join("orbitagents.orbitagents-sidebar-0.1.0")
+        })
+}
+
+pub fn install_vscode_sidebar_extension() -> std::io::Result<PathBuf> {
+    let dir = vscode_extensions_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Could not resolve USERPROFILE for VS Code extensions directory",
+        )
+    })?;
+    let _ = crate::bootstrap::assets::extract_vscode_sidebar_extension(&dir)?;
+    Ok(dir)
+}
+
 pub fn run_zero_touch_bootstrap(
     app_data_dir: &Path,
     exe_path: &Path,
@@ -952,6 +976,7 @@ pub fn run_zero_touch_bootstrap(
         }
         let _ = sync_windows_startup(&effective_exe, start_with_win);
         let _ = install_cli_wrapper_and_path(app_data_dir);
+        let _ = install_vscode_sidebar_extension();
     }
 
     Ok(BootstrapSummary {

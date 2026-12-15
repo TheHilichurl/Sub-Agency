@@ -620,6 +620,10 @@ impl BridgeUiService {
         uninstall_native_host_registry().map_err(|e| e.to_string())
     }
 
+    pub fn install_vscode_sidebar(&self) -> Result<PathBuf, String> {
+        crate::bootstrap::install_vscode_sidebar_extension().map_err(|e| e.to_string())
+    }
+
     pub fn patch_antigravity_mcp(&self) -> Vec<McpPatchResult> {
         let exe_path = std::env::current_exe()
             .unwrap_or_else(|_| self.bridge_root.join("Sub-Agents_Bridge.exe"));
@@ -1869,6 +1873,26 @@ impl RunningState {
                                                     self.reload_now();
                                                 }
                                                 Err(e) => self.toast = format!("Auto Setup error: {e}"),
+                                            }
+                                        }
+
+                                        ui.add_space(2.0);
+                                        if ui
+                                            .add_sized(
+                                                [inner_w, 26.0],
+                                                egui::Button::new("Install VS Code Chat Sidebar")
+                                                    .fill(BTN_IDLE),
+                                            )
+                                            .on_hover_text(
+                                                "Installs OrbitAgents Chat Sidebar directly into VS Code (~/.vscode/extensions/) — no Copilot needed!",
+                                            )
+                                            .clicked()
+                                        {
+                                            match self.svc.install_vscode_sidebar() {
+                                                Ok(_) => {
+                                                    self.toast = "VS Code Sidebar installed! Reload VS Code (Ctrl+Shift+P -> Reload Window)".into();
+                                                }
+                                                Err(e) => self.toast = format!("VS Code Sidebar error: {e}"),
                                             }
                                         }
 

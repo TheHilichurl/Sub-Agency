@@ -1,0 +1,43 @@
+{
+  "name": "orbitagents-sidebar",
+  "displayName": "OrbitAgents",
+  "description": "Purple Onyx Chat Sidebar for OrbitAgents — Multi-Account Chrome Token Pool & Autonomous CRUD Workers inside VS Code.",
+  "version": "0.1.0",
+  "publisher": "orbitagents",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:orbitagents.chatView"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "orbitagents-sidebar",
+          "title": "OrbitAgents",
+          "icon": "icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "orbitagents-sidebar": [
+        {
+          "type": "webview",
+          "id": "orbitagents.chatView",
+          "name": "OrbitAgents Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "orbitagents.refreshStatus",
+        "title": "OrbitAgents: Refresh Status"
+      }
+    ]
+  }
+}
