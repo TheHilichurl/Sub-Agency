@@ -601,6 +601,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       baseKind = "auto";
     } else if (t.includes("hydrogen") || t.includes("everyday")) {
       baseKind = "hydrogen";
+      if (t.includes("high")) effort = "high";
+      else if (t.includes("medium")) effort = "medium";
+      else if (t.includes("low")) effort = "low";
     } else if (t.includes("neon") || t.includes("deeper")) {
       baseKind = "neon";
       if (t.includes("high")) effort = "high";
