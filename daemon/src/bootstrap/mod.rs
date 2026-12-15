@@ -113,6 +113,7 @@ pub fn candidate_antigravity_mcp_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let base = PathBuf::from(profile);
+        paths.push(base.join(".gemini").join("config").join("mcp_config.json"));
         paths.push(base.join(".gemini").join("antigravity").join("mcp_config.json"));
         paths.push(base.join(".antigravity").join("mcp_config.json"));
     }
