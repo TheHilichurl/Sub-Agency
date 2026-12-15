@@ -23,14 +23,17 @@ export async function waitForCompletion(
   adapter: WorkerDomAdapter,
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
-  const debounceMs = opts.debounceMs ?? 1500;
-  const malformedGraceMs = opts.malformedGraceMs ?? 6000;
+  const debounceMs = opts.debounceMs ?? 800;
+  const malformedGraceMs = opts.malformedGraceMs ?? 5000;
   const timeoutMs = opts.timeoutMs ?? 300_000;
-  const pollIntervalMs = opts.pollIntervalMs ?? 50;
+  const pollIntervalMs = opts.pollIntervalMs ?? 300;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
   let lastMutationAt = Date.now();
   let lastObservedText = adapter.getLatestResponseText();
+  let dirty = true;
+  let lastExtractAt = 0;
+  let tickCount = 0;
 
   return await new Promise<CompletionOutcome>((resolve) => {
     let settled = false;
@@ -39,12 +42,9 @@ export async function waitForCompletion(
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
     const container = adapter.getResponseContainer();
+    // Ultra-lightweight observer: NEVER walk DOM inside MutationObserver callback (prevents Chrome Page Unresponsive!)
     const observer = new ObserverCtor(() => {
-      const nextText = adapter.getLatestResponseText();
-      if (nextText !== lastObservedText) {
-        lastObservedText = nextText;
-        lastMutationAt = Date.now();
-      }
+      dirty = true;
     });
 
     const finish = (outcome: CompletionOutcome) => {
@@ -65,41 +65,65 @@ export async function waitForCompletion(
 
     const evaluate = () => {
       if (settled) return;
+      tickCount++;
 
-      const alert = adapter.detectAlertCondition();
-      if (alert) {
-        finish({ kind: "alert", alert });
-        return;
+      // Check alert banners on first tick and every 2nd tick (~600ms) to avoid DOM thrashing
+      if (tickCount === 1 || tickCount % 2 === 0) {
+        const alert = adapter.detectAlertCondition();
+        if (alert) {
+          finish({ kind: "alert", alert });
+          return;
+        }
       }
 
       if (opts.autoApproveTask && adapter.tryAutoApproveTaskPrompt) {
         adapter.tryAutoApproveTaskPrompt();
       }
 
-      const currentText = adapter.getLatestResponseText();
-      if (opts.ignoreText !== undefined && currentText === opts.ignoreText) {
-        return;
-      }
-      if (currentText !== lastObservedText) {
-        lastObservedText = currentText;
-        lastMutationAt = Date.now();
+      const streaming = adapter.isStreaming();
+      const now = Date.now();
+      // While Gemini is actively streaming, throttle full DOM reads to once per 900ms
+      if (streaming) {
+        if (dirty && now - lastExtractAt >= 900) {
+          dirty = false;
+          lastExtractAt = now;
+          const streamingText = adapter.getLatestResponseText();
+          if (streamingText !== lastObservedText) {
+            lastObservedText = streamingText;
+            lastMutationAt = now;
+          }
+        }
         return;
       }
 
-      // Signal 1: streaming indicator / stop button must be absent
-      if (adapter.isStreaming()) {
+      // Not streaming: read DOM when dirty or periodically until settled
+      if (dirty || now - lastExtractAt >= pollIntervalMs) {
+        dirty = false;
+        lastExtractAt = now;
+        const currentText = adapter.getLatestResponseText();
+        if (opts.ignoreText !== undefined && currentText === opts.ignoreText) {
+          return;
+        }
+        if (currentText !== lastObservedText) {
+          lastObservedText = currentText;
+          lastMutationAt = now;
+          return;
+        }
+      }
+
+      if (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText) {
         return;
       }
 
-      const quietElapsed = Date.now() - lastMutationAt;
-      // Signal 2: no DOM/text mutation during debounceMs
+      const quietElapsed = now - lastMutationAt;
+      // Signal 2: no text mutation during debounceMs
       if (quietElapsed < debounceMs) {
         return;
       }
 
       // Signal 3: valid delimiter tags matching exact job_id & delimiter_nonce
       const parsed = parseWorkerResponse(
-        currentText,
+        lastObservedText,
         opts.jobId,
         opts.delimiterNonce
       );
@@ -110,7 +134,7 @@ export async function waitForCompletion(
 
       // Fail-fast if stream settled with non-empty text but malformed/missing closing tags
       if (
-        currentText.trim().length > 0 &&
+        lastObservedText.trim().length > 0 &&
         quietElapsed >= debounceMs + malformedGraceMs
       ) {
         finish({

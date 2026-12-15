@@ -28,10 +28,16 @@ export function base64ToBytes(base64: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+const MAX_INLINE_FILE_CHARS = 36_000;
+const MAX_INLINE_TOTAL_CHARS = 90_000;
+const MAX_SINGLE_LINE_CHARS = 2_000;
+
 export function formatContextFilesForPrompt(payloads: ContextFilePayload[]): string {
   if (!payloads || payloads.length === 0) return "";
   const decoder = typeof TextDecoder === "function" ? new TextDecoder("utf-8", { fatal: false }) : null;
   const sections: string[] = [];
+  let totalUsed = 0;
+
   for (const item of payloads) {
     try {
       const bytes = base64ToBytes(item.content_base64);
@@ -44,14 +50,55 @@ export function formatContextFilesForPrompt(payloads: ContextFilePayload[]): str
           break;
         }
       }
-      if (isBinary) continue;
+      if (isBinary) {
+        sections.push(
+          `<<<FILE path="${item.path}" binary="true" bytes="${bytes.length}">>>\n[Binary file attached via browser upload if supported]\n<<<END_FILE>>>`
+        );
+        continue;
+      }
       let text = "";
       if (decoder) {
         text = decoder.decode(bytes);
       } else {
         for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
       }
-      sections.push(`<<<FILE path="${item.path}">>>\n${text}\n<<<END_FILE>>>`);
+
+      const origLen = text.length;
+      const remainingBudget = Math.max(0, MAX_INLINE_TOTAL_CHARS - totalUsed);
+      const allowedChars = Math.min(MAX_INLINE_FILE_CHARS, remainingBudget);
+
+      if (allowedChars < 512) {
+        sections.push(
+          `<<<FILE path="${item.path}" truncated="true" chars="${origLen}">>>\n[Omitted to prevent browser freeze — use <read_file path="${item.path}" start_line="1" end_line="200" /> or <grep_search query="..." path="${item.path}" />]\n<<<END_FILE>>>`
+        );
+        continue;
+      }
+
+      let clipped = false;
+      // Guard against huge single-line minified files (e.g. .min.lua, 1-line JSON) that freeze Quill editor
+      const lines = text.split("\n");
+      const safeLines: string[] = [];
+      let acc = 0;
+      for (let i = 0; i < lines.length; i++) {
+        let ln = lines[i];
+        if (ln.length > MAX_SINGLE_LINE_CHARS) {
+          ln = `${ln.slice(0, MAX_SINGLE_LINE_CHARS)} ... [minified line truncated: ${ln.length} chars]`;
+          clipped = true;
+        }
+        if (acc + ln.length + 1 > allowedChars) {
+          clipped = true;
+          break;
+        }
+        safeLines.push(ln);
+        acc += ln.length + 1;
+      }
+
+      let body = safeLines.join("\n");
+      if (clipped) {
+        body += `\n... [TRUNCATED: showed ${body.length}/${origLen} chars across ${safeLines.length}/${lines.length} lines. Use <grep_search> or <read_file path="${item.path}" start_line="..." end_line="..." /> to inspect specific sections.]`;
+      }
+      totalUsed += body.length;
+      sections.push(`<<<FILE path="${item.path}">>>\n${body}\n<<<END_FILE>>>`);
     } catch {
       // ignore malformed payload
     }
@@ -149,9 +196,10 @@ export async function injectAndSubmitPrompt(
   if (input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) {
     input.value = promptText;
   } else {
-    // Quill / rich contenteditable editors (Gemini Web)
+    // Fast-path for large prompts (>4KB): bypass slow execCommand("insertText") which freezes Quill on large code/JSON
+    const isLarge = promptText.length > 4096;
     let insertedViaExec = false;
-    if (typeof win.document?.execCommand === "function") {
+    if (!isLarge && typeof win.document?.execCommand === "function") {
       try {
         const sel = win.getSelection?.();
         if (sel) {
@@ -177,20 +225,13 @@ export async function injectAndSubmitPrompt(
     }
   }
 
+  const eventData = promptText.length > 4096 ? null : promptText;
   if (typeof win.InputEvent === "function") {
-    input.dispatchEvent(
-      new win.InputEvent("beforeinput", {
-        bubbles: true,
-        cancelable: true,
-        inputType: "insertText",
-        data: promptText,
-      })
-    );
     input.dispatchEvent(
       new win.InputEvent("input", {
         bubbles: true,
-        inputType: "insertText",
-        data: promptText,
+        inputType: promptText.length > 4096 ? "insertFromPaste" : "insertText",
+        data: eventData,
       })
     );
   } else {

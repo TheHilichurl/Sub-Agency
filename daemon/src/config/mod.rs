@@ -181,7 +181,7 @@ impl Default for SystemConfig {
             job_timeout_sec: 300,
             max_retries: 3,
             idle_ttl_sec: 60,
-            cooldown_ms: 2000,
+            cooldown_ms: 500,
             jitter_min_ms: 300,
             jitter_max_ms: 1200,
             heartbeat_interval_sec: 10,
