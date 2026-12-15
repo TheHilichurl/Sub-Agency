@@ -1,5 +1,6 @@
-use crate::broker::models::{AwaitMode, DispatchTaskInput};
+use crate::broker::models::{ApplyMode, AwaitMode, DispatchTaskInput, DispatchTaskSpec};
 use crate::broker::Broker;
+use crate::crud;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -49,7 +50,7 @@ struct ListCapabilitiesArgs {
 struct DispatchBlindboxArgs {
     #[serde(default)]
     batch_id: Option<String>,
-    tasks: Vec<DispatchTaskInput>,
+    tasks: Vec<DispatchTaskSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,6 +71,34 @@ struct JobIdsArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct ApplyBlindboxArgs {
+    job_id: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RollbackBlindboxArgs {
+    job_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanWorkspaceArgs {
+    #[serde(default = "default_scan_depth")]
+    max_depth: usize,
+    #[serde(default = "default_scan_entries")]
+    max_entries: usize,
+}
+
+fn default_scan_depth() -> usize {
+    4
+}
+
+fn default_scan_entries() -> usize {
+    400
+}
+
+#[derive(Debug, Deserialize)]
 struct SpawnAgentSpec {
     #[serde(default)]
     name: Option<String>,
@@ -82,6 +111,12 @@ struct SpawnAgentSpec {
     write_files: Vec<String>,
     #[serde(default)]
     priority: Option<i32>,
+    #[serde(default)]
+    apply_mode: Option<ApplyMode>,
+    #[serde(default)]
+    verify_cmd: Option<String>,
+    #[serde(default)]
+    auto_release_lock: Option<bool>,
 }
 
 fn default_spawn_role() -> String {
@@ -103,7 +138,7 @@ fn default_spawn_timeout() -> u64 {
     300
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "Sub-Agents_Bridge orchestrates parallel Chrome Web Worker sub-agents cleanly without CDP. When list_capabilities reports app_active == true, master_switch == true, auto_mcp_delegation == true, and total_slots > 0, prefer delegating multi-file or parallel sub-agent tasks via spawn_agents (or dispatch_blindbox -> await_blindbox -> read_summary -> release_lock) using relative file paths in read_files/write_files.";
+const MCP_SERVER_INSTRUCTIONS: &str = "Sub-Agents_Bridge orchestrates autonomous Chrome Web Worker sub-agents without CDP. Act as a Thin Orchestrator: call list_capabilities (and scan_workspace to map large repos in 1 call), then delegate coding/refactoring/debugging via spawn_agents(wait: true) with read_files, write_files (exact paths or globs like src/**), and verify_cmd. In autonomous_crud mode, Chrome workers apply CRUD directly via Daemon (with auto-backup & verify loop) and return compact receipts — do NOT re-read full generated files or re-emit code with write_file/edit_file. Use rollback_blindbox to revert any job.";
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
@@ -135,10 +170,47 @@ pub fn mcp_tool_definitions() -> Value {
                                 "instruction": { "type": "string" },
                                 "read_files": { "type": "array", "items": { "type": "string" } },
                                 "write_files": { "type": "array", "items": { "type": "string" } },
-                                "priority": { "type": "integer" }
+                                "priority": { "type": "integer" },
+                                "apply_mode": { "type": "string", "enum": ["auto", "staged"] },
+                                "verify_cmd": { "type": "string" },
+                                "auto_release_lock": { "type": "boolean" }
                             }
                         }
                     }
+                }
+            }
+        },
+        {
+            "name": "scan_workspace",
+            "description": "Quickly map the current workspace file tree (skipping .git, node_modules, target, dist, agent-workspace) in one lightweight call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 10 },
+                    "max_entries": { "type": "integer", "minimum": 20, "maximum": 2000 }
+                }
+            }
+        },
+        {
+            "name": "apply_blindbox",
+            "description": "Mechanically apply staged <blindbox_ops> from a completed job to disk with Scope Guard & Auto-Backup (supports dry_run diff preview).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "rollback_blindbox",
+            "description": "Restore all modified/deleted files and remove newly created files for a job using its hidden agent-workspace backup manifest.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string" }
                 }
             }
         },
@@ -210,7 +282,10 @@ pub fn mcp_tool_definitions() -> Value {
                                 "task": { "type": "string" },
                                 "read_files": { "type": "array", "items": { "type": "string" } },
                                 "write_files": { "type": "array", "items": { "type": "string" } },
-                                "priority": { "type": "integer" }
+                                "priority": { "type": "integer" },
+                                "apply_mode": { "type": "string", "enum": ["auto", "staged"] },
+                                "verify_cmd": { "type": "string" },
+                                "auto_release_lock": { "type": "boolean" }
                             }
                         }
                     }
@@ -616,11 +691,40 @@ async fn dispatch_tool_call(
             let report = broker.list_capabilities(args.role.as_deref()).await;
             Ok(serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))?)
         }
+        "scan_workspace" => {
+            let args: ScanWorkspaceArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let ws = session_workspace
+                .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
+            Ok(crud::scan_workspace(&ws, args.max_depth, args.max_entries))
+        }
+        "apply_blindbox" => {
+            let args: ApplyBlindboxArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let report = broker
+                .apply_job_ops(&args.job_id, args.dry_run)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))?)
+        }
+        "rollback_blindbox" => {
+            let args: RollbackBlindboxArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let restored = broker
+                .rollback_job_ops(&args.job_id)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({
+                "job_id": args.job_id,
+                "rolled_back": true,
+                "restored_files": restored,
+            }))
+        }
         "dispatch_blindbox" => {
             let args: DispatchBlindboxArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
             let resp = broker
-                .dispatch_blindbox_with_context(
+                .dispatch_blindbox_specs(
                     args.batch_id,
                     args.tasks,
                     session_id.map(str::to_string),
@@ -693,24 +797,29 @@ async fn dispatch_tool_call(
                 })
                 .collect();
 
-            let tasks: Vec<DispatchTaskInput> = args
+            let tasks: Vec<DispatchTaskSpec> = args
                 .agents
                 .into_iter()
-                .map(|a| DispatchTaskInput {
-                    role: if a.role.trim().is_empty() {
-                        "coder".to_string()
-                    } else {
-                        a.role.trim().to_string()
+                .map(|a| DispatchTaskSpec {
+                    base: DispatchTaskInput {
+                        role: if a.role.trim().is_empty() {
+                            "coder".to_string()
+                        } else {
+                            a.role.trim().to_string()
+                        },
+                        instruction: a.task,
+                        read_files: a.read_files,
+                        write_files: a.write_files,
+                        priority: a.priority,
                     },
-                    instruction: a.task,
-                    read_files: a.read_files,
-                    write_files: a.write_files,
-                    priority: a.priority,
+                    apply_mode: a.apply_mode,
+                    verify_cmd: a.verify_cmd,
+                    auto_release_lock: a.auto_release_lock,
                 })
                 .collect();
 
             let resp = broker
-                .dispatch_blindbox_with_context(
+                .dispatch_blindbox_specs(
                     args.batch_id,
                     tasks,
                     session_id.map(str::to_string),
@@ -743,13 +852,42 @@ async fn dispatch_tool_call(
                     .await_blindbox(job_ids, AwaitMode::All, args.timeout_sec)
                     .await
                     .map_err(|e| (-32000, e.to_string()))?;
+                let compact_completed: Vec<Value> = awaited
+                    .completed
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "job_id": e.job_id,
+                            "status": e.status,
+                            "assigned_slot_id": e.assigned_slot_id,
+                            "applied_files": e.applied_files,
+                            "backup_id": e.backup_id,
+                            "verify_status": e.verify_status,
+                            "summary": e.summary_preview.as_deref().unwrap_or(""),
+                            "output_ref": e.output_ref,
+                            "tool_turns": e.tool_turns,
+                        })
+                    })
+                    .collect();
+                let compact_failed: Vec<Value> = awaited
+                    .failed
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "job_id": e.job_id,
+                            "status": e.status,
+                            "error_code": e.error_code,
+                            "verify_status": e.verify_status,
+                        })
+                    })
+                    .collect();
                 Ok(json!({
                     "batch_id": resp.batch_id,
                     "spawned_count": spawned_agents.len(),
                     "agents": spawned_agents,
-                    "completed": awaited.completed,
+                    "completed": compact_completed,
                     "pending": awaited.pending,
-                    "failed": awaited.failed,
+                    "failed": compact_failed,
                 }))
             } else {
                 Ok(json!({

@@ -495,14 +495,168 @@ pub fn unpatch_mcp_config_file(path: &Path) -> Result<bool, std::io::Error> {
     Ok(removed)
 }
 
-pub fn auto_provision_mcp_configs(exe_path: &Path) -> Vec<McpPatchResult> {
+pub fn auto_provision_mcp_configs_in(
+    candidates: &[PathBuf],
+    fallback_create_path: &Path,
+    exe_path: &Path,
+) -> Vec<McpPatchResult> {
     let mut results = Vec::new();
-    for path in candidate_antigravity_mcp_paths() {
+    for path in candidates {
         if path.is_file() {
-            results.push(patch_mcp_config_file(&path, exe_path));
+            results.push(patch_mcp_config_file(path, exe_path));
+        }
+    }
+    if results.is_empty() {
+        // Fresh PC with zero existing mcp_config.json: create Antigravity's default config automatically!
+        if let Some(parent) = fallback_create_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let initial = json!({
+            "mcpServers": {
+                "blindbox-broker": build_single_exe_mcp_entry(exe_path)
+            }
+        });
+        match serde_json::to_vec_pretty(&initial)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(fallback_create_path, bytes).map_err(|e| e.to_string()))
+        {
+            Ok(()) => results.push(McpPatchResult {
+                path: fallback_create_path.to_path_buf(),
+                patched: true,
+                backup_path: None,
+                error: None,
+            }),
+            Err(err) => results.push(McpPatchResult {
+                path: fallback_create_path.to_path_buf(),
+                patched: false,
+                backup_path: None,
+                error: Some(err),
+            }),
         }
     }
     results
+}
+
+pub fn auto_provision_mcp_configs(exe_path: &Path) -> Vec<McpPatchResult> {
+    let candidates = candidate_antigravity_mcp_paths();
+    let fallback = candidates
+        .get(1)
+        .cloned()
+        .or_else(|| candidates.first().cloned())
+        .unwrap_or_else(|| PathBuf::from("mcp_config.json"));
+    auto_provision_mcp_configs_in(&candidates, &fallback, exe_path)
+}
+
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Copies the current portable executable into `<app_data_dir>/Sub-Agents_Bridge.exe`
+/// (and updates it in place if the downloaded build differs), so deleting or moving
+/// the original file in Downloads never breaks Chrome Registry or Antigravity MCP links.
+pub fn ensure_self_installed_exe(app_data_dir: &Path, current_exe: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(app_data_dir)?;
+    let target_exe = app_data_dir.join("Sub-Agents_Bridge.exe");
+
+    let canon_cur = std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    let canon_tgt = std::fs::canonicalize(&target_exe).unwrap_or_else(|_| target_exe.clone());
+    if canon_cur == canon_tgt {
+        return Ok(target_exe);
+    }
+
+    if !current_exe.is_file() {
+        return Ok(current_exe.to_path_buf());
+    }
+
+    let needs_copy = if !target_exe.is_file() {
+        true
+    } else {
+        match (sha256_file_hex(current_exe), sha256_file_hex(&target_exe)) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        }
+    };
+
+    if needs_copy {
+        if target_exe.exists() {
+            let old_path = app_data_dir.join("Sub-Agents_Bridge.exe.old");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(&target_exe, &old_path);
+        }
+        std::fs::copy(current_exe, &target_exe)?;
+    }
+
+    Ok(target_exe)
+}
+
+#[cfg(windows)]
+pub fn sync_windows_startup(exe_path: &Path, enabled: bool) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
+    };
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "SubAgentsBridge";
+
+    let subkey: Vec<u16> = OsStr::new(RUN_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new(VALUE_NAME)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        if enabled {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let rc = RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey);
+            if rc != 0 {
+                return Err(std::io::Error::other(format!(
+                    "RegCreateKeyW Run failed: {rc}"
+                )));
+            }
+            let cmd = format!("\"{}\" --background", exe_path.display());
+            let cmd_wide: Vec<u16> = OsStr::new(&cmd)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let bytes = std::slice::from_raw_parts(cmd_wide.as_ptr() as *const u8, cmd_wide.len() * 2);
+            let rc2 = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+            let _ = RegCloseKey(hkey);
+            if rc2 != 0 {
+                return Err(std::io::Error::other(format!(
+                    "RegSetValueExW SubAgentsBridge failed: {rc2}"
+                )));
+            }
+        } else {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) == 0 {
+                let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn sync_windows_startup(_exe_path: &Path, _enabled: bool) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub fn check_profile_extension_installed(
@@ -578,15 +732,15 @@ pub const AUTO_MCP_START_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -
 pub const AUTO_MCP_END_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->";
 
 const AUTO_MCP_RULE_BODY: &str = r#"<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->
-# Sub-Agents_Bridge — Automatic MCP Sub-Agent Delegation
+# Sub-Agents_Bridge — Thin Orchestrator & Autonomous Chrome Workers
 
 When starting any multi-file implementation, refactoring, code review, architecture, debugging, or parallel sub-agent task in ANY workspace:
 1. Call `blindbox-broker.list_capabilities` first (`Sub-Agents_Bridge` runs in the background automatically even when its GUI window is closed).
 2. If `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`:
-   - Automatically delegate subtasks to the Chrome worker accounts via `blindbox-broker` MCP **instead of** built-in `invoke_subagent` (Round-Robin distributes evenly across all accounts, prioritizing highest remaining usage first).
-   - Use **`spawn_agents`** to launch 1 or multiple named sub-agents simultaneously (`agents: [{ name, role, task, read_files, write_files }]`, optionally `wait: true`), OR `dispatch_blindbox` -> `await_blindbox` -> `read_summary` -> inspect/apply -> `release_lock`.
-   - Always pass canonical relative file paths in `read_files` / `write_files` (Pass-by-Reference; never inline full file contents into prompts). Workers never edit files directly; review `output_ref` and apply changes yourself, then call `release_lock`.
-   - **Workspace hygiene (`agent-workspace/`):** Store internal specs, scratch plans, and intermediate agent artifacts inside `<workspace>/agent-workspace/` (automatically marked hidden); place ONLY final user-facing deliverables outside `agent-workspace/` inside `<workspace>`.
+   - Act as an **ultra-thin Orchestrator**: use `blindbox-broker.scan_workspace` when needed to map large repos in one lightweight call, then delegate execution to Chrome worker accounts via `blindbox-broker.spawn_agents` (`wait: true`) instead of built-in `invoke_subagent` or writing all code yourself (Round-Robin spreads load evenly, highest remaining quota first).
+   - Always pass canonical relative paths or globs in `read_files` / `write_files` (Pass-by-Reference; never inline full file contents into prompts), and supply `verify_cmd` (e.g., `npm run build`, `npx tsc --noEmit`, `cargo check`) whenever applicable.
+   - In **`autonomous_crud`** mode (`worker_write_mode == "autonomous_crud"`), Chrome workers read extra files, apply scoped CRUD (`create`/`update`/`patch`/`rename`/`delete` via Local Daemon with auto-backup in hidden `<workspace>/agent-workspace/backups/`), and self-fix `verify_cmd` failures automatically, returning compact receipts (`applied_files`, `backup_id`, `verify_status`, `summary`). **Do NOT re-read full generated files or re-emit worker code through `write_file`/`edit_file`** — review the compact receipt/test status and call `rollback_blindbox` if a job needs to be reverted. In `staged` mode, use `apply_blindbox` then `release_lock`.
+   - **Workspace hygiene (`agent-workspace/`):** Store internal specs, scratch plans, backups, and intermediate artifacts inside `<workspace>/agent-workspace/` (hidden); place ONLY final user-facing deliverables outside `agent-workspace/` inside `<workspace>`.
 3. If `app_active == false` or `auto_mcp_delegation == false` or `total_slots == 0`: proceed normally with standard IDE tools.
 <!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->"#;
 
@@ -661,15 +815,21 @@ pub fn run_zero_touch_bootstrap(
     if !skip_host_provision && !has_override {
         let _ = migrate_legacy_config_if_needed(app_data_dir);
     }
+    let effective_exe = if !skip_host_provision && !has_override {
+        ensure_self_installed_exe(app_data_dir, exe_path).unwrap_or_else(|_| exe_path.to_path_buf())
+    } else {
+        exe_path.to_path_buf()
+    };
+
     let extract: AssetExtractReport = extract_embedded_assets(app_data_dir)?;
     let slots_added = provision_initial_slots(&app_data_dir.join("config"))?;
     let native_manifest_path =
-        provision_native_messaging(app_data_dir, exe_path, !skip_host_provision)?;
-    let mcp_snippet_path = write_mcp_snippet_file(app_data_dir, exe_path)?;
+        provision_native_messaging(app_data_dir, &effective_exe, !skip_host_provision)?;
+    let mcp_snippet_path = write_mcp_snippet_file(app_data_dir, &effective_exe)?;
     let mcp_patched_files = if skip_host_provision {
         Vec::new()
     } else {
-        auto_provision_mcp_configs(exe_path)
+        auto_provision_mcp_configs(&effective_exe)
     };
 
     if !skip_host_provision {
@@ -678,14 +838,21 @@ pub fn run_zero_touch_bootstrap(
                 let _ = extract_embedded_assets(&legacy);
             }
         }
-        let auto_mcp_enabled = std::fs::read_to_string(app_data_dir.join("config").join("system.toml"))
+        let sys_loaded = std::fs::read_to_string(app_data_dir.join("config").join("system.toml"))
             .ok()
-            .and_then(|raw| toml::from_str::<SystemConfig>(&raw).ok())
+            .and_then(|raw| toml::from_str::<SystemConfig>(&raw).ok());
+        let auto_mcp_enabled = sys_loaded
+            .as_ref()
             .map(|sys| sys.auto_mcp_delegation)
+            .unwrap_or(true);
+        let start_with_win = sys_loaded
+            .as_ref()
+            .map(|sys| sys.start_with_windows)
             .unwrap_or(true);
         if let Some(rules_path) = global_gemini_rules_path() {
             let _ = sync_global_auto_mcp_rule(&rules_path, auto_mcp_enabled);
         }
+        let _ = sync_windows_startup(&effective_exe, start_with_win);
     }
 
     Ok(BootstrapSummary {

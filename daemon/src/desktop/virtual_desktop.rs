@@ -108,6 +108,45 @@ impl VirtualDesktopManager {
         }
     }
 
+    /// Hides or reveals a worker Chrome window invisibly at full desktop size without minimizing
+    /// (zero Chromium occlusion throttling, zero Taskbar button, click-through when hidden).
+    pub fn set_worker_window_hidden(
+        pid: u32,
+        hidden: bool,
+        width: i32,
+        height: i32,
+    ) -> IsolationResult {
+        #[cfg(windows)]
+        {
+            win32::set_worker_window_hidden_win32(pid, hidden, width, height)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, hidden, width, height);
+            IsolationResult {
+                windows_adjusted: 0,
+                windows_moved: 0,
+                mode_used: "unsupported".into(),
+                last_hresult: None,
+                fallback_warning: None,
+            }
+        }
+    }
+
+    /// Applies hidden/visible state across all existing Gemini Chrome worker windows.
+    /// Personal Chrome windows without Gemini titles are never modified.
+    pub fn set_all_gemini_windows_hidden(hidden: bool, width: i32, height: i32) -> usize {
+        #[cfg(windows)]
+        {
+            win32::set_all_gemini_windows_hidden_win32(hidden, width, height)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hidden, width, height);
+            0
+        }
+    }
+
     pub fn parse_virtual_desktop_guids(raw: &[u8]) -> Vec<Guid> {
         let mut out = Vec::new();
         for chunk in raw.chunks_exact(16) {
@@ -140,9 +179,11 @@ mod win32 {
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowPos,
-        ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW, SW_RESTORE,
-        SW_SHOWNOACTIVATE,
+        EnumWindows, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     const CLSID_VIRTUAL_DESKTOP_MANAGER: Guid = Guid {
@@ -190,6 +231,125 @@ mod win32 {
             state.hwnds.push(hwnd);
         }
         TRUE
+    }
+
+    fn window_title_lower(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
+    }
+
+    fn is_gemini_worker_window(hwnd: HWND) -> bool {
+        let title = window_title_lower(hwnd);
+        if title.is_empty() || title.contains("sub-agents_bridge") {
+            return false;
+        }
+        title.contains("gemini") || title.contains("google ai")
+    }
+
+    unsafe extern "system" fn enum_gemini_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let hwnds = &mut *(lparam as *mut Vec<HWND>);
+        if IsWindowVisible(hwnd) != 0 && is_gemini_worker_window(hwnd) {
+            hwnds.push(hwnd);
+        }
+        TRUE
+    }
+
+    unsafe fn apply_hidden_style(hwnd: HWND, hidden: bool, width: i32, height: i32) -> bool {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        let w = width.max(800);
+        let h = height.max(600);
+        let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if hidden {
+            let next_ex =
+                (cur_ex | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT) & !WS_EX_APPWINDOW;
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                w,
+                h,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            ) != 0
+        } else {
+            let next_ex =
+                (cur_ex & !(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) | WS_EX_APPWINDOW;
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex as i32);
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                80,
+                60,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            ) != 0
+        }
+    }
+
+    pub fn set_worker_window_hidden_win32(
+        pid: u32,
+        hidden: bool,
+        width: i32,
+        height: i32,
+    ) -> IsolationResult {
+        let mut state = EnumState {
+            target_pid: pid,
+            hwnds: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_windows_cb), &mut state as *mut EnumState as LPARAM);
+        }
+        let mut adjusted = 0usize;
+        for &hwnd in &state.hwnds {
+            if unsafe { apply_hidden_style(hwnd, hidden, width, height) } {
+                adjusted += 1;
+            }
+        }
+        IsolationResult {
+            windows_adjusted: adjusted,
+            windows_moved: 0,
+            mode_used: if hidden {
+                "hidden_transparent".into()
+            } else {
+                "visible_restored".into()
+            },
+            last_hresult: None,
+            fallback_warning: None,
+        }
+    }
+
+    pub fn set_all_gemini_windows_hidden_win32(
+        hidden: bool,
+        width: i32,
+        height: i32,
+    ) -> usize {
+        let mut hwnds: Vec<HWND> = Vec::new();
+        unsafe {
+            EnumWindows(
+                Some(enum_gemini_windows_cb),
+                &mut hwnds as *mut Vec<HWND> as LPARAM,
+            );
+        }
+        let mut adjusted = 0usize;
+        for hwnd in hwnds {
+            if unsafe { apply_hidden_style(hwnd, hidden, width, height) } {
+                adjusted += 1;
+            }
+        }
+        adjusted
     }
 
     fn read_virtual_desktop_ids_from_registry() -> Vec<Guid> {

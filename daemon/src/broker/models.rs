@@ -1,7 +1,23 @@
-use crate::config::LoadBalancingMode;
+use crate::config::{LoadBalancingMode, WorkerWriteMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyMode {
+    Auto,
+    Staged,
+}
+
+impl From<WorkerWriteMode> for ApplyMode {
+    fn from(m: WorkerWriteMode) -> Self {
+        match m {
+            WorkerWriteMode::AutonomousCrud => ApplyMode::Auto,
+            WorkerWriteMode::Staged => ApplyMode::Staged,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TargetFiles {
@@ -71,6 +87,16 @@ pub struct Envelope {
     pub max_retries: u32,
     pub checksum_sha256: Option<String>,
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub applied_files: Vec<String>,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default)]
+    pub verify_status: Option<String>,
+    #[serde(default)]
+    pub tool_turns: u32,
+    #[serde(default)]
+    pub summary_preview: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -188,6 +214,14 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub load_balancing_mode: LoadBalancingMode,
     #[serde(default)]
+    pub worker_write_mode: WorkerWriteMode,
+    #[serde(default)]
+    pub hide_chrome_windows: bool,
+    #[serde(default)]
+    pub supports_crud: bool,
+    #[serde(default)]
+    pub supports_auto_verify: bool,
+    #[serde(default)]
     pub selected_model: String,
     pub total_slots: usize,
     pub idle: usize,
@@ -207,6 +241,29 @@ pub struct DispatchTaskInput {
     pub write_files: Vec<String>,
     #[serde(default)]
     pub priority: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DispatchTaskSpec {
+    #[serde(flatten)]
+    pub base: DispatchTaskInput,
+    #[serde(default)]
+    pub apply_mode: Option<ApplyMode>,
+    #[serde(default)]
+    pub verify_cmd: Option<String>,
+    #[serde(default)]
+    pub auto_release_lock: Option<bool>,
+}
+
+impl From<DispatchTaskInput> for DispatchTaskSpec {
+    fn from(base: DispatchTaskInput) -> Self {
+        Self {
+            base,
+            apply_mode: None,
+            verify_cmd: None,
+            auto_release_lock: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

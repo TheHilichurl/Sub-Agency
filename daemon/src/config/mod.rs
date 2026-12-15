@@ -65,6 +65,19 @@ impl Default for LoadBalancingMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerWriteMode {
+    AutonomousCrud,
+    Staged,
+}
+
+impl Default for WorkerWriteMode {
+    fn default() -> Self {
+        Self::AutonomousCrud
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
@@ -72,6 +85,11 @@ pub struct SystemConfig {
     pub architect_mode: ArchitectMode,
     pub storage_mode: StorageMode,
     pub load_balancing_mode: LoadBalancingMode,
+    pub worker_write_mode: WorkerWriteMode,
+    pub hide_chrome_windows: bool,
+    pub start_with_windows: bool,
+    pub max_worker_tool_turns: u32,
+    pub max_verify_retries: u32,
     pub selected_model: String,
     pub thinking_level: String,
     pub auto_mcp_delegation: bool,
@@ -114,6 +132,11 @@ impl Default for SystemConfig {
             architect_mode: ArchitectMode::IdeLed,
             storage_mode: StorageMode::LocalDirect,
             load_balancing_mode: LoadBalancingMode::RoundRobin,
+            worker_write_mode: WorkerWriteMode::AutonomousCrud,
+            hide_chrome_windows: true,
+            start_with_windows: true,
+            max_worker_tool_turns: 3,
+            max_verify_retries: 2,
             selected_model: "Auto".to_string(),
             thinking_level: "High".to_string(),
             auto_mcp_delegation: true,
@@ -131,7 +154,7 @@ impl Default for SystemConfig {
             drive_sync_timeout_sec: 60,
             job_timeout_sec: 300,
             max_retries: 3,
-            idle_ttl_sec: 240,
+            idle_ttl_sec: 60,
             cooldown_ms: 2000,
             jitter_min_ms: 300,
             jitter_max_ms: 1200,

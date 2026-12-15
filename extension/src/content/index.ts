@@ -3,6 +3,8 @@ import {
   AlertReason,
   DispatchJobCommand,
   ExternalSelectorConfig,
+  FollowupPromptCommand,
+  JobResultKind,
 } from "../shared/protocol";
 import { waitForCompletion } from "./completionDetector";
 import { detectQuotaFromDocument } from "./quotaDetector";
@@ -20,6 +22,7 @@ export type ContentJobResponse =
       artifact: string;
       summary: string;
       checksum_sha256: string;
+      result_kind: JobResultKind;
     }
   | {
       ok: false;
@@ -83,7 +86,11 @@ export async function executeWorkerJob(
     const wrappedPrompt = buildWorkerPrompt(
       cmd.job_id,
       cmd.delimiter_nonce,
-      cmd.instruction_text ?? ""
+      cmd.instruction_text ?? "",
+      {
+        crudEnabled: cmd.crud_enabled,
+        writeFiles: cmd.write_files,
+      }
     );
     await injectAndSubmitPrompt(adapter, wrappedPrompt, win);
   } catch (err) {
@@ -138,12 +145,136 @@ export async function executeWorkerJob(
     };
   }
 
+  if (outcome.result.kind === "request") {
+    const checksum = await computeSha256Hex(outcome.result.requestXml);
+    return {
+      ok: true,
+      artifact: outcome.result.requestXml,
+      summary: "",
+      checksum_sha256: checksum,
+      result_kind: "request",
+    };
+  }
+
+  if (outcome.result.kind === "ops") {
+    const checksum = await computeSha256Hex(outcome.result.opsXml);
+    return {
+      ok: true,
+      artifact: outcome.result.opsXml,
+      summary: outcome.result.summary,
+      checksum_sha256: checksum,
+      result_kind: "ops",
+    };
+  }
+
   const checksum = await computeSha256Hex(outcome.result.artifact);
   return {
     ok: true,
     artifact: outcome.result.artifact,
     summary: outcome.result.summary,
     checksum_sha256: checksum,
+    result_kind: "artifact",
+  };
+}
+
+export async function executeFollowupTurn(
+  cmd: FollowupPromptCommand,
+  opts: ExecuteJobOptions = {}
+): Promise<ContentJobResponse> {
+  const win = opts.win ?? (globalThis as unknown as Window & typeof globalThis);
+  const adapter =
+    opts.adapter ??
+    new DefaultDomAdapter(win.document, compileSelectorProfile(activeSelectorConfig));
+
+  const preAlert = adapter.detectAlertCondition();
+  if (preAlert) {
+    return {
+      ok: false,
+      error_code: preAlert.reason,
+      detail: preAlert.detail,
+      alert_reason: preAlert.reason,
+    };
+  }
+
+  const previousText = adapter.getLatestResponseText();
+  try {
+    await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);
+  } catch (err) {
+    return {
+      ok: false,
+      error_code: "DOM_ERROR",
+      detail: err instanceof Error ? err.message : String(err),
+      alert_reason: "DOM_ERROR",
+    };
+  }
+
+  const outcome = await waitForCompletion(adapter, {
+    jobId: cmd.job_id,
+    delimiterNonce: cmd.delimiter_nonce,
+    debounceMs: opts.debounceMs,
+    malformedGraceMs: opts.malformedGraceMs,
+    timeoutMs: opts.timeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+    ignoreText: previousText,
+    MutationObserverCtor: win.MutationObserver,
+  });
+
+  if (outcome.kind === "alert") {
+    return {
+      ok: false,
+      error_code: outcome.alert.reason,
+      detail: outcome.alert.detail,
+      alert_reason: outcome.alert.reason,
+    };
+  }
+  if (outcome.kind === "malformed") {
+    return {
+      ok: false,
+      error_code: "FORMAT_ERROR",
+      detail: outcome.detail,
+    };
+  }
+  if (outcome.kind === "timeout") {
+    return {
+      ok: false,
+      error_code: "JOB_TIMEOUT",
+      detail: `Timed out waiting for follow-up turn ${cmd.turn_index} of job ${cmd.job_id}`,
+    };
+  }
+  if (outcome.result.kind === "error") {
+    return {
+      ok: false,
+      error_code: outcome.result.code,
+      detail: outcome.result.detail,
+    };
+  }
+  if (outcome.result.kind === "request") {
+    const checksum = await computeSha256Hex(outcome.result.requestXml);
+    return {
+      ok: true,
+      artifact: outcome.result.requestXml,
+      summary: "",
+      checksum_sha256: checksum,
+      result_kind: "request",
+    };
+  }
+  if (outcome.result.kind === "ops") {
+    const checksum = await computeSha256Hex(outcome.result.opsXml);
+    return {
+      ok: true,
+      artifact: outcome.result.opsXml,
+      summary: outcome.result.summary,
+      checksum_sha256: checksum,
+      result_kind: "ops",
+    };
+  }
+  const checksum = await computeSha256Hex(outcome.result.artifact);
+  return {
+    ok: true,
+    artifact: outcome.result.artifact,
+    summary: outcome.result.summary,
+    checksum_sha256: checksum,
+    result_kind: "artifact",
   };
 }
 
@@ -225,6 +356,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
 
     if (message?.type === "EXECUTE_JOB") {
       void executeWorkerJob(message.payload as DispatchJobCommand).then((res) => {
+        sendResponse(res);
+      });
+      return true;
+    }
+
+    if (message?.type === "EXECUTE_FOLLOWUP") {
+      void executeFollowupTurn(message.payload as FollowupPromptCommand).then((res) => {
         sendResponse(res);
       });
       return true;

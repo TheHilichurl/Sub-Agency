@@ -113,6 +113,8 @@ impl BrowserLauncher {
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
             "--hide-crash-restore-bubble".to_string(),
+            "--disable-backgrounding-occluded-windows".to_string(),
+            "--disable-renderer-backgrounding".to_string(),
         ];
         if sys.use_load_extension_flag {
             args.push(format!("--load-extension={}", extension_dir.display()));

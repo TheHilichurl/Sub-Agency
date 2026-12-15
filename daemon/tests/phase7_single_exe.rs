@@ -588,6 +588,7 @@ async fn fair_round_robin_distributes_jobs_equally_across_all_accounts() {
                         error_code: None,
                         artifact_text: Some(art),
                         summary_text: Some("- done".into()),
+                        result_kind: None,
                     })
                     .unwrap();
                     write_native_frame(&mut pw, &res).await.unwrap();
@@ -812,7 +813,10 @@ async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(tool_names.contains(&"spawn_agents"));
-    assert_eq!(tool_names.len(), 7);
+    assert!(tool_names.contains(&"scan_workspace"));
+    assert!(tool_names.contains(&"apply_blindbox"));
+    assert!(tool_names.contains(&"rollback_blindbox"));
+    assert_eq!(tool_names.len(), 10);
 
     let caps_off = mcp_call_line(
         &mut s_in,

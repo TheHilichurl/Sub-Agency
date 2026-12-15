@@ -2,6 +2,7 @@ pub mod blindbox;
 pub mod bootstrap;
 pub mod broker;
 pub mod config;
+pub mod crud;
 pub mod desktop;
 pub mod lock;
 pub mod mcp;

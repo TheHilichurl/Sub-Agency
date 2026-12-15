@@ -8,6 +8,7 @@ export interface CompletionDetectorOptions {
   malformedGraceMs?: number;
   timeoutMs?: number;
   pollIntervalMs?: number;
+  ignoreText?: string;
   MutationObserverCtor?: typeof MutationObserver;
 }
 
@@ -66,6 +67,9 @@ export async function waitForCompletion(
       }
 
       const currentText = adapter.getLatestResponseText();
+      if (opts.ignoreText !== undefined && currentText === opts.ignoreText) {
+        return;
+      }
       if (currentText !== lastObservedText) {
         lastObservedText = currentText;
         lastMutationAt = Date.now();
@@ -101,7 +105,8 @@ export async function waitForCompletion(
       ) {
         finish({
           kind: "malformed",
-          detail: "Worker finished streaming without valid blindbox_out/blindbox_summary delimiter tags",
+          detail:
+            "Worker finished streaming without valid blindbox_out/blindbox_ops/blindbox_request delimiter tags",
         });
       }
     };

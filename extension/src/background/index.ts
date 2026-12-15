@@ -284,6 +284,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       }
       await lifecycle.dispatchJob(cmd);
       break;
+    case "FOLLOWUP_PROMPT":
+      await lifecycle.sendFollowupPrompt(cmd);
+      break;
     case "SET_MODEL": {
       activeSelectedModel = cmd.model;
       syncedTabModel.clear();

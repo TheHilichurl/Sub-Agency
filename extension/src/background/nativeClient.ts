@@ -4,6 +4,7 @@ import {
   DispatchJobCommand,
   ExtToDaemonMessage,
   EXTENSION_VERSION,
+  JobResultKind,
   JobResultMessage,
   MAX_SAFE_JSON_BYTES,
   NATIVE_HOST_NAME,
@@ -143,7 +144,8 @@ export class NativeClient {
     jobId: string,
     artifactText: string,
     summaryText: string,
-    checksumSha256: string
+    checksumSha256: string,
+    resultKind: JobResultKind = "artifact"
   ): Promise<void> {
     const slotId = this.slotId;
     if (!slotId) {
@@ -161,6 +163,7 @@ export class NativeClient {
       error_code: null,
       artifact_text: artifactText,
       summary_text: summaryText,
+      result_kind: resultKind,
     };
 
     const serializedBytes = new TextEncoder().encode(JSON.stringify(inlineMsg)).length;
@@ -183,6 +186,7 @@ export class NativeClient {
         data_base64: slice,
         summary_text: i === totalChunks - 1 ? summaryText : undefined,
         checksum_sha256: i === totalChunks - 1 ? checksumSha256 : undefined,
+        result_kind: i === totalChunks - 1 ? resultKind : undefined,
       });
     }
   }

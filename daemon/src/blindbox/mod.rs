@@ -150,23 +150,35 @@ impl BlindboxPackager {
         std::fs::write(job_dir.join("manifest.json"), manifest_bytes)?;
         std::fs::write(job_dir.join("instruction.md"), instruction.as_bytes())?;
 
-        let mut unique_files: Vec<(PathBuf, String)> = Vec::new();
+        let mut unique_files: Vec<(PathBuf, String, bool)> = Vec::new();
         let mut seen_rel = BTreeSet::new();
-        for raw in target_files
-            .read_only
-            .iter()
-            .chain(target_files.write_intent.iter())
-        {
+        for raw in &target_files.read_only {
             let resolved = resolve_workspace_target(workspace_root, raw)
                 .map_err(|e| BlindboxError::Path(e.to_string()))?;
             if seen_rel.insert(resolved.context_rel.clone()) {
-                unique_files.push((resolved.source_path, resolved.context_rel));
+                unique_files.push((resolved.source_path, resolved.context_rel, true));
+            }
+        }
+        for raw in &target_files.write_intent {
+            let trimmed = raw.trim();
+            if trimmed.contains('*') || trimmed.contains('?') {
+                // Glob scope pattern (e.g. "src/ui/**"): no concrete single file to snapshot
+                continue;
+            }
+            let resolved = resolve_workspace_target(workspace_root, trimmed)
+                .map_err(|e| BlindboxError::Path(e.to_string()))?;
+            if seen_rel.insert(resolved.context_rel.clone()) {
+                unique_files.push((resolved.source_path, resolved.context_rel, false));
             }
         }
 
-        for (src, rel) in unique_files {
+        for (src, rel, required) in unique_files {
             if !src.is_file() {
-                return Err(BlindboxError::MissingSourceFile(rel));
+                if required {
+                    return Err(BlindboxError::MissingSourceFile(rel));
+                }
+                // write_intent target may be a new file to be created by CRUD
+                continue;
             }
             let dst = context_dir.join(&rel);
             if let Some(parent) = dst.parent() {

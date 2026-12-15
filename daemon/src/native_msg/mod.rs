@@ -50,6 +50,7 @@ struct ChunkAssembly {
     parts: HashMap<usize, String>,
     summary_text: Option<String>,
     checksum_sha256: Option<String>,
+    result_kind: Option<String>,
 }
 
 impl NativeMessagingMultiplexer {
@@ -366,11 +367,12 @@ impl NativeMessagingMultiplexer {
                 error_code,
                 artifact_text,
                 summary_text,
+                result_kind,
             } => {
                 if status.eq_ignore_ascii_case("error") || error_code.is_some() {
                     let code = error_code.unwrap_or_else(|| "WORKER_ERROR".to_string());
                     broker
-                        .complete_job(&slot_id, &job_id, b"", "", None, Some(&code))
+                        .handle_job_result(&slot_id, &job_id, b"", "", None, Some(&code), None)
                         .await
                         .map_err(|e| e.to_string())?;
                     return Ok(());
@@ -394,13 +396,14 @@ impl NativeMessagingMultiplexer {
                 };
 
                 broker
-                    .complete_job(
+                    .handle_job_result(
                         &slot_id,
                         &job_id,
                         &artifact_bytes,
                         &summary,
                         checksum_sha256.as_deref(),
                         None,
+                        result_kind.as_deref(),
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -414,6 +417,7 @@ impl NativeMessagingMultiplexer {
                 data_base64,
                 summary_text,
                 checksum_sha256,
+                result_kind,
             } => {
                 let complete = {
                     let mut guard = self.chunk_buffers.lock().await;
@@ -422,6 +426,7 @@ impl NativeMessagingMultiplexer {
                         parts: HashMap::new(),
                         summary_text: None,
                         checksum_sha256: None,
+                        result_kind: None,
                     });
                     entry.parts.insert(chunk_index, data_base64);
                     if summary_text.is_some() {
@@ -429,6 +434,9 @@ impl NativeMessagingMultiplexer {
                     }
                     if checksum_sha256.is_some() {
                         entry.checksum_sha256 = checksum_sha256;
+                    }
+                    if result_kind.is_some() {
+                        entry.result_kind = result_kind;
                     }
                     if entry.parts.len() >= entry.total_chunks {
                         guard.remove(&job_id)
@@ -448,13 +456,14 @@ impl NativeMessagingMultiplexer {
                     }
                     let artifact_bytes = decode_base64(&combined_b64)?;
                     broker
-                        .complete_job(
+                        .handle_job_result(
                             &slot_id,
                             &job_id,
                             &artifact_bytes,
                             &assembly.summary_text.unwrap_or_default(),
                             assembly.checksum_sha256.as_deref(),
                             None,
+                            assembly.result_kind.as_deref(),
                         )
                         .await
                         .map_err(|e| e.to_string())?;
@@ -560,6 +569,8 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 delimiter_nonce: payload.delimiter_nonce,
                 target_url: payload.target_url,
                 selected_model: payload.selected_model,
+                crud_enabled: payload.crud_enabled,
+                write_files: payload.write_files,
             };
 
             let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
@@ -641,6 +652,33 @@ impl WorkerTransport for NativeMessagingMultiplexer {
     fn send_close_setup_window<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         let sid = slot_id.to_string();
         Box::pin(async move { self.request_close_setup_window(&sid).await })
+    }
+
+    fn send_followup_prompt<'a>(
+        &'a self,
+        slot_id: &'a str,
+        job_id: &'a str,
+        prompt_text: &'a str,
+        delimiter_nonce: &'a str,
+        turn_index: u32,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        let jid = job_id.to_string();
+        let txt = prompt_text.to_string();
+        let nonce = delimiter_nonce.to_string();
+        Box::pin(async move {
+            self.send_to_slot(
+                &sid,
+                DaemonToExtMessage::FollowupPrompt {
+                    slot_id: sid.clone(),
+                    job_id: jid,
+                    prompt_text: txt,
+                    delimiter_nonce: nonce,
+                    turn_index,
+                },
+            )
+            .await
+        })
     }
 }
 

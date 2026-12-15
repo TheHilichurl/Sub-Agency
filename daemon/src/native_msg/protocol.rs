@@ -49,6 +49,8 @@ pub enum ExtToDaemonMessage {
         artifact_text: Option<String>,
         #[serde(default)]
         summary_text: Option<String>,
+        #[serde(default)]
+        result_kind: Option<String>,
     },
     #[serde(rename = "JOB_RESULT_CHUNK")]
     JobResultChunk {
@@ -59,6 +61,8 @@ pub enum ExtToDaemonMessage {
         data_base64: String,
         summary_text: Option<String>,
         checksum_sha256: Option<String>,
+        #[serde(default)]
+        result_kind: Option<String>,
     },
     #[serde(rename = "SLOT_ALERT")]
     SlotAlert {
@@ -103,6 +107,18 @@ pub enum DaemonToExtMessage {
         target_url: String,
         #[serde(default)]
         selected_model: Option<String>,
+        #[serde(default)]
+        crud_enabled: bool,
+        #[serde(default)]
+        write_files: Vec<String>,
+    },
+    #[serde(rename = "FOLLOWUP_PROMPT")]
+    FollowupPrompt {
+        slot_id: String,
+        job_id: String,
+        prompt_text: String,
+        delimiter_nonce: String,
+        turn_index: u32,
     },
     #[serde(rename = "DISPATCH_JOB_CHUNK")]
     DispatchJobChunk {

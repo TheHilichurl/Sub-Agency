@@ -113,3 +113,35 @@ test("parseWorkerResponse unwraps outer code fence and DOM extractor preserves /
   assert.equal(parsedHtml.kind, "success");
   assert.equal(parsedHtml.artifact, "<!DOCTYPE html>\n<html><body><h1>OK</h1></body></html>");
 });
+
+test("buildWorkerPrompt supports autonomous CRUD mode and parses blindbox_ops / blindbox_request", () => {
+  const prompt = buildWorkerPrompt("job_crud", "bbx_crud1", "Build auth helper", {
+    crudEnabled: true,
+    writeFiles: ["src/auth/**"],
+  });
+  assert.ok(prompt.includes("AUTONOMOUS WORKER"));
+  assert.ok(prompt.includes("src/auth/**"));
+  assert.ok(prompt.includes('<blindbox_ops job_id="job_crud" nonce="bbx_crud1">'));
+  assert.ok(prompt.includes('<blindbox_request job_id="job_crud" nonce="bbx_crud1">'));
+
+  const reqRaw = `<blindbox_request job_id="job_crud" nonce="bbx_crud1">
+<read_file path="src/config.ts" />
+<list_dir path="src" />
+</blindbox_request>`;
+  const reqParsed = parseWorkerResponse(reqRaw, "job_crud", "bbx_crud1");
+  assert.equal(reqParsed.kind, "request");
+  assert.ok(reqParsed.requestXml.includes('path="src/config.ts"'));
+
+  const opsRaw = `<blindbox_ops job_id="job_crud" nonce="bbx_crud1">
+<file_write path="src/auth/token.ts" op="create">
+export const token = "ok";
+</file_write>
+</blindbox_ops>
+<blindbox_summary nonce="bbx_crud1">
+- Created src/auth/token.ts
+</blindbox_summary>`;
+  const opsParsed = parseWorkerResponse(opsRaw, "job_crud", "bbx_crud1");
+  assert.equal(opsParsed.kind, "ops");
+  assert.ok(opsParsed.opsXml.includes('path="src/auth/token.ts"'));
+  assert.equal(opsParsed.summary, "- Created src/auth/token.ts");
+});

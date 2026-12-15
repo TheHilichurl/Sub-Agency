@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "0.2.3";
+export const EXTENSION_VERSION = "0.3.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -94,6 +94,8 @@ export interface QuotaUpdateMessage {
   quota: QuotaInfo;
 }
 
+export type JobResultKind = "artifact" | "ops" | "request";
+
 export interface JobResultMessage {
   type: "JOB_RESULT";
   slot_id: string;
@@ -105,6 +107,7 @@ export interface JobResultMessage {
   error_code: string | null;
   artifact_text?: string;
   summary_text?: string;
+  result_kind?: JobResultKind;
 }
 
 export interface JobResultChunkMessage {
@@ -116,6 +119,7 @@ export interface JobResultChunkMessage {
   data_base64: string;
   summary_text?: string;
   checksum_sha256?: string;
+  result_kind?: JobResultKind;
 }
 
 export interface SlotAlertMessage {
@@ -164,6 +168,17 @@ export interface DispatchJobCommand {
   delimiter_nonce: string;
   target_url: string;
   selected_model?: string | null;
+  crud_enabled?: boolean;
+  write_files?: string[];
+}
+
+export interface FollowupPromptCommand {
+  type: "FOLLOWUP_PROMPT";
+  slot_id: string;
+  job_id: string;
+  prompt_text: string;
+  delimiter_nonce: string;
+  turn_index: number;
 }
 
 export interface DispatchJobChunkCommand {
@@ -222,6 +237,7 @@ export type DaemonToExtMessage =
   | WakeTabCommand
   | DispatchJobCommand
   | DispatchJobChunkCommand
+  | FollowupPromptCommand
   | RecycleTabCommand
   | HibernateTabCommand
   | ProbeQuotaCommand

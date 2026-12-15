@@ -1,6 +1,8 @@
 import {
   DispatchJobCommand,
   DomHealthReport,
+  FollowupPromptCommand,
+  JobResultKind,
   RecycleMode,
 } from "../shared/protocol";
 import { NativeClient } from "./nativeClient";
@@ -390,7 +392,13 @@ export class TabLifecycleController {
 
     try {
       let res:
-        | { ok: true; artifact: string; summary: string; checksum_sha256: string }
+        | {
+            ok: true;
+            artifact: string;
+            summary: string;
+            checksum_sha256: string;
+            result_kind?: JobResultKind;
+          }
         | {
             ok: false;
             error_code: string;
@@ -425,7 +433,84 @@ export class TabLifecycleController {
           cmd.job_id,
           res.artifact,
           res.summary,
-          res.checksum_sha256
+          res.checksum_sha256,
+          res.result_kind ?? "artifact"
+        );
+        void this.client.emitHeartbeat();
+      } else if (res.alert_reason) {
+        this.client.setState("QUARANTINED", null);
+        this.client.send({
+          type: "SLOT_ALERT",
+          slot_id: cmd.slot_id,
+          job_id: cmd.job_id,
+          reason: res.alert_reason,
+          detail: res.detail,
+        });
+      } else {
+        this.client.send({
+          type: "JOB_RESULT",
+          slot_id: cmd.slot_id,
+          job_id: cmd.job_id,
+          status: "error",
+          output_path: null,
+          summary_path: null,
+          checksum_sha256: null,
+          error_code: res.error_code,
+        });
+      }
+    } catch (err) {
+      this.client.setState("QUARANTINED", null);
+      this.client.send({
+        type: "SLOT_ALERT",
+        slot_id: cmd.slot_id,
+        job_id: cmd.job_id,
+        reason: "DOM_ERROR",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  public async sendFollowupPrompt(cmd: FollowupPromptCommand): Promise<void> {
+    this.client.setState("BUSY", cmd.job_id);
+    if (this.workerTabId === null) {
+      this.client.setState("QUARANTINED", null);
+      this.client.send({
+        type: "SLOT_ALERT",
+        slot_id: cmd.slot_id,
+        job_id: cmd.job_id,
+        reason: "DOM_ERROR",
+        detail: "Worker tab missing for follow-up turn",
+      });
+      return;
+    }
+
+    try {
+      let res:
+        | {
+            ok: true;
+            artifact: string;
+            summary: string;
+            checksum_sha256: string;
+            result_kind?: JobResultKind;
+          }
+        | {
+            ok: false;
+            error_code: string;
+            detail: string;
+            alert_reason?: "NEEDS_HUMAN" | "SESSION_EXPIRED" | "DOM_ERROR" | "RATE_LIMITED";
+          };
+      res = (await this.tabs.sendMessage(this.workerTabId, {
+        type: "EXECUTE_FOLLOWUP",
+        payload: cmd,
+      })) as typeof res;
+
+      if (res.ok) {
+        await this.client.sendJobResult(
+          cmd.job_id,
+          res.artifact,
+          res.summary,
+          res.checksum_sha256,
+          res.result_kind ?? "artifact"
         );
         void this.client.emitHeartbeat();
       } else if (res.alert_reason) {

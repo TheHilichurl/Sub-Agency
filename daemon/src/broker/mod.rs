@@ -4,11 +4,12 @@ pub mod models;
 use crate::blindbox::{BlindboxError, BlindboxPackager};
 use crate::broker::lifecycle::{new_slot_runtime, select_fair_slot};
 use crate::broker::models::{
-    AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
-    DispatchedJobInfo, Envelope, JobStatus, QuotaInfo, QuotaStatus, ReadSummaryResponse,
-    RoleCapabilitySummary, SlotRuntime, SlotState, TargetFiles,
+    ApplyMode, AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
+    DispatchTaskSpec, DispatchedJobInfo, Envelope, JobStatus, QuotaInfo, QuotaStatus,
+    ReadSummaryResponse, RoleCapabilitySummary, SlotRuntime, SlotState, TargetFiles,
 };
 use crate::config::{ConfigManager, RuntimeConfig, StorageMode};
+use crate::crud::{self, CrudApplyReport};
 use crate::lock::{resolve_workspace_target, FileLockManager, LockError};
 use crate::storage::{StorageBridge, StorageRouter};
 use chrono::Utc;
@@ -54,6 +55,10 @@ pub struct DispatchPayload {
     pub target_url: String,
     #[serde(default)]
     pub selected_model: Option<String>,
+    #[serde(default)]
+    pub crud_enabled: bool,
+    #[serde(default)]
+    pub write_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +102,17 @@ pub trait WorkerTransport: Send + Sync {
     }
 
     fn send_close_setup_window<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_followup_prompt<'a>(
+        &'a self,
+        _slot_id: &'a str,
+        _job_id: &'a str,
+        _prompt_text: &'a str,
+        _delimiter_nonce: &'a str,
+        _turn_index: u32,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -163,12 +179,19 @@ pub enum BrokerEvent {
 struct QueuedJobMeta {
     priority: i32,
     seq: u64,
+    workspace_root: PathBuf,
     job_dir: PathBuf,
     instruction_path: PathBuf,
     context_dir: PathBuf,
     session_id: Option<String>,
     read_lock_keys: Vec<String>,
     write_lock_keys: Vec<String>,
+    write_patterns: Vec<String>,
+    apply_mode: ApplyMode,
+    verify_cmd: Option<String>,
+    auto_release_lock: bool,
+    tool_turns: u32,
+    verify_attempts: u32,
 }
 
 struct BrokerState {
@@ -492,6 +515,10 @@ impl Broker {
             master_switch: sys.master_switch,
             auto_mcp_delegation: sys.auto_mcp_delegation,
             load_balancing_mode: sys.load_balancing_mode,
+            worker_write_mode: sys.worker_write_mode,
+            hide_chrome_windows: sys.hide_chrome_windows,
+            supports_crud: true,
+            supports_auto_verify: true,
             selected_model: sys.effective_global_model(),
             total_slots,
             idle,
@@ -528,6 +555,18 @@ impl Broker {
         session_id: Option<String>,
         workspace_root: Option<PathBuf>,
     ) -> Result<DispatchResponse, BrokerError> {
+        let specs = tasks.into_iter().map(DispatchTaskSpec::from).collect();
+        self.dispatch_blindbox_specs(batch_id, specs, session_id, workspace_root)
+            .await
+    }
+
+    pub async fn dispatch_blindbox_specs(
+        self: &Arc<Self>,
+        batch_id: Option<String>,
+        tasks: Vec<DispatchTaskSpec>,
+        session_id: Option<String>,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<DispatchResponse, BrokerError> {
         if tasks.is_empty() {
             return Err(BrokerError::InvalidRequest(
                 "tasks array must not be empty".into(),
@@ -553,7 +592,8 @@ impl Broker {
         let cfg = self.config.get();
         let mut created_jobs = Vec::with_capacity(tasks.len());
 
-        for task in tasks {
+        for spec in tasks {
+            let task = spec.base;
             if task.role.trim().is_empty() {
                 return Err(BrokerError::InvalidRequest("task.role must not be empty".into()));
             }
@@ -573,11 +613,25 @@ impl Broker {
 
             let mut write_intent = Vec::with_capacity(task.write_files.len());
             let mut write_lock_keys = Vec::with_capacity(task.write_files.len());
+            let write_patterns = task.write_files.clone();
             for raw in &task.write_files {
-                let resolved = resolve_workspace_target(&canon_ws, raw)?;
+                let resolved = resolve_write_lock_target(&canon_ws, raw)?;
                 write_intent.push(resolved.context_rel);
                 write_lock_keys.push(resolved.lock_key);
             }
+
+            let apply_mode = spec
+                .apply_mode
+                .unwrap_or_else(|| ApplyMode::from(cfg.system.worker_write_mode));
+            let verify_cmd = spec
+                .verify_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let auto_release_lock = spec
+                .auto_release_lock
+                .unwrap_or(apply_mode == ApplyMode::Auto && !write_patterns.is_empty());
 
             let job_id = format!("job_{}", ulid::Ulid::new());
             let nonce_bytes: [u8; 4] = rand::thread_rng().gen();
@@ -654,6 +708,11 @@ impl Broker {
                 max_retries: cfg.system.max_retries,
                 checksum_sha256: None,
                 error_code: None,
+                applied_files: Vec::new(),
+                backup_id: None,
+                verify_status: None,
+                tool_turns: 0,
+                summary_preview: None,
                 created_at: now,
                 updated_at: now,
             };
@@ -691,12 +750,19 @@ impl Broker {
                     QueuedJobMeta {
                         priority,
                         seq,
+                        workspace_root: canon_ws.clone(),
                         job_dir: job_dir.clone(),
                         instruction_path: job_dir.join("instruction.md"),
                         context_dir: job_dir.join("context"),
                         session_id: session_id.clone(),
                         read_lock_keys,
                         write_lock_keys,
+                        write_patterns,
+                        apply_mode,
+                        verify_cmd,
+                        auto_release_lock,
+                        tool_turns: 0,
+                        verify_attempts: 0,
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -1141,6 +1207,8 @@ impl Broker {
                                 delimiter_nonce: env.delimiter_nonce,
                                 target_url,
                                 selected_model,
+                                crud_enabled: !meta.write_patterns.is_empty(),
+                                write_files: meta.write_patterns.clone(),
                             },
                             jid,
                         ));
@@ -1314,7 +1382,29 @@ impl Broker {
         expected_sha256: Option<&str>,
         error_code: Option<&str>,
     ) -> Result<(), BrokerError> {
-        let (should_recycle, job_dir) = {
+        self.handle_job_result(
+            slot_id,
+            job_id,
+            artifact,
+            summary,
+            expected_sha256,
+            error_code,
+            None,
+        )
+        .await
+    }
+
+    pub async fn handle_job_result(
+        self: &Arc<Self>,
+        slot_id: &str,
+        job_id: &str,
+        artifact: &[u8],
+        summary: &str,
+        expected_sha256: Option<&str>,
+        error_code: Option<&str>,
+        result_kind: Option<&str>,
+    ) -> Result<(), BrokerError> {
+        let (should_recycle, job_dir, meta_opt) = {
             let guard = self.state.lock().await;
             let job = guard
                 .jobs
@@ -1323,9 +1413,9 @@ impl Broker {
             if job.status.is_terminal() {
                 return Ok(());
             }
-            let jd = guard
-                .job_meta
-                .get(job_id)
+            let meta_opt = guard.job_meta.get(job_id).cloned();
+            let jd = meta_opt
+                .as_ref()
                 .map(|m| m.job_dir.clone())
                 .unwrap_or_else(|| self.packager.job_dir(job_id));
             let heap = guard
@@ -1339,13 +1429,237 @@ impl Broker {
             } else {
                 RecycleMode::NewChat
             };
-            (recycle, jd)
+            (recycle, jd, meta_opt)
         };
 
         if let Some(err_code) = error_code {
             self.finish_job_with_error(slot_id, job_id, err_code, should_recycle)
                 .await;
             return Ok(());
+        }
+
+        let artifact_str = String::from_utf8_lossy(artifact).to_string();
+        let resolved_kind = result_kind.unwrap_or_else(|| {
+            if artifact_str.contains("<read_file path=") || artifact_str.contains("<list_dir path=")
+            {
+                "request"
+            } else if artifact_str.contains("<file_write path=")
+                || artifact_str.contains("<file_patch path=")
+                || artifact_str.contains("<file_delete path=")
+                || artifact_str.contains("<file_rename from=")
+            {
+                "ops"
+            } else {
+                "artifact"
+            }
+        });
+
+        let sys_cfg = self.config.get().system;
+
+        // 1. Multi-turn self-context request (<blindbox_request>) handled locally without waking IDE
+        if resolved_kind == "request" {
+            if let Some(meta) = meta_opt.as_ref() {
+                if meta.tool_turns < sys_cfg.max_worker_tool_turns {
+                    match crud::parse_blindbox_requests(&artifact_str) {
+                        Ok(reqs) => {
+                            let context_block =
+                                crud::fulfill_worker_requests(&meta.workspace_root, &reqs, 96 * 1024);
+                            let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+                            let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+                            let next_turn = meta.tool_turns + 1;
+                            let followup_prompt = format!(
+                                "{context_block}\n\n[FOLLOW-UP TURN {next_turn}/{max}]\nTiếp tục hoàn thành tác vụ với job_id=\"{job_id}\" và nonce MỚI=\"{next_nonce}\" (xuất <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{next_nonce}\">, hoặc <blindbox_out> nếu không cần ghi tệp).",
+                                max = sys_cfg.max_worker_tool_turns
+                            );
+
+                            {
+                                let mut guard = self.state.lock().await;
+                                if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                    m.tool_turns = next_turn;
+                                }
+                                if let Some(job) = guard.jobs.get_mut(job_id) {
+                                    job.tool_turns = next_turn;
+                                    job.delimiter_nonce = next_nonce.clone();
+                                    job.updated_at = Utc::now();
+                                    let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                }
+                            }
+
+                            if let Err(err) = self
+                                .transport
+                                .send_followup_prompt(
+                                    slot_id,
+                                    job_id,
+                                    &followup_prompt,
+                                    &next_nonce,
+                                    next_turn,
+                                )
+                                .await
+                            {
+                                tracing::warn!(job_id = %job_id, error = %err, "followup prompt transport failed");
+                                self.finish_job_with_error(
+                                    slot_id,
+                                    job_id,
+                                    "FOLLOWUP_TRANSPORT_ERROR",
+                                    should_recycle,
+                                )
+                                .await;
+                            }
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            tracing::warn!(job_id = %job_id, error = %err, "invalid blindbox_request");
+                        }
+                    }
+                }
+            }
+            self.finish_job_with_error(slot_id, job_id, "TOOL_TURN_LIMIT_EXCEEDED", should_recycle)
+                .await;
+            return Ok(());
+        }
+
+        // 2. Structured CRUD ops (<blindbox_ops>): auto-apply (with verify loop) or staged
+        let mut applied_badges: Vec<String> = Vec::new();
+        let mut backup_id: Option<String> = None;
+        let mut verify_status: Option<String> = None;
+        let mut should_auto_release = false;
+
+        if resolved_kind == "ops" {
+            if let Some(meta) = meta_opt.as_ref() {
+                if meta.apply_mode == ApplyMode::Auto {
+                    let parsed_ops = crud::parse_blindbox_ops(&artifact_str);
+                    let apply_res = match parsed_ops {
+                        Ok(ref ops) => crud::apply_crud_ops(
+                            &meta.workspace_root,
+                            job_id,
+                            ops,
+                            &meta.write_patterns,
+                            false,
+                        ),
+                        Err(e) => Err(e),
+                    };
+
+                    match apply_res {
+                        Ok(rep) => {
+                            applied_badges = rep.summary_badges();
+                            backup_id = Some(rep.backup_id);
+
+                            if let Some(ref vcmd) = meta.verify_cmd {
+                                let vres =
+                                    crud::run_verify_command(&meta.workspace_root, vcmd, 60).await;
+                                if vres.passed {
+                                    verify_status = Some("PASS".to_string());
+                                    should_auto_release = meta.auto_release_lock;
+                                } else if meta.verify_attempts < sys_cfg.max_verify_retries {
+                                    let next_attempt = meta.verify_attempts + 1;
+                                    let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+                                    let next_nonce =
+                                        format!("bbx_{}", hex::encode(next_nonce_bytes));
+                                    let fix_prompt = format!(
+                                        "[VERIFY COMMAND FAILED — `{vcmd}` exit {}]\n```\n{}\n```\n[AUTO-FIX ATTEMPT {next_attempt}/{}]\nSửa lỗi trên bằng <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> và <blindbox_summary nonce=\"{next_nonce}\">.",
+                                        vres.exit_code,
+                                        vres.output_excerpt,
+                                        sys_cfg.max_verify_retries
+                                    );
+                                    {
+                                        let mut guard = self.state.lock().await;
+                                        if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                            m.verify_attempts = next_attempt;
+                                            m.tool_turns = m.tool_turns.saturating_add(1);
+                                        }
+                                        if let Some(job) = guard.jobs.get_mut(job_id) {
+                                            job.tool_turns = job.tool_turns.saturating_add(1);
+                                            job.delimiter_nonce = next_nonce.clone();
+                                            job.applied_files = applied_badges.clone();
+                                            job.backup_id = backup_id.clone();
+                                            job.updated_at = Utc::now();
+                                            let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                        }
+                                    }
+                                    if let Err(err) = self
+                                        .transport
+                                        .send_followup_prompt(
+                                            slot_id,
+                                            job_id,
+                                            &fix_prompt,
+                                            &next_nonce,
+                                            next_attempt,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(job_id = %job_id, error = %err, "auto-fix followup prompt failed");
+                                        self.finish_job_with_error(
+                                            slot_id,
+                                            job_id,
+                                            "VERIFY_FOLLOWUP_FAILED",
+                                            should_recycle,
+                                        )
+                                        .await;
+                                    }
+                                    return Ok(());
+                                } else {
+                                    verify_status = Some(format!(
+                                        "FAIL (exit {}): {}",
+                                        vres.exit_code,
+                                        vres.output_excerpt.lines().next().unwrap_or("")
+                                    ));
+                                }
+                            } else {
+                                should_auto_release = meta.auto_release_lock;
+                            }
+                        }
+                        Err(apply_err) => {
+                            if meta.verify_attempts < sys_cfg.max_verify_retries {
+                                let next_attempt = meta.verify_attempts + 1;
+                                let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+                                let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+                                let fix_prompt = format!(
+                                    "[CRUD APPLY ERROR]\n{apply_err}\n[AUTO-FIX ATTEMPT {next_attempt}/{}]\nHãy xuất lại <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> hợp lệ trong đúng scope write_files và <blindbox_summary nonce=\"{next_nonce}\">.",
+                                    sys_cfg.max_verify_retries
+                                );
+                                {
+                                    let mut guard = self.state.lock().await;
+                                    if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                        m.verify_attempts = next_attempt;
+                                        m.tool_turns = m.tool_turns.saturating_add(1);
+                                    }
+                                    if let Some(job) = guard.jobs.get_mut(job_id) {
+                                        job.tool_turns = job.tool_turns.saturating_add(1);
+                                        job.delimiter_nonce = next_nonce.clone();
+                                        job.updated_at = Utc::now();
+                                        let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                    }
+                                }
+                                if let Err(err) = self
+                                    .transport
+                                    .send_followup_prompt(
+                                        slot_id,
+                                        job_id,
+                                        &fix_prompt,
+                                        &next_nonce,
+                                        next_attempt,
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(job_id = %job_id, error = %err, "crud retry followup failed");
+                                    self.finish_job_with_error(
+                                        slot_id,
+                                        job_id,
+                                        "CRUD_APPLY_ERROR",
+                                        should_recycle,
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            } else {
+                                verify_status = Some(format!("CRUD_ERROR: {apply_err}"));
+                            }
+                        }
+                    }
+                } else {
+                    verify_status = Some("STAGED_PENDING_APPLY".to_string());
+                }
+            }
         }
 
         let write_res = self.packager.write_output_once_in_dir(
@@ -1358,12 +1672,19 @@ impl Broker {
 
         match write_res {
             Ok(out) => {
+                let preview: String = summary.trim().chars().take(400).collect();
                 {
                     let mut guard = self.state.lock().await;
                     if let Some(job) = guard.jobs.get_mut(job_id) {
                         job.status = JobStatus::Completed;
                         job.checksum_sha256 = Some(out.checksum_sha256);
                         job.error_code = None;
+                        job.applied_files = applied_badges;
+                        job.backup_id = backup_id;
+                        job.verify_status = verify_status;
+                        if !preview.is_empty() {
+                            job.summary_preview = Some(preview);
+                        }
                         job.updated_at = Utc::now();
                         let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                     }
@@ -1387,6 +1708,10 @@ impl Broker {
                     }
                     self.persist_quota_snapshot(&guard.slots);
                 }
+                if should_auto_release {
+                    let _ = self.locks.release_job(job_id);
+                    self.promote_lock_wait_jobs().await;
+                }
                 let _ = self.events_tx.send(BrokerEvent::JobUpdated {
                     job_id: job_id.to_string(),
                     status: JobStatus::Completed,
@@ -1402,6 +1727,67 @@ impl Broker {
                 Ok(())
             }
         }
+    }
+
+    pub async fn apply_job_ops(
+        self: &Arc<Self>,
+        job_id: &str,
+        dry_run: bool,
+    ) -> Result<CrudApplyReport, BrokerError> {
+        let (ws, job_dir, write_patterns) = {
+            let guard = self.state.lock().await;
+            let meta = guard
+                .job_meta
+                .get(job_id)
+                .ok_or_else(|| BrokerError::UnknownJob(job_id.to_string()))?;
+            (
+                meta.workspace_root.clone(),
+                meta.job_dir.clone(),
+                meta.write_patterns.clone(),
+            )
+        };
+        let artifact_path = job_dir.join("output").join("artifact.md");
+        let raw = std::fs::read_to_string(&artifact_path)
+            .map_err(|e| BrokerError::InvalidRequest(format!("missing job artifact: {e}")))?;
+        let ops = crud::parse_blindbox_ops(&raw).map_err(BrokerError::InvalidRequest)?;
+        let report = crud::apply_crud_ops(&ws, job_id, &ops, &write_patterns, dry_run)
+            .map_err(BrokerError::InvalidRequest)?;
+
+        if !dry_run {
+            let mut guard = self.state.lock().await;
+            if let Some(job) = guard.jobs.get_mut(job_id) {
+                job.applied_files = report.summary_badges();
+                job.backup_id = Some(report.backup_id.clone());
+                job.verify_status = Some("APPLIED".to_string());
+                job.updated_at = Utc::now();
+                let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+            }
+        }
+        Ok(report)
+    }
+
+    pub async fn rollback_job_ops(
+        self: &Arc<Self>,
+        job_id: &str,
+    ) -> Result<Vec<String>, BrokerError> {
+        let (ws, job_dir) = {
+            let guard = self.state.lock().await;
+            let meta = guard
+                .job_meta
+                .get(job_id)
+                .ok_or_else(|| BrokerError::UnknownJob(job_id.to_string()))?;
+            (meta.workspace_root.clone(), meta.job_dir.clone())
+        };
+        let restored = crud::rollback_backup(&ws, job_id).map_err(BrokerError::InvalidRequest)?;
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(job) = guard.jobs.get_mut(job_id) {
+                job.verify_status = Some("ROLLED_BACK".to_string());
+                job.updated_at = Utc::now();
+                let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+            }
+        }
+        Ok(restored)
     }
 
     async fn finish_job_with_error(
@@ -1955,6 +2341,28 @@ impl Broker {
             .get(job_id)
             .map(|j| j.status)
     }
+}
+
+fn resolve_write_lock_target(
+    workspace_root: &std::path::Path,
+    raw: &str,
+) -> Result<crate::lock::ResolvedTargetPath, LockError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('*') || trimmed.contains('?') {
+        let norm = trimmed.replace('\\', "/");
+        let prefix_segs: Vec<&str> = norm
+            .split('/')
+            .take_while(|seg| !seg.contains('*') && !seg.contains('?'))
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        let target = if prefix_segs.is_empty() {
+            "_all".to_string()
+        } else {
+            prefix_segs.join("/")
+        };
+        return resolve_workspace_target(workspace_root, &target);
+    }
+    resolve_workspace_target(workspace_root, trimmed)
 }
 
 fn insert_priority_sorted(

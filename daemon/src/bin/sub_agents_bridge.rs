@@ -5,10 +5,11 @@ use blindbox_broker::blindbox::BlindboxPackager;
 use blindbox_broker::bootstrap::{
     candidate_antigravity_mcp_paths, clear_saved_install_root, default_c_drive_install_root,
     global_gemini_rules_path, needs_first_run_folder_setup, resolve_app_data_dir,
-    run_zero_touch_bootstrap, sync_global_auto_mcp_rule, unpatch_mcp_config_file,
+    run_zero_touch_bootstrap, sync_global_auto_mcp_rule, sync_windows_startup,
+    unpatch_mcp_config_file,
 };
 use blindbox_broker::broker::models::SlotRuntime;
-use blindbox_broker::broker::{BoxFuture, Broker, SlotLauncher};
+use blindbox_broker::broker::{BoxFuture, Broker, BrokerEvent, SlotLauncher};
 use blindbox_broker::config::{ConfigManager, SlotDefinition, SlotsConfig};
 use blindbox_broker::desktop::launcher::BrowserLauncher;
 use blindbox_broker::desktop::native_ui::{
@@ -82,9 +83,22 @@ impl SlotLauncher for ChromeSlotLauncher {
             let width = sys.window_width;
             let height = sys.window_height;
             let vd_idx = sys.virtual_desktop_index;
+            let hide_chrome = sys.hide_chrome_windows;
             tokio::spawn(async move {
-                tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
-                let _ = VirtualDesktopManager::isolate_process_windows(pid, width, height, vd_idx);
+                if hide_chrome {
+                    for _ in 0..6 {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(700)).await;
+                        let _ = VirtualDesktopManager::set_worker_window_hidden(
+                            pid, true, width, height,
+                        );
+                        VirtualDesktopManager::set_all_gemini_windows_hidden(true, width, height);
+                    }
+                } else {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
+                    let _ = VirtualDesktopManager::isolate_process_windows(
+                        pid, width, height, vd_idx,
+                    );
+                }
             });
             Ok(())
         })
@@ -483,6 +497,7 @@ fn run_uninstall_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::Err
     }
 
     let _ = uninstall_native_host_registry();
+    let _ = sync_windows_startup(Path::new(""), false);
     let _ = clear_saved_install_root();
     for mcp_path in candidate_antigravity_mcp_paths() {
         let _ = unpatch_mcp_config_file(&mcp_path);
@@ -517,6 +532,7 @@ struct StartedBridgeGuard {
     reaper_handle: tokio::task::JoinHandle<()>,
     gc_handle: tokio::task::JoinHandle<()>,
     cfg_sync_handle: tokio::task::JoinHandle<()>,
+    quarantine_ui_handle: tokio::task::JoinHandle<()>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     pid_file: PathBuf,
 }
@@ -529,6 +545,7 @@ impl StartedBridgeGuard {
         self.reaper_handle.abort();
         self.gc_handle.abort();
         self.cfg_sync_handle.abort();
+        self.quarantine_ui_handle.abort();
         let _ = std::fs::remove_file(&self.pid_file);
         drop(self.rt);
     }
@@ -637,7 +654,7 @@ fn start_core_bridge_runtime(
     let pid_file = app_data_dir.join("bridge.pid");
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
 
-    let (reaper_handle, gc_handle, cfg_sync_handle) = rt.block_on(async {
+    let (reaper_handle, gc_handle, cfg_sync_handle, quarantine_ui_handle) = rt.block_on(async {
         let reaper_handle = broker.spawn_reaper_task(2_000);
         let gc_handle = BlindboxGc::spawn_gc_task(
             Arc::clone(&packager),
@@ -651,7 +668,21 @@ fn start_core_bridge_runtime(
                 broker_cfg_sync.sync_slots_from_config(&next).await;
             }
         });
-        (reaper_handle, gc_handle, cfg_sync_handle)
+        let mut ev_rx = broker.subscribe_events();
+        let cfg_for_ev = Arc::clone(&cfg);
+        let quarantine_ui_handle = tokio::spawn(async move {
+            while let Ok(ev) = ev_rx.recv().await {
+                if let BrokerEvent::SlotQuarantined { .. } = ev {
+                    let s = cfg_for_ev.get().system;
+                    VirtualDesktopManager::set_all_gemini_windows_hidden(
+                        false,
+                        s.window_width,
+                        s.window_height,
+                    );
+                }
+            }
+        });
+        (reaper_handle, gc_handle, cfg_sync_handle, quarantine_ui_handle)
     });
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -709,6 +740,7 @@ fn start_core_bridge_runtime(
             reaper_handle,
             gc_handle,
             cfg_sync_handle,
+            quarantine_ui_handle,
             shutdown_rx,
             pid_file,
         },

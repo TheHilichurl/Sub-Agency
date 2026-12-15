@@ -215,6 +215,7 @@ async fn phase2_two_profiles_shared_pid_native_messaging_and_manifest() {
             error_code: None,
             artifact_text: Some(artifact),
             summary_text: Some("- Done".into()),
+            result_kind: None,
         })
         .unwrap();
         write_native_frame(&mut writer, &res).await.unwrap();

@@ -1,16 +1,18 @@
 use crate::bootstrap::{
     auto_provision_mcp_configs, build_single_exe_mcp_entry, check_extension_readiness_in_dir,
     default_c_drive_install_root, global_gemini_rules_path, provision_native_messaging,
-    run_zero_touch_bootstrap, save_install_root, sync_global_auto_mcp_rule,
+    run_zero_touch_bootstrap, save_install_root, sync_global_auto_mcp_rule, sync_windows_startup,
     validate_c_drive_folder, McpPatchResult, ProfileExtensionReadiness,
 };
 use crate::broker::models::{Envelope, QuotaStatus, SlotRuntime, SlotState};
 use crate::config::{
     ArchitectMode, ConfigManager, LoadBalancingMode, SlotDefinition, SlotsConfig, StorageMode,
+    WorkerWriteMode,
 };
 use crate::desktop::launcher::BrowserLauncher;
 use crate::desktop::profiles::{discover_chrome_profiles_in, DiscoveredProfile};
 use crate::desktop::tray::OperatorController;
+use crate::desktop::virtual_desktop::VirtualDesktopManager;
 use crate::native_msg::{
     uninstall_native_host_registry, NativeMessagingMultiplexer, PINNED_EXTENSION_ID,
 };
@@ -111,6 +113,10 @@ pub struct BridgeSnapshot {
     pub architect_mode: ArchitectMode,
     pub storage_mode: StorageMode,
     pub load_balancing_mode: LoadBalancingMode,
+    pub worker_write_mode: WorkerWriteMode,
+    pub hide_chrome_windows: bool,
+    pub start_with_windows: bool,
+    pub chrome_detected: bool,
     pub selected_model: String,
     pub thinking_level: String,
     pub effective_model: String,
@@ -154,12 +160,18 @@ impl BridgeUiService {
             .map(discover_chrome_profiles_in)
             .unwrap_or_default();
 
+        let chrome_detected =
+            BrowserLauncher::detect_browser_executable(&sys.browser_executable).is_ok();
         let effective_model = sys.effective_global_model();
         BridgeSnapshot {
             master_switch: sys.master_switch,
             architect_mode: sys.architect_mode,
             storage_mode: sys.storage_mode,
             load_balancing_mode: sys.load_balancing_mode,
+            worker_write_mode: sys.worker_write_mode,
+            hide_chrome_windows: sys.hide_chrome_windows,
+            start_with_windows: sys.start_with_windows,
+            chrome_detected,
             selected_model: sys.selected_model,
             thinking_level: sys.thinking_level,
             effective_model,
@@ -430,6 +442,43 @@ impl BridgeUiService {
         Ok(val)
     }
 
+    pub fn toggle_hide_chrome_windows(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.hide_chrome_windows = !sys.hide_chrome_windows;
+        let next = sys.hide_chrome_windows;
+        let width = sys.window_width;
+        let height = sys.window_height;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        VirtualDesktopManager::set_all_gemini_windows_hidden(next, width, height);
+        Ok(next)
+    }
+
+    pub fn toggle_worker_write_mode(&self) -> Result<WorkerWriteMode, String> {
+        let mut sys = self.config.get().system;
+        let next = match sys.worker_write_mode {
+            WorkerWriteMode::AutonomousCrud => WorkerWriteMode::Staged,
+            WorkerWriteMode::Staged => WorkerWriteMode::AutonomousCrud,
+        };
+        sys.worker_write_mode = next;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    pub fn toggle_start_with_windows(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.start_with_windows = !sys.start_with_windows;
+        let next = sys.start_with_windows;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        if std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() != Some("1") {
+            let exe_path = std::env::current_exe()
+                .unwrap_or_else(|_| self.bridge_root.join("Sub-Agents_Bridge.exe"));
+            let installed = self.bridge_root.join("Sub-Agents_Bridge.exe");
+            let target = if installed.is_file() { installed } else { exe_path };
+            sync_windows_startup(&target, next).map_err(|e| e.to_string())?;
+        }
+        Ok(next)
+    }
+
     pub fn re_run_auto_setup(&self) -> Result<String, String> {
         let exe_path = std::env::current_exe()
             .unwrap_or_else(|_| self.bridge_root.join("Sub-Agents_Bridge.exe"));
@@ -438,7 +487,7 @@ impl BridgeUiService {
             run_zero_touch_bootstrap(&self.bridge_root, &exe_path, skip).map_err(|e| e.to_string())?;
         let patched_ok = report.mcp_patched_files.iter().filter(|r| r.patched).count();
         Ok(format!(
-            "Auto-setup complete at {} (assets: {}, MCP: {}/{}, Chrome Native Host & GEMINI.md OK)",
+            "Plug & Play Repair OK at {} (assets: {}, MCP: {}/{}, Chrome Host & GEMINI.md Ready)",
             report.app_data_dir.display(),
             report.assets_updated,
             patched_ok,
@@ -1520,6 +1569,70 @@ impl RunningState {
                                         }
 
                                         ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            let hide_on = self.snapshot.hide_chrome_windows;
+                                            let hide_btn = egui::Button::new(if hide_on {
+                                                "Hide Chrome: ON"
+                                            } else {
+                                                "Hide Chrome: OFF"
+                                            })
+                                            .fill(if hide_on {
+                                                STATUS_OK_DARK
+                                            } else {
+                                                BTN_IDLE
+                                            });
+                                            if ui
+                                                .add_sized([half_w, 28.0], hide_btn)
+                                                .on_hover_text(
+                                                    "Hides Chrome worker windows invisibly at 1280x720 (no Taskbar button, zero throttling; auto-reveals if verification is needed)",
+                                                )
+                                                .clicked()
+                                            {
+                                                match self.svc.toggle_hide_chrome_windows() {
+                                                    Ok(v) => {
+                                                        self.toast = if v {
+                                                            "Chrome worker windows hidden (click-through)".into()
+                                                        } else {
+                                                            "Chrome worker windows shown".into()
+                                                        };
+                                                        self.reload_now();
+                                                    }
+                                                    Err(e) => self.toast = format!("Window toggle error: {e}"),
+                                                }
+                                            }
+
+                                            let (wmode_lbl, wmode_tip, wmode_fill) =
+                                                match self.snapshot.worker_write_mode {
+                                                    WorkerWriteMode::AutonomousCrud => (
+                                                        "Worker: Auto CRUD",
+                                                        "Chrome workers apply file Create/Update/Patch/Delete directly via Daemon with auto-backup & verify loop",
+                                                        BTN_ACTIVE,
+                                                    ),
+                                                    WorkerWriteMode::Staged => (
+                                                        "Worker: Staged",
+                                                        "Workers stage changes in agent-workspace/; Antigravity IDE applies explicitly via apply_blindbox",
+                                                        BTN_IDLE,
+                                                    ),
+                                                };
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new(wmode_lbl).fill(wmode_fill),
+                                                )
+                                                .on_hover_text(wmode_tip)
+                                                .clicked()
+                                            {
+                                                match self.svc.toggle_worker_write_mode() {
+                                                    Ok(_) => {
+                                                        self.toast = "Worker write mode updated".into();
+                                                        self.reload_now();
+                                                    }
+                                                    Err(e) => self.toast = format!("Mode error: {e}"),
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
                                         let auto_mcp_on = self.snapshot.auto_mcp_delegation;
                                         let auto_mcp_btn = egui::Button::new(
                                             egui::RichText::new(if auto_mcp_on {
@@ -1596,10 +1709,13 @@ impl RunningState {
                                             .add_sized(
                                                 [inner_w, 30.0],
                                                 egui::Button::new(
-                                                    egui::RichText::new("Re-run Extension & MCP Setup")
+                                                    egui::RichText::new("Repair / Re-Setup Bridge")
                                                         .strong(),
                                                 )
                                                 .fill(ACCENT_PURPLE),
+                                            )
+                                            .on_hover_text(
+                                                "Repairs Chrome Native Host Registry, Antigravity mcp_config.json, global GEMINI.md, Startup key & Extension files",
                                             )
                                             .clicked()
                                         {
@@ -1611,6 +1727,40 @@ impl RunningState {
                                                     self.reload_now();
                                                 }
                                                 Err(e) => self.toast = format!("Auto Setup error: {e}"),
+                                            }
+                                        }
+
+                                        ui.add_space(2.0);
+                                        let win_start_on = self.snapshot.start_with_windows;
+                                        if ui
+                                            .add_sized(
+                                                [inner_w, 26.0],
+                                                egui::Button::new(if win_start_on {
+                                                    "Start with Windows: ON"
+                                                } else {
+                                                    "Start with Windows: OFF"
+                                                })
+                                                .fill(if win_start_on {
+                                                    STATUS_OK_DARK
+                                                } else {
+                                                    BTN_IDLE
+                                                }),
+                                            )
+                                            .on_hover_text(
+                                                "Automatically launch Sub-Agents_Bridge silently in System Tray at Windows sign-in",
+                                            )
+                                            .clicked()
+                                        {
+                                            match self.svc.toggle_start_with_windows() {
+                                                Ok(v) => {
+                                                    self.toast = if v {
+                                                        "Enabled Windows Auto-Start".into()
+                                                    } else {
+                                                        "Disabled Windows Auto-Start".into()
+                                                    };
+                                                    self.reload_now();
+                                                }
+                                                Err(e) => self.toast = format!("Startup error: {e}"),
                                             }
                                         }
 
@@ -1789,6 +1939,41 @@ impl RunningState {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                                 }
                                 ui.separator();
+
+                                if self.snapshot.slots.is_empty() || !self.snapshot.chrome_detected {
+                                    subcard_frame().show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("[Bridge & MCP Ready]")
+                                                    .small()
+                                                    .strong()
+                                                    .color(STATUS_OK),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(if self.snapshot.chrome_detected {
+                                                    "[Chrome Found]"
+                                                } else {
+                                                    "[Chrome Missing - Install Google Chrome]"
+                                                })
+                                                .small()
+                                                .strong()
+                                                .color(if self.snapshot.chrome_detected {
+                                                    STATUS_OK
+                                                } else {
+                                                    STATUS_DANGER
+                                                }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Plug & Play: Click '+ Add Profile' to link a Google account, then reload Antigravity IDE once.",
+                                                )
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                }
 
                                 if self.snapshot.slots.is_empty() {
                                     ui.add_space(20.0);

@@ -435,6 +435,7 @@ async fn circuit_breaker_slot_alert_and_connection_drop_requeue_seamlessly() {
                         error_code: None,
                         artifact_text: Some(art),
                         summary_text: Some("- recovered".into()),
+                        result_kind: None,
                     })
                     .unwrap();
                     write_native_frame(&mut w2, &res).await.unwrap();

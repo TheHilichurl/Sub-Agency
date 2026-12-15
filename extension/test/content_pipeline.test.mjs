@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
-import { executeWorkerJob } from "../dist/lib/contentPipeline.mjs";
+import { executeFollowupTurn, executeWorkerJob } from "../dist/lib/contentPipeline.mjs";
 import { computeSha256Hex } from "../dist/lib/delimiter.mjs";
 
 function createGeminiStyleDom(lang = "vi") {
@@ -196,4 +196,63 @@ test("NEEDS_HUMAN challenge in alert banner triggers immediate alert without byp
 
   assert.equal(res.ok, false);
   assert.equal(res.alert_reason, "NEEDS_HUMAN");
+});
+
+test("executeFollowupTurn ignores prior response and resolves only on new turn output", async () => {
+  const { dom } = createGeminiStyleDom("en");
+  const doc = dom.window.document;
+  const editor = doc.querySelector("rich-textarea .ql-editor");
+  const submitBtn = doc.querySelector("button.send-button");
+  const history = doc.querySelector("infinite-scroller.chat-history");
+
+  // Previous turn already in DOM
+  const prevMr = doc.createElement("model-response");
+  const prevMc = doc.createElement("message-content");
+  prevMc.textContent = `<blindbox_request job_id="job_mt" nonce="bbx_turn1"><read_file path="a.ts" /></blindbox_request>`;
+  prevMr.appendChild(prevMc);
+  history.appendChild(prevMr);
+
+  editor.addEventListener("input", () => {
+    setTimeout(() => submitBtn.removeAttribute("disabled"), 30);
+  });
+
+  submitBtn.addEventListener("click", () => {
+    setTimeout(() => {
+      const mr2 = doc.createElement("model-response");
+      const mc2 = doc.createElement("message-content");
+      mc2.textContent = `<blindbox_ops job_id="job_mt" nonce="bbx_turn2">
+<file_write path="a.ts" op="update">
+export const v = 2;
+</file_write>
+</blindbox_ops>
+<blindbox_summary nonce="bbx_turn2">
+- Updated a.ts cleanly
+</blindbox_summary>`;
+      mr2.appendChild(mc2);
+      history.appendChild(mr2);
+    }, 60);
+  });
+
+  const res = await executeFollowupTurn(
+    {
+      type: "FOLLOWUP_PROMPT",
+      slot_id: "slot_worker_01",
+      job_id: "job_mt",
+      prompt_text: "[REQUESTED CONTEXT]\n---\nFILE: a.ts\nexport const v = 1;",
+      delimiter_nonce: "bbx_turn2",
+      turn_index: 2,
+    },
+    {
+      win: dom.window,
+      debounceMs: 60,
+      malformedGraceMs: 400,
+      pollIntervalMs: 20,
+      timeoutMs: 2000,
+    }
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.result_kind, "ops");
+  assert.ok(res.artifact.includes('path="a.ts"'));
+  assert.equal(res.summary, "- Updated a.ts cleanly");
 });

@@ -1,0 +1,1419 @@
+use crate::blindbox::BlindboxPackager;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchHunk {
+    pub search: String,
+    pub replace: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CrudOp {
+    Write {
+        path: String,
+        op: String,
+        content: String,
+    },
+    Patch {
+        path: String,
+        hunks: Vec<PatchHunk>,
+    },
+    Delete {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkerContextRequest {
+    ReadFile {
+        path: String,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    },
+    ListDir {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CrudApplyReport {
+    pub backup_id: String,
+    pub dry_run: bool,
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub patched: Vec<String>,
+    pub deleted: Vec<String>,
+    pub renamed: Vec<String>,
+    pub diff_preview: String,
+}
+
+impl CrudApplyReport {
+    pub fn summary_badges(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.created {
+            out.push(format!("+ {p}"));
+        }
+        for p in &self.updated {
+            out.push(format!("~ {p}"));
+        }
+        for p in &self.patched {
+            out.push(format!("P {p}"));
+        }
+        for p in &self.renamed {
+            out.push(format!("R {p}"));
+        }
+        for p in &self.deleted {
+            out.push(format!("- {p}"));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupFileEntry {
+    pub rel_path: String,
+    pub existed: bool,
+    pub backup_rel: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    pub backup_id: String,
+    pub created_paths: Vec<String>,
+    pub entries: Vec<BackupFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyResult {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub output_excerpt: String,
+    pub duration_ms: u64,
+}
+
+fn parse_attrs(attr_str: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let bytes = attr_str.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+        {
+            i += 1;
+        }
+        if i == key_start {
+            i += 1;
+            continue;
+        }
+        let key = attr_str[key_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let val = attr_str[val_start..i].to_string();
+            map.insert(key, val);
+            if i < bytes.len() {
+                i += 1;
+            }
+        }
+    }
+    map
+}
+
+fn strip_single_outer_fence(raw: &str) -> String {
+    let mut s = raw;
+    if let Some(rest) = s.strip_prefix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('\n') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_suffix('\n') {
+        s = rest;
+    }
+
+    let trimmed = s.trim();
+    if trimmed.starts_with("```") && trimmed.ends_with("```") {
+        if let Some(first_nl) = trimmed.find('\n') {
+            let after_open = &trimmed[first_nl + 1..];
+            if let Some(last_fence) = after_open.rfind("\n```") {
+                if after_open[last_fence + 4..].trim().is_empty() {
+                    return after_open[..last_fence].to_string();
+                }
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn strip_edge_single_newline(raw: &str) -> String {
+    let mut s = raw;
+    if let Some(rest) = s.strip_prefix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('\n') {
+        s = rest;
+    }
+    let without_trailing_spaces_before_close = s.trim_end_matches([' ', '\t']);
+    if let Some(rest) = without_trailing_spaces_before_close.strip_suffix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = without_trailing_spaces_before_close.strip_suffix('\n') {
+        s = rest;
+    }
+    s.to_string()
+}
+
+fn unescape_crud_tags(raw: &str) -> String {
+    if raw.contains("&lt;file_") || raw.contains("&lt;read_file") || raw.contains("&lt;list_dir") {
+        let mut out = raw.replace("&quot;", "\"");
+        for tag in [
+            "blindbox_ops",
+            "blindbox_request",
+            "file_write",
+            "file_patch",
+            "file_delete",
+            "file_rename",
+            "search",
+            "replace",
+            "read_file",
+            "list_dir",
+        ] {
+            let open_pat = format!("&lt;{tag}");
+            let open_rep = format!("<{tag}");
+            out = out.replace(&open_pat, &open_rep);
+            let close_pat = format!("&lt;/{tag}&gt;");
+            let close_rep = format!("</{tag}>");
+            out = out.replace(&close_pat, &close_rep);
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+fn parse_patch_hunks(inner: &str) -> Result<Vec<PatchHunk>, String> {
+    let mut hunks = Vec::new();
+    let mut pos = 0;
+    while let Some(s_rel) = inner[pos..].find("<search>") {
+        let s_start = pos + s_rel + "<search>".len();
+        let Some(s_end_rel) = inner[s_start..].find("</search>") else {
+            return Err("unclosed <search> inside <file_patch>".into());
+        };
+        let s_end = s_start + s_end_rel;
+        let after_search = s_end + "</search>".len();
+
+        let Some(r_rel) = inner[after_search..].find("<replace>") else {
+            return Err("missing <replace> after <search> inside <file_patch>".into());
+        };
+        let r_start = after_search + r_rel + "<replace>".len();
+        let Some(r_end_rel) = inner[r_start..].find("</replace>") else {
+            return Err("unclosed <replace> inside <file_patch>".into());
+        };
+        let r_end = r_start + r_end_rel;
+
+        hunks.push(PatchHunk {
+            search: strip_edge_single_newline(&inner[s_start..s_end]),
+            replace: strip_edge_single_newline(&inner[r_start..r_end]),
+        });
+        pos = r_end + "</replace>".len();
+    }
+    if hunks.is_empty() {
+        return Err("<file_patch> contains no <search>/<replace> hunks".into());
+    }
+    Ok(hunks)
+}
+
+pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
+    let text = unescape_crud_tags(raw_xml);
+    let mut ops = Vec::new();
+    let mut cursor = 0usize;
+
+    let tags = ["<file_write", "<file_patch", "<file_delete", "<file_rename"];
+    while cursor < text.len() {
+        let next = tags
+            .iter()
+            .filter_map(|t| text[cursor..].find(t).map(|idx| (cursor + idx, *t)))
+            .min_by_key(|(idx, _)| *idx);
+
+        let Some((tag_start, tag_name)) = next else {
+            break;
+        };
+
+        let Some(gt_rel) = text[tag_start..].find('>') else {
+            return Err(format!("unclosed opening tag for {tag_name}"));
+        };
+        let gt_idx = tag_start + gt_rel;
+        let is_self_closing = gt_idx > tag_start && text.as_bytes()[gt_idx - 1] == b'/';
+        let attr_end = if is_self_closing { gt_idx - 1 } else { gt_idx };
+        let attrs = parse_attrs(&text[tag_start + tag_name.len()..attr_end]);
+
+        match tag_name {
+            "<file_write" => {
+                let Some(path) = attrs.get("path").cloned() else {
+                    return Err("<file_write> missing 'path' attribute".into());
+                };
+                let op = attrs
+                    .get("op")
+                    .cloned()
+                    .unwrap_or_else(|| "update".to_string());
+                if is_self_closing {
+                    ops.push(CrudOp::Write {
+                        path,
+                        op,
+                        content: String::new(),
+                    });
+                    cursor = gt_idx + 1;
+                } else {
+                    let body_start = gt_idx + 1;
+                    let Some(close_rel) = text[body_start..].find("</file_write>") else {
+                        return Err(format!("unclosed </file_write> for path '{path}'"));
+                    };
+                    let body_end = body_start + close_rel;
+                    let content = strip_single_outer_fence(&text[body_start..body_end]);
+                    ops.push(CrudOp::Write { path, op, content });
+                    cursor = body_end + "</file_write>".len();
+                }
+            }
+            "<file_patch" => {
+                let Some(path) = attrs.get("path").cloned() else {
+                    return Err("<file_patch> missing 'path' attribute".into());
+                };
+                if is_self_closing {
+                    return Err("<file_patch> cannot be self-closing".into());
+                }
+                let body_start = gt_idx + 1;
+                let Some(close_rel) = text[body_start..].find("</file_patch>") else {
+                    return Err(format!("unclosed </file_patch> for path '{path}'"));
+                };
+                let body_end = body_start + close_rel;
+                let hunks = parse_patch_hunks(&text[body_start..body_end])?;
+                ops.push(CrudOp::Patch { path, hunks });
+                cursor = body_end + "</file_patch>".len();
+            }
+            "<file_delete" => {
+                let Some(path) = attrs.get("path").cloned() else {
+                    return Err("<file_delete> missing 'path' attribute".into());
+                };
+                ops.push(CrudOp::Delete { path });
+                if is_self_closing {
+                    cursor = gt_idx + 1;
+                } else if let Some(close_rel) = text[gt_idx + 1..].find("</file_delete>") {
+                    cursor = gt_idx + 1 + close_rel + "</file_delete>".len();
+                } else {
+                    cursor = gt_idx + 1;
+                }
+            }
+            "<file_rename" => {
+                let Some(from) = attrs.get("from").cloned() else {
+                    return Err("<file_rename> missing 'from' attribute".into());
+                };
+                let Some(to) = attrs.get("to").cloned() else {
+                    return Err("<file_rename> missing 'to' attribute".into());
+                };
+                ops.push(CrudOp::Rename { from, to });
+                if is_self_closing {
+                    cursor = gt_idx + 1;
+                } else if let Some(close_rel) = text[gt_idx + 1..].find("</file_rename>") {
+                    cursor = gt_idx + 1 + close_rel + "</file_rename>".len();
+                } else {
+                    cursor = gt_idx + 1;
+                }
+            }
+            _ => {
+                cursor = gt_idx + 1;
+            }
+        }
+    }
+
+    if ops.is_empty() {
+        return Err("no valid CRUD operation tags found in <blindbox_ops>".into());
+    }
+    Ok(ops)
+}
+
+pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest>, String> {
+    let text = unescape_crud_tags(raw_xml);
+    let mut requests = Vec::new();
+    let mut cursor = 0usize;
+    let tags = ["<read_file", "<list_dir"];
+
+    while cursor < text.len() {
+        let next = tags
+            .iter()
+            .filter_map(|t| text[cursor..].find(t).map(|idx| (cursor + idx, *t)))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((tag_start, tag_name)) = next else {
+            break;
+        };
+        let Some(gt_rel) = text[tag_start..].find('>') else {
+            break;
+        };
+        let gt_idx = tag_start + gt_rel;
+        let is_self_closing = gt_idx > tag_start && text.as_bytes()[gt_idx - 1] == b'/';
+        let attr_end = if is_self_closing { gt_idx - 1 } else { gt_idx };
+        let attrs = parse_attrs(&text[tag_start + tag_name.len()..attr_end]);
+
+        match tag_name {
+            "<read_file" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    let start_line = attrs
+                        .get("start_line")
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                    let end_line = attrs
+                        .get("end_line")
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                    requests.push(WorkerContextRequest::ReadFile {
+                        path,
+                        start_line,
+                        end_line,
+                    });
+                }
+            }
+            "<list_dir" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    requests.push(WorkerContextRequest::ListDir { path });
+                }
+            }
+            _ => {}
+        }
+        cursor = gt_idx + 1;
+    }
+
+    if requests.is_empty() {
+        return Err("no valid <read_file> or <list_dir> tags found in <blindbox_request>".into());
+    }
+    Ok(requests)
+}
+
+pub fn normalize_rel_path(raw: &str, allow_root_dot: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if allow_root_dot {
+            return Ok(String::new());
+        }
+        return Err("path must not be empty".into());
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm.starts_with('/')
+        || norm.starts_with("//")
+        || (norm.len() >= 2 && norm.as_bytes()[1] == b':')
+    {
+        return Err(format!("absolute path '{raw}' is forbidden"));
+    }
+    let mut parts = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("traversal '..' in '{raw}' is forbidden"));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        if allow_root_dot {
+            return Ok(String::new());
+        }
+        return Err(format!("path '{raw}' resolves to workspace root"));
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn is_sensitive_or_reserved_path(rel_norm: &str) -> bool {
+    let lower = rel_norm.to_ascii_lowercase();
+    let first = lower.split('/').next().unwrap_or("");
+    if matches!(first, ".git" | ".blindbox" | "agent-workspace") {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    if file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+    {
+        return true;
+    }
+    false
+}
+
+pub fn matches_glob(pattern: &str, path: &str) -> bool {
+    let pat_norm = pattern.trim().replace('\\', "/");
+    let pat_norm = pat_norm.trim_start_matches("./");
+    let path_norm = path.trim().replace('\\', "/");
+    let path_norm = path_norm.trim_start_matches("./");
+
+    let pat_segs: Vec<&str> = pat_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path_norm.split('/').filter(|s| !s.is_empty()).collect();
+
+    fn seg_match(pat: &str, text: &str) -> bool {
+        if pat == "*" {
+            return true;
+        }
+        let p = pat.as_bytes();
+        let t = text.as_bytes();
+        let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+        dp[0][0] = true;
+        for i in 1..=p.len() {
+            if p[i - 1] == b'*' {
+                dp[i][0] = dp[i - 1][0];
+            }
+            for j in 1..=t.len() {
+                if p[i - 1] == b'*' {
+                    dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                } else if p[i - 1] == b'?' || p[i - 1].eq_ignore_ascii_case(&t[j - 1]) {
+                    dp[i][j] = dp[i - 1][j - 1];
+                }
+            }
+        }
+        dp[p.len()][t.len()]
+    }
+
+    fn rec(pat: &[&str], path: &[&str]) -> bool {
+        if pat.is_empty() {
+            return path.is_empty();
+        }
+        if pat[0] == "**" {
+            // ** matches zero or more path segments
+            if rec(&pat[1..], path) {
+                return true;
+            }
+            if !path.is_empty() && rec(pat, &path[1..]) {
+                return true;
+            }
+            return false;
+        }
+        if path.is_empty() {
+            return false;
+        }
+        if seg_match(pat[0], path[0]) {
+            rec(&pat[1..], &path[1..])
+        } else {
+            false
+        }
+    }
+
+    if pat_norm == "*" {
+        return !path_segs.is_empty();
+    }
+    rec(&pat_segs, &path_segs)
+}
+
+pub fn validate_crud_path(
+    workspace_root: &Path,
+    raw_path: &str,
+    allowed_patterns: &[String],
+) -> Result<(String, PathBuf), String> {
+    let rel = normalize_rel_path(raw_path, false)?;
+    if is_sensitive_or_reserved_path(&rel) {
+        return Err(format!(
+            "SCOPE_VIOLATION: access to sensitive or reserved path '{rel}' is forbidden"
+        ));
+    }
+    if allowed_patterns.is_empty() {
+        return Err(format!(
+            "SCOPE_VIOLATION: write_files scope is empty; cannot mutate '{rel}'"
+        ));
+    }
+    let allowed = allowed_patterns.iter().any(|pat| {
+        if let Ok(pat_norm) = normalize_rel_path(pat, false) {
+            matches_glob(&pat_norm, &rel) || pat_norm.eq_ignore_ascii_case(&rel)
+        } else {
+            pat.trim() == "*"
+        }
+    });
+    if !allowed {
+        return Err(format!(
+            "SCOPE_VIOLATION: path '{rel}' is outside permitted write_files scope ({})",
+            allowed_patterns.join(", ")
+        ));
+    }
+
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let candidate = canon_ws.join(&rel);
+    if candidate.exists() {
+        let canon_target = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("failed to resolve '{rel}': {e}"))?;
+        if !canon_target.starts_with(&canon_ws) {
+            return Err(format!("SCOPE_VIOLATION: '{rel}' escapes workspace root"));
+        }
+        return Ok((rel, canon_target));
+    }
+
+    // Verify nearest existing ancestor stays inside workspace root (prevents symlink escape)
+    let mut anc = candidate.parent();
+    while let Some(p) = anc {
+        if p.exists() {
+            let canon_anc =
+                std::fs::canonicalize(p).map_err(|e| format!("failed to resolve '{rel}': {e}"))?;
+            if !canon_anc.starts_with(&canon_ws) {
+                return Err(format!(
+                    "SCOPE_VIOLATION: parent of '{rel}' escapes workspace root"
+                ));
+            }
+            break;
+        }
+        anc = p.parent();
+    }
+
+    Ok((rel, candidate))
+}
+
+fn apply_patch_hunks_in_memory(
+    rel_path: &str,
+    original: &str,
+    hunks: &[PatchHunk],
+) -> Result<String, String> {
+    let mut current = original.to_string();
+    for (idx, h) in hunks.iter().enumerate() {
+        if let Some(pos) = current.find(&h.search) {
+            current.replace_range(pos..pos + h.search.len(), &h.replace);
+        } else {
+            let cur_lf = current.replace("\r\n", "\n");
+            let search_lf = h.search.replace("\r\n", "\n");
+            if let Some(pos) = cur_lf.find(&search_lf) {
+                let rep_lf = h.replace.replace("\r\n", "\n");
+                let mut next = cur_lf;
+                next.replace_range(pos..pos + search_lf.len(), &rep_lf);
+                current = if original.contains("\r\n") {
+                    next.replace('\n', "\r\n")
+                } else {
+                    next
+                };
+            } else {
+                let preview: String = h.search.chars().take(120).collect();
+                return Err(format!(
+                    "PATCH_MISMATCH: hunk #{} in '{}' not found (search starts with: {:?})",
+                    idx + 1,
+                    rel_path,
+                    preview
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+#[derive(Debug, Clone)]
+enum PlannedMutation {
+    WriteFile {
+        abs: PathBuf,
+        bytes: Vec<u8>,
+    },
+    DeleteFile {
+        abs: PathBuf,
+    },
+    RenameFile {
+        from_abs: PathBuf,
+        to_abs: PathBuf,
+    },
+}
+
+pub fn apply_crud_ops(
+    workspace_root: &Path,
+    job_id: &str,
+    ops: &[CrudOp],
+    allowed_patterns: &[String],
+    dry_run: bool,
+) -> Result<CrudApplyReport, String> {
+    if ops.is_empty() {
+        return Err("no CRUD operations supplied".into());
+    }
+
+    let mut report = CrudApplyReport {
+        backup_id: if dry_run {
+            String::new()
+        } else {
+            job_id.to_string()
+        },
+        dry_run,
+        ..Default::default()
+    };
+
+    let mut mutations = Vec::with_capacity(ops.len());
+    let mut touched_for_backup: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut created_candidates: BTreeSet<String> = BTreeSet::new();
+    let mut preview_lines = Vec::new();
+    // Keep virtual file text state for sequential ops hitting the same path in one batch
+    let mut virtual_contents: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+
+    for op in ops {
+        match op {
+            CrudOp::Write { path, op: op_kind, content } => {
+                let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
+                let existed = if let Some(cached) = virtual_contents.get(&rel) {
+                    cached.is_some()
+                } else {
+                    abs.exists()
+                };
+                if !existed {
+                    created_candidates.insert(rel.clone());
+                } else {
+                    touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
+                }
+                let bytes = content.as_bytes().to_vec();
+                virtual_contents.insert(rel.clone(), Some(bytes.clone()));
+                if existed && op_kind != "create" {
+                    report.updated.push(rel.clone());
+                    preview_lines.push(format!("~ update {rel} ({} bytes)", bytes.len()));
+                } else if !existed {
+                    report.created.push(rel.clone());
+                    preview_lines.push(format!("+ create {rel} ({} bytes)", bytes.len()));
+                } else {
+                    report.updated.push(rel.clone());
+                    preview_lines.push(format!("~ overwrite {rel} ({} bytes)", bytes.len()));
+                }
+                mutations.push(PlannedMutation::WriteFile {
+                    abs,
+                    bytes,
+                });
+            }
+            CrudOp::Patch { path, hunks } => {
+                let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
+                let orig_bytes = match virtual_contents.get(&rel) {
+                    Some(Some(b)) => b.clone(),
+                    Some(None) => {
+                        return Err(format!("PATCH_MISMATCH: '{rel}' was deleted earlier in batch"));
+                    }
+                    None => {
+                        if !abs.is_file() {
+                            return Err(format!(
+                                "PATCH_MISMATCH: target file '{rel}' does not exist"
+                            ));
+                        }
+                        std::fs::read(&abs)
+                            .map_err(|e| format!("failed to read '{rel}' for patch: {e}"))?
+                    }
+                };
+                let orig_str = String::from_utf8(orig_bytes)
+                    .map_err(|_| format!("cannot text-patch binary file '{rel}'"))?;
+                let next_str = apply_patch_hunks_in_memory(&rel, &orig_str, hunks)?;
+                touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
+                let next_bytes = next_str.into_bytes();
+                virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
+                report.patched.push(rel.clone());
+                preview_lines.push(format!("P patch {rel} ({} hunk(s))", hunks.len()));
+                mutations.push(PlannedMutation::WriteFile {
+                    abs,
+                    bytes: next_bytes,
+                });
+            }
+            CrudOp::Delete { path } => {
+                let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
+                let exists = match virtual_contents.get(&rel) {
+                    Some(opt) => opt.is_some(),
+                    None => abs.exists(),
+                };
+                if !exists {
+                    return Err(format!("DELETE_MISSING: target file '{rel}' does not exist"));
+                }
+                touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
+                virtual_contents.insert(rel.clone(), None);
+                report.deleted.push(rel.clone());
+                preview_lines.push(format!("- delete {rel}"));
+                mutations.push(PlannedMutation::DeleteFile { abs });
+            }
+            CrudOp::Rename { from, to } => {
+                let (from_rel, from_abs) = validate_crud_path(workspace_root, from, allowed_patterns)?;
+                let (to_rel, to_abs) = validate_crud_path(workspace_root, to, allowed_patterns)?;
+                let src_bytes = match virtual_contents.get(&from_rel) {
+                    Some(Some(b)) => b.clone(),
+                    Some(None) => {
+                        return Err(format!("RENAME_MISSING: source '{from_rel}' not found"));
+                    }
+                    None => {
+                        if !from_abs.is_file() {
+                            return Err(format!("RENAME_MISSING: source '{from_rel}' not found"));
+                        }
+                        std::fs::read(&from_abs)
+                            .map_err(|e| format!("failed to read '{from_rel}': {e}"))?
+                    }
+                };
+                touched_for_backup
+                    .entry(from_rel.clone())
+                    .or_insert_with(|| from_abs.clone());
+                if to_abs.exists() {
+                    touched_for_backup
+                        .entry(to_rel.clone())
+                        .or_insert_with(|| to_abs.clone());
+                } else {
+                    created_candidates.insert(to_rel.clone());
+                }
+                virtual_contents.insert(from_rel.clone(), None);
+                virtual_contents.insert(to_rel.clone(), Some(src_bytes));
+                report.renamed.push(format!("{from_rel} -> {to_rel}"));
+                preview_lines.push(format!("R rename {from_rel} -> {to_rel}"));
+                mutations.push(PlannedMutation::RenameFile {
+                    from_abs,
+                    to_abs,
+                });
+            }
+        }
+    }
+
+    report.diff_preview = preview_lines.join("\n");
+    if dry_run {
+        return Ok(report);
+    }
+
+    // Phase 2: Create hidden backup snapshot before touching disk
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(workspace_root)
+        .map_err(|e| format!("failed to prepare agent-workspace: {e}"))?;
+    let backup_dir = workspace_root
+        .join("agent-workspace")
+        .join("backups")
+        .join(job_id);
+    let files_backup_dir = backup_dir.join("files");
+    std::fs::create_dir_all(&files_backup_dir)
+        .map_err(|e| format!("failed to create backup dir: {e}"))?;
+
+    let manifest_path = backup_dir.join("manifest.json");
+    let existing_manifest: Option<BackupManifest> = if manifest_path.is_file() {
+        std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BackupManifest>(&s).ok())
+    } else {
+        None
+    };
+
+    let mut entries: Vec<BackupFileEntry> = existing_manifest
+        .as_ref()
+        .map(|m| m.entries.clone())
+        .unwrap_or_default();
+    let mut created_set: BTreeSet<String> = existing_manifest
+        .as_ref()
+        .map(|m| m.created_paths.iter().cloned().collect())
+        .unwrap_or_default();
+    let backed_up_set: BTreeSet<String> =
+        entries.iter().map(|e| e.rel_path.clone()).collect();
+
+    for c in created_candidates {
+        if !backed_up_set.contains(&c) {
+            created_set.insert(c);
+        }
+    }
+
+    for (rel, abs) in &touched_for_backup {
+        if created_set.contains(rel) || backed_up_set.contains(rel) {
+            // Preserve the true pre-job snapshot/created state across verify retry loops
+            continue;
+        }
+        if abs.is_file() {
+            let b_path = files_backup_dir.join(rel);
+            if let Some(parent) = b_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create backup subdir: {e}"))?;
+            }
+            std::fs::copy(abs, &b_path)
+                .map_err(|e| format!("failed to snapshot '{rel}' for backup: {e}"))?;
+            entries.push(BackupFileEntry {
+                rel_path: rel.clone(),
+                existed: true,
+                backup_rel: Some(rel.clone()),
+            });
+        }
+    }
+
+    let manifest = BackupManifest {
+        backup_id: job_id.to_string(),
+        created_paths: created_set.into_iter().collect(),
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("failed to serialize backup manifest: {e}"))?;
+    std::fs::write(&manifest_path, manifest_bytes)
+        .map_err(|e| format!("failed to write backup manifest: {e}"))?;
+
+    // Phase 3: Commit mutations; auto-rollback if any filesystem error happens midway
+    for m in mutations {
+        let res: Result<(), std::io::Error> = (|| match m {
+            PlannedMutation::WriteFile { abs, bytes, .. } => {
+                if let Some(parent) = abs.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&abs, &bytes)
+            }
+            PlannedMutation::DeleteFile { abs, .. } => {
+                if abs.exists() {
+                    std::fs::remove_file(&abs)
+                } else {
+                    Ok(())
+                }
+            }
+            PlannedMutation::RenameFile { from_abs, to_abs, .. } => {
+                if let Some(parent) = to_abs.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(&from_abs, &to_abs)
+            }
+        })();
+        if let Err(err) = res {
+            let _ = rollback_backup(workspace_root, job_id);
+            return Err(format!("CRUD commit failed (rolled back): {err}"));
+        }
+    }
+
+    let _ = report.created.len();
+    let _ = report.patched.len();
+    Ok(report)
+}
+
+pub fn rollback_backup(workspace_root: &Path, job_id: &str) -> Result<Vec<String>, String> {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let backup_dir = canon_ws
+        .join("agent-workspace")
+        .join("backups")
+        .join(job_id);
+    let manifest_path = backup_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(format!("no backup manifest found for job '{job_id}'"));
+    }
+
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read backup manifest: {e}"))?;
+    let manifest: BackupManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt backup manifest: {e}"))?;
+
+    let mut restored = Vec::new();
+    for created_rel in &manifest.created_paths {
+        if let Ok(rel) = normalize_rel_path(created_rel, false) {
+            let target = canon_ws.join(&rel);
+            if target.is_file() {
+                std::fs::remove_file(&target)
+                    .map_err(|e| format!("failed to remove created file '{rel}': {e}"))?;
+                restored.push(format!("- {rel}"));
+            }
+        }
+    }
+
+    let files_dir = backup_dir.join("files");
+    for entry in &manifest.entries {
+        if !entry.existed {
+            continue;
+        }
+        let Some(b_rel) = &entry.backup_rel else {
+            continue;
+        };
+        let src = files_dir.join(b_rel);
+        let dst = canon_ws.join(&entry.rel_path);
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to recreate parent for '{}': {e}", entry.rel_path))?;
+            }
+            std::fs::copy(&src, &dst)
+                .map_err(|e| format!("failed to restore '{}': {e}", entry.rel_path))?;
+            restored.push(format!("~ {}", entry.rel_path));
+        }
+    }
+
+    Ok(restored)
+}
+
+pub fn fulfill_worker_requests(
+    workspace_root: &Path,
+    requests: &[WorkerContextRequest],
+    max_total_bytes: usize,
+) -> String {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut out = String::from("[REQUESTED CONTEXT]\n");
+    let mut used_bytes = 0usize;
+
+    for req in requests {
+        if used_bytes >= max_total_bytes {
+            out.push_str("\n[Note: context budget reached; remaining requests omitted]\n");
+            break;
+        }
+        match req {
+            WorkerContextRequest::ReadFile {
+                path,
+                start_line,
+                end_line,
+            } => {
+                let rel = match normalize_rel_path(path, false) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        out.push_str(&format!("\n--- READ_FILE {path} ERROR: {e} ---\n"));
+                        continue;
+                    }
+                };
+                if is_sensitive_or_reserved_path(&rel) {
+                    out.push_str(&format!(
+                        "\n--- READ_FILE {rel} ERROR: sensitive/reserved path blocked ---\n"
+                    ));
+                    continue;
+                }
+                let abs = canon_ws.join(&rel);
+                let canon_file = match std::fs::canonicalize(&abs) {
+                    Ok(c) if c.starts_with(&canon_ws) => c,
+                    _ => {
+                        out.push_str(&format!("\n--- READ_FILE {rel} ERROR: file not found ---\n"));
+                        continue;
+                    }
+                };
+                match std::fs::read(&canon_file) {
+                    Ok(bytes) => {
+                        if bytes.iter().take(1024).any(|b| *b == 0) {
+                            out.push_str(&format!(
+                                "\n--- READ_FILE {rel}: [binary file, {} bytes skipped] ---\n",
+                                bytes.len()
+                            ));
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        let lines: Vec<&str> = text.lines().collect();
+                        let s = start_line.unwrap_or(1).max(1);
+                        let e = end_line.unwrap_or(lines.len()).min(lines.len());
+                        let mut snippet = String::new();
+                        if s <= e && !lines.is_empty() {
+                            for (idx, line) in lines[s - 1..e].iter().enumerate() {
+                                snippet.push_str(&format!("{}: {}\n", s + idx, line));
+                                if snippet.len() + used_bytes >= max_total_bytes {
+                                    snippet.push_str("...[truncated]...\n");
+                                    break;
+                                }
+                            }
+                        }
+                        used_bytes += snippet.len();
+                        out.push_str(&format!(
+                            "\n--- FILE: {rel} (lines {s}..{e} of {}) ---\n{snippet}",
+                            lines.len()
+                        ));
+                    }
+                    Err(err) => {
+                        out.push_str(&format!("\n--- READ_FILE {rel} ERROR: {err} ---\n"));
+                    }
+                }
+            }
+            WorkerContextRequest::ListDir { path } => {
+                let rel = match normalize_rel_path(path, true) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        out.push_str(&format!("\n--- LIST_DIR {path} ERROR: {e} ---\n"));
+                        continue;
+                    }
+                };
+                if !rel.is_empty() && is_sensitive_or_reserved_path(&rel) {
+                    out.push_str(&format!(
+                        "\n--- LIST_DIR {rel} ERROR: sensitive/reserved directory blocked ---\n"
+                    ));
+                    continue;
+                }
+                let abs = if rel.is_empty() {
+                    canon_ws.clone()
+                } else {
+                    canon_ws.join(&rel)
+                };
+                let label = if rel.is_empty() { "." } else { &rel };
+                match std::fs::read_dir(&abs) {
+                    Ok(rd) => {
+                        let mut items = Vec::new();
+                        for entry in rd.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if name == ".git" || name == ".blindbox" || name == "agent-workspace" {
+                                continue;
+                            }
+                            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                            items.push(if is_dir { format!("{name}/") } else { name });
+                        }
+                        items.sort();
+                        let joined = items.join("\n");
+                        used_bytes += joined.len();
+                        out.push_str(&format!("\n--- DIR: {label} ---\n{joined}\n"));
+                    }
+                    Err(err) => {
+                        out.push_str(&format!("\n--- LIST_DIR {label} ERROR: {err} ---\n"));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | "agent-workspace"
+            | ".blindbox"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+    )
+}
+
+pub fn scan_workspace(
+    workspace_root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> serde_json::Value {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let max_d = max_depth.clamp(1, 10);
+    let max_e = max_entries.clamp(20, 2000);
+
+    let mut lines = Vec::new();
+    let mut total_files = 0usize;
+    let mut truncated = false;
+
+    fn walk(
+        dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        max_d: usize,
+        max_e: usize,
+        lines: &mut Vec<String>,
+        total_files: &mut usize,
+        truncated: &mut bool,
+    ) {
+        if *truncated || depth > max_d {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<(String, PathBuf, bool)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if is_dir && should_skip_scan_dir(&name) {
+                    return None;
+                }
+                if !is_dir && is_sensitive_or_reserved_path(&name) {
+                    return None;
+                }
+                Some((name, e.path(), is_dir))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        for (name, path, is_dir) in entries {
+            if lines.len() >= max_e {
+                *truncated = true;
+                return;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if is_dir {
+                lines.push(format!("{rel}/"));
+                if depth < max_d {
+                    walk(
+                        &path,
+                        &rel,
+                        depth + 1,
+                        max_d,
+                        max_e,
+                        lines,
+                        total_files,
+                        truncated,
+                    );
+                }
+            } else {
+                *total_files += 1;
+                lines.push(rel);
+            }
+        }
+    }
+
+    walk(
+        &canon_ws,
+        "",
+        1,
+        max_d,
+        max_e,
+        &mut lines,
+        &mut total_files,
+        &mut truncated,
+    );
+
+    json!({
+        "root": canon_ws.to_string_lossy().to_string(),
+        "total_files": total_files,
+        "returned_entries": lines.len(),
+        "truncated": truncated,
+        "tree_text": lines.join("\n"),
+    })
+}
+
+pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u64) -> VerifyResult {
+    let start = Instant::now();
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return VerifyResult {
+            command: String::new(),
+            passed: true,
+            exit_code: 0,
+            output_excerpt: String::new(),
+            duration_ms: 0,
+        };
+    }
+
+    #[cfg(windows)]
+    let mut command = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = tokio::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", trimmed]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", trimmed]);
+        c
+    };
+
+    command.current_dir(workspace_root);
+    command.kill_on_drop(true);
+
+    let fut = command.output();
+    let timeout = tokio::time::Duration::from_secs(timeout_sec.max(5));
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(out)) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let excerpt: String = combined.chars().take(4096).collect();
+            VerifyResult {
+                command: trimmed.to_string(),
+                passed: out.status.success(),
+                exit_code: out.status.code().unwrap_or(-1),
+                output_excerpt: excerpt,
+                duration_ms: start.elapsed().as_millis() as u64,
+            }
+        }
+        Ok(Err(err)) => VerifyResult {
+            command: trimmed.to_string(),
+            passed: false,
+            exit_code: -1,
+            output_excerpt: format!("failed to spawn verify command: {err}"),
+            duration_ms: start.elapsed().as_millis() as u64,
+        },
+        Err(_) => VerifyResult {
+            command: trimmed.to_string(),
+            passed: false,
+            exit_code: -2,
+            output_excerpt: format!("verify command timed out after {}s", timeout_sec.max(5)),
+            duration_ms: start.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_parse_ops_write_patch_rename_delete() {
+        let xml = r#"
+<file_write path="src/hello.ts" op="create">
+```ts
+export const x = 42;
+```
+</file_write>
+<file_patch path="src/app.ts">
+  <search>
+const a = 1;
+  </search>
+  <replace>
+const a = 2;
+  </replace>
+</file_patch>
+<file_rename from="src/old.ts" to="src/new.ts" />
+<file_delete path="src/dead.ts" />
+"#;
+        let ops = parse_blindbox_ops(xml).expect("parse ops");
+        assert_eq!(ops.len(), 4);
+        assert_eq!(
+            ops[0],
+            CrudOp::Write {
+                path: "src/hello.ts".into(),
+                op: "create".into(),
+                content: "export const x = 42;".into(),
+            }
+        );
+        assert_eq!(
+            ops[1],
+            CrudOp::Patch {
+                path: "src/app.ts".into(),
+                hunks: vec![PatchHunk {
+                    search: "const a = 1;".into(),
+                    replace: "const a = 2;".into(),
+                }],
+            }
+        );
+        assert_eq!(
+            ops[2],
+            CrudOp::Rename {
+                from: "src/old.ts".into(),
+                to: "src/new.ts".into(),
+            }
+        );
+        assert_eq!(
+            ops[3],
+            CrudOp::Delete {
+                path: "src/dead.ts".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_requests() {
+        let xml = r#"<read_file path="src/main.rs" start_line="10" end_line="25" /><list_dir path="src" />"#;
+        let reqs = parse_blindbox_requests(xml).expect("parse requests");
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0],
+            WorkerContextRequest::ReadFile {
+                path: "src/main.rs".into(),
+                start_line: Some(10),
+                end_line: Some(25),
+            }
+        );
+        assert_eq!(
+            reqs[1],
+            WorkerContextRequest::ListDir { path: "src".into() }
+        );
+    }
+
+    #[test]
+    fn test_glob_and_scope_guard() {
+        assert!(matches_glob("src/**", "src/a.ts"));
+        assert!(matches_glob("src/**", "src/ui/nav/Header.tsx"));
+        assert!(!matches_glob("src/**", "tests/a.ts"));
+        assert!(matches_glob("src/*.ts", "src/index.ts"));
+        assert!(!matches_glob("src/*.ts", "src/sub/index.ts"));
+
+        let tmp = TempDir::new().unwrap();
+        let allowed = vec!["src/**".to_string()];
+        assert!(validate_crud_path(tmp.path(), "src/app.ts", &allowed).is_ok());
+        assert!(validate_crud_path(tmp.path(), "../escape.ts", &allowed).is_err());
+        assert!(validate_crud_path(tmp.path(), ".env", &["*".into()]).is_err());
+        assert!(validate_crud_path(tmp.path(), ".git/config", &["*".into()]).is_err());
+        assert!(validate_crud_path(tmp.path(), "README.md", &allowed).is_err());
+    }
+
+    #[test]
+    fn test_apply_dry_run_and_rollback() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/app.ts"), "const ver = 1;\nconsole.log(ver);\n").unwrap();
+        std::fs::write(ws.join("src/unused.ts"), "export const dead = true;\n").unwrap();
+
+        let ops = vec![
+            CrudOp::Write {
+                path: "src/new.ts".into(),
+                op: "create".into(),
+                content: "export const hi = 'hello';\n".into(),
+            },
+            CrudOp::Patch {
+                path: "src/app.ts".into(),
+                hunks: vec![PatchHunk {
+                    search: "const ver = 1;".into(),
+                    replace: "const ver = 2;".into(),
+                }],
+            },
+            CrudOp::Delete {
+                path: "src/unused.ts".into(),
+            },
+        ];
+        let scope = vec!["src/**".to_string()];
+
+        let dry = apply_crud_ops(ws, "job_t1", &ops, &scope, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.created, vec!["src/new.ts"]);
+        assert!(!ws.join("src/new.ts").exists());
+
+        let applied = apply_crud_ops(ws, "job_t1", &ops, &scope, false).unwrap();
+        assert!(!applied.dry_run);
+        assert_eq!(applied.backup_id, "job_t1");
+        assert!(ws.join("src/new.ts").is_file());
+        assert!(!ws.join("src/unused.ts").exists());
+        assert!(std::fs::read_to_string(ws.join("src/app.ts"))
+            .unwrap()
+            .contains("const ver = 2;"));
+
+        let restored = rollback_backup(ws, "job_t1").unwrap();
+        assert!(!restored.is_empty());
+        assert!(!ws.join("src/new.ts").exists());
+        assert!(ws.join("src/unused.ts").is_file());
+        assert!(std::fs::read_to_string(ws.join("src/app.ts"))
+            .unwrap()
+            .contains("const ver = 1;"));
+    }
+
+    #[tokio::test]
+    async fn test_scan_and_verify_command() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        std::fs::write(ws.join("src/index.ts"), "export {};").unwrap();
+        std::fs::write(ws.join("node_modules/pkg/index.js"), "ignored").unwrap();
+
+        let scan = scan_workspace(ws, 4, 100);
+        let tree = scan.get("tree_text").and_then(|v| v.as_str()).unwrap();
+        assert!(tree.contains("src/index.ts"));
+        assert!(!tree.contains("node_modules"));
+
+        let ok = run_verify_command(ws, "echo verify_ok", 10).await;
+        assert!(ok.passed);
+        assert!(ok.output_excerpt.contains("verify_ok"));
+
+        let fail = run_verify_command(ws, "exit 3", 10).await;
+        assert!(!fail.passed);
+    }
+}
