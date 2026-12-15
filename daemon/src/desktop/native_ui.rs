@@ -612,6 +612,7 @@ impl BridgeUiService {
     }
 
     pub fn request_app_quit(&self) {
+        let _ = std::fs::write(self.bridge_root.join("manual_quit.flag"), b"1");
         let _ = self.shutdown_tx.send(true);
     }
 }

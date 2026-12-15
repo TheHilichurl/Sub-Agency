@@ -151,6 +151,9 @@ async fn connect_or_autostart_pipe(
                 tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
             }
             Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
+                if resolve_app_data_dir().join("manual_quit.flag").exists() {
+                    return Err(e);
+                }
                 if !spawned {
                     spawned = true;
                     let exe = std::env::current_exe()?;
@@ -762,6 +765,10 @@ fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let no_tray = args.iter().any(|a| a == "--no-tray")
         || std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() == Some("1");
     let is_background = args.iter().any(|a| a == "--background");
+
+    if !is_background {
+        let _ = std::fs::remove_file(resolve_app_data_dir().join("manual_quit.flag"));
+    }
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
         if !no_tray && !is_background {
