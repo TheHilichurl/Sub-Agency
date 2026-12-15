@@ -10,7 +10,7 @@ use blindbox_broker::broker::{BoxFuture, Broker, NoopTransport, SlotLauncher};
 use blindbox_broker::config::{
     ConfigManager, LoadBalancingMode, RuntimeConfig, SlotDefinition, SlotsConfig, SystemConfig,
 };
-use blindbox_broker::desktop::native_ui::{AddProfileParams, BridgeUiService};
+use blindbox_broker::desktop::native_ui::{AddProfileParams, BridgeUiService, AVAILABLE_MODELS};
 use blindbox_broker::desktop::profiles::discover_browser_profiles;
 use blindbox_broker::desktop::tray::OperatorController;
 use blindbox_broker::lock::FileLockManager;
@@ -448,6 +448,22 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
     assert_eq!(q.status, QuotaStatus::Low);
     assert_eq!(q.remaining_percent, Some(18.0));
     assert_eq!(q.active_model.as_deref(), Some("2.5 Pro"));
+
+    assert!(AVAILABLE_MODELS.contains(&"Neon High"));
+    let svc_neon = svc.clone();
+    tokio::task::spawn_blocking(move || {
+        svc_neon.set_selected_model("Neon High").unwrap();
+    })
+    .await
+    .unwrap();
+    let neon_frame = read_native_frame(&mut pr_reader, DEFAULT_MAX_NATIVE_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    match serde_json::from_slice::<DaemonToExtMessage>(&neon_frame).unwrap() {
+        DaemonToExtMessage::SetModel { model, .. } => assert_eq!(model, "Neon High"),
+        other => panic!("expected SetModel Neon High, got {other:?}"),
+    }
 
     // Close IDLE Chrome pipe -> transitions to OFFLINE (NOT QUARANTINED)
     drop(pr_reader);

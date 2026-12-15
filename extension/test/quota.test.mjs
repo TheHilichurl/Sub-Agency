@@ -125,3 +125,38 @@ test("selectModel switches Gemini model picker and reports active_model", async 
   const q = detectQuotaFromDocument(doc);
   assert.equal(q.active_model, "2.5 Pro");
 });
+
+test("selectModel supports Neon High, Neon Low, and Carbon tiers accurately", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <bard-mode-switcher>
+          <button data-test-id="bard-mode-menu-button">Gemini 4 Neon (Low)</button>
+        </bard-mode-switcher>
+        <div role="menu">
+          <div role="menuitem" id="opt-neon-low">Gemini 4 Neon (Low)</div>
+          <div role="menuitem" id="opt-neon-high">Gemini 4 Neon (High)</div>
+          <div role="menuitem" id="opt-carbon">Gemini 4 Carbon</div>
+        </div>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const picker = doc.querySelector("button[data-test-id='bard-mode-menu-button']");
+  doc.getElementById("opt-neon-high").addEventListener("click", () => {
+    picker.textContent = "Gemini 4 Neon (High)";
+  });
+  doc.getElementById("opt-carbon").addEventListener("click", () => {
+    picker.textContent = "Gemini 4 Carbon";
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+
+  assert.equal(await adapter.selectModel("Neon High"), true);
+  assert.equal(adapter.getActiveModelName(), "Gemini 4 Neon (High)");
+
+  assert.equal(await adapter.selectModel("Carbon"), true);
+  assert.equal(adapter.getActiveModelName(), "Gemini 4 Carbon");
+});

@@ -22,8 +22,42 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-pub const AVAILABLE_MODELS: &[&str] = &["Auto", "Gemini 2.5 Pro", "Gemini 2.5 Flash", "Thinking"];
+pub const AVAILABLE_MODELS: &[&str] = &[
+    "Auto",
+    "Neon High",
+    "Neon Medium",
+    "Neon Low",
+    "Carbon",
+    "Hydrogen",
+    "Gemini 2.5 Pro",
+    "Gemini 2.5 Flash",
+    "Thinking",
+];
 pub const AVAILABLE_ROLES: &[&str] = &["coder", "architect", "debugger", "reviewer"];
+
+// Purple Onyx Palette
+const BG_ONYX: egui::Color32 = egui::Color32::from_rgb(10, 9, 16);
+const PANEL_ONYX: egui::Color32 = egui::Color32::from_rgb(15, 13, 24);
+const CARD_ONYX: egui::Color32 = egui::Color32::from_rgb(21, 18, 34);
+const SUBCARD_ONYX: egui::Color32 = egui::Color32::from_rgb(28, 24, 45);
+const EXTREME_ONYX: egui::Color32 = egui::Color32::from_rgb(13, 11, 21);
+const FAINT_ONYX: egui::Color32 = egui::Color32::from_rgb(26, 22, 42);
+const BORDER_AMETHYST: egui::Color32 = egui::Color32::from_rgb(52, 43, 82);
+const BORDER_HOVER: egui::Color32 = egui::Color32::from_rgb(124, 88, 210);
+const BTN_IDLE: egui::Color32 = egui::Color32::from_rgb(36, 30, 58);
+const BTN_HOVER: egui::Color32 = egui::Color32::from_rgb(52, 42, 86);
+const BTN_ACTIVE: egui::Color32 = egui::Color32::from_rgb(69, 55, 114);
+const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(124, 58, 237);
+const ACCENT_PURPLE_DEEP: egui::Color32 = egui::Color32::from_rgb(91, 33, 182);
+const ACCENT_LAVENDER: egui::Color32 = egui::Color32::from_rgb(196, 181, 253);
+const ACCENT_VIOLET_SOFT: egui::Color32 = egui::Color32::from_rgb(167, 139, 250);
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(243, 240, 255);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(157, 149, 184);
+const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(52, 211, 153);
+const STATUS_OK_DARK: egui::Color32 = egui::Color32::from_rgb(22, 92, 74);
+const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
+const STATUS_DANGER: egui::Color32 = egui::Color32::from_rgb(244, 63, 94);
+const STATUS_DANGER_DARK: egui::Color32 = egui::Color32::from_rgb(127, 29, 58);
 
 #[derive(Clone)]
 pub struct NativeUiControl {
@@ -532,14 +566,66 @@ fn configure_vietnamese_fonts(ctx: &egui::Context) {
 fn configure_dark_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.window_fill = egui::Color32::from_rgb(11, 13, 16);
-    style.visuals.panel_fill = egui::Color32::from_rgb(15, 19, 24);
-    style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(19, 23, 29);
+    style.visuals.override_text_color = Some(TEXT_PRIMARY);
+    style.visuals.window_fill = BG_ONYX;
+    style.visuals.panel_fill = PANEL_ONYX;
+    style.visuals.extreme_bg_color = EXTREME_ONYX;
+    style.visuals.faint_bg_color = FAINT_ONYX;
+    style.visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_AMETHYST);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(10);
+
+    style.visuals.selection.bg_fill = ACCENT_PURPLE_DEEP;
+    style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_LAVENDER);
+
+    style.visuals.widgets.noninteractive.bg_fill = CARD_ONYX;
+    style.visuals.widgets.noninteractive.weak_bg_fill = CARD_ONYX;
     style.visuals.widgets.noninteractive.bg_stroke =
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(35, 42, 52));
-    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(31, 38, 48);
-    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(41, 52, 66);
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        egui::Stroke::new(1.0_f32, BORDER_AMETHYST);
+    style.visuals.widgets.noninteractive.fg_stroke =
+        egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+    style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+
+    style.visuals.widgets.inactive.bg_fill = BTN_IDLE;
+    style.visuals.widgets.inactive.weak_bg_fill = BTN_IDLE;
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_AMETHYST);
+    style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+
+    style.visuals.widgets.hovered.bg_fill = BTN_HOVER;
+    style.visuals.widgets.hovered.weak_bg_fill = BTN_HOVER;
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_HOVER);
+    style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+
+    style.visuals.widgets.active.bg_fill = BTN_ACTIVE;
+    style.visuals.widgets.active.weak_bg_fill = BTN_ACTIVE;
+    style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_LAVENDER);
+    style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(18.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(13.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(11.5, egui::FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(12.0, egui::FontFamily::Monospace),
+    );
+
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     ctx.set_style(style);
 }
 
@@ -763,30 +849,46 @@ impl SubAgentsBridgeApp {
 
 fn state_color(state: SlotState) -> egui::Color32 {
     match state {
-        SlotState::Idle => egui::Color32::from_rgb(126, 231, 135),
+        SlotState::Idle => STATUS_OK,
         SlotState::Busy | SlotState::Waking | SlotState::Recycling | SlotState::Cooldown => {
-            egui::Color32::from_rgb(125, 211, 252)
+            ACCENT_LAVENDER
         }
-        SlotState::Hibernated | SlotState::Offline => egui::Color32::from_rgb(139, 148, 158),
-        SlotState::Quarantined => egui::Color32::from_rgb(255, 123, 114),
+        SlotState::Hibernated | SlotState::Offline => TEXT_MUTED,
+        SlotState::Quarantined => STATUS_DANGER,
     }
 }
 
 fn quota_color(status: QuotaStatus) -> egui::Color32 {
     match status {
-        QuotaStatus::Ok => egui::Color32::from_rgb(46, 160, 67),
-        QuotaStatus::Low => egui::Color32::from_rgb(210, 153, 34),
-        QuotaStatus::Exhausted => egui::Color32::from_rgb(248, 81, 73),
-        QuotaStatus::Unknown => egui::Color32::from_rgb(139, 148, 158),
+        QuotaStatus::Ok => ACCENT_PURPLE,
+        QuotaStatus::Low => STATUS_WARN,
+        QuotaStatus::Exhausted => STATUS_DANGER,
+        QuotaStatus::Unknown => TEXT_MUTED,
     }
 }
 
 fn card_frame() -> egui::Frame {
     egui::Frame::group(&egui::Style::default())
-        .fill(egui::Color32::from_rgb(19, 23, 29))
-        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(35, 42, 52)))
+        .fill(CARD_ONYX)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(14))
+}
+
+fn subcard_frame() -> egui::Frame {
+    egui::Frame::group(&egui::Style::default())
+        .fill(SUBCARD_ONYX)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
         .corner_radius(8.0)
-        .inner_margin(egui::Margin::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{prefix}...")
 }
 
 impl eframe::App for SubAgentsBridgeApp {
@@ -823,13 +925,17 @@ impl eframe::App for SubAgentsBridgeApp {
                         ui.set_max_width(660.0);
                         card_frame().show(ui, |ui| {
                             ui.set_min_width(620.0);
-                            ui.heading("Sub-Agents_Bridge — Thiết lập Lần Đầu (Single-App)");
+                            ui.heading(
+                                egui::RichText::new("Sub-Agents_Bridge — Thiết lập Lần Đầu (Single-App)")
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                            );
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(
                                     "Ứng dụng cần được cấp quyền 1 thư mục riêng trên ổ C:\\ để tự động giải nén Extension Chrome, lưu danh sách Profile, đăng ký Native Messaging Host (HKCU), cấu hình Antigravity MCP và bật tự động điều phối Sub-Agents.",
                                 )
-                                .color(egui::Color32::from_rgb(201, 209, 217)),
+                                .color(TEXT_MUTED),
                             );
                             ui.add_space(12.0);
                             ui.label(
@@ -838,10 +944,10 @@ impl eframe::App for SubAgentsBridgeApp {
                             );
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [470.0, 28.0],
+                                    [470.0, 30.0],
                                     egui::TextEdit::singleline(&mut setup.folder_input),
                                 );
-                                if ui.add_sized([128.0, 28.0], egui::Button::new("Chọn thư mục...")).clicked() {
+                                if ui.add_sized([128.0, 30.0], egui::Button::new("Chọn thư mục...")).clicked() {
                                     if let Some(picked) = browse_windows_folder(&setup.folder_input) {
                                         setup.folder_input = picked;
                                         setup.error_msg.clear();
@@ -856,13 +962,13 @@ impl eframe::App for SubAgentsBridgeApp {
                                     PINNED_EXTENSION_ID
                                 ))
                                 .small()
-                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                                .color(TEXT_MUTED),
                             );
                             if !setup.error_msg.is_empty() {
                                 ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(&setup.error_msg)
-                                        .color(egui::Color32::from_rgb(248, 81, 73)),
+                                        .color(STATUS_DANGER),
                                 );
                             }
                             ui.add_space(14.0);
@@ -871,7 +977,7 @@ impl eframe::App for SubAgentsBridgeApp {
                                     egui::RichText::new("Cấp quyền thư mục & Tự động Setup Extension")
                                         .strong(),
                                 )
-                                .fill(egui::Color32::from_rgb(24, 92, 42));
+                                .fill(ACCENT_PURPLE);
                                 if ui.add_sized([340.0, 34.0], primary).clicked() {
                                     match validate_c_drive_folder(&setup.folder_input) {
                                         Ok(chosen) => {
@@ -939,14 +1045,25 @@ impl eframe::App for SubAgentsBridgeApp {
 impl RunningState {
     fn render_dashboard(&mut self, ctx: &egui::Context, control: &NativeUiControl) {
         egui::TopBottomPanel::top("top_header")
-            .exact_height(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL_ONYX)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .exact_height(48.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.heading("Sub-Agents_Bridge");
+                    ui.label(
+                        egui::RichText::new("Sub-Agents_Bridge")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("Chrome-Only Desktop Bridge • Native UI")
-                            .color(egui::Color32::from_rgb(139, 148, 158))
+                        egui::RichText::new("Chrome-Only • Purple Onyx")
+                            .color(ACCENT_VIOLET_SOFT)
                             .small(),
                     );
                     ui.separator();
@@ -956,41 +1073,54 @@ impl RunningState {
                         .iter()
                         .filter(|s| s.state != SlotState::Offline)
                         .count();
-                    ui.label(format!(
-                        "Tài khoản: {}/{} Online | Model: {}",
-                        online_cnt,
-                        self.snapshot.slots.len(),
-                        self.snapshot.selected_model
-                    ));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Tài khoản: {}/{} Online  •  Model: {}",
+                            online_cnt,
+                            self.snapshot.slots.len(),
+                            self.snapshot.selected_model
+                        ))
+                        .color(TEXT_PRIMARY),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Thoát hẳn").clicked() {
+                        if ui
+                            .add_sized([86.0, 28.0], egui::Button::new("Thoát hẳn"))
+                            .clicked()
+                        {
                             control.request_shutdown();
                             self.svc.request_app_quit();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui.button("Thu xuống Tray").clicked() {
+                        if ui
+                            .add_sized([116.0, 28.0], egui::Button::new("Thu xuống Tray"))
+                            .clicked()
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         }
                         if !self.toast.is_empty() {
+                            let short_toast = truncate_chars(&self.toast, 54);
                             ui.label(
-                                egui::RichText::new(&self.toast)
-                                    .color(egui::Color32::from_rgb(56, 189, 248))
+                                egui::RichText::new(short_toast)
+                                    .color(ACCENT_LAVENDER)
                                     .small(),
-                            );
+                            )
+                            .on_hover_text(&self.toast);
                         }
                     });
                 });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_ONYX).inner_margin(egui::Margin::same(12)))
+            .show(ctx, |ui| {
             let avail = ui.available_size();
-            let gap = 10.0;
+            let gap = 12.0;
             // Exact 3/7 Horizontal split (30% left / 70% right)
-            let left_w = ((avail.x - gap) * 0.30).max(260.0);
-            let right_w = (avail.x - gap - left_w).max(380.0);
+            let left_w = ((avail.x - gap) * 0.30).max(270.0);
+            let right_w = (avail.x - gap - left_w).max(400.0);
             // Exact 6/4 Vertical split (60% top / 40% bottom)
-            let top_h = ((avail.y - gap) * 0.60).max(200.0);
-            let bot_h = (avail.y - gap - top_h).max(150.0);
+            let top_h = ((avail.y - gap) * 0.60).max(220.0);
+            let bot_h = (avail.y - gap - top_h).max(160.0);
 
             ui.horizontal_top(|ui| {
                 // LEFT COLUMN (30% width)
@@ -1003,182 +1133,216 @@ impl RunningState {
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             card_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2(left_w - 26.0, top_h - 26.0));
-                                ui.label(egui::RichText::new("ĐIỀU KHIỂN & MODEL").strong());
+                                ui.set_min_size(egui::vec2(left_w - 30.0, top_h - 30.0));
+                                let inner_w = (left_w - 32.0).max(220.0);
+                                let half_w = ((inner_w - 8.0) / 2.0).max(100.0);
+
+                                ui.label(
+                                    egui::RichText::new("ĐIỀU KHIỂN & MODEL")
+                                        .color(ACCENT_LAVENDER)
+                                        .strong(),
+                                );
                                 ui.separator();
 
-                                let master_on = self.snapshot.master_switch;
-                                let m_btn = egui::Button::new(if master_on {
-                                    "Master Switch: ON (Đang chạy)"
-                                } else {
-                                    "Master Switch: OFF (Tạm dừng)"
-                                })
-                                .fill(if master_on {
-                                    egui::Color32::from_rgb(24, 92, 42)
-                                } else {
-                                    egui::Color32::from_rgb(110, 34, 34)
-                                });
-                                if ui.add_sized([left_w - 32.0, 30.0], m_btn).clicked() {
-                                    match self.svc.set_master_switch(!master_on) {
-                                        Ok(_) => {
-                                            self.toast = "Đã đổi Master Switch".into();
-                                            self.reload_now();
-                                        }
-                                        Err(e) => self.toast = format!("Lỗi: {e}"),
-                                    }
-                                }
-
-                                ui.add_space(4.0);
-                                ui.label("Chọn Model AI (trên Chrome Worker):");
-                                let mut chosen_model = self.snapshot.selected_model.clone();
-                                egui::ComboBox::from_id_salt("global_model_combo")
-                                    .width(left_w - 36.0)
-                                    .selected_text(&chosen_model)
-                                    .show_ui(ui, |ui| {
-                                        for m in AVAILABLE_MODELS {
-                                            ui.selectable_value(
-                                                &mut chosen_model,
-                                                (*m).to_string(),
-                                                *m,
-                                            );
-                                        }
-                                    });
-                                if chosen_model != self.snapshot.selected_model {
-                                    match self.svc.set_selected_model(&chosen_model) {
-                                        Ok(_) => {
-                                            self.toast =
-                                                format!("Đã chọn Model: {chosen_model}");
-                                            self.reload_now();
-                                        }
-                                        Err(e) => self.toast = format!("Lỗi chọn model: {e}"),
-                                    }
-                                }
-
-                                ui.add_space(4.0);
-                                ui.label("Chiến lược chia việc:");
-                                let mut lb = self.snapshot.load_balancing_mode;
-                                let lb_label = match lb {
-                                    LoadBalancingMode::RoundRobin => {
-                                        "Chia đều (Round-Robin)"
-                                    }
-                                    LoadBalancingMode::PriorityFirst => "Theo Priority",
-                                };
-                                egui::ComboBox::from_id_salt("lb_mode_combo")
-                                    .width(left_w - 36.0)
-                                    .selected_text(lb_label)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut lb,
-                                            LoadBalancingMode::RoundRobin,
-                                            "Chia đều (Round-Robin)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut lb,
-                                            LoadBalancingMode::PriorityFirst,
-                                            "Theo Priority",
-                                        );
-                                    });
-                                if lb != self.snapshot.load_balancing_mode {
-                                    let _ = self.svc.set_load_balancing_mode(lb);
-                                    self.toast = "Đã cập nhật chế độ chia tải".into();
-                                    self.reload_now();
-                                }
-
-                                ui.add_space(4.0);
-                                ui.label("Tự động đo lại Usage Limit:");
-                                let mut qsec = self.snapshot.quota_refresh_interval_sec;
-                                let q_label = if qsec == 0 {
-                                    "Tắt tự đo".to_string()
-                                } else {
-                                    format!("Mỗi {qsec} giây")
-                                };
-                                egui::ComboBox::from_id_salt("quota_interval_combo")
-                                    .width(left_w - 36.0)
-                                    .selected_text(q_label)
-                                    .show_ui(ui, |ui| {
-                                        for (val, lbl) in [
-                                            (30u64, "Mỗi 30 giây"),
-                                            (60, "Mỗi 60 giây"),
-                                            (120, "Mỗi 120 giây"),
-                                            (300, "Mỗi 300 giây"),
-                                            (0, "Tắt tự đo"),
-                                        ] {
-                                            ui.selectable_value(&mut qsec, val, lbl);
-                                        }
-                                    });
-                                if qsec != self.snapshot.quota_refresh_interval_sec {
-                                    let _ = self.svc.set_quota_refresh_interval(qsec);
-                                    self.toast = format!("Chu kỳ đo Quota: {qsec}s");
-                                    self.reload_now();
-                                }
-
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button(if self.snapshot.auto_launch_chrome {
-                                            "Auto Chrome: ON"
-                                        } else {
-                                            "Auto Chrome: OFF"
-                                        })
-                                        .clicked()
-                                    {
-                                        let _ = self.svc.toggle_auto_launch_chrome();
-                                        self.reload_now();
-                                    }
-                                    if ui
-                                        .button(if self.snapshot.asset_diet_enabled {
-                                            "Asset Diet: ON"
-                                        } else {
-                                            "Asset Diet: OFF"
-                                        })
-                                        .clicked()
-                                    {
-                                        let _ = self.svc.toggle_asset_diet();
-                                        self.reload_now();
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    let arch_lbl = match self.snapshot.architect_mode {
-                                        ArchitectMode::IdeLed => "Mode: IDE-led",
-                                        ArchitectMode::WebLed => "Mode: Web-led",
-                                    };
-                                    if ui.button(arch_lbl).clicked() {
-                                        let _ = self.svc.toggle_architect_mode();
-                                        self.reload_now();
-                                    }
-                                    let st_lbl = match self.snapshot.storage_mode {
-                                        StorageMode::LocalDirect => "Store: Local",
-                                        StorageMode::DriveSyncBridge => "Store: Drive",
-                                    };
-                                    if ui.button(st_lbl).clicked() {
-                                        let _ = self.svc.toggle_storage_mode();
-                                        self.reload_now();
-                                    }
-                                });
-                                let auto_mcp_on = self.snapshot.auto_mcp_delegation;
-                                let auto_mcp_btn = egui::Button::new(if auto_mcp_on {
-                                    "Auto MCP Sub-Agents: ON (Tự chia việc)"
-                                } else {
-                                    "Auto MCP Sub-Agents: OFF"
-                                })
-                                .fill(if auto_mcp_on {
-                                    egui::Color32::from_rgb(20, 80, 120)
-                                } else {
-                                    egui::Color32::from_rgb(55, 62, 72)
-                                });
-                                if ui.add_sized([left_w - 32.0, 26.0], auto_mcp_btn).clicked() {
-                                    match self.svc.toggle_auto_mcp_delegation() {
-                                        Ok(v) => {
-                                            self.toast = if v {
-                                                "Đã bật Auto MCP Sub-Agents (~/.gemini/GEMINI.md)".into()
+                                egui::ScrollArea::vertical()
+                                    .id_salt("left_top_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let master_on = self.snapshot.master_switch;
+                                        let m_btn = egui::Button::new(
+                                            egui::RichText::new(if master_on {
+                                                "Master Switch: ON (Đang chạy)"
                                             } else {
-                                                "Đã tắt Auto MCP Sub-Agents".into()
-                                            };
+                                                "Master Switch: OFF (Tạm dừng)"
+                                            })
+                                            .strong(),
+                                        )
+                                        .fill(if master_on {
+                                            STATUS_OK_DARK
+                                        } else {
+                                            STATUS_DANGER_DARK
+                                        });
+                                        if ui.add_sized([inner_w, 34.0], m_btn).clicked() {
+                                            match self.svc.set_master_switch(!master_on) {
+                                                Ok(_) => {
+                                                    self.toast = "Đã đổi Master Switch".into();
+                                                    self.reload_now();
+                                                }
+                                                Err(e) => self.toast = format!("Lỗi: {e}"),
+                                            }
+                                        }
+
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new("Chọn Model AI (hỗ trợ tới Neon High):")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let mut chosen_model = self.snapshot.selected_model.clone();
+                                        egui::ComboBox::from_id_salt("global_model_combo")
+                                            .width(inner_w)
+                                            .selected_text(&chosen_model)
+                                            .show_ui(ui, |ui| {
+                                                for m in AVAILABLE_MODELS {
+                                                    ui.selectable_value(
+                                                        &mut chosen_model,
+                                                        (*m).to_string(),
+                                                        *m,
+                                                    );
+                                                }
+                                            });
+                                        if chosen_model != self.snapshot.selected_model {
+                                            match self.svc.set_selected_model(&chosen_model) {
+                                                Ok(_) => {
+                                                    self.toast =
+                                                        format!("Đã chọn Model: {chosen_model}");
+                                                    self.reload_now();
+                                                }
+                                                Err(e) => self.toast = format!("Lỗi chọn model: {e}"),
+                                            }
+                                        }
+
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            egui::RichText::new("Chiến lược chia việc:")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let mut lb = self.snapshot.load_balancing_mode;
+                                        let lb_label = match lb {
+                                            LoadBalancingMode::RoundRobin => {
+                                                "Chia đều (Round-Robin)"
+                                            }
+                                            LoadBalancingMode::PriorityFirst => "Theo Priority",
+                                        };
+                                        egui::ComboBox::from_id_salt("lb_mode_combo")
+                                            .width(inner_w)
+                                            .selected_text(lb_label)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut lb,
+                                                    LoadBalancingMode::RoundRobin,
+                                                    "Chia đều (Round-Robin)",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut lb,
+                                                    LoadBalancingMode::PriorityFirst,
+                                                    "Theo Priority",
+                                                );
+                                            });
+                                        if lb != self.snapshot.load_balancing_mode {
+                                            let _ = self.svc.set_load_balancing_mode(lb);
+                                            self.toast = "Đã cập nhật chế độ chia tải".into();
                                             self.reload_now();
                                         }
-                                        Err(e) => self.toast = format!("Lỗi Auto MCP: {e}"),
-                                    }
-                                }
+
+                                        ui.add_space(5.0);
+                                        ui.label(
+                                            egui::RichText::new("Tự động đo lại Usage Limit:")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let mut qsec = self.snapshot.quota_refresh_interval_sec;
+                                        let q_label = if qsec == 0 {
+                                            "Tắt tự đo".to_string()
+                                        } else {
+                                            format!("Mỗi {qsec} giây")
+                                        };
+                                        egui::ComboBox::from_id_salt("quota_interval_combo")
+                                            .width(inner_w)
+                                            .selected_text(q_label)
+                                            .show_ui(ui, |ui| {
+                                                for (val, lbl) in [
+                                                    (30u64, "Mỗi 30 giây"),
+                                                    (60, "Mỗi 60 giây"),
+                                                    (120, "Mỗi 120 giây"),
+                                                    (300, "Mỗi 300 giây"),
+                                                    (0, "Tắt tự đo"),
+                                                ] {
+                                                    ui.selectable_value(&mut qsec, val, lbl);
+                                                }
+                                            });
+                                        if qsec != self.snapshot.quota_refresh_interval_sec {
+                                            let _ = self.svc.set_quota_refresh_interval(qsec);
+                                            self.toast = format!("Chu kỳ đo Quota: {qsec}s");
+                                            self.reload_now();
+                                        }
+
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new(if self.snapshot.auto_launch_chrome {
+                                                        "Auto Chrome: ON"
+                                                    } else {
+                                                        "Auto Chrome: OFF"
+                                                    }),
+                                                )
+                                                .clicked()
+                                            {
+                                                let _ = self.svc.toggle_auto_launch_chrome();
+                                                self.reload_now();
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new(if self.snapshot.asset_diet_enabled {
+                                                        "Asset Diet: ON"
+                                                    } else {
+                                                        "Asset Diet: OFF"
+                                                    }),
+                                                )
+                                                .clicked()
+                                            {
+                                                let _ = self.svc.toggle_asset_diet();
+                                                self.reload_now();
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            let arch_lbl = match self.snapshot.architect_mode {
+                                                ArchitectMode::IdeLed => "Mode: IDE-led",
+                                                ArchitectMode::WebLed => "Mode: Web-led",
+                                            };
+                                            if ui.add_sized([half_w, 28.0], egui::Button::new(arch_lbl)).clicked() {
+                                                let _ = self.svc.toggle_architect_mode();
+                                                self.reload_now();
+                                            }
+                                            let st_lbl = match self.snapshot.storage_mode {
+                                                StorageMode::LocalDirect => "Store: Local",
+                                                StorageMode::DriveSyncBridge => "Store: Drive",
+                                            };
+                                            if ui.add_sized([half_w, 28.0], egui::Button::new(st_lbl)).clicked() {
+                                                let _ = self.svc.toggle_storage_mode();
+                                                self.reload_now();
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
+                                        let auto_mcp_on = self.snapshot.auto_mcp_delegation;
+                                        let auto_mcp_btn = egui::Button::new(
+                                            egui::RichText::new(if auto_mcp_on {
+                                                "Auto MCP Sub-Agents: ON (Tự chia việc)"
+                                            } else {
+                                                "Auto MCP Sub-Agents: OFF"
+                                            })
+                                            .strong(),
+                                        )
+                                        .fill(if auto_mcp_on { ACCENT_PURPLE } else { BTN_IDLE });
+                                        if ui.add_sized([inner_w, 30.0], auto_mcp_btn).clicked() {
+                                            match self.svc.toggle_auto_mcp_delegation() {
+                                                Ok(v) => {
+                                                    self.toast = if v {
+                                                        "Đã bật Auto MCP Sub-Agents (~/.gemini/GEMINI.md)".into()
+                                                    } else {
+                                                        "Đã tắt Auto MCP Sub-Agents".into()
+                                                    };
+                                                    self.reload_now();
+                                                }
+                                                Err(e) => self.toast = format!("Lỗi Auto MCP: {e}"),
+                                            }
+                                        }
+                                    });
                             });
                         },
                     );
@@ -1191,79 +1355,108 @@ impl RunningState {
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             card_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2(left_w - 26.0, bot_h - 26.0));
+                                ui.set_min_size(egui::vec2(left_w - 30.0, bot_h - 30.0));
+                                let inner_w = (left_w - 32.0).max(220.0);
+                                let half_w = ((inner_w - 8.0) / 2.0).max(100.0);
+
                                 ui.label(
                                     egui::RichText::new("THIẾT LẬP CẦU NỐI (CHROME & MCP)")
+                                        .color(ACCENT_LAVENDER)
                                         .strong(),
                                 );
                                 ui.separator();
 
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Thư mục: {}",
-                                        self.svc.bridge_root.display()
-                                    ))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Ext ID: {PINNED_EXTENSION_ID}"
-                                    ))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                                );
+                                egui::ScrollArea::vertical()
+                                    .id_salt("left_bot_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        subcard_frame().show(ui, |ui| {
+                                            ui.set_min_width(inner_w - 24.0);
+                                            let dir_str = self.svc.bridge_root.display().to_string();
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Thư mục: {}",
+                                                    truncate_chars(&dir_str, 34)
+                                                ))
+                                                .small()
+                                                .color(TEXT_PRIMARY),
+                                            )
+                                            .on_hover_text(dir_str);
+                                            ui.label(
+                                                egui::RichText::new(format!("Ext ID: {PINNED_EXTENSION_ID}"))
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
 
-                                if ui
-                                    .add_sized(
-                                        [left_w - 32.0, 26.0],
-                                        egui::Button::new("Tự động Setup lại Extension & MCP")
-                                            .fill(egui::Color32::from_rgb(20, 80, 120)),
-                                    )
-                                    .clicked()
-                                {
-                                    let ext = self.svc.extension_dir().to_string_lossy().to_string();
-                                    ctx.copy_text(ext);
-                                    match self.svc.re_run_auto_setup() {
-                                        Ok(msg) => {
-                                            self.toast = msg;
-                                            self.reload_now();
-                                        }
-                                        Err(e) => self.toast = format!("Lỗi Auto Setup: {e}"),
-                                    }
-                                }
-
-                                ui.horizontal(|ui| {
-                                    if ui.button("ĐK Chrome Registry").clicked() {
-                                        match self.svc.register_chrome_native_host() {
-                                            Ok(p) => {
-                                                self.toast = format!(
-                                                    "Đã đăng ký Registry -> {}",
-                                                    p.display()
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add_sized(
+                                                [inner_w, 30.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new("Tự động Setup lại Extension & MCP")
+                                                        .strong(),
                                                 )
+                                                .fill(ACCENT_PURPLE),
+                                            )
+                                            .clicked()
+                                        {
+                                            let ext = self.svc.extension_dir().to_string_lossy().to_string();
+                                            ctx.copy_text(ext);
+                                            match self.svc.re_run_auto_setup() {
+                                                Ok(msg) => {
+                                                    self.toast = msg;
+                                                    self.reload_now();
+                                                }
+                                                Err(e) => self.toast = format!("Lỗi Auto Setup: {e}"),
                                             }
-                                            Err(e) => self.toast = format!("Lỗi Registry: {e}"),
                                         }
-                                    }
-                                    if ui.button("Gỡ Registry").clicked() {
-                                        let _ = self.svc.unregister_chrome_native_host();
-                                        self.toast = "Đã gỡ khóa HKCU Chrome".into();
-                                    }
-                                });
 
-                                ui.horizontal(|ui| {
-                                    if ui.button("Copy Path Extension").clicked() {
-                                        let ext =
-                                            self.svc.extension_dir().to_string_lossy().to_string();
-                                        ctx.copy_text(ext.clone());
-                                        self.toast = format!("Đã copy: {ext}");
-                                    }
-                                    if ui.button("Copy MCP JSON").clicked() {
-                                        let snip = self.svc.build_mcp_snippet_json();
-                                        ctx.copy_text(snip);
-                                        self.toast = "Đã copy Antigravity MCP JSON".into();
-                                    }
-                                });
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new("ĐK Chrome Registry"))
+                                                .clicked()
+                                            {
+                                                match self.svc.register_chrome_native_host() {
+                                                    Ok(p) => {
+                                                        self.toast = format!(
+                                                            "Đã đăng ký Registry -> {}",
+                                                            p.display()
+                                                        )
+                                                    }
+                                                    Err(e) => self.toast = format!("Lỗi Registry: {e}"),
+                                                }
+                                            }
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new("Gỡ Registry"))
+                                                .clicked()
+                                            {
+                                                let _ = self.svc.unregister_chrome_native_host();
+                                                self.toast = "Đã gỡ khóa HKCU Chrome".into();
+                                            }
+                                        });
+
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new("Copy Path Extension"))
+                                                .clicked()
+                                            {
+                                                let ext =
+                                                    self.svc.extension_dir().to_string_lossy().to_string();
+                                                ctx.copy_text(ext.clone());
+                                                self.toast = format!("Đã copy: {ext}");
+                                            }
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new("Copy MCP JSON"))
+                                                .clicked()
+                                            {
+                                                let snip = self.svc.build_mcp_snippet_json();
+                                                ctx.copy_text(snip);
+                                                self.toast = "Đã copy Antigravity MCP JSON".into();
+                                            }
+                                        });
+                                    });
                             });
                         },
                     );
@@ -1281,27 +1474,37 @@ impl RunningState {
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             card_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2(right_w - 26.0, top_h - 26.0));
+                                ui.set_min_size(egui::vec2(right_w - 30.0, top_h - 30.0));
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(
                                             "CHROME PROFILES & HẠN MỨC CÒN LẠI (QUOTA)",
                                         )
+                                        .color(ACCENT_LAVENDER)
                                         .strong(),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .add(
-                                                    egui::Button::new("+ Thêm Profile Chrome")
-                                                        .fill(egui::Color32::from_rgb(20, 80, 120)),
+                                                .add_sized(
+                                                    [166.0, 28.0],
+                                                    egui::Button::new(
+                                                        egui::RichText::new("+ Thêm Profile Chrome").strong(),
+                                                    )
+                                                    .fill(ACCENT_PURPLE),
                                                 )
                                                 .clicked()
                                             {
                                                 self.open_add_modal();
                                             }
-                                            if ui.button("Làm mới Quota ngay").clicked() {
+                                            if ui
+                                                .add_sized(
+                                                    [146.0, 28.0],
+                                                    egui::Button::new("Làm mới Quota ngay"),
+                                                )
+                                                .clicked()
+                                            {
                                                 let n = self.svc.refresh_all_quotas();
                                                 self.toast = format!(
                                                     "Đã gửi lệnh đo Quota tới {n} profile online"
@@ -1316,7 +1519,10 @@ impl RunningState {
                                     ui.add_space(20.0);
                                     ui.centered_and_justified(|ui| {
                                         ui.label(
-                                            "Chưa có Profile Chrome nào. Bấm '+ Thêm Profile Chrome' để thêm từng tài khoản một.",
+                                            egui::RichText::new(
+                                                "Chưa có Profile Chrome nào. Bấm '+ Thêm Profile Chrome' để thêm từng tài khoản một.",
+                                            )
+                                            .color(TEXT_MUTED),
                                         );
                                     });
                                 } else {
@@ -1328,187 +1534,200 @@ impl RunningState {
                                         .collect();
                                     let global_model = self.snapshot.selected_model.clone();
                                     let slot_models = self.snapshot.slot_models.clone();
+                                    let list_h = ui.available_height().max(120.0);
 
                                     egui::ScrollArea::vertical()
                                         .id_salt("profiles_scroll")
-                                        .max_height(top_h - 68.0)
+                                        .max_height(list_h)
+                                        .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let slots_clone = self.snapshot.slots.clone();
+                                            let row_w = ui.available_width().max(560.0);
+                                            let id_w = (row_w * 0.28).clamp(195.0, 270.0);
+                                            let quota_w = (row_w * 0.30).clamp(190.0, 280.0);
+
                                             for s in &slots_clone {
                                                 let ext_ok = readiness_map
                                                     .get(&s.slot_id)
                                                     .copied()
                                                     .unwrap_or(false);
-                                                egui::Frame::group(ui.style())
-                                                    .fill(egui::Color32::from_rgb(13, 17, 23))
-                                                    .inner_margin(egui::Margin::same(8))
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            // Profile identity + state + jobs count
-                                                            ui.vertical(|ui| {
-                                                                ui.set_min_width(240.0);
+                                                subcard_frame().show(ui, |ui| {
+                                                    ui.horizontal_centered(|ui| {
+                                                        // Profile identity + state + jobs count
+                                                        ui.vertical(|ui| {
+                                                            ui.set_min_width(id_w);
+                                                            ui.set_max_width(id_w);
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        &s.profile_directory,
+                                                                    )
+                                                                    .size(14.0)
+                                                                    .strong()
+                                                                    .color(TEXT_PRIMARY),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(format!(
+                                                                        "{:?}",
+                                                                        s.state
+                                                                    ))
+                                                                    .color(state_color(s.state))
+                                                                    .small()
+                                                                    .strong(),
+                                                                );
+                                                                ui.label(
+                                                                    egui::RichText::new(
+                                                                        if ext_ok {
+                                                                            "[Ext OK]"
+                                                                        } else {
+                                                                            "[Chưa nạp Ext]"
+                                                                        },
+                                                                    )
+                                                                    .color(if ext_ok {
+                                                                        STATUS_OK
+                                                                    } else {
+                                                                        STATUS_WARN
+                                                                    })
+                                                                    .small(),
+                                                                );
+                                                            });
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{} • {} • Đã chạy: {}",
+                                                                    s.slot_id,
+                                                                    s.role,
+                                                                    s.jobs_dispatched
+                                                                ))
+                                                                .small()
+                                                                .color(TEXT_MUTED),
+                                                            );
+                                                        });
+
+                                                        // Quota meter right beside profile!
+                                                        ui.vertical(|ui| {
+                                                            ui.set_min_width(quota_w);
+                                                            ui.set_max_width(quota_w);
+                                                            if let Some(q) = &s.quota {
+                                                                let pct = q
+                                                                    .remaining_percent
+                                                                    .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
+                                                                    .clamp(0.0, 100.0) as f32;
+                                                                let cnt = match (q.remaining_requests, q.limit_requests) {
+                                                                    (Some(r), Some(l)) => format!("{r}/{l}"),
+                                                                    (Some(r), None) => format!("{r} left"),
+                                                                    _ => format!("{} used", q.used_in_window),
+                                                                };
+                                                                let tier = q.plan_tier.as_deref().unwrap_or("");
+                                                                let mdl = q.active_model.as_deref().unwrap_or("");
+                                                                let age_s = (Utc::now() - q.updated_at).num_seconds().max(0);
                                                                 ui.horizontal(|ui| {
                                                                     ui.label(
-                                                                        egui::RichText::new(
-                                                                            &s.profile_directory,
-                                                                        )
-                                                                        .strong(),
+                                                                        egui::RichText::new(format!(
+                                                                            "{:.0}% ({cnt})",
+                                                                            pct
+                                                                        ))
+                                                                        .small()
+                                                                        .strong()
+                                                                        .color(TEXT_PRIMARY),
                                                                     );
                                                                     ui.label(
                                                                         egui::RichText::new(format!(
-                                                                            "{:?}",
-                                                                            s.state
+                                                                            "{tier} {mdl}"
                                                                         ))
-                                                                        .color(state_color(s.state))
                                                                         .small()
-                                                                        .strong(),
-                                                                    );
-                                                                    ui.label(
-                                                                        egui::RichText::new(
-                                                                            if ext_ok {
-                                                                                "[Ext OK]"
-                                                                            } else {
-                                                                                "[Chưa nạp Ext]"
-                                                                            },
-                                                                        )
-                                                                        .color(if ext_ok {
-                                                                            egui::Color32::from_rgb(126, 231, 135)
-                                                                        } else {
-                                                                            egui::Color32::from_rgb(210, 153, 34)
-                                                                        })
-                                                                        .small(),
+                                                                        .color(ACCENT_LAVENDER),
                                                                     );
                                                                 });
-                                                                ui.label(
-                                                                    egui::RichText::new(format!(
-                                                                        "{} • Role: {} • Đã chạy: {} lượt",
-                                                                        s.slot_id,
-                                                                        s.role,
-                                                                        s.jobs_dispatched
-                                                                    ))
-                                                                    .small()
-                                                                    .color(egui::Color32::from_rgb(139, 148, 158)),
-                                                                );
-                                                            });
-
-                                                            // Quota meter right beside profile!
-                                                            ui.vertical(|ui| {
-                                                                ui.set_width(220.0);
-                                                                if let Some(q) = &s.quota {
-                                                                    let pct = q
-                                                                        .remaining_percent
-                                                                        .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
-                                                                        .clamp(0.0, 100.0) as f32;
-                                                                    let cnt = match (q.remaining_requests, q.limit_requests) {
-                                                                        (Some(r), Some(l)) => format!("{r}/{l}"),
-                                                                        (Some(r), None) => format!("{r} left"),
-                                                                        _ => format!("{} used", q.used_in_window),
-                                                                    };
-                                                                    let tier = q.plan_tier.as_deref().unwrap_or("");
-                                                                    let mdl = q.active_model.as_deref().unwrap_or("");
-                                                                    let age_s = (Utc::now() - q.updated_at).num_seconds().max(0);
-                                                                    ui.horizontal(|ui| {
-                                                                        ui.label(
-                                                                            egui::RichText::new(format!(
-                                                                                "{:.0}% ({cnt})",
-                                                                                pct
-                                                                            ))
-                                                                            .small()
-                                                                            .strong(),
-                                                                        );
-                                                                        ui.label(
-                                                                            egui::RichText::new(format!(
-                                                                                "{tier} {mdl}"
-                                                                            ))
-                                                                            .small()
-                                                                            .color(egui::Color32::from_rgb(125, 211, 252)),
-                                                                        );
-                                                                    });
-                                                                    let pb = egui::ProgressBar::new(pct / 100.0)
-                                                                        .fill(quota_color(q.status))
-                                                                        .desired_width(210.0);
-                                                                    ui.add(pb);
-                                                                    let extra = if let Some(rst) = &q.reset_at {
-                                                                        format!("Reset: {rst} ({age_s}s)")
-                                                                    } else {
-                                                                        format!("Nguồn: {} • {age_s}s trước", q.source)
-                                                                    };
-                                                                    ui.label(
-                                                                        egui::RichText::new(extra)
-                                                                            .small()
-                                                                            .color(egui::Color32::from_rgb(139, 148, 158)),
-                                                                    );
+                                                                let pb = egui::ProgressBar::new(pct / 100.0)
+                                                                    .fill(quota_color(q.status))
+                                                                    .corner_radius(6.0);
+                                                                ui.add_sized([quota_w - 10.0, 14.0], pb);
+                                                                let extra = if let Some(rst) = &q.reset_at {
+                                                                    format!("Reset: {rst} ({age_s}s)")
                                                                 } else {
-                                                                    ui.label("Chưa đo hạn mức");
-                                                                }
-                                                            });
-
-                                                            // Per-slot Model Override + Quick Actions
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                                |ui| {
-                                                                    if ui.button("Xóa").clicked() {
-                                                                        let _ = self.svc.delete_slot(&s.slot_id);
-                                                                        self.toast = format!("Đã xóa {}", s.slot_id);
-                                                                        self.reload_now();
-                                                                    }
-                                                                    if s.state == SlotState::Quarantined
-                                                                        && ui.button("Gỡ Quarantine").clicked()
-                                                                    {
-                                                                        let _ = self.svc.release_quarantine(&s.slot_id);
-                                                                        self.reload_now();
-                                                                    }
-                                                                    if ui
-                                                                        .button(if s.enabled { "Tắt" } else { "Bật" })
-                                                                        .clicked()
-                                                                    {
-                                                                        let _ = self.svc.toggle_slot(&s.slot_id);
-                                                                        self.reload_now();
-                                                                    }
-                                                                    if s.state != SlotState::Offline
-                                                                        && ui.button("Đo Quota").clicked()
-                                                                    {
-                                                                        match self.svc.probe_slot_quota(&s.slot_id) {
-                                                                            Ok(_) => self.toast = format!("Đang đo {}", s.slot_id),
-                                                                            Err(e) => self.toast = format!("Lỗi đo: {e}"),
-                                                                        }
-                                                                    }
-                                                                    if ui.button("Setup").clicked() {
-                                                                        ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
-                                                                        match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
-                                                                            Ok(_) => self.toast = format!("Đã mở Chrome thiết lập {}", s.profile_directory),
-                                                                            Err(e) => self.toast = format!("Lỗi mở Chrome: {e}"),
-                                                                        }
-                                                                    }
-                                                                    let cur_slot_model = slot_models
-                                                                        .get(&s.slot_id)
-                                                                        .cloned()
-                                                                        .unwrap_or_else(|| format!("Chung ({global_model})"));
-                                                                    let mut next_m = slot_models
-                                                                        .get(&s.slot_id)
-                                                                        .cloned()
-                                                                        .unwrap_or_else(|| "Global".into());
-                                                                    egui::ComboBox::from_id_salt(format!("m_{}", s.slot_id))
-                                                                        .width(105.0)
-                                                                        .selected_text(cur_slot_model)
-                                                                        .show_ui(ui, |ui| {
-                                                                            ui.selectable_value(&mut next_m, "Global".into(), "Theo chung");
-                                                                            for m in AVAILABLE_MODELS {
-                                                                                ui.selectable_value(&mut next_m, (*m).to_string(), *m);
-                                                                            }
-                                                                        });
-                                                                    let prev_m = slot_models
-                                                                        .get(&s.slot_id)
-                                                                        .cloned()
-                                                                        .unwrap_or_else(|| "Global".into());
-                                                                    if next_m != prev_m {
-                                                                        let _ = self.svc.set_slot_model(&s.slot_id, Some(&next_m));
-                                                                        self.reload_now();
-                                                                    }
-                                                                },
-                                                            );
+                                                                    format!("Nguồn: {} • {age_s}s trước", q.source)
+                                                                };
+                                                                ui.label(
+                                                                    egui::RichText::new(extra)
+                                                                        .small()
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                            } else {
+                                                                ui.label(
+                                                                    egui::RichText::new("Chưa đo hạn mức")
+                                                                        .small()
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                            }
                                                         });
+
+                                                        // Per-slot Model Override + Quick Actions
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                if ui.add_sized([44.0, 26.0], egui::Button::new("Xóa")).clicked() {
+                                                                    let _ = self.svc.delete_slot(&s.slot_id);
+                                                                    self.toast = format!("Đã xóa {}", s.slot_id);
+                                                                    self.reload_now();
+                                                                }
+                                                                if s.state == SlotState::Quarantined
+                                                                    && ui.add_sized([98.0, 26.0], egui::Button::new("Gỡ Quarantine")).clicked()
+                                                                {
+                                                                    let _ = self.svc.release_quarantine(&s.slot_id);
+                                                                    self.reload_now();
+                                                                }
+                                                                if ui
+                                                                    .add_sized([42.0, 26.0], egui::Button::new(if s.enabled { "Tắt" } else { "Bật" }))
+                                                                    .clicked()
+                                                                {
+                                                                    let _ = self.svc.toggle_slot(&s.slot_id);
+                                                                    self.reload_now();
+                                                                }
+                                                                if s.state != SlotState::Offline
+                                                                    && ui.add_sized([42.0, 26.0], egui::Button::new("Đo")).clicked()
+                                                                {
+                                                                    match self.svc.probe_slot_quota(&s.slot_id) {
+                                                                        Ok(_) => self.toast = format!("Đang đo {}", s.slot_id),
+                                                                        Err(e) => self.toast = format!("Lỗi đo: {e}"),
+                                                                    }
+                                                                }
+                                                                if ui.add_sized([54.0, 26.0], egui::Button::new("Setup")).clicked() {
+                                                                    ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
+                                                                    match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
+                                                                        Ok(_) => self.toast = format!("Đã mở Chrome thiết lập {}", s.profile_directory),
+                                                                        Err(e) => self.toast = format!("Lỗi mở Chrome: {e}"),
+                                                                    }
+                                                                }
+                                                                let cur_slot_model = slot_models
+                                                                    .get(&s.slot_id)
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| format!("Chung ({global_model})"));
+                                                                let mut next_m = slot_models
+                                                                    .get(&s.slot_id)
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| "Global".into());
+                                                                egui::ComboBox::from_id_salt(format!("m_{}", s.slot_id))
+                                                                    .width(126.0)
+                                                                    .selected_text(cur_slot_model)
+                                                                    .show_ui(ui, |ui| {
+                                                                        ui.selectable_value(&mut next_m, "Global".into(), "Theo chung");
+                                                                        for m in AVAILABLE_MODELS {
+                                                                            ui.selectable_value(&mut next_m, (*m).to_string(), *m);
+                                                                        }
+                                                                    });
+                                                                let prev_m = slot_models
+                                                                    .get(&s.slot_id)
+                                                                    .cloned()
+                                                                    .unwrap_or_else(|| "Global".into());
+                                                                if next_m != prev_m {
+                                                                    let _ = self.svc.set_slot_model(&s.slot_id, Some(&next_m));
+                                                                    self.reload_now();
+                                                                }
+                                                            },
+                                                        );
                                                     });
+                                                });
+                                                ui.add_space(4.0);
                                             }
                                         });
                                 }
@@ -1524,10 +1743,11 @@ impl RunningState {
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             card_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2(right_w - 26.0, bot_h - 26.0));
+                                ui.set_min_size(egui::vec2(right_w - 30.0, bot_h - 30.0));
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new("GIÁM SÁT CHIA TẢI & HOẠT ĐỘNG")
+                                            .color(ACCENT_LAVENDER)
                                             .strong(),
                                     );
                                     ui.separator();
@@ -1553,21 +1773,30 @@ impl RunningState {
                                             .map(|s| format!("{}: {}", s.profile_directory, s.jobs_dispatched))
                                             .collect();
                                         if !dist_summary.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Phân bổ đều theo profile -> {}",
-                                                    dist_summary.join("  |  ")
-                                                ))
-                                                .small()
-                                                .color(egui::Color32::from_rgb(125, 211, 252)),
-                                            );
+                                            subcard_frame().show(ui, |ui| {
+                                                ui.set_min_width(right_w - 58.0);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Phân bổ đều theo profile  •  {}",
+                                                        dist_summary.join("  |  ")
+                                                    ))
+                                                    .small()
+                                                    .color(ACCENT_LAVENDER),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
                                         }
+                                        let jobs_h = ui.available_height().max(80.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt("jobs_scroll")
-                                            .max_height(bot_h - 82.0)
+                                            .max_height(jobs_h)
+                                            .auto_shrink([false, false])
                                             .show(ui, |ui| {
                                                 if self.snapshot.jobs.is_empty() {
-                                                    ui.label("Chưa có job nào được dispatch từ Antigravity MCP.");
+                                                    ui.label(
+                                                        egui::RichText::new("Chưa có job nào được dispatch từ Antigravity MCP.")
+                                                            .color(TEXT_MUTED),
+                                                    );
                                                 } else {
                                                     egui::Grid::new("jobs_grid")
                                                         .striped(true)
@@ -1595,12 +1824,19 @@ impl RunningState {
                                             });
                                     }
                                     BottomTab::Logs => {
+                                        let logs_h = ui.available_height().max(80.0);
                                         egui::ScrollArea::vertical()
                                             .id_salt("logs_scroll")
-                                            .max_height(bot_h - 68.0)
+                                            .max_height(logs_h)
+                                            .auto_shrink([false, false])
                                             .show(ui, |ui| {
                                                 for line in &self.logs {
-                                                    ui.label(egui::RichText::new(line).small().monospace());
+                                                    ui.label(
+                                                        egui::RichText::new(line)
+                                                            .small()
+                                                            .monospace()
+                                                            .color(TEXT_MUTED),
+                                                    );
                                                 }
                                             });
                                     }
@@ -1753,8 +1989,10 @@ impl RunningState {
                         }
                         if ui
                             .add(
-                                egui::Button::new("Lưu & Mở Chrome thiết lập")
-                                    .fill(egui::Color32::from_rgb(20, 80, 120)),
+                                egui::Button::new(
+                                    egui::RichText::new("Lưu & Mở Chrome thiết lập").strong(),
+                                )
+                                .fill(ACCENT_PURPLE),
                             )
                             .clicked()
                         {

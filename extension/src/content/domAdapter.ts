@@ -249,21 +249,52 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       return true;
     }
 
-    const matchesModel = (candidate: string): boolean => {
-      const c = candidate.toLowerCase();
-      const t = cleanTarget.toLowerCase();
-      if (c.includes(t)) return true;
-      if (t.includes("flash")) return c.includes("flash") || c.includes("nhanh");
-      if (t.includes("thinking")) return c.includes("thinking") || c.includes("suy luận");
-      if (t.includes("pro")) return c.includes("pro");
-      return false;
+    const scoreCandidate = (candidate: string): number => {
+      const c = candidate.toLowerCase().trim();
+      const t = cleanTarget.toLowerCase().trim();
+      if (!c) return 0;
+      if (c === t) return 100;
+      if (c.includes(t)) return 98;
+
+      if (t.includes("neon")) {
+        const hasNeon = c.includes("neon");
+        if (t.includes("high")) {
+          if (hasNeon && c.includes("high")) return 96;
+          if (hasNeon && (c.includes("pro") || c.includes("thinking"))) return 85;
+          return 0;
+        }
+        if (t.includes("medium")) {
+          return hasNeon && c.includes("medium") ? 96 : 0;
+        }
+        if (t.includes("low")) {
+          return hasNeon && c.includes("low") ? 96 : 0;
+        }
+        if (hasNeon) return 90;
+      }
+
+      if (t.includes("carbon")) {
+        return c.includes("carbon") ? 92 : 0;
+      }
+      if (t.includes("hydrogen")) {
+        return c.includes("hydrogen") ? 92 : 0;
+      }
+      if (t.includes("flash")) {
+        return c.includes("flash") || c.includes("nhanh") ? 80 : 0;
+      }
+      if (t.includes("thinking")) {
+        return c.includes("thinking") || c.includes("suy luận") ? 80 : 0;
+      }
+      if (t.includes("pro")) {
+        return c.includes("pro") ? 75 : 0;
+      }
+      return 0;
     };
 
     const picker = this.queryFirst<HTMLElement>(this.profile.modelPickerSelector);
     if (!picker) return false;
 
     const current = (picker.textContent ?? picker.getAttribute("aria-label") ?? "").trim();
-    if (current && matchesModel(current)) {
+    if (current && scoreCandidate(current) >= 75) {
       return true;
     }
 
@@ -271,13 +302,20 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     await new Promise((r) => setTimeout(r, 200));
 
     const options = this.doc.querySelectorAll<HTMLElement>(this.profile.modelOptionSelector);
+    let bestOpt: HTMLElement | null = null;
+    let bestScore = 0;
     for (const opt of options) {
       const txt = (opt.textContent ?? opt.getAttribute("aria-label") ?? "").trim();
-      if (txt && matchesModel(txt)) {
-        opt.click();
-        await new Promise((r) => setTimeout(r, 150));
-        return true;
+      const s = scoreCandidate(txt);
+      if (s > bestScore) {
+        bestScore = s;
+        bestOpt = opt;
       }
+    }
+    if (bestOpt) {
+      bestOpt.click();
+      await new Promise((r) => setTimeout(r, 150));
+      return true;
     }
     return false;
   }
