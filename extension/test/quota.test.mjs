@@ -222,3 +222,154 @@ test("selectModel supports 2-step Gemini 4 UI (Deeper analysis 4 Neon + Thinking
   assert.equal(selectedLevel, "High");
   assert.equal(adapter.getActiveModelName(), "4 Neon (High)");
 });
+
+test("model picker ignores header Gemini logo button and strips Material icon ligatures", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <header>
+          <button aria-label="Gemini">GeminiHydrogen</button>
+        </header>
+        <main>
+          <bard-mode-switcher>
+            <button data-test-id="bard-mode-menu-button">
+              <span>Neon</span>
+              <mat-icon aria-hidden="true">keyboard_arrow_down</mat-icon>
+            </button>
+          </bard-mode-switcher>
+        </main>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+
+  assert.equal(adapter.getActiveModelName(), "Neon");
+  const quota = detectQuotaFromDocument(doc);
+  assert.equal(quota.active_model, "Neon");
+});
+
+test("selectModelDetailed switches from Hydrogen (with mat-icon) to 4 Neon (High) via Thinking level submenu", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <header>
+          <button aria-label="Gemini">Gemini</button>
+        </header>
+        <bard-mode-switcher>
+          <button data-test-id="bard-mode-menu-button">
+            Hydrogen<mat-icon>keyboard_arrow_down</mat-icon>
+          </button>
+        </bard-mode-switcher>
+        <div class="cdk-overlay-container" id="overlay"></div>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const picker = doc.querySelector("button[data-test-id='bard-mode-menu-button']");
+  const overlay = doc.getElementById("overlay");
+  let selectedLevel = "Low";
+
+  picker.addEventListener("click", () => {
+    overlay.innerHTML = `
+      <div role="menu">
+        <button role="menuitem" id="m-hydro">Everyday help 4 Hydrogen</button>
+        <button role="menuitem" id="m-neon">Deeper analysis 4 Neon</button>
+        <button role="menuitem" id="m-level">Thinking level ${selectedLevel}<mat-icon>chevron_right</mat-icon></button>
+      </div>`;
+    doc.getElementById("m-neon").addEventListener("click", () => {
+      picker.innerHTML = `4 Neon<mat-icon>keyboard_arrow_down</mat-icon>`;
+    });
+    doc.getElementById("m-level").addEventListener("click", () => {
+      overlay.innerHTML = `
+        <div role="menu">
+          <div role="menuitemradio" id="lvl-low">Low Fast and efficient</div>
+          <div role="menuitemradio" id="lvl-med">Medium Balanced depth</div>
+          <div role="menuitemradio" id="lvl-high">High Extra thorough</div>
+        </div>`;
+      doc.getElementById("lvl-high").addEventListener("click", () => {
+        selectedLevel = "High";
+        overlay.innerHTML = "";
+      });
+    });
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  assert.equal(adapter.getActiveModelName(), "Hydrogen");
+
+  const res = await adapter.selectModelDetailed("4 Neon (High)");
+  assert.equal(res.ok, true);
+  assert.equal(res.picker_found, true);
+  assert.equal(res.base_matched, true);
+  assert.equal(res.effort_matched, true);
+  assert.equal(res.verified_effort, "High");
+  assert.equal(res.active_model, "4 Neon");
+  assert.equal(selectedLevel, "High");
+});
+
+test("selectModelDetailed supports Vietnamese Gemini 4 UI with pre-mounted upload menu items", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <bard-mode-switcher>
+          <button data-test-id="bard-mode-menu-button">
+            Hydrogen<mat-icon>keyboard_arrow_down</mat-icon>
+          </button>
+        </bard-mode-switcher>
+        <div class="cdk-overlay-container" id="overlay">
+          <div role="menu">
+            <button role="menuitem">Tải tệp lên</button>
+            <button role="menuitem"></button>
+            <button role="menuitem">Thêm từ Drive</button>
+          </div>
+        </div>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const picker = doc.querySelector("button[data-test-id='bard-mode-menu-button']");
+  const overlay = doc.getElementById("overlay");
+  let selectedLevel = "Thấp";
+
+  picker.addEventListener("click", () => {
+    overlay.innerHTML = `
+      <div role="menu">
+        <button role="menuitem">Tải tệp lên</button>
+        <button role="menuitem">Thêm từ Drive</button>
+        <button role="menuitem" id="vi-hydro">Trợ giúp hằng ngày 4 Hydrogen</button>
+        <button role="menuitem" id="vi-neon">Phân tích chuyên sâu 4 Neon</button>
+        <button role="menuitem" id="vi-level">Mức độ tư duy ${selectedLevel}<mat-icon>chevron_right</mat-icon></button>
+      </div>`;
+    doc.getElementById("vi-neon").addEventListener("click", () => {
+      picker.innerHTML = `4 Neon<mat-icon>keyboard_arrow_down</mat-icon>`;
+    });
+    doc.getElementById("vi-level").addEventListener("click", () => {
+      overlay.innerHTML = `
+        <div role="menu">
+          <div role="menuitemradio" id="vi-low">Thấp Nhanh và hiệu quả</div>
+          <div role="menuitemradio" id="vi-med">Trung bình Độ sâu cân bằng</div>
+          <div role="menuitemradio" id="vi-high">Cao Kỹ lưỡng hơn</div>
+        </div>`;
+      doc.getElementById("vi-high").addEventListener("click", () => {
+        selectedLevel = "Cao";
+        picker.innerHTML = `Neon High<mat-icon>keyboard_arrow_down</mat-icon>`;
+        overlay.innerHTML = "";
+      });
+    });
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  const res = await adapter.selectModelDetailed("4 Neon (High)");
+  assert.equal(res.ok, true);
+  assert.equal(res.base_matched, true);
+  assert.equal(res.effort_matched, true);
+  assert.equal(res.verified_effort, "High");
+  assert.equal(res.active_model, "Neon High");
+  assert.equal(selectedLevel, "Cao");
+});

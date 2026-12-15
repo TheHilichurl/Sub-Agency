@@ -1732,7 +1732,9 @@ impl Broker {
                 slot.quota = Some(merged);
             }
             let became_idle = if slot.state == SlotState::Offline
-                || (slot.state == SlotState::Waking && reported_state == SlotState::Idle)
+                || ((slot.state == SlotState::Waking || slot.state == SlotState::Hibernated)
+                    && reported_state == SlotState::Idle
+                    && (slot.state != SlotState::Hibernated || tab_id.is_some()))
             {
                 slot.state = reported_state;
                 if reported_state == SlotState::Idle {

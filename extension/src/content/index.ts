@@ -38,6 +38,7 @@ export interface ExecuteJobOptions {
 }
 
 let activeSelectorConfig: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS;
+let lastVerifiedEffort: { baseKind: string; effort: string } | null = null;
 
 async function loadPackagedSelectorsIfAvailable(): Promise<void> {
   if (typeof chrome === "undefined" || !chrome.runtime?.getURL) return;
@@ -163,6 +164,20 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
 
     if (message?.type === "GET_QUOTA_METRICS") {
       const quota = detectQuotaFromDocument(document, activeSelectorConfig);
+      if (quota.active_model) {
+        const lowerModel = quota.active_model.toLowerCase();
+        if (lowerModel.includes("neon")) {
+          if (
+            lastVerifiedEffort &&
+            lastVerifiedEffort.baseKind === "neon" &&
+            !/(low|medium|high)/i.test(lowerModel)
+          ) {
+            quota.active_model = `${quota.active_model} (${lastVerifiedEffort.effort})`;
+          }
+        } else {
+          lastVerifiedEffort = null;
+        }
+      }
       sendResponse({ quota });
       return false;
     }
@@ -197,8 +212,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         document,
         compileSelectorProfile(activeSelectorConfig)
       );
-      void adapter.selectModel(message.model).then((ok) => {
-        sendResponse({ ok, active_model: adapter.getActiveModelName() });
+      void adapter.selectModelDetailed(message.model).then((res) => {
+        if (res.verified_effort) {
+          lastVerifiedEffort = { baseKind: "neon", effort: res.verified_effort };
+        } else if (!message.model.toLowerCase().includes("neon")) {
+          lastVerifiedEffort = null;
+        }
+        sendResponse(res);
       });
       return true;
     }

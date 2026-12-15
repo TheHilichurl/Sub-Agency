@@ -1,5 +1,9 @@
 import { ExternalSelectorConfig, QuotaInfo, QuotaStatus } from "../shared/protocol";
-import { DEFAULT_EXTERNAL_SELECTORS } from "./domAdapter";
+import {
+  DEFAULT_EXTERNAL_SELECTORS,
+  extractCleanButtonText,
+  findModelPickerElement,
+} from "./domAdapter";
 
 const EXHAUSTED_PATTERNS = [
   "you've reached your limit",
@@ -217,20 +221,10 @@ export function detectActiveModel(
 ): string | null {
   const selectors =
     cfg.modelPickerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.modelPickerSelectors ?? [];
-  for (const sel of selectors) {
-    try {
-      const el = doc.querySelector<HTMLElement>(sel);
-      if (el) {
-        const txt = (el.textContent ?? el.getAttribute("aria-label") ?? "")
-          .replace(/\s+/g, " ")
-          .trim();
-        if (txt) return txt.slice(0, 64);
-      }
-    } catch {
-      // ignore invalid selector
-    }
-  }
-  return null;
+  const el = findModelPickerElement(doc, selectors);
+  if (!el) return null;
+  const txt = extractCleanButtonText(el);
+  return txt ? txt.slice(0, 64) : null;
 }
 
 export function detectQuotaFromDocument(

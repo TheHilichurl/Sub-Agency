@@ -233,6 +233,7 @@ impl NativeMessagingMultiplexer {
                     let msg: ExtToDaemonMessage = match serde_json::from_slice(&bytes) {
                         Ok(m) => m,
                         Err(err) => {
+                            tracing::warn!(error = %err, "invalid native message JSON from extension");
                             let _ = tx.send(DaemonToExtMessage::Error {
                                 message: format!("invalid message JSON: {err}"),
                             });
@@ -243,6 +244,7 @@ impl NativeMessagingMultiplexer {
                         .process_ext_message(msg, &tx, &mut bound_slot_id)
                         .await
                     {
+                        tracing::warn!(error = %err, "native process_ext_message failed");
                         let _ = tx.send(DaemonToExtMessage::Error { message: err });
                     }
                 }
@@ -304,13 +306,14 @@ impl NativeMessagingMultiplexer {
                     target_url: runtime.target_url,
                     heartbeat_interval_sec: sys.heartbeat_interval_sec,
                     asset_diet_enabled: Some(sys.asset_diet_enabled),
-                    selected_model: slot_model,
+                    selected_model: slot_model.clone(),
                 });
                 tracing::info!(
                     slot_id = %runtime.slot_id,
                     profile = %profile_dir,
                     ext_version = %extension_version,
                     pid = browser_pid,
+                    selected_model = ?slot_model,
                     "registered worker slot via Native Messaging"
                 );
                 // Schedule queued jobs ONLY AFTER connection is in self.connections and RegisterAck is queued.
@@ -325,6 +328,14 @@ impl NativeMessagingMultiplexer {
                 heap_mb,
                 quota,
             } => {
+                tracing::info!(
+                    slot_id = %slot_id,
+                    state = ?state,
+                    tab_id = ?tab_id,
+                    active_model = ?quota.as_ref().and_then(|q| q.active_model.as_deref()),
+                    raw_label = ?quota.as_ref().and_then(|q| q.raw_label.as_deref()),
+                    "heartbeat from extension"
+                );
                 broker
                     .record_heartbeat_with_quota(&slot_id, state, tab_id, heap_mb, quota)
                     .await
@@ -332,6 +343,13 @@ impl NativeMessagingMultiplexer {
                 Ok(())
             }
             ExtToDaemonMessage::QuotaUpdate { slot_id, quota } => {
+                tracing::info!(
+                    slot_id = %slot_id,
+                    active_model = ?quota.active_model,
+                    raw_label = ?quota.raw_label,
+                    source = %quota.source,
+                    "received quota/model update from extension"
+                );
                 broker
                     .record_quota_update(&slot_id, quota)
                     .await

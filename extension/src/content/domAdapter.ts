@@ -127,7 +127,6 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
   modelPickerSelectors: [
     'button[data-test-id="bard-mode-menu-button"]',
     "bard-mode-switcher button",
-    'header button[aria-label*="Gemini"]',
     'button[aria-haspopup="menu"][aria-label*="model" i]',
     "[data-blindbox-model-picker]",
   ],
@@ -165,6 +164,127 @@ export const DEFAULT_SELECTOR_PROFILE: DomSelectorProfile =
 export interface AlertCondition {
   reason: AlertReason;
   detail: string;
+}
+
+export interface ModelSelectResult {
+  ok: boolean;
+  active_model: string | null;
+  verified_effort: string | null;
+  picker_found: boolean;
+  base_matched: boolean;
+  effort_matched: boolean;
+  diag: string;
+}
+
+const MATERIAL_LIGATURE_RE =
+  /\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|arrow_drop_up|chevron_right|check|done)\b/gi;
+
+export function extractCleanButtonText(el: HTMLElement): string {
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      parts.push(node.textContent ?? "");
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const elem = node as HTMLElement;
+    const tag = elem.tagName?.toUpperCase() ?? "";
+    if (
+      tag === "MAT-ICON" ||
+      tag === "SVG" ||
+      elem.getAttribute("aria-hidden") === "true"
+    ) {
+      return;
+    }
+    for (const child of Array.from(elem.childNodes)) {
+      walk(child);
+    }
+  };
+  walk(el);
+
+  let raw = parts.join(" ").replace(MATERIAL_LIGATURE_RE, " ").replace(/\s+/g, " ").trim();
+  if (!raw) {
+    raw = (el.getAttribute("aria-label") ?? "")
+      .replace(MATERIAL_LIGATURE_RE, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  return raw;
+}
+
+export function findModelPickerElement(
+  doc: Document,
+  selectors: string[]
+): HTMLElement | null {
+  const isDisabledEl = (el: HTMLElement): boolean =>
+    Boolean((el as HTMLButtonElement).disabled) ||
+    el.getAttribute("aria-disabled") === "true";
+
+  const pickBestMatch = (matches: HTMLElement[]): HTMLElement | null => {
+    if (matches.length === 0) return null;
+    if (matches.length === 1) return matches[0];
+    const hasVisibleBox = matches.some((el) => {
+      try {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      } catch {
+        return false;
+      }
+    });
+    if (hasVisibleBox) {
+      const visEnabled = matches.find((el) => {
+        if (isDisabledEl(el)) return false;
+        try {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        } catch {
+          return false;
+        }
+      });
+      if (visEnabled) return visEnabled;
+      const vis = matches.find((el) => {
+        try {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        } catch {
+          return false;
+        }
+      });
+      if (vis) return vis;
+    }
+    return matches.find((el) => !isDisabledEl(el)) ?? matches[0];
+  };
+
+  for (const rawSel of selectors) {
+    const sel = rawSel.trim();
+    if (!sel) continue;
+    try {
+      const hits = Array.from(doc.querySelectorAll<HTMLElement>(sel));
+      const best = pickBestMatch(hits);
+      if (best) return best;
+    } catch {
+      // ignore invalid selector
+    }
+  }
+
+  // Fallback: scan visible Gemini 4 mode/model pill buttons near composer or header
+  const candidates = doc.querySelectorAll<HTMLElement>(
+    'button[aria-haspopup="menu"], bard-mode-switcher button, .input-area-container button, header button'
+  );
+  for (const btn of candidates) {
+    const txt = extractCleanButtonText(btn);
+    if (
+      txt.length > 0 &&
+      txt.length <= 64 &&
+      !/^gemini$/i.test(txt) &&
+      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|4?\s*hydrogen|4?\s*neon|hydrogen|neon|fast|nhanh|pro|thinking|suy luận|2\.5)/i.test(
+        txt
+      )
+    ) {
+      return btn;
+    }
+  }
+  return null;
 }
 
 export interface WorkerDomAdapter {
@@ -241,28 +361,11 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   }
 
   private findModelPickerButton(): HTMLElement | null {
-    const direct = this.queryFirst<HTMLElement>(this.profile.modelPickerSelector);
-    if (direct) return direct;
-
-    // Fallback: scan visible Gemini 4 mode/model pill buttons near composer or header
-    const candidates = this.doc.querySelectorAll<HTMLElement>(
-      'button[aria-haspopup="menu"], bard-mode-switcher button, .input-area-container button, header button'
-    );
-    for (const btn of candidates) {
-      const txt = (btn.textContent ?? btn.getAttribute("aria-label") ?? "")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (
-        txt.length > 0 &&
-        txt.length <= 64 &&
-        /^(auto|everyday help|deeper analysis|4?\s*hydrogen|4?\s*neon|fast|pro|thinking|2\.5)/i.test(
-          txt
-        )
-      ) {
-        return btn;
-      }
-    }
-    return null;
+    const selectors = this.profile.modelPickerSelector
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return findModelPickerElement(this.doc, selectors);
   }
 
   private findMenuOptionItems(): HTMLElement[] {
@@ -270,9 +373,17 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       this.profile.modelOptionSelector,
       '.cdk-overlay-container [role="menuitem"]',
       '.cdk-overlay-container [role="menuitemradio"]',
+      '.cdk-overlay-container [role="menuitemcheckbox"]',
       '.cdk-overlay-container [role="option"]',
       ".cdk-overlay-container button",
       ".cdk-overlay-container .mat-mdc-menu-item",
+      '.cdk-overlay-container [tabindex="0"]',
+      ".cdk-overlay-container mat-list-item",
+      '[role="menu"] button',
+      '[role="listbox"] [role="option"]',
+      "mat-bottom-sheet-container button",
+      'mat-bottom-sheet-container [role="menuitem"]',
+      '[role="dialog"] button',
     ]
       .filter((s) => s.trim().length > 0)
       .join(", ");
@@ -287,19 +398,136 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     return out;
   }
 
+  private isModelOrThinkingItem(text: string): boolean {
+    const c = text.toLowerCase().replace(/\s+/g, " ").trim();
+    if (!c) return false;
+    return /(auto|tự động|hydrogen|neon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro)/i.test(
+      c
+    );
+  }
+
+  private async openPickerAndWaitForMenu(picker: HTMLElement): Promise<HTMLElement[]> {
+    const hasModelMenu = (): boolean =>
+      this.findMenuOptionItems().some((el) =>
+        this.isModelOrThinkingItem(extractCleanButtonText(el))
+      );
+
+    const pollMenu = async (maxMs: number): Promise<boolean> => {
+      const deadline = Date.now() + maxMs;
+      while (Date.now() < deadline) {
+        if (hasModelMenu()) return true;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      return hasModelMenu();
+    };
+
+    // Attempt 1: clean focus + native click (avoids double-toggle on MatMenuTrigger)
+    try {
+      picker.focus?.();
+    } catch {
+      // ignore focus error
+    }
+    picker.click();
+    if (await pollMenu(900)) {
+      return this.findMenuOptionItems();
+    }
+
+    // Attempt 2: full pointer/mouse sequence + click
+    this.triggerUserClick(picker);
+    if (await pollMenu(800)) {
+      return this.findMenuOptionItems();
+    }
+
+    // Attempt 3: keyboard Enter / Space activation
+    try {
+      picker.focus?.();
+      const win = this.doc.defaultView as (Window & typeof globalThis) | null;
+      const KeyEv =
+        win?.KeyboardEvent ??
+        (globalThis as unknown as { KeyboardEvent?: typeof KeyboardEvent }).KeyboardEvent ??
+        win?.Event ??
+        globalThis.Event;
+      for (const key of ["Enter", " "]) {
+        picker.dispatchEvent(
+          new KeyEv("keydown", { key, code: key === "Enter" ? "Enter" : "Space", bubbles: true })
+        );
+        picker.dispatchEvent(
+          new KeyEv("keyup", { key, code: key === "Enter" ? "Enter" : "Space", bubbles: true })
+        );
+      }
+    } catch {
+      // ignore keyboard fallback error
+    }
+    await pollMenu(600);
+    return this.findMenuOptionItems();
+  }
+
+  private buildOverlayDiag(picker: HTMLElement): string {
+    const nPickers = this.doc.querySelectorAll(
+      'button[data-test-id="bard-mode-menu-button"], bard-mode-switcher button'
+    ).length;
+    let vis = "0x0";
+    try {
+      const r = picker.getBoundingClientRect();
+      vis = `${Math.round(r.width)}x${Math.round(r.height)}`;
+    } catch {
+      // ignore
+    }
+    const exp = picker.getAttribute("aria-expanded") ?? "none";
+    const dis =
+      Boolean((picker as HTMLButtonElement).disabled) ||
+      picker.getAttribute("aria-disabled") === "true";
+    const rawOverlay = (this.doc.querySelector(".cdk-overlay-container")?.textContent ?? "")
+      .replace(/tải tệp lên|thêm từ drive|upload files|add from drive/gi, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100);
+    return `nPickers=${nPickers};vis=${vis};exp=${exp};dis=${dis};overlay=${rawOverlay}`;
+  }
+
+  private triggerUserClick(el: HTMLElement): void {
+    const win = this.doc.defaultView as (Window & typeof globalThis) | null;
+    const MouseEv =
+      win?.MouseEvent ??
+      (globalThis as unknown as { MouseEvent?: typeof MouseEvent }).MouseEvent ??
+      win?.Event ??
+      globalThis.Event;
+    for (const evName of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      try {
+        el.dispatchEvent(new MouseEv(evName, { bubbles: true, cancelable: true }));
+      } catch {
+        // ignore synthetic event errors
+      }
+    }
+    el.click();
+  }
+
   public getActiveModelName(): string | null {
     const picker = this.findModelPickerButton();
     if (!picker) return null;
-    const raw = (picker.textContent ?? picker.getAttribute("aria-label") ?? "")
-      .replace(/\s+/g, " ")
-      .trim();
+    const raw = extractCleanButtonText(picker);
     return raw || null;
   }
 
   public async selectModel(targetModel: string): Promise<boolean> {
+    const res = await this.selectModelDetailed(targetModel);
+    return res.ok;
+  }
+
+  public async selectModelDetailed(targetModel: string): Promise<ModelSelectResult> {
     const cleanTarget = targetModel.trim();
+    const diagParts: string[] = [`target=${cleanTarget}`];
     if (!cleanTarget) {
-      return true;
+      diagParts.push("empty_target");
+      return {
+        ok: true,
+        active_model: this.getActiveModelName(),
+        verified_effort: null,
+        picker_found: true,
+        base_matched: true,
+        effort_matched: true,
+        diag: diagParts.join(";").slice(0, 350),
+      };
     }
 
     const t = cleanTarget.toLowerCase();
@@ -328,28 +556,69 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     const scoreBaseCandidate = (candidate: string): number => {
       const c = candidate.toLowerCase().replace(/\s+/g, " ").trim();
-      if (!c || c.includes("thinking level") || c.includes("mức độ")) return 0;
+      if (
+        !c ||
+        c.includes("thinking level") ||
+        c.includes("mức độ") ||
+        c.includes("cấp độ")
+      ) {
+        return 0;
+      }
       if (c === t) return 100;
       if (baseKind === "auto") {
-        if (c === "auto" || (c.includes("auto") && c.includes("adapts"))) return 98;
+        if (
+          c === "auto" ||
+          c === "tự động" ||
+          (c.includes("auto") && c.includes("adapts")) ||
+          c.includes("tự động")
+        ) {
+          return 98;
+        }
         return 0;
       }
       if (baseKind === "hydrogen") {
-        if (c.includes("hydrogen") || c.includes("everyday help")) return 96;
+        if (
+          c.includes("hydrogen") ||
+          c.includes("everyday help") ||
+          c.includes("trợ giúp hằng ngày") ||
+          c.includes("hỗ trợ hằng ngày") ||
+          c.includes("hàng ngày")
+        ) {
+          return 96;
+        }
         return 0;
       }
       if (baseKind === "neon") {
         if (effort && c.includes("neon")) {
-          if (c.includes(effort)) return 98;
-          if (c.includes("low") || c.includes("medium") || c.includes("high")) return 70;
+          if (c.includes(effort) || (effort === "high" && c.includes("cao"))) return 98;
+          if (
+            c.includes("low") ||
+            c.includes("medium") ||
+            c.includes("high") ||
+            c.includes("thấp") ||
+            c.includes("trung bình") ||
+            c.includes("cao")
+          ) {
+            return 70;
+          }
           return 94;
         }
-        if (c.includes("4 neon") || c.includes("deeper analysis") || c.includes("neon")) return 94;
+        if (
+          c.includes("4 neon") ||
+          c.includes("deeper analysis") ||
+          c.includes("neon") ||
+          c.includes("phân tích chuyên sâu") ||
+          c.includes("phân tích sâu")
+        ) {
+          return 94;
+        }
         return 0;
       }
       if (baseKind === "carbon") return c.includes("carbon") ? 92 : 0;
       if (baseKind === "flash") return c.includes("flash") || c.includes("nhanh") ? 85 : 0;
-      if (baseKind === "thinking") return c.includes("thinking") || c.includes("suy luận") ? 85 : 0;
+      if (baseKind === "thinking") {
+        return c.includes("thinking") || c.includes("suy luận") ? 85 : 0;
+      }
       if (baseKind === "pro") return c.includes("pro") ? 80 : 0;
       return c.includes(t) ? 90 : 0;
     };
@@ -359,80 +628,289 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       level: "low" | "medium" | "high"
     ): number => {
       const c = candidate.toLowerCase().replace(/\s+/g, " ").trim();
-      if (!c || c.includes("thinking level")) return 0;
+      if (
+        !c ||
+        c.includes("thinking level") ||
+        c.includes("mức độ") ||
+        c.includes("cấp độ") ||
+        c.includes("hydrogen") ||
+        c.includes("neon") ||
+        c.includes("everyday") ||
+        c.includes("deeper") ||
+        c.includes("phân tích") ||
+        c.includes("trợ giúp") ||
+        /\bauto\b/.test(c)
+      ) {
+        return 0;
+      }
       if (level === "low") {
-        return c.startsWith("low") || c.includes("fast and efficient") ? 98 : c.includes("low") ? 85 : 0;
+        return c.startsWith("low") ||
+          c.startsWith("thấp") ||
+          c.includes("fast and efficient") ||
+          c.includes("nhanh và hiệu quả")
+          ? 98
+          : c.includes("low") || c.includes("thấp")
+            ? 85
+            : 0;
       }
       if (level === "medium") {
-        return c.startsWith("medium") || c.includes("balanced depth") ? 98 : c.includes("medium") ? 85 : 0;
+        return c.startsWith("medium") ||
+          c.startsWith("trung bình") ||
+          c.includes("balanced depth") ||
+          c.includes("cân bằng")
+          ? 98
+          : c.includes("medium") || c.includes("trung bình")
+            ? 85
+            : 0;
       }
-      return c.startsWith("high") || c.includes("extra thorough") ? 98 : c.includes("high") ? 85 : 0;
+      return c.startsWith("high") ||
+        c.startsWith("cao") ||
+        c.includes("extra thorough") ||
+        c.includes("kỹ lưỡng") ||
+        c.includes("rất kỹ")
+        ? 98
+        : c.includes("high") || /\bcao\b/.test(c)
+          ? 85
+          : 0;
     };
 
     const picker = this.findModelPickerButton();
-    if (!picker) return false;
+    if (!picker) {
+      diagParts.push("picker=null");
+      return {
+        ok: false,
+        active_model: null,
+        verified_effort: null,
+        picker_found: false,
+        base_matched: false,
+        effort_matched: false,
+        diag: diagParts.join(";").slice(0, 350),
+      };
+    }
 
-    const current = (picker.textContent ?? picker.getAttribute("aria-label") ?? "").trim();
-    const alreadyExactBase = current && scoreBaseCandidate(current) >= 94;
+    const pickerTag = picker.tagName?.toLowerCase() ?? "el";
+    const pickerTestId = picker.getAttribute("data-test-id") ?? "";
+    const current = extractCleanButtonText(picker);
+    diagParts.push(`picker=${pickerTag}[${pickerTestId}]`, `before=${current}`);
 
-    if (!alreadyExactBase) {
-      picker.click();
-      await new Promise((r) => setTimeout(r, 240));
-      const options = this.findMenuOptionItems();
+    let baseMatched = Boolean(current && scoreBaseCandidate(current) >= 94);
+    let effortMatched = !effort;
+    let verifiedEffort: string | null = null;
+
+    if (!baseMatched) {
+      const options = await this.openPickerAndWaitForMenu(picker);
+      const sample = options.slice(0, 6).map((o) => extractCleanButtonText(o).slice(0, 28));
+      diagParts.push(`opts(${options.length})=[${sample.join("|")}]`);
       let bestOpt: HTMLElement | null = null;
       let bestScore = 0;
+      let bestOptText = "";
       for (const opt of options) {
-        const txt = (opt.textContent ?? opt.getAttribute("aria-label") ?? "").trim();
+        const txt = extractCleanButtonText(opt);
         const s = scoreBaseCandidate(txt);
         if (s > bestScore) {
           bestScore = s;
           bestOpt = opt;
+          bestOptText = txt;
         }
       }
       if (!bestOpt) {
-        return false;
+        diagParts.push(`base=false/none`, this.buildOverlayDiag(picker), `after=${this.getActiveModelName()}`);
+        return {
+          ok: false,
+          active_model: this.getActiveModelName(),
+          verified_effort: null,
+          picker_found: true,
+          base_matched: false,
+          effort_matched: false,
+          diag: diagParts.join(";").slice(0, 380),
+        };
       }
       bestOpt.click();
-      await new Promise((r) => setTimeout(r, 220));
+      baseMatched = true;
+      diagParts.push(`base=true/${bestOptText.slice(0, 28)}`);
+      await new Promise((r) => setTimeout(r, 350));
+    } else {
+      diagParts.push("base=already");
     }
 
     // Step 2: Select Thinking level (Low / Medium / High) if requested
     if (effort) {
-      let menuItems = this.findMenuOptionItems();
-      let thinkingItem = menuItems.find((el) => {
-        const txt = (el.textContent ?? el.getAttribute("aria-label") ?? "").toLowerCase();
-        return txt.includes("thinking level") || txt.includes("mức độ tư duy") || txt.includes("mức độ suy nghĩ");
-      });
+      const formatEffort = (lvl: "low" | "medium" | "high"): string =>
+        lvl === "high" ? "High" : lvl === "medium" ? "Medium" : "Low";
 
-      if (!thinkingItem) {
-        // Re-open the mode menu (some versions close menu on model click)
-        const p2 = this.findModelPickerButton() ?? picker;
-        p2.click();
-        await new Promise((r) => setTimeout(r, 240));
-        menuItems = this.findMenuOptionItems();
-        thinkingItem = menuItems.find((el) => {
-          const txt = (el.textContent ?? el.getAttribute("aria-label") ?? "").toLowerCase();
-          return txt.includes("thinking level") || txt.includes("mức độ tư duy") || txt.includes("mức độ suy nghĩ");
-        });
-      }
+      const matchesEffortWord = (txt: string, lvl: "low" | "medium" | "high"): boolean => {
+        if (txt.includes(lvl)) return true;
+        if (lvl === "low") return txt.includes("thấp");
+        if (lvl === "medium") return txt.includes("trung bình");
+        return /\bcao\b/.test(txt) || txt.includes("kỹ lưỡng");
+      };
 
-      if (thinkingItem) {
-        // Check if submenu level is not already shown inside items
-        let effortOpt = this.findBestEffortOption(this.findMenuOptionItems(), effort, scoreEffortCandidate);
-        if (!effortOpt) {
-          thinkingItem.click();
-          await new Promise((r) => setTimeout(r, 220));
-          effortOpt = this.findBestEffortOption(this.findMenuOptionItems(), effort, scoreEffortCandidate);
+      const afterBaseText = (this.getActiveModelName() ?? current).toLowerCase();
+      if (
+        baseKind === "neon" &&
+        afterBaseText.includes("neon") &&
+        matchesEffortWord(afterBaseText, effort)
+      ) {
+        verifiedEffort = formatEffort(effort);
+        effortMatched = true;
+        diagParts.push(`effort=already/${verifiedEffort}`);
+      } else {
+        const findThinkingItem = (items: HTMLElement[]): HTMLElement | undefined =>
+          items.find((el) => {
+            const txt = extractCleanButtonText(el).toLowerCase();
+            if (
+              !txt ||
+              txt.includes("hydrogen") ||
+              txt.includes("neon") ||
+              txt.includes("auto") ||
+              txt.includes("tải tệp") ||
+              txt.includes("upload")
+            ) {
+              return false;
+            }
+            return (
+              txt.includes("thinking level") ||
+              txt.includes("mức độ tư duy") ||
+              txt.includes("mức độ suy nghĩ") ||
+              txt.includes("mức độ suy luận") ||
+              txt.includes("mức độ lập luận") ||
+              txt.includes("cấp độ tư duy") ||
+              txt.includes("cấp độ suy luận") ||
+              txt.includes("mức độ") ||
+              txt.includes("cấp độ")
+            );
+          });
+
+        let menuItems = this.findMenuOptionItems();
+        let thinkingItem = findThinkingItem(menuItems);
+
+        if (!thinkingItem) {
+          const p2 = this.findModelPickerButton() ?? picker;
+          menuItems = await this.openPickerAndWaitForMenu(p2);
+          thinkingItem = findThinkingItem(menuItems);
         }
-        if (effortOpt) {
-          effortOpt.click();
-          await new Promise((r) => setTimeout(r, 150));
-          return true;
+
+        if (thinkingItem) {
+          const thinkingText = extractCleanButtonText(thinkingItem);
+          diagParts.push(`thinkingFound=true(${thinkingText.slice(0, 28)})`);
+          const thinkingLower = thinkingText.toLowerCase();
+          if (matchesEffortWord(thinkingLower, effort)) {
+            this.closeOpenMenuOverlays();
+            verifiedEffort = formatEffort(effort);
+            effortMatched = true;
+            diagParts.push(`effort=already/${verifiedEffort}`);
+          } else {
+            const pollEffort = async (maxMs: number): Promise<HTMLElement | null> => {
+              const dl = Date.now() + maxMs;
+              while (Date.now() < dl) {
+                const hit = this.findBestEffortOption(
+                  this.findMenuOptionItems(),
+                  effort,
+                  scoreEffortCandidate
+                );
+                if (hit) return hit;
+                await new Promise((r) => setTimeout(r, 120));
+              }
+              return this.findBestEffortOption(
+                this.findMenuOptionItems(),
+                effort,
+                scoreEffortCandidate
+              );
+            };
+
+            let effortOpt = this.findBestEffortOption(
+              this.findMenuOptionItems(),
+              effort,
+              scoreEffortCandidate
+            );
+            if (!effortOpt) {
+              const win = this.doc.defaultView as (Window & typeof globalThis) | null;
+              const MouseEv =
+                win?.MouseEvent ??
+                (globalThis as unknown as { MouseEvent?: typeof MouseEvent }).MouseEvent ??
+                win?.Event ??
+                globalThis.Event;
+              for (const evName of ["pointerenter", "mouseenter", "mouseover"]) {
+                try {
+                  thinkingItem.dispatchEvent(new MouseEv(evName, { bubbles: true }));
+                } catch {
+                  // ignore synthetic event dispatch errors
+                }
+              }
+              thinkingItem.click();
+              effortOpt = await pollEffort(900);
+              if (!effortOpt) {
+                const subItems = this.findMenuOptionItems();
+                const subSample = subItems
+                  .slice(0, 5)
+                  .map((o) => extractCleanButtonText(o).slice(0, 24));
+                diagParts.push(`subOpts1(${subItems.length})=[${subSample.join("|")}]`);
+              }
+            }
+            if (!effortOpt) {
+              this.triggerUserClick(thinkingItem);
+              effortOpt = await pollEffort(700);
+              if (!effortOpt) {
+                const subItems2 = this.findMenuOptionItems();
+                const subSample = subItems2
+                  .slice(0, 5)
+                  .map((o) => extractCleanButtonText(o).slice(0, 24));
+                diagParts.push(`subOpts2(${subItems2.length})=[${subSample.join("|")}]`);
+              }
+            }
+            if (effortOpt) {
+              const effText = extractCleanButtonText(effortOpt);
+              effortOpt.click();
+              await new Promise((r) => setTimeout(r, 250));
+              verifiedEffort = formatEffort(effort);
+              effortMatched = true;
+              diagParts.push(`effort=true/${effText.slice(0, 24)}`);
+            } else {
+              diagParts.push("effort=false/none", this.buildOverlayDiag(picker));
+            }
+          }
+        } else {
+          const sample2 = menuItems.slice(0, 5).map((o) => extractCleanButtonText(o).slice(0, 24));
+          diagParts.push(
+            `thinkingFound=false(${menuItems.length}:[${sample2.join("|")}])`,
+            this.buildOverlayDiag(picker)
+          );
         }
       }
     }
 
-    return true;
+    const afterModel = this.getActiveModelName();
+    diagParts.push(`after=${afterModel}`);
+
+    return {
+      ok: baseMatched && (!effort || effortMatched),
+      active_model: afterModel,
+      verified_effort: verifiedEffort,
+      picker_found: true,
+      base_matched: baseMatched,
+      effort_matched: effortMatched,
+      diag: diagParts.join(";").slice(0, 380),
+    };
+  }
+
+  private closeOpenMenuOverlays(): void {
+    try {
+      const win = this.doc.defaultView as (Window & typeof globalThis) | null;
+      const KeyEv =
+        win?.KeyboardEvent ??
+        (globalThis as unknown as { KeyboardEvent?: typeof KeyboardEvent }).KeyboardEvent ??
+        win?.Event ??
+        globalThis.Event;
+      this.doc.dispatchEvent(
+        new KeyEv("keydown", { key: "Escape", code: "Escape", bubbles: true })
+      );
+      const backdrop = this.doc.querySelector<HTMLElement>(".cdk-overlay-backdrop");
+      if (backdrop) {
+        backdrop.click();
+      }
+    } catch {
+      // ignore overlay cleanup error
+    }
   }
 
   private findBestEffortOption(
@@ -443,7 +921,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     let best: HTMLElement | null = null;
     let bestScore = 0;
     for (const opt of options) {
-      const txt = (opt.textContent ?? opt.getAttribute("aria-label") ?? "").trim();
+      const txt = extractCleanButtonText(opt);
       const s = scorer(txt, effort);
       if (s > bestScore) {
         bestScore = s;

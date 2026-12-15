@@ -1,4 +1,4 @@
-import { DaemonToExtMessage, QuotaInfo } from "../shared/protocol";
+import { DaemonToExtMessage, EXTENSION_VERSION, QuotaInfo } from "../shared/protocol";
 import { applyProfileProxy, NativeClient } from "./nativeClient";
 import { TabLifecycleController } from "./tabLifecycle";
 
@@ -6,6 +6,31 @@ const KEEPALIVE_ALARM = "blindbox_keepalive";
 
 let lifecycle: TabLifecycleController | null = null;
 let client: NativeClient | null = null;
+
+async function checkDiskVersionAndReloadIfStale(): Promise<boolean> {
+  if (typeof chrome === "undefined" || !chrome.runtime?.getURL || !chrome.runtime?.reload) {
+    return false;
+  }
+  try {
+    const resp = await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" });
+    if (!resp.ok) return false;
+    const diskManifest = (await resp.json()) as { version?: string };
+    const diskVer = diskManifest?.version?.trim();
+    if (!diskVer || diskVer === EXTENSION_VERSION) {
+      return false;
+    }
+    const stored = await chrome.storage.local.get(["last_self_reload_at"]);
+    const lastAt = typeof stored.last_self_reload_at === "number" ? stored.last_self_reload_at : 0;
+    if (Date.now() - lastAt < 30_000) {
+      return false;
+    }
+    await chrome.storage.local.set({ last_self_reload_at: Date.now() });
+    chrome.runtime.reload();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function resolveProfileDir(): Promise<string> {
   const stored = await chrome.storage.local.get(["profile_dir"]);
@@ -16,6 +41,170 @@ async function resolveProfileDir(): Promise<string> {
 }
 
 let activeSelectedModel: string | null = null;
+let lastSyncDiag = "init";
+const syncingModelTabs = new Set<number>();
+const syncedTabModel = new Map<number, string>();
+const autoSyncAttempts = new Map<number, number>();
+
+async function findGeminiTabId(): Promise<{
+  tabId: number | null;
+  totalTabs: number;
+  sampleUrl: string;
+}> {
+  const existingTid = lifecycle?.getWorkerTabId() ?? null;
+  if (existingTid !== null && chrome.tabs?.get) {
+    try {
+      const tab = await chrome.tabs.get(existingTid);
+      if ((tab.url ?? "").includes("gemini.google.com")) {
+        return { tabId: existingTid, totalTabs: 1, sampleUrl: (tab.url ?? "").slice(0, 48) };
+      }
+    } catch {
+      // fall through to tabs.query
+    }
+  }
+  if (chrome.tabs?.query) {
+    try {
+      const geminiTabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
+      const found = geminiTabs.find((t) => typeof t.id === "number");
+      if (found && typeof found.id === "number") {
+        return {
+          tabId: found.id,
+          totalTabs: geminiTabs.length,
+          sampleUrl: (found.url ?? "").slice(0, 48),
+        };
+      }
+      const allTabs = await chrome.tabs.query({});
+      const gem = allTabs.find((t) => {
+        const u = t.url ?? (t as { pendingUrl?: string }).pendingUrl ?? "";
+        return u.includes("gemini.google.com") && typeof t.id === "number";
+      });
+      if (gem && typeof gem.id === "number") {
+        const u = gem.url ?? (gem as { pendingUrl?: string }).pendingUrl ?? "";
+        return { tabId: gem.id, totalTabs: allTabs.length, sampleUrl: u.slice(0, 48) };
+      }
+      const firstUrl =
+        allTabs[0]?.url ?? (allTabs[0] as { pendingUrl?: string } | undefined)?.pendingUrl ?? "none";
+      return { tabId: null, totalTabs: allTabs.length, sampleUrl: firstUrl.slice(0, 48) };
+    } catch {
+      return { tabId: null, totalTabs: 0, sampleUrl: "query_err" };
+    }
+  }
+  return { tabId: null, totalTabs: 0, sampleUrl: "no_tabs_api" };
+}
+
+async function ensureGeminiTabSynced(force = false): Promise<void> {
+  const model = activeSelectedModel?.trim();
+  if (!model) {
+    lastSyncDiag = "no_selected_model";
+    return;
+  }
+  const { tabId, totalTabs, sampleUrl } = await findGeminiTabId();
+  if (tabId === null) {
+    lastSyncDiag = `no_gemini_tab(total=${totalTabs},sample=${sampleUrl})`;
+    return;
+  }
+  if (!force) {
+    if (syncedTabModel.get(tabId) === model) return;
+    if ((autoSyncAttempts.get(tabId) ?? 0) >= 2) return;
+  }
+  await syncModelToGeminiTab(tabId, model);
+}
+
+async function syncModelToGeminiTab(tabId: number, model: string): Promise<void> {
+  const cleanModel = model.trim();
+  if (!cleanModel || syncingModelTabs.has(tabId)) return;
+  syncingModelTabs.add(tabId);
+  autoSyncAttempts.set(tabId, (autoSyncAttempts.get(tabId) ?? 0) + 1);
+  lastSyncDiag = `syncing_tab=${tabId}`;
+  try {
+    if (chrome.tabs?.get) {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (!(tab.url ?? "").includes("gemini.google.com")) {
+          lastSyncDiag = `not_gemini_url=${(tab.url ?? "").slice(0, 48)}`;
+          return;
+        }
+      } catch {
+        lastSyncDiag = `tabs_get_err=${tabId}`;
+        return;
+      }
+    }
+
+    lifecycle?.adoptOpenTab(tabId);
+
+    const deadline = Date.now() + 12_000;
+    let contentReady = false;
+    let injectedOnce = false;
+    while (Date.now() < deadline) {
+      try {
+        const health = (await chrome.tabs.sendMessage(tabId, {
+          type: "CHECK_DOM_HEALTH",
+        })) as { ok?: boolean } | undefined;
+        const quotaRes = (await chrome.tabs.sendMessage(tabId, {
+          type: "GET_QUOTA_METRICS",
+        })) as { quota?: QuotaInfo } | undefined;
+        if (health?.ok && quotaRes?.quota?.active_model) {
+          contentReady = true;
+          break;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!injectedOnce && msg.includes("Receiving end does not exist") && chrome.scripting?.executeScript) {
+          injectedOnce = true;
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId },
+              files: ["dist/content.js"],
+            });
+          } catch {
+            // ignore injection failure
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+
+    if (!contentReady) {
+      await new Promise((r) => setTimeout(r, 600));
+    }
+
+    let setRes: { ok?: boolean; diag?: string } | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      setRes = (await chrome.tabs
+        .sendMessage(tabId, { type: "SET_MODEL", model: cleanModel })
+        .catch(() => undefined)) as { ok?: boolean; diag?: string } | undefined;
+      if (setRes?.ok) {
+        syncedTabModel.set(tabId, cleanModel);
+        break;
+      }
+      if (attempt < 1) {
+        await new Promise((r) => setTimeout(r, 1_500));
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 300));
+    lastSyncDiag = ("model_sync:" + (setRes?.diag ?? "no_response")).slice(0, 380);
+    const q: QuotaInfo = (await queryTabQuota(tabId)) ?? {
+      status: "OK",
+      remaining_percent: null,
+      remaining_requests: null,
+      limit_requests: null,
+      used_in_window: 0,
+      reset_at: null,
+      plan_tier: null,
+      active_model: null,
+      source: "dom_clean",
+      raw_label: null,
+      updated_at: new Date().toISOString(),
+    };
+    q.raw_label = lastSyncDiag;
+    client?.sendQuotaUpdate(q);
+  } catch (err) {
+    lastSyncDiag = ("sync_err:" + (err instanceof Error ? err.message : String(err))).slice(0, 380);
+  } finally {
+    syncingModelTabs.delete(tabId);
+  }
+}
 
 async function tryBindProfileFromUrl(url?: string): Promise<void> {
   if (!url) return;
@@ -85,6 +274,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
   switch (cmd.type) {
     case "WAKE_TAB":
       await lifecycle.wakeTab(cmd.target_url);
+      if (activeSelectedModel && lifecycle.getWorkerTabId() !== null) {
+        void syncModelToGeminiTab(lifecycle.getWorkerTabId()!, activeSelectedModel);
+      }
       break;
     case "DISPATCH_JOB":
       if (!cmd.selected_model && activeSelectedModel) {
@@ -94,27 +286,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       break;
     case "SET_MODEL": {
       activeSelectedModel = cmd.model;
-      let targetTab = lifecycle.getWorkerTabId();
-      if (targetTab === null && chrome.tabs?.query) {
-        try {
-          const tabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
-          targetTab = tabs[0]?.id ?? null;
-        } catch {
-          targetTab = null;
-        }
-      }
-      if (targetTab !== null) {
-        try {
-          await chrome.tabs.sendMessage(targetTab, {
-            type: "SET_MODEL",
-            model: cmd.model,
-          });
-          const q = await queryTabQuota(targetTab);
-          if (q) client?.sendQuotaUpdate(q);
-        } catch {
-          // ignore if content script not ready
-        }
-      }
+      syncedTabModel.clear();
+      autoSyncAttempts.clear();
+      await ensureGeminiTabSynced(true);
       break;
     }
     case "RECYCLE_TAB":
@@ -157,6 +331,7 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
+  if (await checkDiskVersionAndReloadIfStale()) return;
   if (chrome.tabs?.query) {
     try {
       const allTabs = await chrome.tabs.query({});
@@ -175,12 +350,28 @@ async function bootstrap(): Promise<void> {
     profileDir,
     connectNative: (name) => chrome.runtime.connectNative(name),
     onRegistered: async (ack) => {
-      await applyProfileProxy(ack.proxy_url);
-      if (typeof ack.asset_diet_enabled === "boolean") {
-        await applyAssetDiet(ack.asset_diet_enabled);
-      }
+      if (await checkDiskVersionAndReloadIfStale()) return;
+      lastSyncDiag = `ack:${ack.selected_model ?? "null"}`;
       if (ack.selected_model) {
         activeSelectedModel = ack.selected_model;
+      }
+      try {
+        await applyProfileProxy(ack.proxy_url);
+      } catch {
+        // ignore proxy configuration error
+      }
+      if (typeof ack.asset_diet_enabled === "boolean") {
+        try {
+          await applyAssetDiet(ack.asset_diet_enabled);
+        } catch {
+          // ignore asset diet toggle error
+        }
+      }
+      if (activeSelectedModel) {
+        void ensureGeminiTabSynced(false);
+        setTimeout(() => {
+          void ensureGeminiTabSynced(false);
+        }, 3_000);
       }
     },
     onCommand: onDaemonCommand,
@@ -197,22 +388,59 @@ async function bootstrap(): Promise<void> {
         return null;
       }
     },
-    getQuota: () => queryTabQuota(lifecycle?.getWorkerTabId() ?? null),
+    getQuota: async () => {
+      if (activeSelectedModel) {
+        void ensureGeminiTabSynced(false);
+      }
+      const q = await queryTabQuota(lifecycle?.getWorkerTabId() ?? null);
+      if (q) {
+        if (!q.raw_label) {
+          q.raw_label = lastSyncDiag.slice(0, 380);
+        }
+        return q;
+      }
+      return {
+        status: "OK",
+        remaining_percent: null,
+        remaining_requests: null,
+        limit_requests: null,
+        used_in_window: 0,
+        reset_at: null,
+        plan_tier: null,
+        active_model: null,
+        source: "dom_clean",
+        raw_label: lastSyncDiag.slice(0, 380),
+        updated_at: new Date().toISOString(),
+      };
+    },
   });
 
   lifecycle = new TabLifecycleController(client, chrome.tabs, chrome.windows);
 
   chrome.tabs.onRemoved.addListener((closedTabId) => {
+    syncedTabModel.delete(closedTabId);
+    autoSyncAttempts.delete(closedTabId);
     lifecycle?.handleTabRemoved(closedTabId);
   });
 
-  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const candidateUrl = changeInfo.url ?? tab.url;
     if (
       candidateUrl &&
       (candidateUrl.includes("/bind-profile?") || candidateUrl.includes("subagents_profile="))
     ) {
       void tryBindProfileFromUrl(candidateUrl);
+    }
+    if (changeInfo.status === "loading") {
+      syncedTabModel.delete(tabId);
+      autoSyncAttempts.delete(tabId);
+    }
+    if (
+      changeInfo.status === "complete" &&
+      (tab.url ?? candidateUrl ?? "").includes("gemini.google.com") &&
+      activeSelectedModel
+    ) {
+      void ensureGeminiTabSynced(false);
     }
   });
 

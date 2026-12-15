@@ -69,6 +69,16 @@ export class TabLifecycleController {
     return this.anchorTabId;
   }
 
+  public adoptOpenTab(tabId: number): void {
+    if (this.workerTabId === null) {
+      this.workerTabId = tabId;
+      if (this.client.getState() === "HIBERNATED" || this.client.getState() === "OFFLINE") {
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
+      }
+    }
+  }
+
   public async waitForTabComplete(
     tabId: number,
     expectedOrigin?: string,
