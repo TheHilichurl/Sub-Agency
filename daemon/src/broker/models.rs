@@ -1,3 +1,4 @@
+use crate::config::LoadBalancingMode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -178,6 +179,16 @@ pub struct RoleCapabilitySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesReport {
+    #[serde(default)]
+    pub app_active: bool,
+    #[serde(default)]
+    pub master_switch: bool,
+    #[serde(default)]
+    pub auto_mcp_delegation: bool,
+    #[serde(default)]
+    pub load_balancing_mode: LoadBalancingMode,
+    #[serde(default)]
+    pub selected_model: String,
     pub total_slots: usize,
     pub idle: usize,
     pub busy: usize,

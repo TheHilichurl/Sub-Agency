@@ -1,6 +1,8 @@
 use crate::bootstrap::{
     auto_provision_mcp_configs, build_single_exe_mcp_entry, check_extension_readiness_in_dir,
-    provision_native_messaging, McpPatchResult, ProfileExtensionReadiness,
+    default_c_drive_install_root, global_gemini_rules_path, provision_native_messaging,
+    run_zero_touch_bootstrap, save_install_root, sync_global_auto_mcp_rule,
+    validate_c_drive_folder, McpPatchResult, ProfileExtensionReadiness,
 };
 use crate::broker::models::{Envelope, QuotaStatus, SlotRuntime, SlotState};
 use crate::config::{
@@ -47,6 +49,7 @@ impl NativeUiControl {
 
     pub fn request_show_window(&self) {
         self.show_requested.store(true, Ordering::SeqCst);
+        let _ = crate::desktop::tray::show_native_window_by_title("Sub-Agents_Bridge");
         if let Some(ctx) = self.repaint_ctx.lock().ok().and_then(|g| g.clone()) {
             ctx.request_repaint();
         }
@@ -87,6 +90,7 @@ pub struct BridgeSnapshot {
     pub slot_models: std::collections::BTreeMap<String, String>,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
+    pub auto_mcp_delegation: bool,
     pub quota_refresh_interval_sec: u64,
     pub slots: Vec<SlotRuntime>,
     pub jobs: Vec<Envelope>,
@@ -130,6 +134,7 @@ impl BridgeUiService {
             slot_models: sys.slot_models,
             asset_diet_enabled: sys.asset_diet_enabled,
             auto_launch_chrome: sys.auto_launch_chrome,
+            auto_mcp_delegation: sys.auto_mcp_delegation,
             quota_refresh_interval_sec: sys.quota_refresh_interval_sec,
             slots,
             jobs,
@@ -356,6 +361,35 @@ impl BridgeUiService {
         Ok(val)
     }
 
+    pub fn toggle_auto_mcp_delegation(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.auto_mcp_delegation = !sys.auto_mcp_delegation;
+        let val = sys.auto_mcp_delegation;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        if std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() != Some("1") {
+            if let Some(rules_path) = global_gemini_rules_path() {
+                sync_global_auto_mcp_rule(&rules_path, val).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(val)
+    }
+
+    pub fn re_run_auto_setup(&self) -> Result<String, String> {
+        let exe_path = std::env::current_exe()
+            .unwrap_or_else(|_| self.bridge_root.join("Sub-Agents_Bridge.exe"));
+        let skip = std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() == Some("1");
+        let report =
+            run_zero_touch_bootstrap(&self.bridge_root, &exe_path, skip).map_err(|e| e.to_string())?;
+        let patched_ok = report.mcp_patched_files.iter().filter(|r| r.patched).count();
+        Ok(format!(
+            "Đã tự động setup tại {} (assets: {}, MCP: {}/{}, Chrome Native Host & GEMINI.md OK)",
+            report.app_data_dir.display(),
+            report.assets_updated,
+            patched_ok,
+            report.mcp_patched_files.len()
+        ))
+    }
+
     pub fn toggle_architect_mode(&self) -> Result<ArchitectMode, String> {
         self.controller
             .toggle_architect_mode()
@@ -551,34 +585,90 @@ impl Default for AddProfileModalState {
     }
 }
 
-struct SubAgentsBridgeApp {
+fn browse_windows_folder(initial: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let escaped = initial.replace('\'', "''");
+        let ps_script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = 'Chon thu muc tren o C:\\ cho Sub-Agents_Bridge'; \
+             $d.UseDescriptionForTitle = $true; \
+             if (Test-Path '{escaped}') {{ $d.SelectedPath = '{escaped}'; }}; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+               [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+               Write-Output $d.SelectedPath \
+             }}"
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-STA", "-Command", &ps_script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if picked.is_empty() {
+            None
+        } else {
+            Some(picked)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = initial;
+        None
+    }
+}
+
+pub enum InitialUiMode {
+    FirstRunFolderSetup {
+        default_path: String,
+        bootstrap_fn: Box<dyn Fn(&Path) -> Result<BridgeUiService, String> + Send>,
+    },
+    Running(Box<BridgeUiService>),
+}
+
+struct FirstRunState {
+    folder_input: String,
+    error_msg: String,
+    bootstrap_fn: Box<dyn Fn(&Path) -> Result<BridgeUiService, String> + Send>,
+}
+
+struct RunningState {
     svc: BridgeUiService,
-    control: NativeUiControl,
     snapshot: BridgeSnapshot,
     logs: Vec<String>,
     last_refresh: std::time::Instant,
     bottom_tab: BottomTab,
     modal: AddProfileModalState,
     toast: String,
-    start_hidden: bool,
-    did_hide_initial: bool,
 }
 
-impl SubAgentsBridgeApp {
-    fn new(svc: BridgeUiService, control: NativeUiControl, start_hidden: bool) -> Self {
+enum AppPhase {
+    FirstRunFolderSetup(FirstRunState),
+    Running(Box<RunningState>),
+}
+
+struct SubAgentsBridgeApp {
+    phase: AppPhase,
+    control: NativeUiControl,
+}
+
+impl RunningState {
+    fn new(svc: BridgeUiService, toast: String) -> Self {
         let snapshot = svc.snapshot();
         let logs = svc.read_recent_logs(40);
         Self {
             svc,
-            control,
             snapshot,
             logs,
             last_refresh: std::time::Instant::now(),
             bottom_tab: BottomTab::Jobs,
             modal: AddProfileModalState::default(),
-            toast: String::new(),
-            start_hidden,
-            did_hide_initial: false,
+            toast,
         }
     }
 
@@ -614,6 +704,61 @@ impl SubAgentsBridgeApp {
         }
         self.modal.open = true;
     }
+
+    fn save_modal_profile(&mut self, ctx: &egui::Context, launch_setup: bool) {
+        let profile_dir = match self.modal.mode {
+            AddProfileMode::Existing => self.modal.selected_existing.trim().to_string(),
+            AddProfileMode::NewCustom => self.modal.custom_dir.trim().to_string(),
+        };
+        let priority = self.modal.priority_str.trim().parse::<i32>().unwrap_or(10);
+        let res = self.svc.add_chrome_profile(AddProfileParams {
+            profile_directory: profile_dir.clone(),
+            slot_id: Some(self.modal.slot_id.clone()),
+            role: self.modal.role.clone(),
+            priority,
+            proxy_url: Some(self.modal.proxy_url.clone()),
+            target_url: self.modal.target_url.clone(),
+            preferred_model: Some(self.modal.preferred_model.clone()),
+        });
+        match res {
+            Ok(slot) => {
+                self.modal.open = false;
+                self.toast = format!("Đã thêm {}", slot.slot_id);
+                if launch_setup {
+                    ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
+                    if let Err(err) = self
+                        .svc
+                        .launch_setup_chrome_for_profile(&profile_dir, Some(&self.modal.target_url))
+                    {
+                        self.toast = format!("Đã lưu nhưng lỗi mở Chrome: {err}");
+                    }
+                }
+                self.reload_now();
+            }
+            Err(err) => {
+                self.toast = err;
+            }
+        }
+    }
+}
+
+impl SubAgentsBridgeApp {
+    fn from_initial(initial: InitialUiMode, control: NativeUiControl) -> Self {
+        let phase = match initial {
+            InitialUiMode::FirstRunFolderSetup {
+                default_path,
+                bootstrap_fn,
+            } => AppPhase::FirstRunFolderSetup(FirstRunState {
+                folder_input: default_path,
+                error_msg: String::new(),
+                bootstrap_fn,
+            }),
+            InitialUiMode::Running(svc) => {
+                AppPhase::Running(Box::new(RunningState::new(*svc, String::new())))
+            }
+        };
+        Self { phase, control }
+    }
 }
 
 fn state_color(state: SlotState) -> egui::Color32 {
@@ -648,35 +793,151 @@ impl eframe::App for SubAgentsBridgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.control.attach_ctx(ctx);
 
-        if self.start_hidden && !self.did_hide_initial {
-            self.did_hide_initial = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
         if self.control.show_requested.swap(false, Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.reload_now();
+            if let AppPhase::Running(st) = &mut self.phase {
+                st.reload_now();
+            }
         }
 
         if self.control.shutdown_requested.load(Ordering::SeqCst) {
-            self.svc.request_app_quit();
+            if let AppPhase::Running(st) = &self.phase {
+                st.svc.request_app_quit();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            return;
-        }
+        let transition_svc: Option<(BridgeUiService, PathBuf)> = match &mut self.phase {
+            AppPhase::FirstRunFolderSetup(setup) => {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.control.request_shutdown();
+                    return;
+                }
+                let mut next_svc: Option<(BridgeUiService, PathBuf)> = None;
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.set_max_width(660.0);
+                        card_frame().show(ui, |ui| {
+                            ui.set_min_width(620.0);
+                            ui.heading("Sub-Agents_Bridge — Thiết lập Lần Đầu (Single-App)");
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Ứng dụng cần được cấp quyền 1 thư mục riêng trên ổ C:\\ để tự động giải nén Extension Chrome, lưu danh sách Profile, đăng ký Native Messaging Host (HKCU), cấu hình Antigravity MCP và bật tự động điều phối Sub-Agents.",
+                                )
+                                .color(egui::Color32::from_rgb(201, 209, 217)),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new("Thư mục cài đặt & dữ liệu trên ổ C:\\:")
+                                    .strong(),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [470.0, 28.0],
+                                    egui::TextEdit::singleline(&mut setup.folder_input),
+                                );
+                                if ui.add_sized([128.0, 28.0], egui::Button::new("Chọn thư mục...")).clicked() {
+                                    if let Some(picked) = browse_windows_folder(&setup.folder_input) {
+                                        setup.folder_input = picked;
+                                        setup.error_msg.clear();
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Mặc định đề xuất: {} • Extension ID cố định: {}",
+                                    default_c_drive_install_root().display(),
+                                    PINNED_EXTENSION_ID
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(139, 148, 158)),
+                            );
+                            if !setup.error_msg.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(&setup.error_msg)
+                                        .color(egui::Color32::from_rgb(248, 81, 73)),
+                                );
+                            }
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                let primary = egui::Button::new(
+                                    egui::RichText::new("Cấp quyền thư mục & Tự động Setup Extension")
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(24, 92, 42));
+                                if ui.add_sized([340.0, 34.0], primary).clicked() {
+                                    match validate_c_drive_folder(&setup.folder_input) {
+                                        Ok(chosen) => {
+                                            if let Err(e) = std::fs::create_dir_all(&chosen) {
+                                                setup.error_msg =
+                                                    format!("Không thể tạo thư mục {}: {e}", chosen.display());
+                                            } else if let Err(e) = save_install_root(&chosen) {
+                                                setup.error_msg = format!("Không thể lưu cấu hình HKCU: {e}");
+                                            } else {
+                                                match (setup.bootstrap_fn)(&chosen) {
+                                                    Ok(svc) => {
+                                                        next_svc = Some((svc, chosen));
+                                                    }
+                                                    Err(e) => {
+                                                        setup.error_msg = format!("Lỗi khởi tạo Bridge: {e}");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            setup.error_msg = e;
+                                        }
+                                    }
+                                }
+                                if ui.add_sized([120.0, 34.0], egui::Button::new("Thoát")).clicked() {
+                                    self.control.request_shutdown();
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            });
+                        });
+                    });
+                });
+                next_svc
+            }
+            AppPhase::Running(st) => {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    return;
+                }
 
-        if self.last_refresh.elapsed() >= std::time::Duration::from_secs(1) {
-            self.reload_now();
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                if st.last_refresh.elapsed() >= std::time::Duration::from_secs(1) {
+                    st.reload_now();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
+                st.render_dashboard(ctx, &self.control);
+                None
+            }
+        };
+
+        if let Some((svc, chosen_dir)) = transition_svc {
+            let ext_path = svc.extension_dir().to_string_lossy().to_string();
+            ctx.copy_text(ext_path.clone());
+            let toast = format!(
+                "Đã tự động setup tại {} & copy Extension path: {}",
+                chosen_dir.display(),
+                ext_path
+            );
+            self.phase = AppPhase::Running(Box::new(RunningState::new(svc, toast)));
+        }
+    }
+}
+
+impl RunningState {
+    fn render_dashboard(&mut self, ctx: &egui::Context, control: &NativeUiControl) {
         egui::TopBottomPanel::top("top_header")
             .exact_height(42.0)
             .show(ctx, |ui| {
@@ -703,7 +964,7 @@ impl eframe::App for SubAgentsBridgeApp {
                     ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Thoát hẳn").clicked() {
-                            self.control.request_shutdown();
+                            control.request_shutdown();
                             self.svc.request_app_quit();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -894,6 +1155,30 @@ impl eframe::App for SubAgentsBridgeApp {
                                         self.reload_now();
                                     }
                                 });
+                                let auto_mcp_on = self.snapshot.auto_mcp_delegation;
+                                let auto_mcp_btn = egui::Button::new(if auto_mcp_on {
+                                    "Auto MCP Sub-Agents: ON (Tự chia việc)"
+                                } else {
+                                    "Auto MCP Sub-Agents: OFF"
+                                })
+                                .fill(if auto_mcp_on {
+                                    egui::Color32::from_rgb(20, 80, 120)
+                                } else {
+                                    egui::Color32::from_rgb(55, 62, 72)
+                                });
+                                if ui.add_sized([left_w - 32.0, 26.0], auto_mcp_btn).clicked() {
+                                    match self.svc.toggle_auto_mcp_delegation() {
+                                        Ok(v) => {
+                                            self.toast = if v {
+                                                "Đã bật Auto MCP Sub-Agents (~/.gemini/GEMINI.md)".into()
+                                            } else {
+                                                "Đã tắt Auto MCP Sub-Agents".into()
+                                            };
+                                            self.reload_now();
+                                        }
+                                        Err(e) => self.toast = format!("Lỗi Auto MCP: {e}"),
+                                    }
+                                }
                             });
                         },
                     );
@@ -915,7 +1200,15 @@ impl eframe::App for SubAgentsBridgeApp {
 
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Ext ID cố định: {PINNED_EXTENSION_ID}"
+                                        "Thư mục: {}",
+                                        self.svc.bridge_root.display()
+                                    ))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(139, 148, 158)),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Ext ID: {PINNED_EXTENSION_ID}"
                                     ))
                                     .small()
                                     .color(egui::Color32::from_rgb(139, 148, 158)),
@@ -923,35 +1216,40 @@ impl eframe::App for SubAgentsBridgeApp {
 
                                 if ui
                                     .add_sized(
-                                        [left_w - 32.0, 28.0],
-                                        egui::Button::new("Đăng ký Chrome Native Host (HKCU)"),
+                                        [left_w - 32.0, 26.0],
+                                        egui::Button::new("Tự động Setup lại Extension & MCP")
+                                            .fill(egui::Color32::from_rgb(20, 80, 120)),
                                     )
                                     .clicked()
                                 {
-                                    match self.svc.register_chrome_native_host() {
-                                        Ok(p) => {
-                                            self.toast =
-                                                format!("Đã đăng ký Registry -> {}", p.display())
+                                    let ext = self.svc.extension_dir().to_string_lossy().to_string();
+                                    ctx.copy_text(ext);
+                                    match self.svc.re_run_auto_setup() {
+                                        Ok(msg) => {
+                                            self.toast = msg;
+                                            self.reload_now();
                                         }
-                                        Err(e) => self.toast = format!("Lỗi Registry: {e}"),
+                                        Err(e) => self.toast = format!("Lỗi Auto Setup: {e}"),
                                     }
                                 }
 
-                                if ui
-                                    .add_sized(
-                                        [left_w - 32.0, 28.0],
-                                        egui::Button::new("Auto-Patch Antigravity MCP"),
-                                    )
-                                    .clicked()
-                                {
-                                    let res = self.svc.patch_antigravity_mcp();
-                                    let ok_cnt = res.iter().filter(|r| r.patched).count();
-                                    self.toast = format!(
-                                        "Đã cập nhật {}/{} file mcp_config.json",
-                                        ok_cnt,
-                                        res.len()
-                                    );
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button("ĐK Chrome Registry").clicked() {
+                                        match self.svc.register_chrome_native_host() {
+                                            Ok(p) => {
+                                                self.toast = format!(
+                                                    "Đã đăng ký Registry -> {}",
+                                                    p.display()
+                                                )
+                                            }
+                                            Err(e) => self.toast = format!("Lỗi Registry: {e}"),
+                                        }
+                                    }
+                                    if ui.button("Gỡ Registry").clicked() {
+                                        let _ = self.svc.unregister_chrome_native_host();
+                                        self.toast = "Đã gỡ khóa HKCU Chrome".into();
+                                    }
+                                });
 
                                 ui.horizontal(|ui| {
                                     if ui.button("Copy Path Extension").clicked() {
@@ -966,11 +1264,6 @@ impl eframe::App for SubAgentsBridgeApp {
                                         self.toast = "Đã copy Antigravity MCP JSON".into();
                                     }
                                 });
-
-                                if ui.button("Gỡ Registry Chrome").clicked() {
-                                    let _ = self.svc.unregister_chrome_native_host();
-                                    self.toast = "Đã gỡ khóa HKCU Chrome".into();
-                                }
                             });
                         },
                     );
@@ -1476,46 +1769,8 @@ impl eframe::App for SubAgentsBridgeApp {
     }
 }
 
-impl SubAgentsBridgeApp {
-    fn save_modal_profile(&mut self, ctx: &egui::Context, launch_setup: bool) {
-        let profile_dir = match self.modal.mode {
-            AddProfileMode::Existing => self.modal.selected_existing.trim().to_string(),
-            AddProfileMode::NewCustom => self.modal.custom_dir.trim().to_string(),
-        };
-        let priority = self.modal.priority_str.trim().parse::<i32>().unwrap_or(10);
-        let res = self.svc.add_chrome_profile(AddProfileParams {
-            profile_directory: profile_dir.clone(),
-            slot_id: Some(self.modal.slot_id.clone()),
-            role: self.modal.role.clone(),
-            priority,
-            proxy_url: Some(self.modal.proxy_url.clone()),
-            target_url: self.modal.target_url.clone(),
-            preferred_model: Some(self.modal.preferred_model.clone()),
-        });
-        match res {
-            Ok(slot) => {
-                self.modal.open = false;
-                self.toast = format!("Đã thêm {}", slot.slot_id);
-                if launch_setup {
-                    ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
-                    if let Err(err) = self
-                        .svc
-                        .launch_setup_chrome_for_profile(&profile_dir, Some(&self.modal.target_url))
-                    {
-                        self.toast = format!("Đã lưu nhưng lỗi mở Chrome: {err}");
-                    }
-                }
-                self.reload_now();
-            }
-            Err(err) => {
-                self.toast = err;
-            }
-        }
-    }
-}
-
-pub fn run_native_ui(
-    svc: BridgeUiService,
+pub fn run_native_ui_with_setup(
+    initial: InitialUiMode,
     control: NativeUiControl,
     start_hidden: bool,
 ) -> Result<(), String> {
@@ -1523,6 +1778,7 @@ pub fn run_native_ui(
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 740.0])
             .with_min_inner_size([920.0, 600.0])
+            .with_visible(!start_hidden)
             .with_title("Sub-Agents_Bridge"),
         ..Default::default()
     };
@@ -1533,8 +1789,16 @@ pub fn run_native_ui(
         Box::new(move |cc| {
             configure_vietnamese_fonts(&cc.egui_ctx);
             configure_dark_theme(&cc.egui_ctx);
-            Ok(Box::new(SubAgentsBridgeApp::new(svc, control, start_hidden)))
+            Ok(Box::new(SubAgentsBridgeApp::from_initial(initial, control)))
         }),
     )
     .map_err(|e| format!("eframe error: {e}"))
+}
+
+pub fn run_native_ui(
+    svc: BridgeUiService,
+    control: NativeUiControl,
+    start_hidden: bool,
+) -> Result<(), String> {
+    run_native_ui_with_setup(InitialUiMode::Running(Box::new(svc)), control, start_hidden)
 }

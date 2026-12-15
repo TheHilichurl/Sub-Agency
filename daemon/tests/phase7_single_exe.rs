@@ -1,7 +1,7 @@
 use blindbox_broker::blindbox::{compute_sha256_bytes, BlindboxPackager};
 use blindbox_broker::bootstrap::{
     check_profile_extension_installed, patch_mcp_config_file, provision_initial_slots,
-    unpatch_mcp_config_file,
+    sync_global_auto_mcp_rule, unpatch_mcp_config_file, validate_c_drive_folder,
 };
 use blindbox_broker::broker::models::{
     AwaitMode, DispatchTaskInput, QuotaInfo, QuotaStatus, SlotRuntime, SlotState,
@@ -102,6 +102,7 @@ async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
         .current_dir(&repo_a)
         .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
         .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_AUTO_START_BRIDGE", "1")
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_MUTEX_NAME", &mutex_name)
@@ -181,6 +182,7 @@ async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
         .current_dir(&repo_b)
         .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
         .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_AUTO_START_BRIDGE", "1")
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_MUTEX_NAME", &mutex_name)
@@ -242,6 +244,7 @@ async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
         .arg(format!("chrome-extension://{PINNED_EXTENSION_ID}/"))
         .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
         .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_AUTO_START_BRIDGE", "1")
         .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
         .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
         .env("BLINDBOX_MUTEX_NAME", &mutex_name)
@@ -728,4 +731,183 @@ fn extension_readiness_detects_installed_id_in_chrome_preferences() {
         "Profile 2",
         PINNED_EXTENSION_ID
     ));
+}
+
+#[tokio::test]
+async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_Sub-Agents_Bridge"));
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let repo = root.join("Repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/a.rs"), b"pub fn a() {}\n").unwrap();
+    std::fs::write(repo.join("src/b.rs"), b"pub fn b() {}\n").unwrap();
+
+    let app_data = root.join("app_data");
+    let _cleanup = PidCleanupGuard(app_data.join("bridge.pid"));
+    let uid = ulid::Ulid::new().to_string();
+    let mcp_pipe = format!(r"\\.\pipe\bbx_standby_mcp_{uid}");
+    let nat_pipe = format!(r"\\.\pipe\bbx_standby_nat_{uid}");
+    let mutex_name = format!(r"Local\BbxStandby_{uid}");
+
+    let mut shim = Command::new(&exe)
+        .arg("--mcp-shim")
+        .current_dir(&repo)
+        .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
+        .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
+        .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
+        .env("BLINDBOX_NO_TRAY", "1")
+        .env("BLINDBOX_NO_AUTO_LAUNCH", "1")
+        .env_remove("BLINDBOX_AUTO_START_BRIDGE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut s_in = shim.stdin.take().unwrap();
+    let mut s_out = BufReader::new(shim.stdout.take().unwrap());
+
+    let init = mcp_call_line(&mut s_in, &mut s_out, 1, "initialize", json!({})).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "blindbox-broker");
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("spawn_agents"));
+
+    let tools = mcp_call_line(&mut s_in, &mut s_out, 2, "tools/list", json!({})).await;
+    let tool_names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"spawn_agents"));
+    assert_eq!(tool_names.len(), 7);
+
+    let caps_off = mcp_call_line(
+        &mut s_in,
+        &mut s_out,
+        3,
+        "tools/call",
+        json!({ "name": "list_capabilities", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(caps_off["result"]["structuredContent"]["app_active"], false);
+    assert_eq!(caps_off["result"]["structuredContent"]["total_slots"], 0);
+    // Crucial: Standby must NOT auto-spawn any background ghost process when closed.
+    assert!(!app_data.join("bridge.pid").exists());
+
+    // Now simulate the user launching Sub-Agents_Bridge.exe!
+    let mut app = Command::new(&exe)
+        .arg("--no-tray")
+        .arg("--mutex")
+        .arg(&mutex_name)
+        .env("BLINDBOX_APP_DATA_OVERRIDE", &app_data)
+        .env("BLINDBOX_SKIP_HOST_PROVISION", "1")
+        .env("BLINDBOX_MCP_PIPE", &mcp_pipe)
+        .env("BLINDBOX_NATIVE_PIPE", &nat_pipe)
+        .env("BLINDBOX_NO_TRAY", "1")
+        .env("BLINDBOX_NO_AUTO_LAUNCH", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..80 {
+        if app_data.join("bridge.pid").is_file() {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    assert!(app_data.join("bridge.pid").is_file());
+    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+    // On the exact same open --mcp-shim session, the next request lazily switches to live pipe!
+    let caps_on = mcp_call_line(
+        &mut s_in,
+        &mut s_out,
+        4,
+        "tools/call",
+        json!({ "name": "list_capabilities", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(caps_on["result"]["structuredContent"]["app_active"], true);
+    assert_eq!(
+        caps_on["result"]["structuredContent"]["auto_mcp_delegation"],
+        true
+    );
+
+    let spawned = mcp_call_line(
+        &mut s_in,
+        &mut s_out,
+        5,
+        "tools/call",
+        json!({
+            "name": "spawn_agents",
+            "arguments": {
+                "wait": false,
+                "agents": [
+                    { "name": "agent_a", "role": "coder", "task": "Inspect a.rs", "read_files": ["src/a.rs"] },
+                    { "name": "agent_b", "role": "reviewer", "task": "Review b.rs", "read_files": ["src/b.rs"] }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        spawned["result"]["structuredContent"]["spawned_count"],
+        2
+    );
+    assert_eq!(
+        spawned["result"]["structuredContent"]["agents"][0]["name"],
+        "agent_a"
+    );
+    assert_eq!(
+        spawned["result"]["structuredContent"]["agents"][1]["name"],
+        "agent_b"
+    );
+
+    let _ = shim.kill().await;
+    let _ = app.kill().await;
+}
+
+#[test]
+fn sync_global_auto_mcp_rule_preserves_user_rules_and_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let rules = tmp.path().join("GEMINI.md");
+    std::fs::write(&rules, "# My Custom Rule\nAlways write tests.\n").unwrap();
+
+    assert!(sync_global_auto_mcp_rule(&rules, true).unwrap());
+    let first = std::fs::read_to_string(&rules).unwrap();
+    assert!(first.contains("# My Custom Rule\nAlways write tests."));
+    assert!(first.contains("SUB_AGENTS_BRIDGE_AUTO_MCP_START"));
+    assert!(first.contains("spawn_agents"));
+
+    // Idempotent second call
+    assert!(!sync_global_auto_mcp_rule(&rules, true).unwrap());
+
+    // Disable cleans up only our block
+    assert!(sync_global_auto_mcp_rule(&rules, false).unwrap());
+    let after = std::fs::read_to_string(&rules).unwrap();
+    assert_eq!(after.trim(), "# My Custom Rule\nAlways write tests.");
+}
+
+#[test]
+fn validate_c_drive_folder_enforces_c_drive_subdir() {
+    assert_eq!(
+        validate_c_drive_folder(r" C:\SubAgentsBridge\ ").unwrap(),
+        PathBuf::from(r"C:\SubAgentsBridge")
+    );
+    assert_eq!(
+        validate_c_drive_folder("c:/Work/Bridge").unwrap(),
+        PathBuf::from(r"C:\Work\Bridge")
+    );
+    assert!(validate_c_drive_folder(r"D:\Bridge").is_err());
+    assert!(validate_c_drive_folder(r"C:\").is_err());
+    assert!(validate_c_drive_folder(r"C:\..\Escape").is_err());
+    assert!(validate_c_drive_folder("").is_err());
 }

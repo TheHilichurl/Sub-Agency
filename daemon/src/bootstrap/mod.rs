@@ -1,7 +1,7 @@
 pub mod assets;
 
 use crate::bootstrap::assets::{extract_embedded_assets, AssetExtractReport};
-use crate::config::{SlotDefinition, SlotsConfig};
+use crate::config::{SlotDefinition, SlotsConfig, SystemConfig};
 use crate::desktop::launcher::BrowserLauncher;
 use crate::native_msg::{install_native_host_manifest, PINNED_EXTENSION_ID};
 use serde::Serialize;
@@ -38,26 +38,272 @@ pub struct BootstrapSummary {
     pub mcp_snippet_path: PathBuf,
 }
 
+const INSTALL_ROOT_REG_KEY: &str = r"Software\SubAgentsBridge";
+const INSTALL_ROOT_REG_VALUE: &str = "InstallRoot";
+
+pub fn default_c_drive_install_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\SubAgentsBridge")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/tmp/SubAgentsBridge")
+    }
+}
+
+pub fn legacy_localappdata_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|local| PathBuf::from(local.trim()).join("Sub-Agents_Bridge"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn read_saved_install_root() -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(INSTALL_ROOT_REG_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new(INSTALL_ROOT_REG_VALUE)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut bytes_len: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut bytes_len,
+        );
+        if rc != 0 || reg_type != REG_SZ || bytes_len < 2 {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut bytes_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if rc2 != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let val = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if val.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(val))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_saved_install_root() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+pub fn save_install_root(path: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(INSTALL_ROOT_REG_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new(INSTALL_ROOT_REG_VALUE)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey);
+        if rc != 0 {
+            return Err(std::io::Error::other(format!(
+                "RegCreateKeyW HKCU\\{INSTALL_ROOT_REG_KEY} failed: {rc}"
+            )));
+        }
+        let bytes = std::slice::from_raw_parts(val_wide.as_ptr() as *const u8, val_wide.len() * 2);
+        let rc2 = RegSetValueExW(
+            hkey,
+            val_name.as_ptr(),
+            0,
+            REG_SZ,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+        let _ = RegCloseKey(hkey);
+        if rc2 != 0 {
+            return Err(std::io::Error::other(format!(
+                "RegSetValueExW {INSTALL_ROOT_REG_VALUE} failed: {rc2}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn save_install_root(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn clear_saved_install_root() -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+
+    let subkey: Vec<u16> = OsStr::new(INSTALL_ROOT_REG_KEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn clear_saved_install_root() -> std::io::Result<()> {
+    Ok(())
+}
+
+pub fn validate_c_drive_folder(raw: &str) -> Result<PathBuf, String> {
+    let normalized = raw.trim().replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return Err("Đường dẫn thư mục không được để trống.".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 4 || !bytes[0].eq_ignore_ascii_case(&b'c') || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err("Vui lòng chọn một thư mục con nằm trên ổ C:\\ (ví dụ: C:\\SubAgentsBridge).".to_string());
+    }
+    let rest = &trimmed[3..];
+    if rest.is_empty() {
+        return Err("Không dùng trực tiếp ổ C:\\; hãy chọn thư mục con như C:\\SubAgentsBridge.".to_string());
+    }
+    for segment in rest.split('\\') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err("Đường dẫn thư mục không hợp lệ (không dùng .. hoặc dấu \\ liên tiếp).".to_string());
+        }
+        if segment
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return Err("Tên thư mục chứa ký tự không hợp lệ.".to_string());
+        }
+    }
+    Ok(PathBuf::from(format!("C:\\{rest}")))
+}
+
+pub fn needs_first_run_folder_setup() -> bool {
+    if let Ok(override_dir) = std::env::var("BLINDBOX_APP_DATA_OVERRIDE") {
+        if !override_dir.trim().is_empty() {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        read_saved_install_root().is_none()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn migrate_legacy_config_if_needed(target_dir: &Path) -> std::io::Result<usize> {
+    let Some(legacy) = legacy_localappdata_dir() else {
+        return Ok(0);
+    };
+    if legacy == target_dir || !legacy.exists() {
+        return Ok(0);
+    }
+    let src_cfg = legacy.join("config");
+    if !src_cfg.is_dir() {
+        return Ok(0);
+    }
+    let dst_cfg = target_dir.join("config");
+    std::fs::create_dir_all(&dst_cfg)?;
+    let mut copied = 0usize;
+    for name in ["system.toml", "slots.toml", "quota_state.json"] {
+        let src = src_cfg.join(name);
+        let dst = dst_cfg.join(name);
+        if src.is_file() && !dst.exists() {
+            std::fs::copy(&src, &dst)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 pub fn resolve_app_data_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("BLINDBOX_APP_DATA_OVERRIDE") {
         if !override_dir.trim().is_empty() {
             return PathBuf::from(override_dir.trim());
         }
     }
+    if let Some(saved) = read_saved_install_root() {
+        return saved;
+    }
     #[cfg(windows)]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local.trim()).join("Sub-Agents_Bridge");
+    if let Some(legacy) = legacy_localappdata_dir() {
+        if legacy.exists() {
+            return legacy;
         }
     }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home.trim()).join(".blindbox-bridge");
-        }
+    #[cfg(windows)]
+    {
+        return default_c_drive_install_root();
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".blindbox_bridge")
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home.trim()).join(".blindbox-bridge");
+            }
+        }
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".blindbox_bridge")
+    }
 }
 
 pub fn provision_native_messaging(
@@ -328,11 +574,92 @@ pub fn check_extension_readiness_in_dir(
         .collect()
 }
 
+pub const AUTO_MCP_START_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->";
+pub const AUTO_MCP_END_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->";
+
+const AUTO_MCP_RULE_BODY: &str = r#"<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->
+# Sub-Agents_Bridge — Automatic MCP Sub-Agent Delegation
+
+When starting any multi-file implementation, refactoring, code review, architecture, debugging, or parallel sub-agent task in ANY workspace:
+1. Call `blindbox-broker.list_capabilities` first to check live bridge status.
+2. If `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`:
+   - Automatically delegate subtasks to the Chrome worker accounts via `blindbox-broker` MCP **instead of** built-in `invoke_subagent` (even across multiple agents in parallel — Round-Robin distributes work evenly across all configured Chrome accounts).
+   - Use **`spawn_agents`** to launch 1 or multiple named sub-agents simultaneously (`agents: [{ name, role, task, read_files, write_files }]`, optionally `wait: true`), OR `dispatch_blindbox` -> `await_blindbox` -> `read_summary` -> inspect/apply -> `release_lock`.
+   - Always pass canonical relative file paths in `read_files` / `write_files` (Pass-by-Reference; never inline full file contents into prompts). Workers never edit files directly; review `output_ref` and apply changes yourself, then call `release_lock`.
+3. If `app_active == false` (user closed `Sub-Agents_Bridge.exe`) or `auto_mcp_delegation == false` or `total_slots == 0`: proceed normally with standard IDE tools.
+<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->"#;
+
+pub fn global_gemini_rules_path() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|home| PathBuf::from(home.trim()).join(".gemini").join("GEMINI.md"))
+}
+
+pub fn sync_global_auto_mcp_rule(path: &Path, enabled: bool) -> std::io::Result<bool> {
+    let existing = if path.is_file() {
+        std::fs::read_to_string(path)?
+    } else {
+        if !enabled {
+            return Ok(false);
+        }
+        String::new()
+    };
+
+    let stripped = match (
+        existing.find(AUTO_MCP_START_MARKER),
+        existing.find(AUTO_MCP_END_MARKER),
+    ) {
+        (Some(start), Some(end)) if end >= start => {
+            let after = end + AUTO_MCP_END_MARKER.len();
+            let prefix = existing[..start].trim_end_matches(['\r', '\n']);
+            let suffix = existing[after..].trim_start_matches(['\r', '\n']);
+            match (prefix.is_empty(), suffix.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!("{prefix}\n"),
+                (true, false) => format!("{suffix}\n"),
+                (false, false) => format!("{prefix}\n\n{suffix}\n"),
+            }
+        }
+        _ => existing.clone(),
+    };
+
+    let desired = if enabled {
+        let base = stripped.trim_end_matches(['\r', '\n']);
+        if base.is_empty() {
+            format!("{AUTO_MCP_RULE_BODY}\n")
+        } else {
+            format!("{base}\n\n{AUTO_MCP_RULE_BODY}\n")
+        }
+    } else {
+        stripped
+    };
+
+    if desired == existing && path.is_file() {
+        return Ok(false);
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("md.tmp");
+    std::fs::write(&tmp, desired.as_bytes())?;
+    std::fs::rename(tmp, path)?;
+    Ok(true)
+}
+
 pub fn run_zero_touch_bootstrap(
     app_data_dir: &Path,
     exe_path: &Path,
     skip_host_provision: bool,
 ) -> Result<BootstrapSummary, std::io::Error> {
+    let has_override = std::env::var("BLINDBOX_APP_DATA_OVERRIDE")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !skip_host_provision && !has_override {
+        let _ = migrate_legacy_config_if_needed(app_data_dir);
+    }
     let extract: AssetExtractReport = extract_embedded_assets(app_data_dir)?;
     let slots_added = provision_initial_slots(&app_data_dir.join("config"))?;
     let native_manifest_path =
@@ -343,6 +670,22 @@ pub fn run_zero_touch_bootstrap(
     } else {
         auto_provision_mcp_configs(exe_path)
     };
+
+    if !skip_host_provision {
+        if let Some(legacy) = legacy_localappdata_dir() {
+            if legacy != app_data_dir && legacy.join("extension").is_dir() {
+                let _ = extract_embedded_assets(&legacy);
+            }
+        }
+        let auto_mcp_enabled = std::fs::read_to_string(app_data_dir.join("config").join("system.toml"))
+            .ok()
+            .and_then(|raw| toml::from_str::<SystemConfig>(&raw).ok())
+            .map(|sys| sys.auto_mcp_delegation)
+            .unwrap_or(true);
+        if let Some(rules_path) = global_gemini_rules_path() {
+            let _ = sync_global_auto_mcp_rule(&rules_path, auto_mcp_enabled);
+        }
+    }
 
     Ok(BootstrapSummary {
         app_data_dir: app_data_dir.to_path_buf(),

@@ -3,20 +3,26 @@
 use blindbox_broker::blindbox::gc::BlindboxGc;
 use blindbox_broker::blindbox::BlindboxPackager;
 use blindbox_broker::bootstrap::{
-    candidate_antigravity_mcp_paths, resolve_app_data_dir, run_zero_touch_bootstrap,
-    unpatch_mcp_config_file,
+    candidate_antigravity_mcp_paths, clear_saved_install_root, default_c_drive_install_root,
+    global_gemini_rules_path, needs_first_run_folder_setup, resolve_app_data_dir,
+    run_zero_touch_bootstrap, sync_global_auto_mcp_rule, unpatch_mcp_config_file,
 };
 use blindbox_broker::broker::models::SlotRuntime;
 use blindbox_broker::broker::{BoxFuture, Broker, SlotLauncher};
 use blindbox_broker::config::{ConfigManager, SlotDefinition, SlotsConfig};
 use blindbox_broker::desktop::launcher::BrowserLauncher;
-use blindbox_broker::desktop::native_ui::{run_native_ui, BridgeUiService, NativeUiControl};
+use blindbox_broker::desktop::native_ui::{
+    run_native_ui_with_setup, BridgeUiService, InitialUiMode, NativeUiControl,
+};
 use blindbox_broker::desktop::tray::{
     signal_existing_instance_show_window, OperatorController, SingleInstanceGuard, SystemTrayHandle,
 };
 use blindbox_broker::desktop::virtual_desktop::VirtualDesktopManager;
 use blindbox_broker::lock::FileLockManager;
-use blindbox_broker::mcp::{start_mcp_named_pipe_server, DEFAULT_MCP_PIPE_NAME};
+use blindbox_broker::mcp::{
+    standby_initialize_response_json, standby_offline_tool_response_json,
+    standby_tools_list_response_json, start_mcp_named_pipe_server, DEFAULT_MCP_PIPE_NAME,
+};
 use blindbox_broker::native_msg::framing::{
     read_native_frame, write_native_frame, DEFAULT_MAX_NATIVE_FRAME_BYTES,
 };
@@ -220,6 +226,75 @@ fn resolve_session_workspace(args: &[String]) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+#[cfg(windows)]
+async fn try_connect_live_pipe(
+    pipe_name: &str,
+    session_ws: &Path,
+) -> Option<(
+    BufReader<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+    tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
+)> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    let mut attempts = 0usize;
+    let client = loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 10 => {
+                attempts += 1;
+                tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
+            }
+            Err(_) => return None,
+        }
+    };
+
+    let (pipe_r, mut pipe_w) = tokio::io::split(client);
+    let init_note = json!({
+        "jsonrpc": "2.0",
+        "method": "blindbox/session_init",
+        "params": {
+            "workspace_root": session_ws.to_string_lossy()
+        }
+    });
+    if let Ok(mut init_line) = serde_json::to_vec(&init_note) {
+        init_line.push(b'\n');
+        if pipe_w.write_all(&init_line).await.is_err() || pipe_w.flush().await.is_err() {
+            return None;
+        }
+    }
+    Some((BufReader::new(pipe_r), pipe_w))
+}
+
+fn handle_standby_json_line(raw_line: &str) -> Option<String> {
+    let parsed: serde_json::Value = match serde_json::from_str(raw_line.trim()) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let id = parsed.get("id")?.clone();
+    if id.is_null() {
+        return None;
+    }
+    let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let params = parsed
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+
+    let resp = match method {
+        "initialize" => standby_initialize_response_json(id),
+        "tools/list" => standby_tools_list_response_json(id),
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        _ => standby_offline_tool_response_json(id, method, &params),
+    };
+    serde_json::to_string(&resp).ok()
+}
+
 async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pipe_name = std::env::var("BLINDBOX_MCP_PIPE")
         .ok()
@@ -227,74 +302,163 @@ async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Er
         .unwrap_or_else(|| DEFAULT_MCP_PIPE_NAME.to_string());
 
     let session_ws = resolve_session_workspace(args);
+    let auto_start_bridge =
+        std::env::var("BLINDBOX_AUTO_START_BRIDGE").ok().as_deref() == Some("1");
 
     #[cfg(windows)]
     {
-        let pipe = connect_or_autostart_pipe(&pipe_name, 10).await?;
-        let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
+        if auto_start_bridge {
+            let pipe = connect_or_autostart_pipe(&pipe_name, 10).await?;
+            let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
 
-        let init_note = json!({
-            "jsonrpc": "2.0",
-            "method": "blindbox/session_init",
-            "params": {
-                "workspace_root": session_ws.to_string_lossy()
+            let init_note = json!({
+                "jsonrpc": "2.0",
+                "method": "blindbox/session_init",
+                "params": {
+                    "workspace_root": session_ws.to_string_lossy()
+                }
+            });
+            let mut init_line = serde_json::to_vec(&init_note)?;
+            init_line.push(b'\n');
+            pipe_w.write_all(&init_line).await?;
+            pipe_w.flush().await?;
+
+            let mut pipe_reader = BufReader::new(pipe_r);
+            let mut stdin = BufReader::new(tokio::io::stdin());
+            let mut stdout = tokio::io::stdout();
+
+            let up = tokio::spawn(async move {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match stdin.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if pipe_w.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if pipe_w.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = pipe_w.shutdown().await;
+            });
+
+            let down = tokio::spawn(async move {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match pipe_reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stdout.write_all(line.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if stdout.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            tokio::select! {
+                _ = up => {}
+                _ = down => {}
             }
-        });
-        let mut init_line = serde_json::to_vec(&init_note)?;
-        init_line.push(b'\n');
-        pipe_w.write_all(&init_line).await?;
-        pipe_w.flush().await?;
+            return Ok(());
+        }
 
-        let mut pipe_reader = BufReader::new(pipe_r);
+        // Standby + Lazy Live-Pipe Mode: never spawns hidden --background ghosts.
         let mut stdin = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
+        let mut conn = try_connect_live_pipe(&pipe_name, &session_ws).await;
+        let mut in_line = String::new();
+        let mut pipe_line = String::new();
 
-        let up = tokio::spawn(async move {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stdin.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if pipe_w.write_all(line.as_bytes()).await.is_err() {
-                            break;
+        loop {
+            match conn.as_mut() {
+                None => {
+                    in_line.clear();
+                    match stdin.read_line(&mut in_line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if in_line.trim().is_empty() {
+                                continue;
+                            }
+                            if let Some((r, mut w)) = try_connect_live_pipe(&pipe_name, &session_ws).await {
+                                if w.write_all(in_line.as_bytes()).await.is_ok()
+                                    && w.flush().await.is_ok()
+                                {
+                                    conn = Some((r, w));
+                                    continue;
+                                }
+                            }
+                            if let Some(resp_line) = handle_standby_json_line(&in_line) {
+                                stdout.write_all(resp_line.as_bytes()).await?;
+                                stdout.write_all(b"\n").await?;
+                                stdout.flush().await?;
+                            }
                         }
-                        if pipe_w.flush().await.is_err() {
-                            break;
+                    }
+                }
+                Some((pipe_reader, pipe_w)) => {
+                    in_line.clear();
+                    pipe_line.clear();
+                    tokio::select! {
+                        in_res = stdin.read_line(&mut in_line) => {
+                            match in_res {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if in_line.trim().is_empty() {
+                                        continue;
+                                    }
+                                    if pipe_w.write_all(in_line.as_bytes()).await.is_err()
+                                        || pipe_w.flush().await.is_err()
+                                    {
+                                        conn = None;
+                                        if let Some((r2, mut w2)) = try_connect_live_pipe(&pipe_name, &session_ws).await {
+                                            if w2.write_all(in_line.as_bytes()).await.is_ok()
+                                                && w2.flush().await.is_ok()
+                                            {
+                                                conn = Some((r2, w2));
+                                                continue;
+                                            }
+                                        }
+                                        if let Some(resp_line) = handle_standby_json_line(&in_line) {
+                                            stdout.write_all(resp_line.as_bytes()).await?;
+                                            stdout.write_all(b"\n").await?;
+                                            stdout.flush().await?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out_res = pipe_reader.read_line(&mut pipe_line) => {
+                            match out_res {
+                                Ok(0) | Err(_) => {
+                                    // Core Bridge closed: cleanly fall back to standby instead of exiting shim.
+                                    conn = None;
+                                }
+                                Ok(_) => {
+                                    if stdout.write_all(pipe_line.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    stdout.flush().await?;
+                                }
+                            }
                         }
                     }
                 }
             }
-            let _ = pipe_w.shutdown().await;
-        });
-
-        let down = tokio::spawn(async move {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match pipe_reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if stdout.write_all(line.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        if stdout.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        tokio::select! {
-            _ = up => {}
-            _ = down => {}
         }
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (pipe_name, session_ws);
+        let _ = (pipe_name, session_ws, auto_start_bridge);
     }
     Ok(())
 }
@@ -317,8 +481,12 @@ fn run_uninstall_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::Err
     }
 
     let _ = uninstall_native_host_registry();
+    let _ = clear_saved_install_root();
     for mcp_path in candidate_antigravity_mcp_paths() {
         let _ = unpatch_mcp_config_file(&mcp_path);
+    }
+    if let Some(rules_path) = global_gemini_rules_path() {
+        let _ = sync_global_auto_mcp_rule(&rules_path, false);
     }
     Ok(())
 }
@@ -341,37 +509,39 @@ async fn run_status_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let app_data_dir = resolve_app_data_dir();
-    let mutex_name = args
-        .windows(2)
-        .find(|w| w[0] == "--mutex")
-        .map(|w| w[1].clone())
-        .or_else(|| {
-            std::env::var("BLINDBOX_MUTEX_NAME")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| r"Local\SubAgentsBridgeSingleInstance".to_string());
+struct StartedBridgeGuard {
+    rt: tokio::runtime::Runtime,
+    tray: Option<SystemTrayHandle>,
+    reaper_handle: tokio::task::JoinHandle<()>,
+    gc_handle: tokio::task::JoinHandle<()>,
+    cfg_sync_handle: tokio::task::JoinHandle<()>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    pid_file: PathBuf,
+}
 
-    let no_tray = args.iter().any(|a| a == "--no-tray")
-        || std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() == Some("1");
-    let is_background = args.iter().any(|a| a == "--background");
-
-    let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
-        if !no_tray && !is_background {
-            let _ = signal_existing_instance_show_window();
+impl StartedBridgeGuard {
+    fn shutdown(self) {
+        if let Some(h) = self.tray {
+            h.shutdown();
         }
-        return Ok(());
-    };
+        self.reaper_handle.abort();
+        self.gc_handle.abort();
+        self.cfg_sync_handle.abort();
+        let _ = std::fs::remove_file(&self.pid_file);
+        drop(self.rt);
+    }
+}
 
-    init_logging(&app_data_dir);
+fn start_core_bridge_runtime(
+    app_data_dir: &Path,
+    exe_path: &Path,
+    skip_host_provision: bool,
+    no_tray: bool,
+    ui_control: Option<&NativeUiControl>,
+) -> Result<(BridgeUiService, StartedBridgeGuard), Box<dyn std::error::Error>> {
+    init_logging(app_data_dir);
 
-    let exe_path = std::env::current_exe()?;
-    let skip_host_provision =
-        std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() == Some("1");
-
-    let boot = run_zero_touch_bootstrap(&app_data_dir, &exe_path, skip_host_provision)?;
+    let boot = run_zero_touch_bootstrap(app_data_dir, exe_path, skip_host_provision)?;
     tracing::info!(
         app_data_dir = %boot.app_data_dir.display(),
         assets_updated = boot.assets_updated,
@@ -396,10 +566,10 @@ fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error
         if !ws.trim().is_empty() {
             PathBuf::from(ws.trim())
         } else {
-            app_data_dir.clone()
+            app_data_dir.to_path_buf()
         }
     } else {
-        app_data_dir.clone()
+        app_data_dir.to_path_buf()
     };
 
     let rt = tokio::runtime::Runtime::new()?;
@@ -482,74 +652,167 @@ fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error
         (reaper_handle, gc_handle, cfg_sync_handle)
     });
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    if no_tray {
-        rt.block_on(async {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = shutdown_rx.changed() => {}
-            }
-        });
-    } else {
-        let ui_control = NativeUiControl::new();
-        let tray_ui_ctl = ui_control.clone();
+    let tray = if no_tray {
+        None
+    } else if let Some(ctrl) = ui_control {
+        let tray_ui_ctl = ctrl.clone();
         let show_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             tray_ui_ctl.request_show_window();
         });
-
-        let tray = {
+        let tray_res = {
             let _guard = rt.enter();
-            match SystemTrayHandle::start_with_native_ui(
+            SystemTrayHandle::start_with_native_ui(
                 Arc::clone(&controller),
                 shutdown_tx.clone(),
                 Some(show_cb),
-            ) {
-                Ok(h) => Some(h),
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to start tray; continuing");
-                    None
-                }
+            )
+        };
+        match tray_res {
+            Ok(h) => Some(h),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start tray; continuing");
+                None
             }
-        };
+        }
+    } else {
+        None
+    };
 
-        let ui_svc = BridgeUiService {
-            bridge_root: app_data_dir.clone(),
-            runtime: rt_handle.clone(),
-            controller: Arc::clone(&controller),
-            config: Arc::clone(&cfg),
-            mux: Arc::clone(&mux),
-            shutdown_tx: shutdown_tx.clone(),
-        };
-
-        // Sync tray shutdown_tx -> ui_control shutdown flag
-        let shut_ui = ui_control.clone();
+    if let Some(ctrl) = ui_control {
+        let shut_ui = ctrl.clone();
         let mut shut_rx_watch = shutdown_rx.clone();
         rt_handle.spawn(async move {
             if shut_rx_watch.changed().await.is_ok() {
                 shut_ui.request_shutdown();
             }
         });
+    }
 
-        if let Err(err) = run_native_ui(ui_svc, ui_control, is_background) {
-            tracing::warn!(error = %err, "native desktop GUI exited/unavailable; waiting headless");
-            rt.block_on(async {
+    let ui_svc = BridgeUiService {
+        bridge_root: app_data_dir.to_path_buf(),
+        runtime: rt_handle,
+        controller,
+        config: cfg,
+        mux,
+        shutdown_tx,
+    };
+
+    Ok((
+        ui_svc,
+        StartedBridgeGuard {
+            rt,
+            tray,
+            reaper_handle,
+            gc_handle,
+            cfg_sync_handle,
+            shutdown_rx,
+            pid_file,
+        },
+    ))
+}
+
+fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mutex_name = args
+        .windows(2)
+        .find(|w| w[0] == "--mutex")
+        .map(|w| w[1].clone())
+        .or_else(|| {
+            std::env::var("BLINDBOX_MUTEX_NAME")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| r"Local\SubAgentsBridgeSingleInstance".to_string());
+
+    let no_tray = args.iter().any(|a| a == "--no-tray")
+        || std::env::var("BLINDBOX_NO_TRAY").ok().as_deref() == Some("1");
+    let is_background = args.iter().any(|a| a == "--background");
+
+    let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
+        if !no_tray && !is_background {
+            let _ = signal_existing_instance_show_window();
+        }
+        return Ok(());
+    };
+
+    let exe_path = std::env::current_exe()?;
+    let skip_host_provision =
+        std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() == Some("1");
+
+    if no_tray {
+        let app_data_dir = resolve_app_data_dir();
+        let (_svc, mut guard) =
+            start_core_bridge_runtime(&app_data_dir, &exe_path, skip_host_provision, true, None)?;
+        guard.rt.block_on(async {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = guard.shutdown_rx.changed() => {}
+            }
+        });
+        guard.shutdown();
+        return Ok(());
+    }
+
+    let ui_control = NativeUiControl::new();
+    let guard_slot: Arc<std::sync::Mutex<Option<StartedBridgeGuard>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let initial_mode = if !is_background && needs_first_run_folder_setup() {
+        let exe_c = exe_path.clone();
+        let ui_ctl_c = ui_control.clone();
+        let slot_c = Arc::clone(&guard_slot);
+        InitialUiMode::FirstRunFolderSetup {
+            default_path: default_c_drive_install_root().to_string_lossy().to_string(),
+            bootstrap_fn: Box::new(move |chosen_dir: &Path| {
+                let (svc, started) = start_core_bridge_runtime(
+                    chosen_dir,
+                    &exe_c,
+                    skip_host_provision,
+                    false,
+                    Some(&ui_ctl_c),
+                )
+                .map_err(|e| e.to_string())?;
+                if let Ok(mut g) = slot_c.lock() {
+                    *g = Some(started);
+                }
+                Ok(svc)
+            }),
+        }
+    } else {
+        let app_data_dir = resolve_app_data_dir();
+        let (svc, started) = start_core_bridge_runtime(
+            &app_data_dir,
+            &exe_path,
+            skip_host_provision,
+            false,
+            Some(&ui_control),
+        )?;
+        if let Ok(mut g) = guard_slot.lock() {
+            *g = Some(started);
+        }
+        InitialUiMode::Running(Box::new(svc))
+    };
+
+    if let Err(err) = run_native_ui_with_setup(initial_mode, ui_control, is_background) {
+        tracing::warn!(error = %err, "native desktop GUI exited/unavailable; waiting headless");
+        let maybe_guard = guard_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut guard) = maybe_guard {
+            guard.rt.block_on(async {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
-                    _ = shutdown_rx.changed() => {}
+                    _ = guard.shutdown_rx.changed() => {}
                 }
             });
-        }
-
-        if let Some(h) = tray {
-            h.shutdown();
+            guard.shutdown();
+            return Ok(());
         }
     }
 
-    reaper_handle.abort();
-    gc_handle.abort();
-    cfg_sync_handle.abort();
-    let _ = std::fs::remove_file(&pid_file);
+    let maybe_guard = guard_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(guard) = maybe_guard {
+        guard.shutdown();
+    }
     Ok(())
 }
 

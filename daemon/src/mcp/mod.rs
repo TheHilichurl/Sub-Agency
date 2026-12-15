@@ -69,6 +69,42 @@ struct JobIdsArgs {
     job_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SpawnAgentSpec {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_spawn_role")]
+    role: String,
+    task: String,
+    #[serde(default)]
+    read_files: Vec<String>,
+    #[serde(default)]
+    write_files: Vec<String>,
+    #[serde(default)]
+    priority: Option<i32>,
+}
+
+fn default_spawn_role() -> String {
+    "coder".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct SpawnAgentsArgs {
+    agents: Vec<SpawnAgentSpec>,
+    #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
+    wait: bool,
+    #[serde(default = "default_spawn_timeout")]
+    timeout_sec: u64,
+}
+
+fn default_spawn_timeout() -> u64 {
+    300
+}
+
+const MCP_SERVER_INSTRUCTIONS: &str = "Sub-Agents_Bridge orchestrates parallel Chrome Web Worker sub-agents cleanly without CDP. When list_capabilities reports app_active == true, master_switch == true, auto_mcp_delegation == true, and total_slots > 0, prefer delegating multi-file or parallel sub-agent tasks via spawn_agents (or dispatch_blindbox -> await_blindbox -> read_summary -> release_lock) using relative file paths in read_files/write_files.";
+
 pub fn mcp_tool_definitions() -> Value {
     json!([
         {
@@ -151,8 +187,130 @@ pub fn mcp_tool_definitions() -> Value {
                     "job_ids": { "type": "array", "items": { "type": "string" } }
                 }
             }
+        },
+        {
+            "name": "spawn_agents",
+            "description": "Spawn one or multiple parallel Chrome sub-agents via MCP, spreading work evenly across available accounts (Round-Robin). Optionally awaits completion.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agents"],
+                "properties": {
+                    "batch_id": { "type": "string" },
+                    "wait": { "type": "boolean" },
+                    "timeout_sec": { "type": "integer", "minimum": 1 },
+                    "agents": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["task"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "role": { "type": "string" },
+                                "task": { "type": "string" },
+                                "read_files": { "type": "array", "items": { "type": "string" } },
+                                "write_files": { "type": "array", "items": { "type": "string" } },
+                                "priority": { "type": "integer" }
+                            }
+                        }
+                    }
+                }
+            }
         }
     ])
+}
+
+pub fn standby_initialize_response_json(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {
+                "tools": {}
+            },
+            "serverInfo": {
+                "name": "blindbox-broker",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": MCP_SERVER_INSTRUCTIONS
+        }
+    })
+}
+
+pub fn standby_tools_list_response_json(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "tools": mcp_tool_definitions()
+        }
+    })
+}
+
+pub fn standby_offline_tool_response_json(id: Value, method: &str, params: &Value) -> Value {
+    if method == "ping" {
+        return json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+    }
+    if method != "tools/call" {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}")
+            }
+        });
+    }
+    let tool_name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    if tool_name == "list_capabilities" {
+        let payload = json!({
+            "app_active": false,
+            "master_switch": false,
+            "auto_mcp_delegation": false,
+            "load_balancing_mode": "round_robin",
+            "selected_model": "Auto",
+            "total_slots": 0,
+            "idle": 0,
+            "busy": 0,
+            "hibernated": 0,
+            "quarantined": 0,
+            "by_role": {},
+            "note": "Sub-Agents_Bridge desktop app is currently closed. Fall back to normal IDE execution unless the user opens Sub-Agents_Bridge.exe."
+        });
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&payload).unwrap_or_default()
+                }],
+                "structuredContent": payload
+            }
+        });
+    }
+
+    let msg = "Sub-Agents_Bridge desktop app is not open right now. Open Sub-Agents_Bridge.exe to activate Chrome sub-agents, or proceed with standard IDE tools.";
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": msg
+            }],
+            "structuredContent": {
+                "app_active": false,
+                "error": msg
+            }
+        }
+    })
 }
 
 pub const DEFAULT_MCP_PIPE_NAME: &str = r"\\.\pipe\blindbox_bridge_mcp";
@@ -366,7 +524,8 @@ async fn handle_request(
                 "serverInfo": {
                     "name": "blindbox-broker",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": MCP_SERVER_INSTRUCTIONS
             })),
             error: None,
         },
@@ -506,6 +665,99 @@ async fn dispatch_tool_call(
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(json!({ "cancelled": cancelled }))
+        }
+        "spawn_agents" => {
+            let args: SpawnAgentsArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            if args.agents.is_empty() {
+                return Err((-32602, "agents array must not be empty".into()));
+            }
+            let agent_meta: Vec<(String, String)> = args
+                .agents
+                .iter()
+                .enumerate()
+                .map(|(idx, a)| {
+                    let name = a
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("agent_{}", idx + 1));
+                    let role = if a.role.trim().is_empty() {
+                        "coder".to_string()
+                    } else {
+                        a.role.trim().to_string()
+                    };
+                    (name, role)
+                })
+                .collect();
+
+            let tasks: Vec<DispatchTaskInput> = args
+                .agents
+                .into_iter()
+                .map(|a| DispatchTaskInput {
+                    role: if a.role.trim().is_empty() {
+                        "coder".to_string()
+                    } else {
+                        a.role.trim().to_string()
+                    },
+                    instruction: a.task,
+                    read_files: a.read_files,
+                    write_files: a.write_files,
+                    priority: a.priority,
+                })
+                .collect();
+
+            let resp = broker
+                .dispatch_blindbox_with_context(
+                    args.batch_id,
+                    tasks,
+                    session_id.map(str::to_string),
+                    session_workspace,
+                )
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+
+            let spawned_agents: Vec<Value> = resp
+                .jobs
+                .iter()
+                .enumerate()
+                .map(|(idx, j)| {
+                    let (name, role) = agent_meta
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| (format!("agent_{}", idx + 1), "coder".into()));
+                    json!({
+                        "name": name,
+                        "role": role,
+                        "job_id": j.job_id,
+                        "status": j.status,
+                    })
+                })
+                .collect();
+
+            if args.wait {
+                let job_ids: Vec<String> = resp.jobs.iter().map(|j| j.job_id.clone()).collect();
+                let awaited = broker
+                    .await_blindbox(job_ids, AwaitMode::All, args.timeout_sec)
+                    .await
+                    .map_err(|e| (-32000, e.to_string()))?;
+                Ok(json!({
+                    "batch_id": resp.batch_id,
+                    "spawned_count": spawned_agents.len(),
+                    "agents": spawned_agents,
+                    "completed": awaited.completed,
+                    "pending": awaited.pending,
+                    "failed": awaited.failed,
+                }))
+            } else {
+                Ok(json!({
+                    "batch_id": resp.batch_id,
+                    "spawned_count": spawned_agents.len(),
+                    "agents": spawned_agents,
+                }))
+            }
         }
         unknown => Err((-32601, format!("Unknown tool: {unknown}"))),
     }

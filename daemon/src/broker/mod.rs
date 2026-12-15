@@ -470,7 +470,13 @@ impl Broker {
             }
         }
 
+        let sys = self.config.get().system;
         CapabilitiesReport {
+            app_active: true,
+            master_switch: sys.master_switch,
+            auto_mcp_delegation: sys.auto_mcp_delegation,
+            load_balancing_mode: sys.load_balancing_mode,
+            selected_model: sys.selected_model,
             total_slots,
             idle,
             busy,

@@ -220,10 +220,24 @@ impl SystemTrayHandle {
     }
 }
 
+pub fn show_native_window_by_title(title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win32_tray::show_window_by_title(title)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        false
+    }
+}
+
 pub fn signal_existing_instance_show_window() -> bool {
     #[cfg(windows)]
     {
-        win32_tray::signal_show_window()
+        let showed = win32_tray::show_window_by_title("Sub-Agents_Bridge");
+        let signaled = win32_tray::signal_show_window();
+        showed || signaled
     }
     #[cfg(not(windows))]
     {
@@ -248,10 +262,11 @@ mod win32_tray {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-        GWLP_USERDATA, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage,
+        CW_USEDEFAULT, GWLP_USERDATA, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+        MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE,
+        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     const WM_TRAYICON: u32 = WM_USER + 1;
@@ -271,6 +286,21 @@ mod win32_tray {
         show_ui_cb: Option<Arc<dyn Fn() + Send + Sync>>,
         quarantined_slots: Vec<String>,
         nid: NOTIFYICONDATAW,
+    }
+
+    pub fn show_window_by_title(title: &str) -> bool {
+        let wide_title = to_wide(title);
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide_title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn signal_show_window() -> bool {

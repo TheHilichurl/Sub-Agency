@@ -3,6 +3,7 @@ architect_mode = "ide_led"
 storage_mode = "local_direct"
 load_balancing_mode = "round_robin"
 selected_model = "Auto"
+auto_mcp_delegation = true
 asset_diet_enabled = true
 auto_launch_chrome = true
 default_slot_quota_limit = 50
