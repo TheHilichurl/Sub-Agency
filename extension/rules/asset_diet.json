@@ -77,5 +77,45 @@
       "urlFilter": "||amplitude.com^",
       "resourceTypes": ["script", "xmlhttprequest", "ping", "other"]
     }
+  },
+  {
+    "id": 9,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "urlFilter": "||play.google.com/log^",
+      "resourceTypes": ["xmlhttprequest", "ping", "other"]
+    }
+  },
+  {
+    "id": 10,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "urlFilter": "||ogads-pa.clients6.google.com^",
+      "resourceTypes": ["xmlhttprequest", "ping", "image", "other"]
+    }
+  },
+  {
+    "id": 11,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "urlFilter": "||lh3.googleusercontent.com^",
+      "resourceTypes": ["image"]
+    }
+  },
+  {
+    "id": 12,
+    "priority": 1,
+    "action": { "type": "block" },
+    "condition": {
+      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
+      "urlFilter": "||www.gstatic.com/lamda/images^",
+      "resourceTypes": ["image"]
+    }
   }
 ]

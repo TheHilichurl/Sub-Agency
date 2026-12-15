@@ -1787,12 +1787,17 @@ impl Broker {
                 }
             }
         }
+        let auto_close_idle =
+            self.current_launcher().can_launch() && self.config.get().system.auto_launch_chrome;
         for sid in to_hibernate {
             let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                 slot_id: sid.clone(),
                 state: SlotState::Hibernated,
             });
             let _ = self.transport.send_hibernate_tab(&sid).await;
+            if auto_close_idle {
+                let _ = self.transport.send_close_setup_window(&sid).await;
+            }
         }
     }
 

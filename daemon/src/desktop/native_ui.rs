@@ -119,6 +119,8 @@ pub struct BridgeSnapshot {
     pub auto_launch_chrome: bool,
     pub auto_mcp_delegation: bool,
     pub quota_refresh_interval_sec: u64,
+    pub drive_sync_dir: String,
+    pub drive_account: String,
     pub slots: Vec<SlotRuntime>,
     pub jobs: Vec<Envelope>,
     pub readiness: Vec<ProfileExtensionReadiness>,
@@ -166,6 +168,8 @@ impl BridgeUiService {
             auto_launch_chrome: sys.auto_launch_chrome,
             auto_mcp_delegation: sys.auto_mcp_delegation,
             quota_refresh_interval_sec: sys.quota_refresh_interval_sec,
+            drive_sync_dir: sys.drive_sync_dir,
+            drive_account: sys.drive_account,
             slots,
             jobs,
             readiness,
@@ -202,11 +206,11 @@ impl BridgeUiService {
     pub fn add_chrome_profile(&self, params: AddProfileParams) -> Result<SlotDefinition, String> {
         let prof_dir = params.profile_directory.trim().to_string();
         if prof_dir.is_empty() {
-            return Err("Tên thư mục Chrome profile không được trống".into());
+            return Err("Chrome profile directory name cannot be empty".into());
         }
         let mut current = self.config.get().slots.slots;
         if current.iter().any(|s| s.profile_directory == prof_dir) {
-            return Err(format!("Profile '{prof_dir}' đã được cấu hình sẵn"));
+            return Err(format!("Profile '{prof_dir}' is already configured"));
         }
 
         let mut desired_id = params
@@ -272,7 +276,7 @@ impl BridgeUiService {
         let before = current.len();
         current.retain(|s| s.slot_id != slot_id);
         if current.len() == before {
-            return Err(format!("Không tìm thấy slot '{slot_id}'"));
+            return Err(format!("Slot '{slot_id}' not found"));
         }
         let rt = self
             .config
@@ -291,7 +295,7 @@ impl BridgeUiService {
     pub fn toggle_slot(&self, slot_id: &str) -> Result<bool, String> {
         let mut current = self.config.get().slots.slots;
         let Some(item) = current.iter_mut().find(|s| s.slot_id == slot_id) else {
-            return Err(format!("Không tìm thấy slot '{slot_id}'"));
+            return Err(format!("Slot '{slot_id}' not found"));
         };
         item.enabled = !item.enabled;
         let next_en = item.enabled;
@@ -434,12 +438,27 @@ impl BridgeUiService {
             run_zero_touch_bootstrap(&self.bridge_root, &exe_path, skip).map_err(|e| e.to_string())?;
         let patched_ok = report.mcp_patched_files.iter().filter(|r| r.patched).count();
         Ok(format!(
-            "Đã tự động setup tại {} (assets: {}, MCP: {}/{}, Chrome Native Host & GEMINI.md OK)",
+            "Auto-setup complete at {} (assets: {}, MCP: {}/{}, Chrome Native Host & GEMINI.md OK)",
             report.app_data_dir.display(),
             report.assets_updated,
             patched_ok,
             report.mcp_patched_files.len()
         ))
+    }
+
+    pub fn set_drive_config(&self, sync_dir: &str, account: &str) -> Result<(), String> {
+        let clean_dir = sync_dir.trim();
+        if clean_dir.is_empty() {
+            return Err("Google Drive sync folder path cannot be empty".into());
+        }
+        std::fs::create_dir_all(clean_dir)
+            .map_err(|e| format!("Failed to access/create folder '{clean_dir}': {e}"))?;
+        let mut sys = self.config.get().system;
+        sys.drive_sync_dir = clean_dir.to_string();
+        sys.drive_account = account.trim().to_string();
+        sys.storage_mode = StorageMode::DriveSyncBridge;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn toggle_architect_mode(&self) -> Result<ArchitectMode, String> {
@@ -480,7 +499,7 @@ impl BridgeUiService {
     ) -> Result<(), String> {
         let user_data_dir = self
             .resolve_chrome_user_data_dir()
-            .ok_or_else(|| "Không tìm thấy thư mục Google Chrome User Data".to_string())?;
+            .ok_or_else(|| "Google Chrome User Data directory not found".to_string())?;
         let ext_installed = crate::bootstrap::check_profile_extension_installed(
             &user_data_dir,
             profile_directory.trim(),
@@ -698,15 +717,54 @@ impl Default for AddProfileModalState {
     }
 }
 
-fn browse_windows_folder(initial: &str) -> Option<String> {
+struct DriveConfigModalState {
+    open: bool,
+    path_input: String,
+    account_input: String,
+    error_msg: String,
+}
+
+impl Default for DriveConfigModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            path_input: String::new(),
+            account_input: String::new(),
+            error_msg: String::new(),
+        }
+    }
+}
+
+fn detect_google_drive_paths() -> Vec<String> {
+    let mut candidates = vec![
+        r"G:\My Drive".to_string(),
+        r"H:\My Drive".to_string(),
+        r"I:\My Drive".to_string(),
+        r"D:\Google Drive".to_string(),
+    ];
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        candidates.push(format!(r"{home}\Google Drive"));
+        candidates.push(format!(r"{home}\My Drive"));
+    }
+    let mut found = Vec::new();
+    for base in candidates {
+        if Path::new(&base).exists() {
+            found.push(format!(r"{base}\SubAgentsBridge"));
+        }
+    }
+    found
+}
+
+fn browse_windows_folder(initial: &str, description: &str) -> Option<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let escaped = initial.replace('\'', "''");
+        let escaped_desc = description.replace('\'', "''");
         let ps_script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = 'Chon thu muc tren o C:\\ cho Sub-Agents_Bridge'; \
+             $d.Description = '{escaped_desc}'; \
              $d.UseDescriptionForTitle = $true; \
              if (Test-Path '{escaped}') {{ $d.SelectedPath = '{escaped}'; }}; \
              if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
@@ -731,7 +789,7 @@ fn browse_windows_folder(initial: &str) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = initial;
+        let _ = (initial, description);
         None
     }
 }
@@ -756,7 +814,9 @@ struct RunningState {
     logs: Vec<String>,
     last_refresh: std::time::Instant,
     bottom_tab: BottomTab,
+    show_activity_panel: bool,
     modal: AddProfileModalState,
+    drive_modal: DriveConfigModalState,
     toast: String,
     setup_pending: HashSet<String>,
     maximized: bool,
@@ -782,7 +842,9 @@ impl RunningState {
             logs,
             last_refresh: std::time::Instant::now(),
             bottom_tab: BottomTab::Jobs,
+            show_activity_panel: true,
             modal: AddProfileModalState::default(),
+            drive_modal: DriveConfigModalState::default(),
             toast,
             setup_pending: HashSet::new(),
             maximized: false,
@@ -831,7 +893,7 @@ impl RunningState {
                                 .and_then(|p| p.user_name.as_deref().or(p.gaia_name.as_deref()))
                                 .unwrap_or(pdir.as_str());
                             self.toast = format!(
-                                "Đã xong setup & tự động đóng Chrome cho {label}"
+                                "Setup finished & auto-closed Chrome for {label}"
                             );
                             completed_dirs.push(pdir.clone());
                         }
@@ -889,7 +951,7 @@ impl RunningState {
         match res {
             Ok(slot) => {
                 self.modal.open = false;
-                self.toast = format!("Đã thêm {}", slot.slot_id);
+                self.toast = format!("Added {}", slot.slot_id);
                 if launch_setup {
                     ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
                     self.setup_pending.insert(profile_dir.clone());
@@ -898,7 +960,7 @@ impl RunningState {
                         .launch_setup_chrome_for_profile(&profile_dir, Some(&self.modal.target_url))
                     {
                         self.setup_pending.remove(&profile_dir);
-                        self.toast = format!("Đã lưu nhưng lỗi mở Chrome: {err}");
+                        self.toast = format!("Saved profile but failed to open Chrome: {err}");
                     }
                 }
                 self.reload_now();
@@ -1029,20 +1091,20 @@ impl eframe::App for SubAgentsBridgeApp {
                             card_frame().show(ui, |ui| {
                             ui.set_min_width(620.0);
                             ui.heading(
-                                egui::RichText::new("Sub-Agents_Bridge — Thiết lập Lần Đầu (Single-App)")
+                                egui::RichText::new("Sub-Agents_Bridge — First-Time Setup (Single-App)")
                                     .color(TEXT_PRIMARY)
                                     .strong(),
                             );
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "Ứng dụng cần được cấp quyền 1 thư mục riêng trên ổ C:\\ để tự động giải nén Extension Chrome, lưu danh sách Profile, đăng ký Native Messaging Host (HKCU), cấu hình Antigravity MCP và bật tự động điều phối Sub-Agents.",
+                                    "Grant one dedicated folder on C:\\ so Sub-Agents_Bridge can auto-extract the Chrome Extension, store profile configs, register the Native Messaging Host (HKCU), patch Antigravity MCP, and enable automatic Sub-Agents delegation.",
                                 )
                                 .color(TEXT_MUTED),
                             );
                             ui.add_space(12.0);
                             ui.label(
-                                egui::RichText::new("Thư mục cài đặt & dữ liệu trên ổ C:\\:")
+                                egui::RichText::new("Install & Data Directory on C:\\:")
                                     .strong(),
                             );
                             ui.horizontal(|ui| {
@@ -1050,8 +1112,11 @@ impl eframe::App for SubAgentsBridgeApp {
                                     [470.0, 30.0],
                                     egui::TextEdit::singleline(&mut setup.folder_input),
                                 );
-                                if ui.add_sized([128.0, 30.0], egui::Button::new("Chọn thư mục...")).clicked() {
-                                    if let Some(picked) = browse_windows_folder(&setup.folder_input) {
+                                if ui.add_sized([128.0, 30.0], egui::Button::new("Browse...")).clicked() {
+                                    if let Some(picked) = browse_windows_folder(
+                                        &setup.folder_input,
+                                        "Select a C:\\ directory for Sub-Agents_Bridge",
+                                    ) {
                                         setup.folder_input = picked;
                                         setup.error_msg.clear();
                                     }
@@ -1060,7 +1125,7 @@ impl eframe::App for SubAgentsBridgeApp {
                             ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Mặc định đề xuất: {} • Extension ID cố định: {}",
+                                    "Recommended default: {} • Pinned Extension ID: {}",
                                     default_c_drive_install_root().display(),
                                     PINNED_EXTENSION_ID
                                 ))
@@ -1077,7 +1142,7 @@ impl eframe::App for SubAgentsBridgeApp {
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
                                 let primary = egui::Button::new(
-                                    egui::RichText::new("Cấp quyền thư mục & Tự động Setup Extension")
+                                    egui::RichText::new("Grant Folder & Auto-Setup Extension")
                                         .strong(),
                                 )
                                 .fill(ACCENT_PURPLE);
@@ -1086,16 +1151,16 @@ impl eframe::App for SubAgentsBridgeApp {
                                         Ok(chosen) => {
                                             if let Err(e) = std::fs::create_dir_all(&chosen) {
                                                 setup.error_msg =
-                                                    format!("Không thể tạo thư mục {}: {e}", chosen.display());
+                                                    format!("Cannot create directory {}: {e}", chosen.display());
                                             } else if let Err(e) = save_install_root(&chosen) {
-                                                setup.error_msg = format!("Không thể lưu cấu hình HKCU: {e}");
+                                                setup.error_msg = format!("Cannot save HKCU config: {e}");
                                             } else {
                                                 match (setup.bootstrap_fn)(&chosen) {
                                                     Ok(svc) => {
                                                         next_svc = Some((svc, chosen));
                                                     }
                                                     Err(e) => {
-                                                        setup.error_msg = format!("Lỗi khởi tạo Bridge: {e}");
+                                                        setup.error_msg = format!("Bridge initialization failed: {e}");
                                                     }
                                                 }
                                             }
@@ -1105,7 +1170,7 @@ impl eframe::App for SubAgentsBridgeApp {
                                         }
                                     }
                                 }
-                                if ui.add_sized([120.0, 34.0], egui::Button::new("Thoát")).clicked() {
+                                if ui.add_sized([120.0, 34.0], egui::Button::new("Quit")).clicked() {
                                     self.control.request_shutdown();
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
@@ -1136,7 +1201,7 @@ impl eframe::App for SubAgentsBridgeApp {
             let ext_path = svc.extension_dir().to_string_lossy().to_string();
             ctx.copy_text(ext_path.clone());
             let toast = format!(
-                "Đã tự động setup tại {} & copy Extension path: {}",
+                "Auto-setup completed at {} (Extension copied to clipboard: {})",
                 chosen_dir.display(),
                 ext_path
             );
@@ -1157,9 +1222,9 @@ impl RunningState {
             .show(ctx, |ui| {
             let avail = ui.available_size();
             let gap = 12.0;
-            // Exact 3/7 Horizontal split (30% left / 70% right)
-            let left_w = ((avail.x - gap) * 0.30).max(280.0);
-            let right_w = (avail.x - gap - left_w).max(420.0);
+            // Exact ~3/7 Horizontal split (left capped cleanly, right expands to 70%+)
+            let left_w = ((avail.x - gap) * 0.28).clamp(260.0, 330.0);
+            let right_w = (avail.x - gap - left_w).max(500.0);
             // Exact 6/4 Vertical split (60% top / 40% bottom)
             let top_h = ((avail.y - gap) * 0.60).max(230.0);
             let bot_h = (avail.y - gap - top_h).max(165.0);
@@ -1176,14 +1241,14 @@ impl RunningState {
                         |ui| {
                             card_frame().show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(left_w - 30.0, top_h - 30.0));
-                                let inner_w = (left_w - 32.0).max(225.0);
-                                let half_w = ((inner_w - 8.0) / 2.0).max(105.0);
-                                let third_w = ((inner_w - 16.0) / 3.0).max(66.0);
+                                let inner_w = (left_w - 32.0).max(220.0);
+                                let half_w = ((inner_w - 8.0) / 2.0).max(102.0);
+                                let third_w = ((inner_w - 16.0) / 3.0).max(64.0);
 
                                 let hdr_resp = ui
                                     .horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new("ĐIỀU KHIỂN & MODEL")
+                                            egui::RichText::new("CONTROLS & MODEL")
                                                 .color(ACCENT_LAVENDER)
                                                 .strong(),
                                         );
@@ -1213,19 +1278,19 @@ impl RunningState {
                                         } else {
                                             STATUS_DANGER_DARK
                                         });
-                                        if ui.add_sized([inner_w, 34.0], m_btn).clicked() {
+                                        if ui.add_sized([inner_w, 32.0], m_btn).clicked() {
                                             match self.svc.set_master_switch(!master_on) {
                                                 Ok(_) => {
-                                                    self.toast = "Đã đổi Master Switch".into();
+                                                    self.toast = "Master Switch updated".into();
                                                     self.reload_now();
                                                 }
-                                                Err(e) => self.toast = format!("Lỗi: {e}"),
+                                                Err(e) => self.toast = format!("Error: {e}"),
                                             }
                                         }
 
-                                        ui.add_space(6.0);
+                                        ui.add_space(4.0);
                                         ui.label(
-                                            egui::RichText::new("Model Gemini:")
+                                            egui::RichText::new("Gemini Model:")
                                                 .small()
                                                 .color(TEXT_MUTED),
                                         );
@@ -1256,16 +1321,16 @@ impl RunningState {
                                             ) {
                                                 Ok(_) => {
                                                     self.toast =
-                                                        format!("Đã chọn: {}", self.svc.snapshot().effective_model);
+                                                        format!("Selected: {}", self.svc.snapshot().effective_model);
                                                     self.reload_now();
                                                 }
-                                                Err(e) => self.toast = format!("Lỗi chọn model: {e}"),
+                                                Err(e) => self.toast = format!("Model error: {e}"),
                                             }
                                         }
 
                                         ui.add_space(4.0);
                                         ui.label(
-                                            egui::RichText::new("Thinking level (Effort):")
+                                            egui::RichText::new("Thinking Level (Effort):")
                                                 .small()
                                                 .color(TEXT_MUTED),
                                         );
@@ -1278,7 +1343,7 @@ impl RunningState {
                                                 } else {
                                                     BTN_IDLE
                                                 });
-                                                if ui.add_sized([third_w, 28.0], btn).clicked() {
+                                                if ui.add_sized([third_w, 26.0], btn).clicked() {
                                                     chosen_effort = (*lvl).to_string();
                                                 }
                                             }
@@ -1298,66 +1363,71 @@ impl RunningState {
                                                         format!("Thinking level: {chosen_effort}");
                                                     self.reload_now();
                                                 }
-                                                Err(e) => self.toast = format!("Lỗi effort: {e}"),
+                                                Err(e) => self.toast = format!("Effort error: {e}"),
                                             }
                                         }
 
                                         ui.add_space(4.0);
                                         ui.label(
-                                            egui::RichText::new("Chu kỳ đo Usage (tĩnh khi tab mở):")
+                                            egui::RichText::new("Usage Refresh (passive when open):")
                                                 .small()
                                                 .color(TEXT_MUTED),
                                         );
                                         let mut qsec = self.snapshot.quota_refresh_interval_sec;
                                         let q_label = if qsec == 0 {
-                                            "Tắt tự đo".to_string()
+                                            "Off".to_string()
                                         } else {
-                                            format!("Mỗi {qsec} giây")
+                                            format!("Every {qsec}s")
                                         };
                                         egui::ComboBox::from_id_salt("quota_interval_combo")
                                             .width(inner_w)
                                             .selected_text(q_label)
                                             .show_ui(ui, |ui| {
                                                 for (val, lbl) in [
-                                                    (10u64, "Mỗi 10 giây (Mặc định)"),
-                                                    (30, "Mỗi 30 giây"),
-                                                    (60, "Mỗi 60 giây"),
-                                                    (120, "Mỗi 120 giây"),
-                                                    (0, "Tắt tự đo"),
+                                                    (10u64, "Every 10s (Default)"),
+                                                    (30, "Every 30s"),
+                                                    (60, "Every 60s"),
+                                                    (120, "Every 120s"),
+                                                    (0, "Off"),
                                                 ] {
                                                     ui.selectable_value(&mut qsec, val, lbl);
                                                 }
                                             });
                                         if qsec != self.snapshot.quota_refresh_interval_sec {
                                             let _ = self.svc.set_quota_refresh_interval(qsec);
-                                            self.toast = format!("Chu kỳ đo Usage: {qsec}s");
+                                            self.toast = format!("Usage refresh interval: {qsec}s");
                                             self.reload_now();
                                         }
 
                                         ui.label(
                                             egui::RichText::new(
-                                                "Chia đều tự động • Ưu tiên acc còn nhiều usage",
+                                                "Fair Round-Robin • Highest Usage First",
                                             )
                                             .small()
                                             .color(ACCENT_VIOLET_SOFT),
                                         );
 
                                         ui.add_space(4.0);
+                                        let (arch_lbl, arch_tip) = match self.snapshot.architect_mode {
+                                            ArchitectMode::IdeLed => (
+                                                "Mode: IDE Orchestrator",
+                                                "Antigravity IDE decomposes tasks and dispatches subtasks to Chrome workers",
+                                            ),
+                                            ArchitectMode::WebLed => (
+                                                "Mode: Web Orchestrator",
+                                                "Dispatches an architect job to Gemini Web to build a plan before worker execution",
+                                            ),
+                                        };
+                                        if ui
+                                            .add_sized([inner_w, 28.0], egui::Button::new(arch_lbl))
+                                            .on_hover_text(arch_tip)
+                                            .clicked()
+                                        {
+                                            let _ = self.svc.toggle_architect_mode();
+                                            self.reload_now();
+                                        }
+
                                         ui.horizontal(|ui| {
-                                            if ui
-                                                .add_sized(
-                                                    [half_w, 28.0],
-                                                    egui::Button::new(if self.snapshot.auto_launch_chrome {
-                                                        "Auto Chrome: ON"
-                                                    } else {
-                                                        "Auto Chrome: OFF"
-                                                    }),
-                                                )
-                                                .clicked()
-                                            {
-                                                let _ = self.svc.toggle_auto_launch_chrome();
-                                                self.reload_now();
-                                            }
                                             if ui
                                                 .add_sized(
                                                     [half_w, 28.0],
@@ -1367,30 +1437,87 @@ impl RunningState {
                                                         "Asset Diet: OFF"
                                                     }),
                                                 )
+                                                .on_hover_text(
+                                                    "Blocks background media, Google telemetry & heavy images on Gemini tabs via declarativeNetRequest",
+                                                )
                                                 .clicked()
                                             {
                                                 let _ = self.svc.toggle_asset_diet();
-                                                self.reload_now();
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            let arch_lbl = match self.snapshot.architect_mode {
-                                                ArchitectMode::IdeLed => "Mode: IDE-led",
-                                                ArchitectMode::WebLed => "Mode: Web-led",
-                                            };
-                                            if ui.add_sized([half_w, 28.0], egui::Button::new(arch_lbl)).clicked() {
-                                                let _ = self.svc.toggle_architect_mode();
                                                 self.reload_now();
                                             }
                                             let st_lbl = match self.snapshot.storage_mode {
                                                 StorageMode::LocalDirect => "Store: Local",
                                                 StorageMode::DriveSyncBridge => "Store: Drive",
                                             };
-                                            if ui.add_sized([half_w, 28.0], egui::Button::new(st_lbl)).clicked() {
-                                                let _ = self.svc.toggle_storage_mode();
-                                                self.reload_now();
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new(st_lbl))
+                                                .on_hover_text(
+                                                    "Switch between local workspace storage (<workspace>/agent-workspace/) and Google Drive Sync Bridge",
+                                                )
+                                                .clicked()
+                                            {
+                                                if self.snapshot.storage_mode == StorageMode::LocalDirect
+                                                    && self.snapshot.drive_sync_dir.trim().is_empty()
+                                                {
+                                                    self.drive_modal.path_input =
+                                                        detect_google_drive_paths()
+                                                            .into_iter()
+                                                            .next()
+                                                            .unwrap_or_else(|| r"G:\My Drive\SubAgentsBridge".to_string());
+                                                    self.drive_modal.account_input =
+                                                        self.snapshot.drive_account.clone();
+                                                    self.drive_modal.error_msg.clear();
+                                                    self.drive_modal.open = true;
+                                                } else {
+                                                    let _ = self.svc.toggle_storage_mode();
+                                                    self.reload_now();
+                                                }
                                             }
                                         });
+
+                                        match self.snapshot.storage_mode {
+                                            StorageMode::LocalDirect => {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Local: <workspace>/agent-workspace/ (hidden)",
+                                                    )
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            }
+                                            StorageMode::DriveSyncBridge => {
+                                                let acc = if self.snapshot.drive_account.trim().is_empty() {
+                                                    "Unset account"
+                                                } else {
+                                                    self.snapshot.drive_account.trim()
+                                                };
+                                                let dir = if self.snapshot.drive_sync_dir.trim().is_empty() {
+                                                    "Unset folder"
+                                                } else {
+                                                    self.snapshot.drive_sync_dir.trim()
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Drive ({}): {}",
+                                                            truncate_chars(acc, 16),
+                                                            truncate_chars(dir, 20)
+                                                        ))
+                                                        .small()
+                                                        .color(ACCENT_LAVENDER),
+                                                    )
+                                                    .on_hover_text(format!("Account: {acc}\nPath: {dir}"));
+                                                    if ui.small_button("Configure").clicked() {
+                                                        self.drive_modal.path_input =
+                                                            self.snapshot.drive_sync_dir.clone();
+                                                        self.drive_modal.account_input =
+                                                            self.snapshot.drive_account.clone();
+                                                        self.drive_modal.error_msg.clear();
+                                                        self.drive_modal.open = true;
+                                                    }
+                                                });
+                                            }
+                                        }
 
                                         ui.add_space(2.0);
                                         let auto_mcp_on = self.snapshot.auto_mcp_delegation;
@@ -1407,13 +1534,13 @@ impl RunningState {
                                             match self.svc.toggle_auto_mcp_delegation() {
                                                 Ok(v) => {
                                                     self.toast = if v {
-                                                        "Đã bật Auto MCP Sub-Agents".into()
+                                                        "Auto MCP Sub-Agents enabled".into()
                                                     } else {
-                                                        "Đã tắt Auto MCP Sub-Agents".into()
+                                                        "Auto MCP Sub-Agents disabled".into()
                                                     };
                                                     self.reload_now();
                                                 }
-                                                Err(e) => self.toast = format!("Lỗi Auto MCP: {e}"),
+                                                Err(e) => self.toast = format!("Auto MCP error: {e}"),
                                             }
                                         }
                                     });
@@ -1423,18 +1550,18 @@ impl RunningState {
 
                     ui.add_space(gap);
 
-                    // Left-Bottom (30% x 40%): Setup & Controls
+                    // Left-Bottom (30% x 40%): Bridge Setup
                     ui.allocate_ui_with_layout(
                         egui::vec2(left_w, bot_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             card_frame().show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(left_w - 30.0, bot_h - 30.0));
-                                let inner_w = (left_w - 32.0).max(225.0);
-                                let half_w = ((inner_w - 8.0) / 2.0).max(105.0);
+                                let inner_w = (left_w - 32.0).max(220.0);
+                                let half_w = ((inner_w - 8.0) / 2.0).max(102.0);
 
                                 ui.label(
-                                    egui::RichText::new("THIẾT LẬP CẦU NỐI")
+                                    egui::RichText::new("BRIDGE SETUP")
                                         .color(ACCENT_LAVENDER)
                                         .strong(),
                                 );
@@ -1447,8 +1574,8 @@ impl RunningState {
                                         let dir_str = self.svc.bridge_root.display().to_string();
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "Dữ liệu: {}",
-                                                truncate_chars(&dir_str, 34)
+                                                "Data Dir: {}",
+                                                truncate_chars(&dir_str, 32)
                                             ))
                                             .small()
                                             .color(TEXT_MUTED),
@@ -1457,7 +1584,7 @@ impl RunningState {
 
                                         if !self.toast.is_empty() {
                                             ui.label(
-                                                egui::RichText::new(truncate_chars(&self.toast, 42))
+                                                egui::RichText::new(truncate_chars(&self.toast, 40))
                                                     .small()
                                                     .color(ACCENT_LAVENDER),
                                             )
@@ -1469,7 +1596,7 @@ impl RunningState {
                                             .add_sized(
                                                 [inner_w, 30.0],
                                                 egui::Button::new(
-                                                    egui::RichText::new("Setup lại Extension & MCP")
+                                                    egui::RichText::new("Re-run Extension & MCP Setup")
                                                         .strong(),
                                                 )
                                                 .fill(ACCENT_PURPLE),
@@ -1483,60 +1610,55 @@ impl RunningState {
                                                     self.toast = msg;
                                                     self.reload_now();
                                                 }
-                                                Err(e) => self.toast = format!("Lỗi Auto Setup: {e}"),
+                                                Err(e) => self.toast = format!("Auto Setup error: {e}"),
                                             }
                                         }
 
                                         ui.add_space(2.0);
                                         ui.horizontal(|ui| {
                                             if ui
-                                                .add_sized([half_w, 28.0], egui::Button::new("ĐK Registry"))
+                                                .add_sized([half_w, 28.0], egui::Button::new("Register Host"))
+                                                .on_hover_text(
+                                                    "Writes HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.blindbox.broker so Chrome Extension can connect directly to Sub-Agents_Bridge.exe",
+                                                )
                                                 .clicked()
                                             {
                                                 match self.svc.register_chrome_native_host() {
                                                     Ok(p) => {
                                                         self.toast = format!(
-                                                            "Đã đăng ký Registry -> {}",
+                                                            "Registered HKCU host -> {}",
                                                             p.display()
                                                         )
                                                     }
-                                                    Err(e) => self.toast = format!("Lỗi Registry: {e}"),
+                                                    Err(e) => self.toast = format!("Registry error: {e}"),
                                                 }
                                             }
                                             if ui
-                                                .add_sized([half_w, 28.0], egui::Button::new("Gỡ Registry"))
+                                                .add_sized([half_w, 28.0], egui::Button::new("Unregister Host"))
+                                                .on_hover_text(
+                                                    "Deletes the HKCU NativeMessagingHosts key to disconnect Chrome Native Messaging",
+                                                )
                                                 .clicked()
                                             {
                                                 let _ = self.svc.unregister_chrome_native_host();
-                                                self.toast = "Đã gỡ khóa HKCU Chrome".into();
+                                                self.toast = "Removed HKCU Chrome host key".into();
                                             }
                                         });
 
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_sized([half_w, 28.0], egui::Button::new("Copy Ext Path"))
-                                                .clicked()
-                                            {
-                                                let ext =
-                                                    self.svc.extension_dir().to_string_lossy().to_string();
-                                                ctx.copy_text(ext.clone());
-                                                self.toast = format!("Đã copy: {ext}");
-                                            }
-                                            if ui
-                                                .add_sized([half_w, 28.0], egui::Button::new("Copy MCP JSON"))
-                                                .clicked()
-                                            {
-                                                let snip = self.svc.build_mcp_snippet_json();
-                                                ctx.copy_text(snip);
-                                                self.toast = "Đã copy Antigravity MCP JSON".into();
-                                            }
-                                        });
+                                        if ui
+                                            .add_sized([inner_w, 28.0], egui::Button::new("Copy MCP JSON"))
+                                            .clicked()
+                                        {
+                                            let snip = self.svc.build_mcp_snippet_json();
+                                            ctx.copy_text(snip);
+                                            self.toast = "Copied Antigravity MCP JSON".into();
+                                        }
 
                                         ui.add_space(2.0);
                                         if ui
                                             .add_sized(
-                                                [inner_w, 26.0],
-                                                egui::Button::new("Thoát hẳn ứng dụng nền")
+                                                [inner_w, 28.0],
+                                                egui::Button::new("Quit Background App")
                                                     .fill(STATUS_DANGER_DARK),
                                             )
                                             .clicked()
@@ -1557,13 +1679,15 @@ impl RunningState {
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
 
-                    // Right-Top (70% x 60%): Chrome Accounts & Quota + Inline Frameless Window Controls
+                    let right_top_h = if self.show_activity_panel { top_h } else { avail.y };
+
+                    // Right-Top: Chrome Accounts & Quota + Inline Frameless Window Controls
                     ui.allocate_ui_with_layout(
-                        egui::vec2(right_w, top_h),
+                        egui::vec2(right_w, right_top_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             card_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2(right_w - 30.0, top_h - 30.0));
+                                ui.set_min_size(egui::vec2(right_w - 30.0, right_top_h - 30.0));
                                 let hdr_rect_resp = ui
                                     .horizontal(|ui| {
                                         let online_cnt = self
@@ -1574,7 +1698,7 @@ impl RunningState {
                                             .count();
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "TÀI KHOẢN CHROME ({online_cnt}/{})",
+                                                "CHROME ACCOUNTS ({online_cnt}/{})",
                                                 self.snapshot.slots.len()
                                             ))
                                             .color(ACCENT_LAVENDER)
@@ -1586,7 +1710,7 @@ impl RunningState {
                                                 // Inline frameless window controls (Hide to Tray, Maximize, Minimize)
                                                 if ui
                                                     .add_sized([30.0, 28.0], egui::Button::new("×"))
-                                                    .on_hover_text("Thu xuống System Tray (vẫn chạy ngầm)")
+                                                    .on_hover_text("Hide to System Tray (keeps running)")
                                                     .clicked()
                                                 {
                                                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1594,7 +1718,7 @@ impl RunningState {
                                                 let max_lbl = if self.maximized { "❐" } else { "□" };
                                                 if ui
                                                     .add_sized([30.0, 28.0], egui::Button::new(max_lbl))
-                                                    .on_hover_text("Phóng to / Thu nhỏ cửa sổ")
+                                                    .on_hover_text("Maximize / Restore")
                                                     .clicked()
                                                 {
                                                     self.maximized = !self.maximized;
@@ -1604,7 +1728,7 @@ impl RunningState {
                                                 }
                                                 if ui
                                                     .add_sized([30.0, 28.0], egui::Button::new("—"))
-                                                    .on_hover_text("Thu nhỏ xuống Taskbar")
+                                                    .on_hover_text("Minimize to Taskbar")
                                                     .clicked()
                                                 {
                                                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1612,9 +1736,9 @@ impl RunningState {
                                                 ui.separator();
                                                 if ui
                                                     .add_sized(
-                                                        [148.0, 28.0],
+                                                        [124.0, 28.0],
                                                         egui::Button::new(
-                                                            egui::RichText::new("+ Thêm Profile").strong(),
+                                                            egui::RichText::new("+ Add Profile").strong(),
                                                         )
                                                         .fill(ACCENT_PURPLE),
                                                     )
@@ -1624,15 +1748,37 @@ impl RunningState {
                                                 }
                                                 if ui
                                                     .add_sized(
-                                                        [102.0, 28.0],
-                                                        egui::Button::new("Đo Quota"),
+                                                        [112.0, 28.0],
+                                                        egui::Button::new("Refresh Quota"),
                                                     )
                                                     .clicked()
                                                 {
                                                     let n = self.svc.refresh_all_quotas();
                                                     self.toast = format!(
-                                                        "Đã đo tĩnh Usage cho {n} tab Gemini đang mở"
+                                                        "Read static Usage on {n} open Gemini tabs"
                                                     );
+                                                }
+                                                let log_lbl = if self.show_activity_panel {
+                                                    "Hide Logs"
+                                                } else {
+                                                    "Show Logs"
+                                                };
+                                                if ui
+                                                    .add_sized(
+                                                        [92.0, 28.0],
+                                                        egui::Button::new(log_lbl).fill(
+                                                            if self.show_activity_panel {
+                                                                BTN_ACTIVE
+                                                            } else {
+                                                                BTN_IDLE
+                                                            },
+                                                        ),
+                                                    )
+                                                    .on_hover_text("Toggle bottom Activity & Logs panel")
+                                                    .clicked()
+                                                {
+                                                    self.show_activity_panel =
+                                                        !self.show_activity_panel;
                                                 }
                                             },
                                         );
@@ -1649,7 +1795,7 @@ impl RunningState {
                                     ui.centered_and_justified(|ui| {
                                         ui.label(
                                             egui::RichText::new(
-                                                "Chưa có Profile Chrome nào. Bấm '+ Thêm Profile' để đăng nhập Google & tự động cài Extension.",
+                                                "No Chrome profiles configured yet. Click '+ Add Profile' to sign in with Google & auto-setup Extension.",
                                             )
                                             .color(TEXT_MUTED),
                                         );
@@ -1675,9 +1821,10 @@ impl RunningState {
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let slots_clone = self.snapshot.slots.clone();
-                                            let row_w = ui.available_width().max(560.0);
-                                            let id_w = (row_w * 0.39).clamp(240.0, 380.0);
-                                            let quota_w = (row_w * 0.33).clamp(200.0, 320.0);
+                                            let row_w = ui.available_width().max(520.0);
+                                            let card_inner_w = (row_w - 30.0).max(480.0);
+                                            let id_w = (card_inner_w * 0.40).clamp(210.0, 380.0);
+                                            let quota_w = (card_inner_w * 0.30).clamp(170.0, 290.0);
 
                                             for s in &slots_clone {
                                                 let ext_ok = readiness_map
@@ -1695,174 +1842,178 @@ impl RunningState {
                                                     (None, Some(e)) => e.to_string(),
                                                     (Some(n), None) => n.to_string(),
                                                     (None, None) => format!(
-                                                        "{} (Chưa đăng nhập Google)",
+                                                        "{} (Sign in required)",
                                                         prof.map(|p| p.display_name.as_str())
                                                             .unwrap_or(&s.profile_directory)
                                                     ),
                                                 };
 
                                                 subcard_frame().show(ui, |ui| {
-                                                    ui.horizontal_centered(|ui| {
-                                                        // Google Account Identity + Setup Readiness + Dispatched count
-                                                        ui.vertical(|ui| {
-                                                            ui.set_min_width(id_w);
-                                                            ui.set_max_width(id_w);
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(
-                                                                        truncate_chars(&account_title, 34),
+                                                    ui.allocate_ui_with_layout(
+                                                        egui::vec2(card_inner_w, 54.0),
+                                                        egui::Layout::left_to_right(egui::Align::Center),
+                                                        |ui| {
+                                                            // Google Account Identity + Setup Readiness + Dispatched count
+                                                            ui.vertical(|ui| {
+                                                                ui.set_min_width(id_w);
+                                                                ui.set_max_width(id_w);
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            truncate_chars(&account_title, 36),
+                                                                        )
+                                                                        .size(15.0)
+                                                                        .strong()
+                                                                        .color(TEXT_PRIMARY),
                                                                     )
-                                                                    .size(15.0)
-                                                                    .strong()
-                                                                    .color(TEXT_PRIMARY),
-                                                                )
-                                                                .on_hover_text(&account_title);
-                                                            });
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(format!(
-                                                                        "{:?}",
-                                                                        s.state
-                                                                    ))
-                                                                    .color(state_color(s.state))
-                                                                    .small()
-                                                                    .strong(),
-                                                                );
-                                                                ui.label(
-                                                                    egui::RichText::new(if setup_done {
-                                                                        "[Đã xong]"
-                                                                    } else {
-                                                                        "[Chưa xong]"
-                                                                    })
-                                                                    .color(if setup_done {
-                                                                        STATUS_OK
-                                                                    } else {
-                                                                        STATUS_WARN
-                                                                    })
-                                                                    .small(),
-                                                                );
-                                                                ui.label(
-                                                                    egui::RichText::new(format!(
-                                                                        "{} • {} lượt",
-                                                                        s.profile_directory,
-                                                                        s.jobs_dispatched
-                                                                    ))
-                                                                    .small()
-                                                                    .color(TEXT_MUTED),
-                                                                );
-                                                            });
-                                                        });
-
-                                                        // Quota meter right beside account!
-                                                        ui.vertical(|ui| {
-                                                            ui.set_min_width(quota_w);
-                                                            ui.set_max_width(quota_w);
-                                                            if let Some(q) = &s.quota {
-                                                                let pct = q
-                                                                    .remaining_percent
-                                                                    .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
-                                                                    .clamp(0.0, 100.0) as f32;
-                                                                let cnt = match (q.remaining_requests, q.limit_requests) {
-                                                                    (Some(r), Some(l)) => format!("{r}/{l}"),
-                                                                    (Some(r), None) => format!("{r} left"),
-                                                                    _ => format!("{} used", q.used_in_window),
-                                                                };
-                                                                let tier = q.plan_tier.as_deref().unwrap_or("");
-                                                                let mdl = q.active_model.as_deref().unwrap_or("");
-                                                                let age_s = (Utc::now() - q.updated_at).num_seconds().max(0);
+                                                                    .on_hover_text(&account_title);
+                                                                });
                                                                 ui.horizontal(|ui| {
                                                                     ui.label(
                                                                         egui::RichText::new(format!(
-                                                                            "{:.0}% ({cnt})",
-                                                                            pct
+                                                                            "{:?}",
+                                                                            s.state
+                                                                        ))
+                                                                        .color(state_color(s.state))
+                                                                        .small()
+                                                                        .strong(),
+                                                                    );
+                                                                    ui.label(
+                                                                        egui::RichText::new(if setup_done {
+                                                                            "[Ready]"
+                                                                        } else {
+                                                                            "[Needs Setup]"
+                                                                        })
+                                                                        .color(if setup_done {
+                                                                            STATUS_OK
+                                                                        } else {
+                                                                            STATUS_WARN
+                                                                        })
+                                                                        .small(),
+                                                                    );
+                                                                    ui.label(
+                                                                        egui::RichText::new(format!(
+                                                                            "{} • {} runs",
+                                                                            s.profile_directory,
+                                                                            s.jobs_dispatched
                                                                         ))
                                                                         .small()
-                                                                        .strong()
-                                                                        .color(TEXT_PRIMARY),
+                                                                        .color(TEXT_MUTED),
                                                                     );
-                                                                    let tm = format!("{tier} {mdl}").trim().to_string();
-                                                                    if !tm.is_empty() {
-                                                                        ui.label(
-                                                                            egui::RichText::new(tm)
-                                                                                .small()
-                                                                                .color(ACCENT_LAVENDER),
-                                                                        );
-                                                                    }
                                                                 });
-                                                                let pb = egui::ProgressBar::new(pct / 100.0)
-                                                                    .fill(quota_color(q.status))
-                                                                    .corner_radius(6.0);
-                                                                ui.add_sized([quota_w - 10.0, 14.0], pb);
-                                                                let extra = if let Some(rst) = &q.reset_at {
-                                                                    format!("Reset: {rst} • {age_s}s trước")
-                                                                } else {
-                                                                    format!("Cập nhật {age_s}s trước")
-                                                                };
-                                                                ui.label(
-                                                                    egui::RichText::new(extra)
-                                                                        .small()
-                                                                        .color(TEXT_MUTED),
-                                                                );
-                                                            } else {
-                                                                ui.label(
-                                                                    egui::RichText::new("Chưa đo hạn mức")
-                                                                        .small()
-                                                                        .color(TEXT_MUTED),
-                                                                );
-                                                            }
-                                                        });
+                                                            });
 
-                                                        // Quick Actions: Setup, Bật/Tắt (Green/Red), Gỡ lỗi (if quarantined), Xóa
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                if ui.add_sized([50.0, 28.0], egui::Button::new("Xóa")).clicked() {
-                                                                    let _ = self.svc.delete_slot(&s.slot_id);
-                                                                    self.toast = format!("Đã xóa {}", s.slot_id);
-                                                                    self.reload_now();
-                                                                }
-                                                                if s.state == SlotState::Quarantined
-                                                                    && ui.add_sized([76.0, 28.0], egui::Button::new("Gỡ lỗi")).clicked()
-                                                                {
-                                                                    let _ = self.svc.release_quarantine(&s.slot_id);
-                                                                    self.reload_now();
-                                                                }
-                                                                let (toggle_label, toggle_fill, toggle_stroke, toggle_tip) = if s.enabled {
-                                                                    ("Bật", STATUS_OK_DARK, STATUS_OK, "Đang bật — bấm để tắt profile này")
+                                                            // Quota meter right beside account
+                                                            ui.vertical(|ui| {
+                                                                ui.set_min_width(quota_w);
+                                                                ui.set_max_width(quota_w);
+                                                                if let Some(q) = &s.quota {
+                                                                    let pct = q
+                                                                        .remaining_percent
+                                                                        .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
+                                                                        .clamp(0.0, 100.0) as f32;
+                                                                    let cnt = match (q.remaining_requests, q.limit_requests) {
+                                                                        (Some(r), Some(l)) => format!("{r}/{l}"),
+                                                                        (Some(r), None) => format!("{r} left"),
+                                                                        _ => format!("{} used", q.used_in_window),
+                                                                    };
+                                                                    let tier = q.plan_tier.as_deref().unwrap_or("");
+                                                                    let mdl = q.active_model.as_deref().unwrap_or("");
+                                                                    let age_s = (Utc::now() - q.updated_at).num_seconds().max(0);
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.label(
+                                                                            egui::RichText::new(format!(
+                                                                                "{:.0}% ({cnt})",
+                                                                                pct
+                                                                            ))
+                                                                            .small()
+                                                                            .strong()
+                                                                            .color(TEXT_PRIMARY),
+                                                                        );
+                                                                        let tm = format!("{tier} {mdl}").trim().to_string();
+                                                                        if !tm.is_empty() {
+                                                                            ui.label(
+                                                                                egui::RichText::new(tm)
+                                                                                    .small()
+                                                                                    .color(ACCENT_LAVENDER),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                    let pb = egui::ProgressBar::new(pct / 100.0)
+                                                                        .fill(quota_color(q.status))
+                                                                        .corner_radius(6.0);
+                                                                    ui.add_sized([quota_w - 8.0, 12.0], pb);
+                                                                    let extra = if let Some(rst) = &q.reset_at {
+                                                                        format!("Reset: {rst} • {age_s}s ago")
+                                                                    } else {
+                                                                        format!("Updated {age_s}s ago")
+                                                                    };
+                                                                    ui.label(
+                                                                        egui::RichText::new(extra)
+                                                                            .small()
+                                                                            .color(TEXT_MUTED),
+                                                                    );
                                                                 } else {
-                                                                    ("Tắt", STATUS_DANGER_DARK, STATUS_DANGER, "Đang tắt — bấm để bật profile này")
-                                                                };
-                                                                if ui
-                                                                    .add_sized(
-                                                                        [58.0, 28.0],
-                                                                        egui::Button::new(
-                                                                            egui::RichText::new(toggle_label)
-                                                                                .strong()
-                                                                                .color(TEXT_PRIMARY),
-                                                                        )
-                                                                        .fill(toggle_fill)
-                                                                        .stroke(egui::Stroke::new(1.0_f32, toggle_stroke)),
-                                                                    )
-                                                                    .on_hover_text(toggle_tip)
-                                                                    .clicked()
-                                                                {
-                                                                    let _ = self.svc.toggle_slot(&s.slot_id);
-                                                                    self.reload_now();
+                                                                    ui.label(
+                                                                        egui::RichText::new("No quota data yet")
+                                                                            .small()
+                                                                            .color(TEXT_MUTED),
+                                                                    );
                                                                 }
-                                                                if ui.add_sized([62.0, 28.0], egui::Button::new("Setup")).clicked() {
-                                                                    ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
-                                                                    self.setup_pending.insert(s.profile_directory.clone());
-                                                                    match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
-                                                                        Ok(_) => self.toast = format!("Đang mở Chrome setup {} (tự đóng khi xong)", s.profile_directory),
-                                                                        Err(e) => {
-                                                                            self.setup_pending.remove(&s.profile_directory);
-                                                                            self.toast = format!("Lỗi mở Chrome: {e}");
+                                                            });
+
+                                                            // Quick Actions: Setup, ON/OFF (Green/Red), Release (if quarantined), Delete
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    if ui.add_sized([58.0, 28.0], egui::Button::new("Delete")).clicked() {
+                                                                        let _ = self.svc.delete_slot(&s.slot_id);
+                                                                        self.toast = format!("Deleted {}", s.slot_id);
+                                                                        self.reload_now();
+                                                                    }
+                                                                    if s.state == SlotState::Quarantined
+                                                                        && ui.add_sized([68.0, 28.0], egui::Button::new("Release")).clicked()
+                                                                    {
+                                                                        let _ = self.svc.release_quarantine(&s.slot_id);
+                                                                        self.reload_now();
+                                                                    }
+                                                                    let (toggle_label, toggle_fill, toggle_stroke, toggle_tip) = if s.enabled {
+                                                                        ("ON", STATUS_OK_DARK, STATUS_OK, "Enabled — click to disable this profile")
+                                                                    } else {
+                                                                        ("OFF", STATUS_DANGER_DARK, STATUS_DANGER, "Disabled — click to enable this profile")
+                                                                    };
+                                                                    if ui
+                                                                        .add_sized(
+                                                                            [52.0, 28.0],
+                                                                            egui::Button::new(
+                                                                                egui::RichText::new(toggle_label)
+                                                                                    .strong()
+                                                                                    .color(TEXT_PRIMARY),
+                                                                            )
+                                                                            .fill(toggle_fill)
+                                                                            .stroke(egui::Stroke::new(1.0_f32, toggle_stroke)),
+                                                                        )
+                                                                        .on_hover_text(toggle_tip)
+                                                                        .clicked()
+                                                                    {
+                                                                        let _ = self.svc.toggle_slot(&s.slot_id);
+                                                                        self.reload_now();
+                                                                    }
+                                                                    if ui.add_sized([58.0, 28.0], egui::Button::new("Setup")).clicked() {
+                                                                        ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
+                                                                        self.setup_pending.insert(s.profile_directory.clone());
+                                                                        match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
+                                                                            Ok(_) => self.toast = format!("Opening Chrome setup for {} (auto-closes on completion)", s.profile_directory),
+                                                                            Err(e) => {
+                                                                                self.setup_pending.remove(&s.profile_directory);
+                                                                                self.toast = format!("Failed to open Chrome: {e}");
+                                                                            }
                                                                         }
                                                                     }
-                                                                }
-                                                            },
-                                                        );
-                                                    });
+                                                                },
+                                                            );
+                                                        },
+                                                    );
                                                 });
                                                 ui.add_space(4.0);
                                             }
@@ -1872,134 +2023,155 @@ impl RunningState {
                         },
                     );
 
-                    ui.add_space(gap);
+                    if self.show_activity_panel {
+                        ui.add_space(gap);
 
-                    // Right-Bottom (70% x 40%): Load Balancing & Recent Jobs / Live Logs
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(right_w, bot_h),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            card_frame().show(ui, |ui| {
-                                ui.set_min_size(egui::vec2(right_w - 30.0, bot_h - 30.0));
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("GIÁM SÁT CHIA TẢI & HOẠT ĐỘNG")
-                                            .color(ACCENT_LAVENDER)
-                                            .strong(),
-                                    );
+                        // Right-Bottom (70% x 40%): Activity & Load Monitor
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(right_w, bot_h),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                card_frame().show(ui, |ui| {
+                                    ui.set_min_size(egui::vec2(right_w - 30.0, bot_h - 30.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("ACTIVITY & LOAD MONITOR")
+                                                .color(ACCENT_LAVENDER)
+                                                .strong(),
+                                        );
+                                        ui.separator();
+                                        ui.selectable_value(
+                                            &mut self.bottom_tab,
+                                            BottomTab::Jobs,
+                                            format!("Jobs ({})", self.snapshot.jobs.len()),
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.bottom_tab,
+                                            BottomTab::Logs,
+                                            format!("Logs ({})", self.logs.len()),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_sized([58.0, 24.0], egui::Button::new("Hide"))
+                                                    .on_hover_text("Collapse bottom activity panel")
+                                                    .clicked()
+                                                {
+                                                    self.show_activity_panel = false;
+                                                }
+                                            },
+                                        );
+                                    });
                                     ui.separator();
-                                    ui.selectable_value(
-                                        &mut self.bottom_tab,
-                                        BottomTab::Jobs,
-                                        format!("Jobs ({})", self.snapshot.jobs.len()),
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.bottom_tab,
-                                        BottomTab::Logs,
-                                        format!("Nhật ký ({})", self.logs.len()),
-                                    );
-                                });
-                                ui.separator();
 
-                                match self.bottom_tab {
-                                    BottomTab::Jobs => {
-                                        let dist_summary: Vec<String> = self
-                                            .snapshot
-                                            .slots
-                                            .iter()
-                                            .map(|s| format!("{}: {}", s.profile_directory, s.jobs_dispatched))
-                                            .collect();
-                                        if !dist_summary.is_empty() {
-                                            subcard_frame().show(ui, |ui| {
-                                                ui.set_min_width(right_w - 58.0);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "Phân bổ đều theo profile  •  {}",
-                                                        dist_summary.join("  |  ")
-                                                    ))
-                                                    .small()
-                                                    .color(ACCENT_LAVENDER),
-                                                );
-                                            });
-                                            ui.add_space(4.0);
-                                        }
-                                        let jobs_h = ui.available_height().max(80.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("jobs_scroll")
-                                            .max_height(jobs_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                if self.snapshot.jobs.is_empty() {
+                                    match self.bottom_tab {
+                                        BottomTab::Jobs => {
+                                            let dist_summary: Vec<String> = self
+                                                .snapshot
+                                                .slots
+                                                .iter()
+                                                .map(|s| format!("{}: {}", s.profile_directory, s.jobs_dispatched))
+                                                .collect();
+                                            if !dist_summary.is_empty() {
+                                                subcard_frame().show(ui, |ui| {
+                                                    ui.set_min_width(right_w - 58.0);
                                                     ui.label(
-                                                        egui::RichText::new("Chưa có job nào được dispatch từ Antigravity MCP.")
-                                                            .color(TEXT_MUTED),
+                                                        egui::RichText::new(format!(
+                                                            "Fair distribution across profiles  •  {}",
+                                                            dist_summary.join("  |  ")
+                                                        ))
+                                                        .small()
+                                                        .color(ACCENT_LAVENDER),
                                                     );
-                                                } else {
-                                                    egui::Grid::new("jobs_grid")
-                                                        .striped(true)
-                                                        .min_col_width(90.0)
-                                                        .show(ui, |ui| {
-                                                            ui.label(egui::RichText::new("Job ID").strong());
-                                                            ui.label(egui::RichText::new("Role").strong());
-                                                            ui.label(egui::RichText::new("Slot").strong());
-                                                            ui.label(egui::RichText::new("Status").strong());
-                                                            ui.label(egui::RichText::new("Attempt").strong());
-                                                            ui.label(egui::RichText::new("Error").strong());
-                                                            ui.end_row();
-
-                                                            for j in self.snapshot.jobs.iter().take(25) {
-                                                                ui.label(&j.job_id);
-                                                                ui.label(&j.role_required);
-                                                                ui.label(j.assigned_slot_id.as_deref().unwrap_or("-"));
-                                                                ui.label(format!("{:?}", j.status));
-                                                                ui.label(format!("{}/{}", j.attempt, j.max_retries));
-                                                                ui.label(j.error_code.as_deref().unwrap_or("-"));
+                                                });
+                                                ui.add_space(4.0);
+                                            }
+                                            let jobs_h = ui.available_height().max(80.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("jobs_scroll")
+                                                .max_height(jobs_h)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    if self.snapshot.jobs.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new("No jobs dispatched from Antigravity MCP yet.")
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                    } else {
+                                                        egui::Grid::new("jobs_grid")
+                                                            .striped(true)
+                                                            .min_col_width(90.0)
+                                                            .show(ui, |ui| {
+                                                                ui.label(egui::RichText::new("Job ID").strong());
+                                                                ui.label(egui::RichText::new("Role").strong());
+                                                                ui.label(egui::RichText::new("Slot").strong());
+                                                                ui.label(egui::RichText::new("Status").strong());
+                                                                ui.label(egui::RichText::new("Attempt").strong());
+                                                                ui.label(egui::RichText::new("Error").strong());
                                                                 ui.end_row();
-                                                            }
-                                                        });
-                                                }
-                                            });
+
+                                                                for j in self.snapshot.jobs.iter().take(25) {
+                                                                    ui.label(&j.job_id);
+                                                                    ui.label(&j.role_required);
+                                                                    ui.label(j.assigned_slot_id.as_deref().unwrap_or("-"));
+                                                                    ui.label(format!("{:?}", j.status));
+                                                                    ui.label(format!("{}/{}", j.attempt, j.max_retries));
+                                                                    ui.label(j.error_code.as_deref().unwrap_or("-"));
+                                                                    ui.end_row();
+                                                                }
+                                                            });
+                                                    }
+                                                });
+                                        }
+                                        BottomTab::Logs => {
+                                            let logs_h = ui.available_height().max(80.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("logs_scroll")
+                                                .max_height(logs_h)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    if self.logs.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new("No log entries yet.")
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                    } else {
+                                                        for line in &self.logs {
+                                                            ui.label(
+                                                                egui::RichText::new(line)
+                                                                    .small()
+                                                                    .monospace()
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                        }
                                     }
-                                    BottomTab::Logs => {
-                                        let logs_h = ui.available_height().max(80.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("logs_scroll")
-                                            .max_height(logs_h)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                for line in &self.logs {
-                                                    ui.label(
-                                                        egui::RichText::new(line)
-                                                            .small()
-                                                            .monospace()
-                                                            .color(TEXT_MUTED),
-                                                    );
-                                                }
-                                            });
-                                    }
-                                }
-                            });
-                        },
-                    );
+                                });
+                            },
+                        );
+                    }
                 });
             });
         });
 
-        // Guided 1-by-1 "+ Thêm Profile Chrome" Modal
+        // Guided 1-by-1 "+ Add Chrome Worker Profile" Modal
         if self.modal.open {
             let mut open = self.modal.open;
-            egui::Window::new("+ Thêm Chrome Worker Profile")
+            egui::Window::new("+ Add Chrome Worker Profile")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(460.0, 360.0))
+                .fixed_size(egui::vec2(460.0, 340.0))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(
                                 self.modal.mode == AddProfileMode::Existing,
-                                "Chọn Profile có sẵn",
+                                "Select Existing Profile",
                             )
                             .clicked()
                         {
@@ -2012,7 +2184,7 @@ impl RunningState {
                         if ui
                             .selectable_label(
                                 self.modal.mode == AddProfileMode::NewCustom,
-                                "Tạo Profile mới",
+                                "Create New Profile",
                             )
                             .clicked()
                         {
@@ -2038,9 +2210,9 @@ impl RunningState {
                         .collect();
 
                     if self.modal.mode == AddProfileMode::Existing {
-                        ui.label("Profile Chrome (Local State):");
+                        ui.label("Chrome Profile (Local State):");
                         let sel_text = if self.modal.selected_existing.is_empty() {
-                            "(Không còn profile chưa thêm)".to_string()
+                            "(No unconfigured profiles left)".to_string()
                         } else {
                             self.modal.selected_existing.clone()
                         };
@@ -2068,7 +2240,7 @@ impl RunningState {
                                 }
                             });
                     } else {
-                        ui.label("Tên thư mục Profile mới (VD: Worker_1):");
+                        ui.label("New Profile Directory Name (e.g. Worker_1):");
                         if ui.text_edit_singleline(&mut self.modal.custom_dir).changed() {
                             self.modal.slot_id =
                                 BridgeUiService::sanitize_slot_id(&self.modal.custom_dir);
@@ -2102,21 +2274,21 @@ impl RunningState {
                     ui.label("Target URL:");
                     ui.text_edit_singleline(&mut self.modal.target_url);
 
-                    ui.label("Proxy URL (tùy chọn):");
+                    ui.label("Proxy URL (optional):");
                     ui.text_edit_singleline(&mut self.modal.proxy_url);
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Hủy").clicked() {
+                        if ui.button("Cancel").clicked() {
                             self.modal.open = false;
                         }
-                        if ui.button("Chỉ lưu").clicked() {
+                        if ui.button("Save Only").clicked() {
                             self.save_modal_profile(ctx, false);
                         }
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Lưu & Mở Chrome thiết lập").strong(),
+                                    egui::RichText::new("Save & Launch Chrome Setup").strong(),
                                 )
                                 .fill(ACCENT_PURPLE),
                             )
@@ -2128,6 +2300,138 @@ impl RunningState {
                 });
             if !open {
                 self.modal.open = false;
+            }
+        }
+
+        // Google Drive Storage Bridge Configuration Modal
+        if self.drive_modal.open {
+            let mut d_open = self.drive_modal.open;
+            egui::Window::new("Google Drive Storage Bridge")
+                .open(&mut d_open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(480.0, 310.0))
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Configure the local Google Drive for Desktop sync folder used when Store: Drive is active.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.label("Google Drive Account (email or label):");
+                    let discovered_emails: Vec<String> = self
+                        .snapshot
+                        .discovered_profiles
+                        .iter()
+                        .filter_map(|p| p.user_name.clone())
+                        .collect();
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [250.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.drive_modal.account_input),
+                        );
+                        egui::ComboBox::from_id_salt("drive_acc_pick")
+                            .width(180.0)
+                            .selected_text("Pick Chrome email")
+                            .show_ui(ui, |ui| {
+                                for email in &discovered_emails {
+                                    ui.selectable_value(
+                                        &mut self.drive_modal.account_input,
+                                        email.clone(),
+                                        email,
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label("Drive Sync Folder Path:");
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [290.0, 26.0],
+                            egui::TextEdit::singleline(&mut self.drive_modal.path_input),
+                        );
+                        if ui.button("Browse...").clicked() {
+                            if let Some(picked) = browse_windows_folder(
+                                &self.drive_modal.path_input,
+                                "Select Google Drive Sync folder",
+                            ) {
+                                self.drive_modal.path_input = picked;
+                                self.drive_modal.error_msg.clear();
+                            }
+                        }
+                        if ui.button("Auto-Detect").clicked() {
+                            if let Some(first) = detect_google_drive_paths().into_iter().next() {
+                                self.drive_modal.path_input = first;
+                                self.drive_modal.error_msg.clear();
+                            } else {
+                                self.drive_modal.error_msg =
+                                    "No default Google Drive folder detected (checked G:\\My Drive, D:\\Google Drive, %USERPROFILE%\\Google Drive)".into();
+                            }
+                        }
+                    });
+
+                    let p_trim = self.drive_modal.path_input.trim();
+                    if !p_trim.is_empty() {
+                        let exists = Path::new(p_trim).exists();
+                        ui.label(
+                            egui::RichText::new(if exists {
+                                format!("Status: Folder exists ({p_trim})")
+                            } else {
+                                format!("Status: Folder will be created on Save ({p_trim})")
+                            })
+                            .small()
+                            .color(if exists { STATUS_OK } else { STATUS_WARN }),
+                        );
+                    }
+
+                    if !self.drive_modal.error_msg.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.drive_modal.error_msg)
+                                .small()
+                                .color(STATUS_DANGER),
+                        );
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.drive_modal.open = false;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Save & Enable Drive").strong(),
+                                )
+                                .fill(ACCENT_PURPLE),
+                            )
+                            .clicked()
+                        {
+                            match self.svc.set_drive_config(
+                                &self.drive_modal.path_input,
+                                &self.drive_modal.account_input,
+                            ) {
+                                Ok(_) => {
+                                    self.drive_modal.open = false;
+                                    self.toast = format!(
+                                        "Drive Storage enabled: {}",
+                                        self.drive_modal.path_input.trim()
+                                    );
+                                    self.reload_now();
+                                }
+                                Err(e) => {
+                                    self.drive_modal.error_msg = e;
+                                }
+                            }
+                        }
+                    });
+                });
+            if !d_open {
+                self.drive_modal.open = false;
             }
         }
     }

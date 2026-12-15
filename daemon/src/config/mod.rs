@@ -84,6 +84,8 @@ pub struct SystemConfig {
     pub target_workspace: String,
     pub dashboard_port: u16,
     pub drive_sync_dir: String,
+    #[serde(default)]
+    pub drive_account: String,
     pub drive_sync_stability_ms: u64,
     pub drive_sync_timeout_sec: u64,
     pub job_timeout_sec: u64,
@@ -124,6 +126,7 @@ impl Default for SystemConfig {
             target_workspace: String::new(),
             dashboard_port: 0,
             drive_sync_dir: String::new(),
+            drive_account: String::new(),
             drive_sync_stability_ms: 1500,
             drive_sync_timeout_sec: 60,
             job_timeout_sec: 300,
