@@ -17,9 +17,10 @@ function makeSessionKey() {
   return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function callOrbitPipe(toolName, argsObj, timeoutMs = 420000) {
+function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, onSocket = null) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(PIPE_PATH);
+    if (typeof onSocket === "function") onSocket(socket);
     let buffer = "";
     let settled = false;
 
@@ -161,7 +162,7 @@ class OrbitChatController {
     this._sessionKey = makeSessionKey();
     this._turnCount = 0;
     this._conversationTitle = "New OrbitAgents Chat";
-    this._activeJobIds = [];
+    this._activeSocket = null;
     this._cancelledRun = false;
     this._attachedFiles = []; // workspace-relative paths
     this._pollTimer = setInterval(() => {
@@ -236,14 +237,13 @@ class OrbitChatController {
 
   async cancelActiveRun() {
     this._cancelledRun = true;
-    const ids = [...this._activeJobIds];
-    this._activeJobIds = [];
-    if (ids.length > 0) {
+    if (this._activeSocket) {
       try {
-        await callOrbitPipe("cancel_job", { job_ids: ids }, 5000);
+        this._activeSocket.destroy();
       } catch {
         // ignore
       }
+      this._activeSocket = null;
     }
     this._broadcast({
       type: "assistantError",
@@ -477,32 +477,21 @@ class OrbitChatController {
         is_orchestrator: isOrches,
       };
 
-      // Dispatch first so we capture job_id for the Stop button, then await!
-      const disp = await callOrbitPipe(
+      // Use ONE single Named Pipe connection with wait: true so Daemon never auto-cancels on disconnect;
+      // destroying this._activeSocket on Stop cleanly cancels the running job & releases locks!
+      const runRes = await callOrbitPipe(
         "spawn_agents",
         {
-          wait: false,
+          wait: true,
+          timeout_sec: 420,
           agents: [agentSpec],
         },
-        15000
+        430000,
+        (sock) => {
+          this._activeSocket = sock;
+        }
       );
-      const jobIds = (disp.agents || disp.jobs || []).map((j) => j.job_id).filter(Boolean);
-      this._activeJobIds = jobIds;
-
-      if (jobIds.length === 0) {
-        throw new Error("OrbitAgents did not return a valid job_id.");
-      }
-
-      const runRes = await callOrbitPipe(
-        "await_blindbox",
-        {
-          job_ids: jobIds,
-          mode: "all",
-          timeout_sec: 420,
-        },
-        430000
-      );
-      this._activeJobIds = [];
+      this._activeSocket = null;
 
       if (this._cancelledRun) return;
 
@@ -530,7 +519,7 @@ class OrbitChatController {
       });
       await this.pushStatus(true);
     } catch (err) {
-      this._activeJobIds = [];
+      this._activeSocket = null;
       if (this._cancelledRun) return;
       this._broadcast({
         type: "assistantError",
