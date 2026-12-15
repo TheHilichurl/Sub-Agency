@@ -32,6 +32,7 @@ export interface QuotaInfo {
   used_in_window: number;
   reset_at: string | null;
   plan_tier: string | null;
+  active_model?: string | null;
   source: string;
   raw_label: string | null;
   updated_at: string;
@@ -65,6 +66,8 @@ export interface ExternalSelectorConfig {
   alertBannerSelectors: string[];
   quotaBannerSelectors?: string[];
   tierBadgeSelectors?: string[];
+  modelPickerSelectors?: string[];
+  modelOptionSelectors?: string[];
 }
 
 export interface RegisterSlotMessage {
@@ -139,6 +142,7 @@ export interface RegisterAckCommand {
   target_url: string;
   heartbeat_interval_sec: number;
   asset_diet_enabled?: boolean;
+  selected_model?: string | null;
   selectors?: ExternalSelectorConfig;
 }
 
@@ -159,6 +163,7 @@ export interface DispatchJobCommand {
   drive_refs: string[];
   delimiter_nonce: string;
   target_url: string;
+  selected_model?: string | null;
 }
 
 export interface DispatchJobChunkCommand {
@@ -186,6 +191,12 @@ export interface ProbeQuotaCommand {
   slot_id: string;
 }
 
+export interface SetModelCommand {
+  type: "SET_MODEL";
+  slot_id: string;
+  model: string;
+}
+
 export interface SetAssetDietCommand {
   type: "SET_ASSET_DIET";
   enabled: boolean;
@@ -209,6 +220,7 @@ export type DaemonToExtMessage =
   | RecycleTabCommand
   | HibernateTabCommand
   | ProbeQuotaCommand
+  | SetModelCommand
   | SetAssetDietCommand
   | UpdateSelectorsCommand
   | ErrorCommand;

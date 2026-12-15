@@ -83,6 +83,8 @@ pub enum DaemonToExtMessage {
         heartbeat_interval_sec: u64,
         #[serde(default)]
         asset_diet_enabled: Option<bool>,
+        #[serde(default)]
+        selected_model: Option<String>,
     },
     #[serde(rename = "WAKE_TAB")]
     WakeTab { slot_id: String, target_url: String },
@@ -99,6 +101,8 @@ pub enum DaemonToExtMessage {
         drive_refs: Vec<String>,
         delimiter_nonce: String,
         target_url: String,
+        #[serde(default)]
+        selected_model: Option<String>,
     },
     #[serde(rename = "DISPATCH_JOB_CHUNK")]
     DispatchJobChunk {
@@ -116,6 +120,8 @@ pub enum DaemonToExtMessage {
     HibernateTab { slot_id: String },
     #[serde(rename = "PROBE_QUOTA")]
     ProbeQuota { slot_id: String },
+    #[serde(rename = "SET_MODEL")]
+    SetModel { slot_id: String, model: String },
     #[serde(rename = "ERROR")]
     Error { message: String },
 }

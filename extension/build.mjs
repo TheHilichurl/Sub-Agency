@@ -62,4 +62,12 @@ await Promise.all([
     platform: "neutral",
     target: "es2022",
   }),
+  build({
+    entryPoints: ["src/content/domAdapter.ts"],
+    outfile: "dist/lib/domAdapter.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
 ]);

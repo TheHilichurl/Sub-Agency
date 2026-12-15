@@ -1,9 +1,12 @@
 master_switch = true
 architect_mode = "ide_led"
 storage_mode = "local_direct"
+load_balancing_mode = "round_robin"
+selected_model = "Auto"
 asset_diet_enabled = true
 auto_launch_chrome = true
 default_slot_quota_limit = 50
+quota_refresh_interval_sec = 60
 use_load_extension_flag = false
 target_workspace = ""
 dashboard_port = 0

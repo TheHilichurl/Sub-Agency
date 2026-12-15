@@ -1,39 +1,84 @@
 use crate::broker::models::{QuotaStatus, SlotRuntime, SlotState};
-use crate::config::SlotDefinition;
+use crate::config::{LoadBalancingMode, SlotDefinition};
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
 
-fn sort_slot_candidates(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
-    let a_exhausted = a
-        .quota
+fn is_exhausted(s: &SlotRuntime) -> bool {
+    s.quota
         .as_ref()
         .map(|q| q.status == QuotaStatus::Exhausted)
-        .unwrap_or(false);
-    let b_exhausted = b
-        .quota
+        .unwrap_or(false)
+}
+
+fn remaining_pct(s: &SlotRuntime) -> f64 {
+    s.quota
         .as_ref()
-        .map(|q| q.status == QuotaStatus::Exhausted)
-        .unwrap_or(false);
-    a_exhausted
-        .cmp(&b_exhausted)
+        .and_then(|q| q.remaining_percent)
+        .unwrap_or(100.0)
+}
+
+fn state_rank(state: SlotState) -> u8 {
+    match state {
+        SlotState::Idle => 0,
+        SlotState::Hibernated => 1,
+        SlotState::Offline => 2,
+        _ => 3,
+    }
+}
+
+fn sort_slot_priority_first(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
+    is_exhausted(a)
+        .cmp(&is_exhausted(b))
+        .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| b.priority.cmp(&a.priority))
         .then_with(|| {
-            let ap = a
-                .quota
-                .as_ref()
-                .and_then(|q| q.remaining_percent)
-                .unwrap_or(100.0);
-            let bp = b
-                .quota
-                .as_ref()
-                .and_then(|q| q.remaining_percent)
-                .unwrap_or(100.0);
-            bp.partial_cmp(&ap).unwrap_or(Ordering::Equal)
+            remaining_pct(b)
+                .partial_cmp(&remaining_pct(a))
+                .unwrap_or(Ordering::Equal)
         })
+        .then_with(|| a.jobs_dispatched.cmp(&b.jobs_dispatched))
         .then_with(|| a.slot_id.cmp(&b.slot_id))
 }
 
-/// Selects eligible idle or hibernated slots ordered by quota health, priority desc, remaining% desc, then slot_id asc.
+fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
+    is_exhausted(a)
+        .cmp(&is_exhausted(b))
+        .then_with(|| a.jobs_dispatched.cmp(&b.jobs_dispatched))
+        .then_with(|| {
+            remaining_pct(b)
+                .partial_cmp(&remaining_pct(a))
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| a.last_dispatched_at.cmp(&b.last_dispatched_at))
+        .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
+        .then_with(|| a.slot_id.cmp(&b.slot_id))
+}
+
+/// Selects the fairest ready/wakeable/launchable slot according to `LoadBalancingMode`.
+pub fn select_fair_slot<'a>(
+    slots: impl Iterator<Item = &'a SlotRuntime>,
+    role: &str,
+    mode: LoadBalancingMode,
+    allow_offline: bool,
+) -> Option<&'a SlotRuntime> {
+    let mut candidates: Vec<&SlotRuntime> = slots
+        .filter(|s| s.enabled && s.role == role)
+        .filter(|s| match s.state {
+            SlotState::Idle | SlotState::Hibernated => true,
+            SlotState::Offline => allow_offline,
+            _ => false,
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| match mode {
+        LoadBalancingMode::RoundRobin => sort_slot_round_robin(a, b),
+        LoadBalancingMode::PriorityFirst => sort_slot_priority_first(a, b),
+    });
+    candidates.into_iter().next()
+}
+
+/// Selects eligible idle or hibernated slots ordered by health, priority desc, remaining% desc, then slot_id asc.
 pub fn select_best_slot<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
@@ -50,7 +95,7 @@ pub fn select_best_slot<'a>(
         })
         .collect();
 
-    candidates.sort_by(|a, b| sort_slot_candidates(a, b));
+    candidates.sort_by(|a, b| sort_slot_priority_first(a, b));
     candidates.into_iter().next()
 }
 
@@ -62,7 +107,7 @@ pub fn select_best_offline_slot<'a>(
     let mut candidates: Vec<&SlotRuntime> = slots
         .filter(|s| s.enabled && s.role == role && s.state == SlotState::Offline)
         .collect();
-    candidates.sort_by(|a, b| sort_slot_candidates(a, b));
+    candidates.sort_by(|a, b| sort_slot_round_robin(a, b));
     candidates.into_iter().next()
 }
 
@@ -86,6 +131,8 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
         last_heartbeat: None,
         idle_since: None,
         quarantine_reason: None,
+        jobs_dispatched: 0,
+        last_dispatched_at: None,
         quota: None,
     }
 }

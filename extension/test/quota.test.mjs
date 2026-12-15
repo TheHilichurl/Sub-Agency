@@ -91,3 +91,37 @@ test("detectQuotaFromDocument detects banner and tier, ignoring assistant respon
   assert.equal(detected.reset_at, "2 hours");
   assert.equal(detected.source, "dom_signal");
 });
+
+test("selectModel switches Gemini model picker and reports active_model", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <bard-mode-switcher>
+          <button data-test-id="bard-mode-menu-button">2.5 Flash</button>
+        </bard-mode-switcher>
+        <div role="menu">
+          <div role="menuitem" id="opt-flash">2.5 Flash</div>
+          <div role="menuitem" id="opt-pro">2.5 Pro</div>
+        </div>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const picker = doc.querySelector("button[data-test-id='bard-mode-menu-button']");
+  const proOpt = doc.getElementById("opt-pro");
+  proOpt.addEventListener("click", () => {
+    picker.textContent = "2.5 Pro";
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  assert.equal(adapter.getActiveModelName(), "2.5 Flash");
+
+  const switched = await adapter.selectModel("Gemini 2.5 Pro");
+  assert.equal(switched, true);
+  assert.equal(adapter.getActiveModelName(), "2.5 Pro");
+
+  const q = detectQuotaFromDocument(doc);
+  assert.equal(q.active_model, "2.5 Pro");
+});

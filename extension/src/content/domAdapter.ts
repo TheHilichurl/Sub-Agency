@@ -17,6 +17,8 @@ export interface DomSelectorProfile {
   sessionExpiredSelector: string;
   rateLimitSelector: string;
   alertBannerSelector: string;
+  modelPickerSelector: string;
+  modelOptionSelector: string;
 }
 
 export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
@@ -116,6 +118,20 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     'button[aria-label*="Upgrade"]',
     'button[aria-label*="Nâng cấp"]',
   ],
+  modelPickerSelectors: [
+    'button[data-test-id="bard-mode-menu-button"]',
+    "bard-mode-switcher button",
+    'header button[aria-label*="Gemini"]',
+    'button[aria-haspopup="menu"][aria-label*="model" i]',
+    "[data-blindbox-model-picker]",
+  ],
+  modelOptionSelectors: [
+    '[role="menuitem"]',
+    '[role="menuitemradio"]',
+    '[role="option"]',
+    ".mat-mdc-menu-item",
+    "[data-blindbox-model-option]",
+  ],
 };
 
 export function compileSelectorProfile(cfg: ExternalSelectorConfig): DomSelectorProfile {
@@ -132,6 +148,8 @@ export function compileSelectorProfile(cfg: ExternalSelectorConfig): DomSelector
     sessionExpiredSelector: cfg.sessionExpiredSelectors.join(", "),
     rateLimitSelector: cfg.rateLimitSelectors.join(", "),
     alertBannerSelector: cfg.alertBannerSelectors.join(", "),
+    modelPickerSelector: (cfg.modelPickerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.modelPickerSelectors ?? []).join(", "),
+    modelOptionSelector: (cfg.modelOptionSelectors ?? DEFAULT_EXTERNAL_SELECTORS.modelOptionSelectors ?? []).join(", "),
   };
 }
 
@@ -154,6 +172,8 @@ export interface WorkerDomAdapter {
   clickNewChat(): boolean;
   detectAlertCondition(): AlertCondition | null;
   checkDomHealth(): DomHealthReport;
+  getActiveModelName(): string | null;
+  selectModel(targetModel: string): Promise<boolean>;
   updateProfile(cfg: ExternalSelectorConfig): void;
 }
 
@@ -212,6 +232,54 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     if (!btn) return false;
     btn.click();
     return true;
+  }
+
+  public getActiveModelName(): string | null {
+    const picker = this.queryFirst<HTMLElement>(this.profile.modelPickerSelector);
+    if (!picker) return null;
+    const raw = (picker.textContent ?? picker.getAttribute("aria-label") ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return raw || null;
+  }
+
+  public async selectModel(targetModel: string): Promise<boolean> {
+    const cleanTarget = targetModel.trim();
+    if (!cleanTarget || cleanTarget.toLowerCase() === "auto") {
+      return true;
+    }
+
+    const matchesModel = (candidate: string): boolean => {
+      const c = candidate.toLowerCase();
+      const t = cleanTarget.toLowerCase();
+      if (c.includes(t)) return true;
+      if (t.includes("flash")) return c.includes("flash") || c.includes("nhanh");
+      if (t.includes("thinking")) return c.includes("thinking") || c.includes("suy luận");
+      if (t.includes("pro")) return c.includes("pro");
+      return false;
+    };
+
+    const picker = this.queryFirst<HTMLElement>(this.profile.modelPickerSelector);
+    if (!picker) return false;
+
+    const current = (picker.textContent ?? picker.getAttribute("aria-label") ?? "").trim();
+    if (current && matchesModel(current)) {
+      return true;
+    }
+
+    picker.click();
+    await new Promise((r) => setTimeout(r, 200));
+
+    const options = this.doc.querySelectorAll<HTMLElement>(this.profile.modelOptionSelector);
+    for (const opt of options) {
+      const txt = (opt.textContent ?? opt.getAttribute("aria-label") ?? "").trim();
+      if (txt && matchesModel(txt)) {
+        opt.click();
+        await new Promise((r) => setTimeout(r, 150));
+        return true;
+      }
+    }
+    return false;
   }
 
   public checkDomHealth(): DomHealthReport {

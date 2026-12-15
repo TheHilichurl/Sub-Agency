@@ -179,23 +179,31 @@ impl SystemTrayHandle {
         controller: Arc<OperatorController>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
     ) -> Result<Self, std::io::Error> {
-        Self::start_with_dashboard(controller, shutdown_tx, None)
+        Self::start_with_native_ui(controller, shutdown_tx, None)
+    }
+
+    pub fn start_with_native_ui(
+        controller: Arc<OperatorController>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        show_ui_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, std::io::Error> {
+        #[cfg(windows)]
+        {
+            win32_tray::start_tray(controller, shutdown_tx, show_ui_cb)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (controller, shutdown_tx, show_ui_cb);
+            Ok(Self {})
+        }
     }
 
     pub fn start_with_dashboard(
         controller: Arc<OperatorController>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
-        dashboard_url: Option<String>,
+        _dashboard_url: Option<String>,
     ) -> Result<Self, std::io::Error> {
-        #[cfg(windows)]
-        {
-            win32_tray::start_tray(controller, shutdown_tx, dashboard_url)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (controller, shutdown_tx, dashboard_url);
-            Ok(Self {})
-        }
+        Self::start_with_native_ui(controller, shutdown_tx, None)
     }
 
     pub fn shutdown(mut self) {
@@ -209,6 +217,17 @@ impl SystemTrayHandle {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+pub fn signal_existing_instance_show_window() -> bool {
+    #[cfg(windows)]
+    {
+        win32_tray::signal_show_window()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -227,17 +246,18 @@ mod win32_tray {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA,
-        IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+        GWLP_USERDATA, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const WM_TRAYICON: u32 = WM_USER + 1;
     const WM_TRAY_NOTIFY_BALLOON: u32 = WM_USER + 2;
-    const CMD_OPEN_DASHBOARD: usize = 1000;
+    const WM_SHOW_NATIVE_GUI: u32 = WM_USER + 3;
+    const CMD_OPEN_UI: usize = 1000;
     const CMD_MASTER_SWITCH: usize = 1001;
     const CMD_ARCHITECT_MODE: usize = 1002;
     const CMD_STORAGE_MODE: usize = 1003;
@@ -248,9 +268,22 @@ mod win32_tray {
         controller: Arc<OperatorController>,
         runtime: tokio::runtime::Handle,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
-        dashboard_url: Option<String>,
+        show_ui_cb: Option<Arc<dyn Fn() + Send + Sync>>,
         quarantined_slots: Vec<String>,
         nid: NOTIFYICONDATAW,
+    }
+
+    pub fn signal_show_window() -> bool {
+        let class_name = to_wide("BlindboxBrokerTrayClass");
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_SHOW_NATIVE_GUI, 0, 0);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -267,7 +300,7 @@ mod win32_tray {
     pub fn start_tray(
         controller: Arc<OperatorController>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
-        dashboard_url: Option<String>,
+        show_ui_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<SystemTrayHandle, std::io::Error> {
         let rt_handle = tokio::runtime::Handle::current();
         let (tx, rx) = mpsc::channel::<Result<usize, std::io::Error>>();
@@ -328,7 +361,7 @@ mod win32_tray {
                     controller: ctrl_thread,
                     runtime: rt_handle,
                     shutdown_tx,
-                    dashboard_url,
+                    show_ui_cb,
                     quarantined_slots: Vec::new(),
                     nid,
                 });
@@ -397,12 +430,18 @@ mod win32_tray {
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
 
         match msg {
+            WM_SHOW_NATIVE_GUI => {
+                if !state_ptr.is_null() {
+                    open_native_ui(&*state_ptr);
+                }
+                0
+            }
             WM_TRAYICON => {
                 let evt = lparam as u32;
                 if evt == WM_RBUTTONUP && !state_ptr.is_null() {
                     show_context_menu(hwnd, &mut *state_ptr);
                 } else if evt == WM_LBUTTONDBLCLK && !state_ptr.is_null() {
-                    open_dashboard(&*state_ptr);
+                    open_native_ui(&*state_ptr);
                 }
                 0
             }
@@ -424,8 +463,8 @@ mod win32_tray {
                     let st = &mut *state_ptr;
                     let cmd = wparam & 0xffff;
                     match cmd {
-                        CMD_OPEN_DASHBOARD => {
-                            open_dashboard(st);
+                        CMD_OPEN_UI => {
+                            open_native_ui(st);
                         }
                         CMD_MASTER_SWITCH => {
                             let c = Arc::clone(&st.controller);
@@ -469,9 +508,9 @@ mod win32_tray {
         }
     }
 
-    unsafe fn open_dashboard(st: &TrayState) {
-        if let Some(url) = &st.dashboard_url {
-            open_url_in_default_browser(url);
+    unsafe fn open_native_ui(st: &TrayState) {
+        if let Some(cb) = &st.show_ui_cb {
+            cb();
         }
     }
 
@@ -484,12 +523,12 @@ mod win32_tray {
             return;
         }
 
-        if st.dashboard_url.is_some() {
+        if st.show_ui_cb.is_some() {
             AppendMenuW(
                 hmenu,
                 MF_STRING,
-                CMD_OPEN_DASHBOARD,
-                to_wide("Open Control Dashboard").as_ptr(),
+                CMD_OPEN_UI,
+                to_wide("Open Sub-Agents_Bridge").as_ptr(),
             );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
         }

@@ -296,6 +296,11 @@ impl NativeMessagingMultiplexer {
                     .insert(runtime.slot_id.clone(), tx.clone());
 
                 let sys = broker.config_manager().get().system;
+                let slot_model = sys
+                    .slot_models
+                    .get(&runtime.slot_id)
+                    .cloned()
+                    .or_else(|| Some(sys.selected_model.clone()));
                 let _ = tx.send(DaemonToExtMessage::RegisterAck {
                     slot_id: runtime.slot_id.clone(),
                     role: runtime.role,
@@ -303,6 +308,7 @@ impl NativeMessagingMultiplexer {
                     target_url: runtime.target_url,
                     heartbeat_interval_sec: sys.heartbeat_interval_sec,
                     asset_diet_enabled: Some(sys.asset_diet_enabled),
+                    selected_model: slot_model,
                 });
                 tracing::info!(
                     slot_id = %runtime.slot_id,
@@ -527,6 +533,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 drive_refs: payload.drive_refs,
                 delimiter_nonce: payload.delimiter_nonce,
                 target_url: payload.target_url,
+                selected_model: payload.selected_model,
             };
 
             let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
@@ -578,6 +585,30 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         Box::pin(async move {
             self.send_to_slot(&sid, DaemonToExtMessage::HibernateTab { slot_id: sid.clone() })
                 .await
+        })
+    }
+
+    fn send_probe_quota<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        Box::pin(async move { self.request_quota_probe(&sid).await })
+    }
+
+    fn send_set_model<'a>(
+        &'a self,
+        slot_id: &'a str,
+        model: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let sid = slot_id.to_string();
+        let mdl = model.to_string();
+        Box::pin(async move {
+            self.send_to_slot(
+                &sid,
+                DaemonToExtMessage::SetModel {
+                    slot_id: sid.clone(),
+                    model: mdl,
+                },
+            )
+            .await
         })
     }
 }

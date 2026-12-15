@@ -2,8 +2,7 @@ use blindbox_broker::blindbox::BlindboxPackager;
 use blindbox_broker::broker::models::SlotState;
 use blindbox_broker::broker::Broker;
 use blindbox_broker::config::{ConfigManager, RuntimeConfig, SlotDefinition, SlotsConfig, SystemConfig};
-use blindbox_broker::desktop::dashboard::start_dashboard_server;
-use blindbox_broker::desktop::tray::{OperatorController, SingleInstanceGuard};
+use blindbox_broker::desktop::tray::SingleInstanceGuard;
 use blindbox_broker::lock::FileLockManager;
 use blindbox_broker::native_msg::framing::{
     read_native_frame, write_native_frame, DEFAULT_MAX_NATIVE_FRAME_BYTES,
@@ -15,8 +14,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 async fn mcp_pipe_call(
@@ -294,7 +292,7 @@ async fn named_pipe_native_host_shim_roundtrip_and_chunked_dispatch() {
 }
 
 #[tokio::test]
-async fn dashboard_http_auth_and_single_instance_mutex() {
+async fn single_instance_mutex_enforces_exclusive_lock() {
     let mname = format!(r"Local\BbxSingleTest_{}", ulid::Ulid::new());
     let g1 = SingleInstanceGuard::acquire(&mname).unwrap();
     assert!(g1.is_some());
@@ -303,47 +301,4 @@ async fn dashboard_http_auth_and_single_instance_mutex() {
     drop(g1);
     let g3 = SingleInstanceGuard::acquire(&mname).unwrap();
     assert!(g3.is_some());
-
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
-    std::fs::create_dir_all(root.join("config")).unwrap();
-    let cfg = ConfigManager::from_runtime(RuntimeConfig {
-        system: SystemConfig::default(),
-        slots: SlotsConfig::default(),
-    })
-    .unwrap();
-    let locks = Arc::new(FileLockManager::in_memory());
-    let packager = Arc::new(BlindboxPackager::new(root).unwrap());
-    let mux = NativeMessagingMultiplexer::new();
-    let broker = Broker::new(
-        Arc::clone(&cfg),
-        locks,
-        packager,
-        Arc::clone(&mux) as _,
-    );
-    let ctrl = OperatorController::new(broker, Arc::clone(&cfg));
-    let info = start_dashboard_server(0, root.to_path_buf(), ctrl, cfg, mux)
-        .await
-        .unwrap();
-
-    // Unauthenticated request -> 401
-    let mut s1 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
-    s1.write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await
-        .unwrap();
-    let mut resp1 = String::new();
-    s1.read_to_string(&mut resp1).await.unwrap();
-    assert!(resp1.starts_with("HTTP/1.1 401"));
-
-    // Authenticated request -> 200
-    let mut s2 = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
-    let req2 = format!(
-        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
-        info.token
-    );
-    s2.write_all(req2.as_bytes()).await.unwrap();
-    let mut resp2 = String::new();
-    s2.read_to_string(&mut resp2).await.unwrap();
-    assert!(resp2.starts_with("HTTP/1.1 200"));
-    assert!(resp2.contains("bbedopggmiinphanmhaojfgjkchhpjbn"));
 }

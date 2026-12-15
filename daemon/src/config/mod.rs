@@ -1,6 +1,6 @@
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
@@ -52,15 +52,32 @@ impl Default for StorageMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadBalancingMode {
+    RoundRobin,
+    PriorityFirst,
+}
+
+impl Default for LoadBalancingMode {
+    fn default() -> Self {
+        Self::RoundRobin
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
     pub master_switch: bool,
     pub architect_mode: ArchitectMode,
     pub storage_mode: StorageMode,
+    pub load_balancing_mode: LoadBalancingMode,
+    pub selected_model: String,
+    pub slot_models: BTreeMap<String, String>,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
     pub default_slot_quota_limit: u32,
+    pub quota_refresh_interval_sec: u64,
     pub use_load_extension_flag: bool,
     pub target_workspace: String,
     pub dashboard_port: u16,
@@ -92,9 +109,13 @@ impl Default for SystemConfig {
             master_switch: true,
             architect_mode: ArchitectMode::IdeLed,
             storage_mode: StorageMode::LocalDirect,
+            load_balancing_mode: LoadBalancingMode::RoundRobin,
+            selected_model: "Auto".to_string(),
+            slot_models: BTreeMap::new(),
             asset_diet_enabled: true,
             auto_launch_chrome: true,
             default_slot_quota_limit: 50,
+            quota_refresh_interval_sec: 60,
             use_load_extension_flag: false,
             target_workspace: String::new(),
             dashboard_port: 0,

@@ -2,7 +2,7 @@ pub mod lifecycle;
 pub mod models;
 
 use crate::blindbox::{BlindboxError, BlindboxPackager};
-use crate::broker::lifecycle::{new_slot_runtime, select_best_offline_slot, select_best_slot};
+use crate::broker::lifecycle::{new_slot_runtime, select_fair_slot};
 use crate::broker::models::{
     AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
     DispatchedJobInfo, Envelope, JobStatus, QuotaInfo, QuotaStatus, ReadSummaryResponse,
@@ -52,6 +52,8 @@ pub struct DispatchPayload {
     pub drive_refs: Vec<String>,
     pub delimiter_nonce: String,
     pub target_url: String,
+    #[serde(default)]
+    pub selected_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,18 @@ pub trait WorkerTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>>;
 
     fn send_hibernate_tab<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+
+    fn send_probe_quota<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_set_model<'a>(
+        &'a self,
+        _slot_id: &'a str,
+        _model: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -229,7 +243,18 @@ impl Broker {
     pub async fn attach_quota_store(&self, path: PathBuf) {
         *self.quota_store_path.lock().expect("quota_store_path lock poisoned") = Some(path.clone());
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(saved) = serde_json::from_str::<HashMap<String, QuotaInfo>>(&raw) {
+            if let Ok(saved_v2) = serde_json::from_str::<HashMap<String, PersistedSlotStats>>(&raw) {
+                let mut guard = self.state.lock().await;
+                for (sid, st) in saved_v2 {
+                    if let Some(slot) = guard.slots.get_mut(&sid) {
+                        if st.quota.is_some() {
+                            slot.quota = st.quota;
+                        }
+                        slot.jobs_dispatched = st.jobs_dispatched;
+                        slot.last_dispatched_at = st.last_dispatched_at;
+                    }
+                }
+            } else if let Ok(saved) = serde_json::from_str::<HashMap<String, QuotaInfo>>(&raw) {
                 let mut guard = self.state.lock().await;
                 for (sid, q) in saved {
                     if let Some(slot) = guard.slots.get_mut(&sid) {
@@ -256,11 +281,16 @@ impl Broker {
         let Some(path) = path_opt else {
             return;
         };
-        let mut map: BTreeMap<String, QuotaInfo> = BTreeMap::new();
+        let mut map: BTreeMap<String, PersistedSlotStats> = BTreeMap::new();
         for (sid, s) in slots {
-            if let Some(q) = &s.quota {
-                map.insert(sid.clone(), q.clone());
-            }
+            map.insert(
+                sid.clone(),
+                PersistedSlotStats {
+                    quota: s.quota.clone(),
+                    jobs_dispatched: s.jobs_dispatched,
+                    last_dispatched_at: s.last_dispatched_at,
+                },
+            );
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -980,81 +1010,108 @@ impl Broker {
                     continue;
                 }
 
-                // First preference: an IDLE slot matching role
-                if let Some(slot_id) =
-                    select_best_slot(guard.slots.values(), &env.role_required, true)
-                        .map(|s| s.slot_id.clone())
-                {
-                    let Some(meta) = guard.job_meta.get(&jid).cloned() else {
-                        continue;
-                    };
-                    let target_url = {
-                        let slot = guard.slots.get_mut(&slot_id).expect("slot exists");
-                        slot.state = SlotState::Busy;
-                        slot.active_job_id = Some(jid.clone());
-                        slot.idle_since = None;
-                        slot.target_url.clone()
-                    };
-                    if let Some(job) = guard.jobs.get_mut(&jid) {
-                        job.assigned_slot_id = Some(slot_id.clone());
-                        job.status = if cfg.system.storage_mode == StorageMode::DriveSyncBridge {
-                            JobStatus::Syncing
-                        } else {
-                            JobStatus::Dispatched
+                let Some(chosen_id) = select_fair_slot(
+                    guard.slots.values(),
+                    &env.role_required,
+                    cfg.system.load_balancing_mode,
+                    allow_auto_launch,
+                )
+                .map(|s| s.slot_id.clone())
+                else {
+                    unscheduled.push_back(jid);
+                    continue;
+                };
+
+                let chosen_state = guard
+                    .slots
+                    .get(&chosen_id)
+                    .map(|s| s.state)
+                    .unwrap_or(SlotState::Offline);
+
+                match chosen_state {
+                    SlotState::Idle => {
+                        let Some(meta) = guard.job_meta.get(&jid).cloned() else {
+                            continue;
                         };
-                        job.updated_at = Utc::now();
-                        let _ = self.packager.update_manifest(job);
-                    }
-                    let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
-                        slot_id: slot_id.clone(),
-                        state: SlotState::Busy,
-                    });
-                    dispatches.push((
-                        DispatchPayload {
-                            slot_id,
-                            job_id: jid.clone(),
-                            instruction_path: meta.instruction_path,
-                            context_dir: meta.context_dir,
-                            context_files: Vec::new(),
-                            drive_refs: Vec::new(),
-                            delimiter_nonce: env.delimiter_nonce,
-                            target_url,
-                        },
-                        jid,
-                    ));
-                } else {
-                    // Lazy scaling: wake one HIBERNATED slot if available, else auto-launch an OFFLINE Chrome profile
-                    if let Some((wake_id, target_url)) =
-                        select_best_slot(guard.slots.values(), &env.role_required, false)
-                            .map(|s| (s.slot_id.clone(), s.target_url.clone()))
-                    {
-                        if let Some(slot) = guard.slots.get_mut(&wake_id) {
-                            slot.state = SlotState::Waking;
+                        let selected_model = cfg
+                            .system
+                            .slot_models
+                            .get(&chosen_id)
+                            .cloned()
+                            .or_else(|| {
+                                let m = cfg.system.selected_model.trim();
+                                (!m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+                                    .then(|| m.to_string())
+                            });
+                        let target_url = {
+                            let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
+                            slot.state = SlotState::Busy;
+                            slot.active_job_id = Some(jid.clone());
+                            slot.idle_since = None;
+                            slot.jobs_dispatched = slot.jobs_dispatched.saturating_add(1);
+                            slot.last_dispatched_at = Some(Utc::now());
+                            slot.target_url.clone()
+                        };
+                        self.persist_quota_snapshot(&guard.slots);
+                        if let Some(job) = guard.jobs.get_mut(&jid) {
+                            job.assigned_slot_id = Some(chosen_id.clone());
+                            job.status = if cfg.system.storage_mode == StorageMode::DriveSyncBridge {
+                                JobStatus::Syncing
+                            } else {
+                                JobStatus::Dispatched
+                            };
+                            job.updated_at = Utc::now();
+                            let _ = self.packager.update_manifest(job);
                         }
                         let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
-                            slot_id: wake_id.clone(),
+                            slot_id: chosen_id.clone(),
+                            state: SlotState::Busy,
+                        });
+                        dispatches.push((
+                            DispatchPayload {
+                                slot_id: chosen_id,
+                                job_id: jid.clone(),
+                                instruction_path: meta.instruction_path,
+                                context_dir: meta.context_dir,
+                                context_files: Vec::new(),
+                                drive_refs: Vec::new(),
+                                delimiter_nonce: env.delimiter_nonce,
+                                target_url,
+                                selected_model,
+                            },
+                            jid,
+                        ));
+                    }
+                    SlotState::Hibernated => {
+                        let target_url = {
+                            let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
+                            slot.state = SlotState::Waking;
+                            slot.target_url.clone()
+                        };
+                        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                            slot_id: chosen_id.clone(),
                             state: SlotState::Waking,
                         });
-                        wakes.push((wake_id, target_url));
-                    } else if allow_auto_launch {
-                        if let Some(launch_id) =
-                            select_best_offline_slot(guard.slots.values(), &env.role_required)
-                                .map(|s| s.slot_id.clone())
-                        {
-                            let launched_snap = {
-                                let slot = guard.slots.get_mut(&launch_id).expect("slot exists");
-                                slot.state = SlotState::Waking;
-                                slot.last_heartbeat = Some(Utc::now());
-                                slot.clone()
-                            };
-                            let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
-                                slot_id: launch_id.clone(),
-                                state: SlotState::Waking,
-                            });
-                            auto_launches.push(launched_snap);
-                        }
+                        wakes.push((chosen_id, target_url));
+                        unscheduled.push_back(jid);
                     }
-                    unscheduled.push_back(jid);
+                    SlotState::Offline if allow_auto_launch => {
+                        let launched_snap = {
+                            let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
+                            slot.state = SlotState::Waking;
+                            slot.last_heartbeat = Some(Utc::now());
+                            slot.clone()
+                        };
+                        let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                            slot_id: chosen_id.clone(),
+                            state: SlotState::Waking,
+                        });
+                        auto_launches.push(launched_snap);
+                        unscheduled.push_back(jid);
+                    }
+                    _ => {
+                        unscheduled.push_back(jid);
+                    }
                 }
             }
             guard.ready_queue = unscheduled;
@@ -1252,6 +1309,7 @@ impl Broker {
                     status: JobStatus::Completed,
                 });
                 self.recycle_and_cooldown_slot(slot_id, should_recycle).await;
+                let _ = self.transport.send_probe_quota(slot_id).await;
                 Ok(())
             }
             Err(err) => {
@@ -1682,6 +1740,72 @@ impl Broker {
         }
     }
 
+    pub async fn probe_all_online_quotas(&self) -> usize {
+        let now = Utc::now();
+        let default_limit = self.config.get().system.default_slot_quota_limit;
+        let online_ids: Vec<String> = {
+            let mut guard = self.state.lock().await;
+            let mut ids = Vec::new();
+            let mut changed = false;
+            for slot in guard.slots.values_mut() {
+                // Auto-reset rolling usage window if > 24h stale
+                if let Some(q) = &slot.quota {
+                    if (now - q.updated_at).num_hours() >= 24 && q.used_in_window > 0 {
+                        slot.quota = Some(compute_estimated_quota(0, default_limit, Some(q)));
+                        changed = true;
+                    }
+                }
+                if matches!(
+                    slot.state,
+                    SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown | SlotState::Busy
+                ) {
+                    ids.push(slot.slot_id.clone());
+                }
+            }
+            if changed {
+                self.persist_quota_snapshot(&guard.slots);
+            }
+            ids
+        };
+
+        let mut sent = 0usize;
+        for sid in online_ids {
+            if self.transport.send_probe_quota(&sid).await.is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    pub async fn broadcast_selected_model(&self, model: &str) -> usize {
+        let cfg = self.config.get();
+        let online_ids: Vec<String> = {
+            let guard = self.state.lock().await;
+            guard
+                .slots
+                .values()
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown
+                    ) && !cfg.system.slot_models.contains_key(&s.slot_id)
+                })
+                .map(|s| s.slot_id.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for sid in online_ids {
+            if self.transport.send_set_model(&sid, model).await.is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    pub async fn apply_slot_model(&self, slot_id: &str, model: &str) -> Result<(), String> {
+        self.transport.send_set_model(slot_id, model).await
+    }
+
     pub fn spawn_reaper_task(
         self: &Arc<Self>,
         interval_ms: u64,
@@ -1689,10 +1813,18 @@ impl Broker {
         let broker = Arc::clone(self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(interval_ms.max(100)));
+            let mut last_quota_probe = tokio::time::Instant::now();
             loop {
                 ticker.tick().await;
                 broker.check_idle_hibernation().await;
                 broker.check_timeouts().await;
+                let probe_sec = broker.config.get().system.quota_refresh_interval_sec;
+                if probe_sec > 0
+                    && last_quota_probe.elapsed() >= tokio::time::Duration::from_secs(probe_sec)
+                {
+                    last_quota_probe = tokio::time::Instant::now();
+                    let _ = broker.probe_all_online_quotas().await;
+                }
             }
         })
     }
@@ -1753,6 +1885,7 @@ pub fn compute_estimated_quota(
         used_in_window,
         reset_at: existing.and_then(|e| e.reset_at.clone()),
         plan_tier: existing.and_then(|e| e.plan_tier.clone()),
+        active_model: existing.and_then(|e| e.active_model.clone()),
         source: "usage_estimate".to_string(),
         raw_label: Some(format!("{remaining}/{limit} est. remaining")),
         updated_at: Utc::now(),
@@ -1775,6 +1908,9 @@ fn merge_quota_report(
         );
         if reported.plan_tier.is_some() {
             est.plan_tier = reported.plan_tier;
+        }
+        if reported.active_model.is_some() {
+            est.active_model = reported.active_model;
         }
         // Keep recent EXHAUSTED flag if alert triggered within last 30 minutes
         if let Some(prev) = existing {
@@ -1801,6 +1937,19 @@ fn merge_quota_report(
         if out.plan_tier.is_none() {
             out.plan_tier = existing.and_then(|e| e.plan_tier.clone());
         }
+        if out.active_model.is_none() {
+            out.active_model = existing.and_then(|e| e.active_model.clone());
+        }
         out
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSlotStats {
+    #[serde(default)]
+    pub quota: Option<QuotaInfo>,
+    #[serde(default)]
+    pub jobs_dispatched: u64,
+    #[serde(default)]
+    pub last_dispatched_at: Option<chrono::DateTime<Utc>>,
 }

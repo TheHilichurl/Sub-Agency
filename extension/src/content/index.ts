@@ -75,6 +75,9 @@ export async function executeWorkerJob(
   }
 
   try {
+    if (cmd.selected_model && cmd.selected_model.toLowerCase() !== "auto") {
+      await adapter.selectModel(cmd.selected_model);
+    }
     attachContextFiles(adapter, cmd.context_payloads ?? [], win);
     const wrappedPrompt = buildWorkerPrompt(
       cmd.job_id,
@@ -187,6 +190,17 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       const clicked = adapter.clickNewChat();
       sendResponse({ ok: clicked });
       return false;
+    }
+
+    if (message?.type === "SET_MODEL" && typeof message.model === "string") {
+      const adapter = new DefaultDomAdapter(
+        document,
+        compileSelectorProfile(activeSelectorConfig)
+      );
+      void adapter.selectModel(message.model).then((ok) => {
+        sendResponse({ ok, active_model: adapter.getActiveModelName() });
+      });
+      return true;
     }
 
     if (message?.type === "EXECUTE_JOB") {

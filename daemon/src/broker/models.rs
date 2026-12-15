@@ -133,6 +133,8 @@ pub struct QuotaInfo {
     #[serde(default)]
     pub plan_tier: Option<String>,
     #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub raw_label: Option<String>,
@@ -156,6 +158,10 @@ pub struct SlotRuntime {
     pub last_heartbeat: Option<DateTime<Utc>>,
     pub idle_since: Option<DateTime<Utc>>,
     pub quarantine_reason: Option<String>,
+    #[serde(default)]
+    pub jobs_dispatched: u64,
+    #[serde(default)]
+    pub last_dispatched_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub quota: Option<QuotaInfo>,
 }

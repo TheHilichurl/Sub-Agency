@@ -76,6 +76,7 @@ export function parseQuotaFromText(
       used_in_window: 0,
       reset_at: resetAt,
       plan_tier: tierHint,
+      active_model: null,
       source: "dom_signal",
       raw_label: cleaned.slice(0, 120),
       updated_at: nowIso,
@@ -94,6 +95,7 @@ export function parseQuotaFromText(
       used_in_window: 0,
       reset_at: resetAt,
       plan_tier: tierHint,
+      active_model: null,
       source: "dom_signal",
       raw_label: cleaned.slice(0, 120),
       updated_at: nowIso,
@@ -130,6 +132,7 @@ export function parseQuotaFromText(
       used_in_window: used,
       reset_at: resetAt,
       plan_tier: tierHint,
+      active_model: null,
       source: "dom_signal",
       raw_label: cleaned.slice(0, 120),
       updated_at: nowIso,
@@ -150,6 +153,7 @@ export function parseQuotaFromText(
       used_in_window: 0,
       reset_at: resetAt,
       plan_tier: tierHint,
+      active_model: null,
       source: "dom_signal",
       raw_label: cleaned.slice(0, 120),
       updated_at: nowIso,
@@ -207,11 +211,34 @@ function queryMatchingElements(doc: Document, selectors: string[]): HTMLElement[
   return results;
 }
 
+export function detectActiveModel(
+  doc: Document,
+  cfg: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS
+): string | null {
+  const selectors =
+    cfg.modelPickerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.modelPickerSelectors ?? [];
+  for (const sel of selectors) {
+    try {
+      const el = doc.querySelector<HTMLElement>(sel);
+      if (el) {
+        const txt = (el.textContent ?? el.getAttribute("aria-label") ?? "")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (txt) return txt.slice(0, 64);
+      }
+    } catch {
+      // ignore invalid selector
+    }
+  }
+  return null;
+}
+
 export function detectQuotaFromDocument(
   doc: Document,
   cfg: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS
 ): QuotaInfo {
   const planTier = detectPlanTier(doc, cfg);
+  const activeModel = detectActiveModel(doc, cfg);
   const bannerSelectors = [
     ...(cfg.quotaBannerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.quotaBannerSelectors ?? []),
     ...(cfg.alertBannerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.alertBannerSelectors ?? []),
@@ -223,6 +250,7 @@ export function detectQuotaFromDocument(
     const txt = el.textContent ?? "";
     const parsed = parseQuotaFromText(txt, planTier);
     if (parsed) {
+      parsed.active_model = activeModel;
       return parsed;
     }
   }
@@ -235,6 +263,7 @@ export function detectQuotaFromDocument(
     used_in_window: 0,
     reset_at: null,
     plan_tier: planTier,
+    active_model: activeModel,
     source: "dom_clean",
     raw_label: null,
     updated_at: new Date().toISOString(),

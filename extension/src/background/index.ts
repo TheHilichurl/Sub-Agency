@@ -15,17 +15,19 @@ async function resolveProfileDir(): Promise<string> {
   return "Profile 1";
 }
 
+let activeSelectedModel: string | null = null;
+
 async function tryBindProfileFromUrl(url?: string): Promise<void> {
   if (!url) return;
   try {
     const parsed = new URL(url);
-    if (
-      parsed.hostname !== "127.0.0.1" ||
-      parsed.pathname !== "/bind-profile"
-    ) {
-      return;
+    let profileDir: string | null = null;
+    if (parsed.hostname === "127.0.0.1" && parsed.pathname === "/bind-profile") {
+      profileDir = parsed.searchParams.get("profile_dir")?.trim() ?? null;
+    } else if (parsed.hash && parsed.hash.includes("subagents_profile=")) {
+      const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+      profileDir = hashParams.get("subagents_profile")?.trim() ?? null;
     }
-    const profileDir = parsed.searchParams.get("profile_dir")?.trim();
     if (!profileDir) return;
     await chrome.storage.local.set({ profile_dir: profileDir });
     client?.rebindProfile(profileDir);
@@ -75,8 +77,36 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       await lifecycle.wakeTab(cmd.target_url);
       break;
     case "DISPATCH_JOB":
+      if (!cmd.selected_model && activeSelectedModel) {
+        cmd.selected_model = activeSelectedModel;
+      }
       await lifecycle.dispatchJob(cmd);
       break;
+    case "SET_MODEL": {
+      activeSelectedModel = cmd.model;
+      let targetTab = lifecycle.getWorkerTabId();
+      if (targetTab === null && chrome.tabs?.query) {
+        try {
+          const tabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
+          targetTab = tabs[0]?.id ?? null;
+        } catch {
+          targetTab = null;
+        }
+      }
+      if (targetTab !== null) {
+        try {
+          await chrome.tabs.sendMessage(targetTab, {
+            type: "SET_MODEL",
+            model: cmd.model,
+          });
+          const q = await queryTabQuota(targetTab);
+          if (q) client?.sendQuotaUpdate(q);
+        } catch {
+          // ignore if content script not ready
+        }
+      }
+      break;
+    }
     case "RECYCLE_TAB":
       await lifecycle.recycleTab(cmd.mode);
       break;
@@ -136,6 +166,9 @@ async function bootstrap(): Promise<void> {
       if (typeof ack.asset_diet_enabled === "boolean") {
         await applyAssetDiet(ack.asset_diet_enabled);
       }
+      if (ack.selected_model) {
+        activeSelectedModel = ack.selected_model;
+      }
     },
     onCommand: onDaemonCommand,
     getTabId: () => lifecycle?.getWorkerTabId() ?? null,
@@ -162,7 +195,10 @@ async function bootstrap(): Promise<void> {
 
   chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     const candidateUrl = changeInfo.url ?? tab.url;
-    if (candidateUrl && candidateUrl.includes("/bind-profile?")) {
+    if (
+      candidateUrl &&
+      (candidateUrl.includes("/bind-profile?") || candidateUrl.includes("subagents_profile="))
+    ) {
       void tryBindProfileFromUrl(candidateUrl);
     }
   });

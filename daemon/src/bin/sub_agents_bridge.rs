@@ -9,10 +9,10 @@ use blindbox_broker::bootstrap::{
 use blindbox_broker::broker::models::SlotRuntime;
 use blindbox_broker::broker::{BoxFuture, Broker, SlotLauncher};
 use blindbox_broker::config::{ConfigManager, SlotDefinition, SlotsConfig};
-use blindbox_broker::desktop::dashboard::start_dashboard_server;
 use blindbox_broker::desktop::launcher::BrowserLauncher;
+use blindbox_broker::desktop::native_ui::{run_native_ui, BridgeUiService, NativeUiControl};
 use blindbox_broker::desktop::tray::{
-    open_url_in_default_browser, OperatorController, SingleInstanceGuard, SystemTrayHandle,
+    signal_existing_instance_show_window, OperatorController, SingleInstanceGuard, SystemTrayHandle,
 };
 use blindbox_broker::desktop::virtual_desktop::VirtualDesktopManager;
 use blindbox_broker::lock::FileLockManager;
@@ -135,7 +135,6 @@ async fn connect_or_autostart_pipe(
                     spawned = true;
                     let exe = std::env::current_exe()?;
                     let mut cmd = std::process::Command::new(exe);
-                    // Spawn self in silent background Core Bridge mode
                     cmd.arg("--background")
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -326,18 +325,14 @@ fn run_uninstall_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::Err
 
 async fn run_status_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let pid_file = app_data_dir.join("bridge.pid");
-    let dash_file = app_data_dir.join("dashboard.json");
     let pid = std::fs::read_to_string(&pid_file)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
-    let dash = std::fs::read_to_string(&dash_file)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
 
     let out = serde_json::to_string_pretty(&json!({
         "app_data_dir": app_data_dir,
         "bridge_pid": pid,
-        "dashboard": dash,
+        "ui_mode": "native_desktop",
     }))?;
     let mut stdout = tokio::io::stdout();
     let _ = stdout.write_all(out.as_bytes()).await;
@@ -346,7 +341,7 @@ async fn run_status_mode(app_data_dir: &Path) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let app_data_dir = resolve_app_data_dir();
     let mutex_name = args
         .windows(2)
@@ -364,15 +359,8 @@ async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error:
     let is_background = args.iter().any(|a| a == "--background");
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
-        if !no_tray {
-            let dash_file = app_data_dir.join("dashboard.json");
-            if let Ok(txt) = std::fs::read_to_string(&dash_file) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                    if let Some(url) = val.get("url").and_then(serde_json::Value::as_str) {
-                        open_url_in_default_browser(url);
-                    }
-                }
-            }
+        if !no_tray && !is_background {
+            let _ = signal_existing_instance_show_window();
         }
         return Ok(());
     };
@@ -414,129 +402,158 @@ async fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error:
         app_data_dir.clone()
     };
 
-    let locks = Arc::new(FileLockManager::with_persistence(
-        app_data_dir.join("blindbox").join("locks").join("locks.json"),
-    )?);
-    let packager = Arc::new(BlindboxPackager::with_jobs_root(
-        &default_ws,
-        app_data_dir.join("blindbox").join("jobs"),
-    )?);
-    let mux = NativeMessagingMultiplexer::new();
-    let broker = Broker::new(
-        Arc::clone(&cfg),
-        Arc::clone(&locks),
-        Arc::clone(&packager),
-        Arc::clone(&mux) as _,
-    );
-    broker.set_launcher(Arc::new(ChromeSlotLauncher {
-        config: Arc::clone(&cfg),
-        extension_dir: app_data_dir.join("extension"),
-    }));
-    broker
-        .attach_quota_store(app_data_dir.join("config").join("quota_state.json"))
-        .await;
-    mux.attach_broker(Arc::clone(&broker));
+    let rt = tokio::runtime::Runtime::new()?;
+    let rt_handle = rt.handle().clone();
 
-    if let Ok(stale) = broker.recover_stale_locks_on_startup().await {
-        if !stale.is_empty() {
-            tracing::info!(stale_jobs = ?stale, "recovered stale locks from previous session");
+    let (locks, packager, mux, broker, mcp_pipe_res, native_pipe_res) = rt.block_on(async {
+        let locks = Arc::new(FileLockManager::with_persistence(
+            app_data_dir.join("blindbox").join("locks").join("locks.json"),
+        )?);
+        let packager = Arc::new(BlindboxPackager::with_jobs_root(
+            &default_ws,
+            app_data_dir.join("blindbox").join("jobs"),
+        )?);
+        let mux = NativeMessagingMultiplexer::new();
+        let broker = Broker::new(
+            Arc::clone(&cfg),
+            Arc::clone(&locks),
+            Arc::clone(&packager),
+            Arc::clone(&mux) as _,
+        );
+        broker.set_launcher(Arc::new(ChromeSlotLauncher {
+            config: Arc::clone(&cfg),
+            extension_dir: app_data_dir.join("extension"),
+        }));
+        broker
+            .attach_quota_store(app_data_dir.join("config").join("quota_state.json"))
+            .await;
+        mux.attach_broker(Arc::clone(&broker));
+
+        if let Ok(stale) = broker.recover_stale_locks_on_startup().await {
+            if !stale.is_empty() {
+                tracing::info!(stale_jobs = ?stale, "recovered stale locks from previous session");
+            }
         }
-    }
 
-    let mcp_pipe = std::env::var("BLINDBOX_MCP_PIPE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_MCP_PIPE_NAME.to_string());
-    let native_pipe = std::env::var("BLINDBOX_NATIVE_PIPE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_NATIVE_PIPE_NAME.to_string());
+        let mcp_pipe = std::env::var("BLINDBOX_MCP_PIPE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_MCP_PIPE_NAME.to_string());
+        let native_pipe = std::env::var("BLINDBOX_NATIVE_PIPE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_NATIVE_PIPE_NAME.to_string());
 
-    #[cfg(windows)]
-    {
-        mux.start_named_pipe_server(&native_pipe)?;
-        start_mcp_named_pipe_server(Arc::clone(&broker), &mcp_pipe)?;
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (mcp_pipe, native_pipe);
-    }
+        #[cfg(windows)]
+        let (n_res, m_res) = (
+            mux.start_named_pipe_server(&native_pipe),
+            start_mcp_named_pipe_server(Arc::clone(&broker), &mcp_pipe),
+        );
+        #[cfg(not(windows))]
+        let (n_res, m_res): (std::io::Result<()>, std::io::Result<()>) = {
+            let _ = (mcp_pipe, native_pipe);
+            (Ok(()), Ok(()))
+        };
+
+        Ok::<_, Box<dyn std::error::Error>>((locks, packager, mux, broker, m_res, n_res))
+    })?;
+
+    mcp_pipe_res?;
+    native_pipe_res?;
 
     let controller = OperatorController::new(Arc::clone(&broker), Arc::clone(&cfg));
-    let dash_info = start_dashboard_server(
-        sys_snapshot.dashboard_port,
-        app_data_dir.clone(),
-        Arc::clone(&controller),
-        Arc::clone(&cfg),
-        Arc::clone(&mux),
-    )
-    .await?;
-
     let pid_file = app_data_dir.join("bridge.pid");
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
 
-    let dash_file = app_data_dir.join("dashboard.json");
-    let _ = std::fs::write(
-        &dash_file,
-        serde_json::to_vec_pretty(&json!({
-            "url": dash_info.url,
-            "port": dash_info.port,
-            "token": dash_info.token,
-        }))?,
-    );
-
-    if !is_background && !no_tray {
-        open_url_in_default_browser(&dash_info.url);
-    }
-
-    let reaper_handle = broker.spawn_reaper_task(5_000);
-    let gc_handle = BlindboxGc::spawn_gc_task(
-        Arc::clone(&packager),
-        Arc::clone(&locks),
-        Arc::clone(&cfg),
-    );
-    let broker_cfg_sync = Arc::clone(&broker);
-    let cfg_sync_handle = tokio::spawn(async move {
-        while cfg_rx.changed().await.is_ok() {
-            let next = cfg_rx.borrow().clone();
-            broker_cfg_sync.sync_slots_from_config(&next).await;
-        }
+    let (reaper_handle, gc_handle, cfg_sync_handle) = rt.block_on(async {
+        let reaper_handle = broker.spawn_reaper_task(5_000);
+        let gc_handle = BlindboxGc::spawn_gc_task(
+            Arc::clone(&packager),
+            Arc::clone(&locks),
+            Arc::clone(&cfg),
+        );
+        let broker_cfg_sync = Arc::clone(&broker);
+        let cfg_sync_handle = tokio::spawn(async move {
+            while cfg_rx.changed().await.is_ok() {
+                let next = cfg_rx.borrow().clone();
+                broker_cfg_sync.sync_slots_from_config(&next).await;
+            }
+        });
+        (reaper_handle, gc_handle, cfg_sync_handle)
     });
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    let tray = if no_tray {
-        None
-    } else {
-        match SystemTrayHandle::start_with_dashboard(
-            controller,
-            shutdown_tx,
-            Some(dash_info.url.clone()),
-        ) {
-            Ok(h) => Some(h),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to start tray; continuing headless");
-                None
-            }
-        }
-    };
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = shutdown_rx.changed() => {}
+    if no_tray {
+        rt.block_on(async {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = shutdown_rx.changed() => {}
+            }
+        });
+    } else {
+        let ui_control = NativeUiControl::new();
+        let tray_ui_ctl = ui_control.clone();
+        let show_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            tray_ui_ctl.request_show_window();
+        });
+
+        let tray = {
+            let _guard = rt.enter();
+            match SystemTrayHandle::start_with_native_ui(
+                Arc::clone(&controller),
+                shutdown_tx.clone(),
+                Some(show_cb),
+            ) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start tray; continuing");
+                    None
+                }
+            }
+        };
+
+        let ui_svc = BridgeUiService {
+            bridge_root: app_data_dir.clone(),
+            runtime: rt_handle.clone(),
+            controller: Arc::clone(&controller),
+            config: Arc::clone(&cfg),
+            mux: Arc::clone(&mux),
+            shutdown_tx: shutdown_tx.clone(),
+        };
+
+        // Sync tray shutdown_tx -> ui_control shutdown flag
+        let shut_ui = ui_control.clone();
+        let mut shut_rx_watch = shutdown_rx.clone();
+        rt_handle.spawn(async move {
+            if shut_rx_watch.changed().await.is_ok() {
+                shut_ui.request_shutdown();
+            }
+        });
+
+        if let Err(err) = run_native_ui(ui_svc, ui_control, is_background) {
+            tracing::warn!(error = %err, "native desktop GUI exited/unavailable; waiting headless");
+            rt.block_on(async {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_rx.changed() => {}
+                }
+            });
+        }
+
+        if let Some(h) = tray {
+            h.shutdown();
+        }
     }
 
     reaper_handle.abort();
     gc_handle.abort();
     cfg_sync_handle.abort();
-    if let Some(h) = tray {
-        h.shutdown();
-    }
     let _ = std::fs::remove_file(&pid_file);
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
 
     let is_native_host = args
@@ -548,20 +565,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_status = args.iter().skip(1).any(|a| a == "--status");
 
     if is_native_host {
-        if let Err(err) = run_native_host_mode().await {
+        let rt = tokio::runtime::Runtime::new()?;
+        if let Err(err) = rt.block_on(run_native_host_mode()) {
             tracing::error!(error = %err, "native host mode failed");
             return Err(err);
         }
     } else if is_mcp_shim {
-        if let Err(err) = run_mcp_shim_mode(&args).await {
+        let rt = tokio::runtime::Runtime::new()?;
+        if let Err(err) = rt.block_on(run_mcp_shim_mode(&args)) {
             tracing::error!(error = %err, "mcp shim mode failed");
             return Err(err);
         }
     } else if is_uninstall {
         run_uninstall_mode(&resolve_app_data_dir())?;
     } else if is_status {
-        run_status_mode(&resolve_app_data_dir()).await?;
-    } else if let Err(err) = run_core_bridge_mode(&args).await {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(run_status_mode(&resolve_app_data_dir()))?;
+    } else if let Err(err) = run_core_bridge_mode(&args) {
         let app_data_dir = resolve_app_data_dir();
         let _ = std::fs::create_dir_all(app_data_dir.join("logs"));
         let _ = std::fs::write(
