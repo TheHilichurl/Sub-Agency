@@ -44,9 +44,9 @@ async fn mcp_pipe_call(
 #[tokio::test]
 async fn named_pipe_mcp_shim_autostart_and_abrupt_disconnect_lock_cleanup() {
     let shim_exe = PathBuf::from(env!("CARGO_BIN_EXE_blindbox-mcp-shim"));
-    let bridge_exe = PathBuf::from(env!("CARGO_BIN_EXE_Sub-Agents_Bridge"));
+    let bridge_exe = PathBuf::from(env!("CARGO_BIN_EXE_OrbitAgents"));
     assert!(shim_exe.is_file(), "blindbox-mcp-shim.exe must be built");
-    assert!(bridge_exe.is_file(), "Sub-Agents_Bridge.exe must be built");
+    assert!(bridge_exe.is_file(), "OrbitAgents.exe must be built");
 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();

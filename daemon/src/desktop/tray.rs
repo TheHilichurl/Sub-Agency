@@ -235,7 +235,7 @@ pub fn show_native_window_by_title(title: &str) -> bool {
 pub fn signal_existing_instance_show_window() -> bool {
     #[cfg(windows)]
     {
-        let showed = win32_tray::show_window_by_title("Sub-Agents_Bridge");
+        let showed = win32_tray::show_window_by_title("OrbitAgents");
         let signaled = win32_tray::signal_show_window();
         showed || signaled
     }
@@ -558,7 +558,7 @@ mod win32_tray {
                 hmenu,
                 MF_STRING,
                 CMD_OPEN_UI,
-                to_wide("Open Sub-Agents_Bridge").as_ptr(),
+                to_wide("Open OrbitAgents").as_ptr(),
             );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
         }

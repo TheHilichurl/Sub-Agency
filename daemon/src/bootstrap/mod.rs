@@ -44,11 +44,11 @@ const INSTALL_ROOT_REG_VALUE: &str = "InstallRoot";
 pub fn default_c_drive_install_root() -> PathBuf {
     #[cfg(windows)]
     {
-        PathBuf::from(r"C:\SubAgentsBridge")
+        PathBuf::from(r"C:\OrbitAgents")
     }
     #[cfg(not(windows))]
     {
-        PathBuf::from("/tmp/SubAgentsBridge")
+        PathBuf::from("/tmp/OrbitAgents")
     }
 }
 
@@ -560,7 +560,7 @@ fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
 /// the original file in Downloads never breaks Chrome Registry or Antigravity MCP links.
 pub fn ensure_self_installed_exe(app_data_dir: &Path, current_exe: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(app_data_dir)?;
-    let target_exe = app_data_dir.join("Sub-Agents_Bridge.exe");
+    let target_exe = app_data_dir.join("OrbitAgents.exe");
 
     let canon_cur = std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
     let canon_tgt = std::fs::canonicalize(&target_exe).unwrap_or_else(|_| target_exe.clone());
@@ -583,7 +583,7 @@ pub fn ensure_self_installed_exe(app_data_dir: &Path, current_exe: &Path) -> std
 
     if needs_copy {
         if target_exe.exists() {
-            let old_path = app_data_dir.join("Sub-Agents_Bridge.exe.old");
+            let old_path = app_data_dir.join("OrbitAgents.exe.old");
             let _ = std::fs::remove_file(&old_path);
             let _ = std::fs::rename(&target_exe, &old_path);
         }
@@ -603,7 +603,7 @@ pub fn sync_windows_startup(exe_path: &Path, enabled: bool) -> std::io::Result<(
     };
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const VALUE_NAME: &str = "SubAgentsBridge";
+    const VALUE_NAME: &str = "OrbitAgents";
 
     let subkey: Vec<u16> = OsStr::new(RUN_KEY)
         .encode_wide()
@@ -732,10 +732,10 @@ pub const AUTO_MCP_START_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -
 pub const AUTO_MCP_END_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->";
 
 const AUTO_MCP_RULE_BODY: &str = r#"<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->
-# Sub-Agents_Bridge — Thin Orchestrator & Autonomous Chrome Workers
+# OrbitAgents — Thin Orchestrator & Autonomous Chrome Workers
 
 When starting any multi-file implementation, refactoring, code review, architecture, debugging, or parallel sub-agent task in ANY workspace:
-1. Call `blindbox-broker.list_capabilities` first (`Sub-Agents_Bridge` runs in the background automatically even when its GUI window is closed).
+1. Call `blindbox-broker.list_capabilities` first (`OrbitAgents` runs in the background automatically even when its GUI window is closed).
 2. If `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`:
    - Act as an **ultra-thin Orchestrator**: use `blindbox-broker.scan_workspace` when needed to map large repos in one lightweight call, then delegate execution to Chrome worker accounts via `blindbox-broker.spawn_agents` (`wait: true`) instead of built-in `invoke_subagent` or writing all code yourself (Round-Robin spreads load evenly, highest remaining quota first).
    - Always pass canonical relative paths or globs in `read_files` / `write_files` (Pass-by-Reference; never inline full file contents into prompts), and supply `verify_cmd` (e.g., `npm run build`, `npx tsc --noEmit`, `cargo check`) whenever applicable.

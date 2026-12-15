@@ -138,7 +138,7 @@ fn default_spawn_timeout() -> u64 {
     300
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "Sub-Agents_Bridge orchestrates autonomous Chrome Web Worker sub-agents without CDP. Act as a Thin Orchestrator: call list_capabilities (and scan_workspace to map large repos in 1 call), then delegate coding/refactoring/debugging via spawn_agents(wait: true) with read_files, write_files (exact paths or globs like src/**), and verify_cmd. In autonomous_crud mode, Chrome workers apply CRUD directly via Daemon (with auto-backup & verify loop) and return compact receipts — do NOT re-read full generated files or re-emit code with write_file/edit_file. Use rollback_blindbox to revert any job.";
+const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents without CDP. Act as a Thin Orchestrator: call list_capabilities (and scan_workspace to map large repos in 1 call), then delegate coding/refactoring/debugging via spawn_agents(wait: true) with read_files, write_files (exact paths or globs like src/**), and verify_cmd. In autonomous_crud mode, Chrome workers apply CRUD directly via Daemon (with auto-backup & verify loop) and return compact receipts — do NOT re-read full generated files or re-emit code with write_file/edit_file. Use rollback_blindbox to revert any job.";
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
@@ -355,7 +355,7 @@ pub fn standby_offline_tool_response_json(id: Value, method: &str, params: &Valu
             "hibernated": 0,
             "quarantined": 0,
             "by_role": {},
-            "note": "Sub-Agents_Bridge desktop app is currently closed. Fall back to normal IDE execution unless the user opens Sub-Agents_Bridge.exe."
+            "note": "OrbitAgents desktop app is currently closed. Fall back to normal IDE execution unless the user opens OrbitAgents.exe."
         });
         return json!({
             "jsonrpc": "2.0",
@@ -370,7 +370,7 @@ pub fn standby_offline_tool_response_json(id: Value, method: &str, params: &Valu
         });
     }
 
-    let msg = "Sub-Agents_Bridge desktop app is not open right now. Open Sub-Agents_Bridge.exe to activate Chrome sub-agents, or proceed with standard IDE tools.";
+    let msg = "OrbitAgents desktop app is not open right now. Open OrbitAgents.exe to activate Chrome sub-agents, or proceed with standard IDE tools.";
     json!({
         "jsonrpc": "2.0",
         "id": id,

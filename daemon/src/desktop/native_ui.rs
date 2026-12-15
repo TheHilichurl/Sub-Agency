@@ -76,7 +76,7 @@ impl NativeUiControl {
 
     pub fn request_show_window(&self) {
         self.show_requested.store(true, Ordering::SeqCst);
-        let _ = crate::desktop::tray::show_native_window_by_title("Sub-Agents_Bridge");
+        let _ = crate::desktop::tray::show_native_window_by_title("OrbitAgents");
         if let Some(ctx) = self.repaint_ctx.lock().ok().and_then(|g| g.clone()) {
             ctx.request_repaint();
         }
@@ -471,8 +471,8 @@ impl BridgeUiService {
         self.config.save_system(sys).map_err(|e| e.to_string())?;
         if std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() != Some("1") {
             let exe_path = std::env::current_exe()
-                .unwrap_or_else(|_| self.bridge_root.join("Sub-Agents_Bridge.exe"));
-            let installed = self.bridge_root.join("Sub-Agents_Bridge.exe");
+                .unwrap_or_else(|_| self.bridge_root.join("OrbitAgents.exe"));
+            let installed = self.bridge_root.join("OrbitAgents.exe");
             let target = if installed.is_file() { installed } else { exe_path };
             sync_windows_startup(&target, next).map_err(|e| e.to_string())?;
         }
@@ -1140,14 +1140,14 @@ impl eframe::App for SubAgentsBridgeApp {
                             card_frame().show(ui, |ui| {
                             ui.set_min_width(620.0);
                             ui.heading(
-                                egui::RichText::new("Sub-Agents_Bridge — First-Time Setup (Single-App)")
+                                egui::RichText::new("OrbitAgents — First-Time Setup (Single-App)")
                                     .color(TEXT_PRIMARY)
                                     .strong(),
                             );
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "Grant one dedicated folder on C:\\ so Sub-Agents_Bridge can auto-extract the Chrome Extension, store profile configs, register the Native Messaging Host (HKCU), patch Antigravity MCP, and enable automatic Sub-Agents delegation.",
+                                    "Grant one dedicated folder on C:\\ so OrbitAgents can auto-extract the Chrome Extension, store profile configs, register the Native Messaging Host (HKCU), patch Antigravity MCP, and enable automatic Sub-Agents delegation.",
                                 )
                                 .color(TEXT_MUTED),
                             );
@@ -1164,7 +1164,7 @@ impl eframe::App for SubAgentsBridgeApp {
                                 if ui.add_sized([128.0, 30.0], egui::Button::new("Browse...")).clicked() {
                                     if let Some(picked) = browse_windows_folder(
                                         &setup.folder_input,
-                                        "Select a C:\\ directory for Sub-Agents_Bridge",
+                                        "Select a C:\\ directory for OrbitAgents",
                                     ) {
                                         setup.folder_input = picked;
                                         setup.error_msg.clear();
@@ -1747,7 +1747,7 @@ impl RunningState {
                                                 }),
                                             )
                                             .on_hover_text(
-                                                "Automatically launch Sub-Agents_Bridge silently in System Tray at Windows sign-in",
+                                                "Automatically launch OrbitAgents silently in System Tray at Windows sign-in",
                                             )
                                             .clicked()
                                         {
@@ -1769,7 +1769,7 @@ impl RunningState {
                                             if ui
                                                 .add_sized([half_w, 28.0], egui::Button::new("Register Host"))
                                                 .on_hover_text(
-                                                    "Writes HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.blindbox.broker so Chrome Extension can connect directly to Sub-Agents_Bridge.exe",
+                                                    "Writes HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.blindbox.broker so Chrome Extension can connect directly to OrbitAgents.exe",
                                                 )
                                                 .clicked()
                                             {
@@ -2634,12 +2634,12 @@ pub fn run_native_ui_with_setup(
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([960.0, 620.0])
             .with_visible(!start_hidden)
-            .with_title("Sub-Agents_Bridge"),
+            .with_title("OrbitAgents"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Sub-Agents_Bridge",
+        "OrbitAgents",
         options,
         Box::new(move |cc| {
             configure_vietnamese_fonts(&cc.egui_ctx);

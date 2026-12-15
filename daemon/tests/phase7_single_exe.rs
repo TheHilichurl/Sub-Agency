@@ -72,15 +72,15 @@ async fn mcp_call_line(
 
 #[tokio::test]
 async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
-    let src_exe = PathBuf::from(env!("CARGO_BIN_EXE_Sub-Agents_Bridge"));
-    assert!(src_exe.is_file(), "Sub-Agents_Bridge.exe must exist");
+    let src_exe = PathBuf::from(env!("CARGO_BIN_EXE_OrbitAgents"));
+    assert!(src_exe.is_file(), "OrbitAgents.exe must exist");
 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
     let exe_only_dir = root.join("standalone_exe_dir");
     std::fs::create_dir_all(&exe_only_dir).unwrap();
-    let single_exe = exe_only_dir.join("Sub-Agents_Bridge.exe");
+    let single_exe = exe_only_dir.join("OrbitAgents.exe");
     std::fs::copy(&src_exe, &single_exe).unwrap();
 
     let repo_a = root.join("FakeRepoA");
@@ -762,7 +762,7 @@ fn extension_readiness_detects_installed_id_in_chrome_preferences() {
 
 #[tokio::test]
 async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_Sub-Agents_Bridge"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_OrbitAgents"));
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 

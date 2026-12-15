@@ -244,7 +244,7 @@ mod win32 {
 
     fn is_gemini_worker_window(hwnd: HWND) -> bool {
         let title = window_title_lower(hwnd);
-        if title.is_empty() || title.contains("sub-agents_bridge") {
+        if title.is_empty() || title.contains("orbitagents") || title.contains("sub-agents_bridge") {
             return false;
         }
         title.contains("gemini") || title.contains("google ai")

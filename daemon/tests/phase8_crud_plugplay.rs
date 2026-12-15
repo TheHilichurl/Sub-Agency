@@ -473,12 +473,12 @@ fn test_plug_and_play_self_install_and_fresh_mcp_creation() {
     let install_root = tmp.path().join("InstallRoot");
     std::fs::create_dir_all(&downloads_dir).unwrap();
 
-    let downloaded_exe = downloads_dir.join("Sub-Agents_Bridge.exe");
+    let downloaded_exe = downloads_dir.join("OrbitAgents.exe");
     std::fs::write(&downloaded_exe, b"FAKE_PE_V1").unwrap();
 
-    // 1. Self-install from Downloads -> InstallRoot\Sub-Agents_Bridge.exe
+    // 1. Self-install from Downloads -> InstallRoot\OrbitAgents.exe
     let installed = ensure_self_installed_exe(&install_root, &downloaded_exe).unwrap();
-    assert_eq!(installed, install_root.join("Sub-Agents_Bridge.exe"));
+    assert_eq!(installed, install_root.join("OrbitAgents.exe"));
     assert_eq!(std::fs::read(&installed).unwrap(), b"FAKE_PE_V1");
 
     // 2. Fresh PC with zero existing mcp_config.json -> auto-creates default pointing to installed copy
