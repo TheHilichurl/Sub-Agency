@@ -24,13 +24,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 pub const AVAILABLE_MODELS: &[&str] = &["Auto", "4 Hydrogen", "4 Neon"];
 pub const AVAILABLE_THINKING_LEVELS: &[&str] = &["Low", "Medium", "High"];
-pub const SLOT_MODEL_CHOICES: &[&str] = &[
-    "Auto",
-    "4 Hydrogen",
-    "4 Neon (Low)",
-    "4 Neon (Medium)",
-    "4 Neon (High)",
-];
 pub const AVAILABLE_ROLES: &[&str] = &["coder", "architect", "debugger", "reviewer"];
 
 // Purple Onyx Palette
@@ -341,6 +334,7 @@ impl BridgeUiService {
         let mut sys = self.config.get().system;
         sys.selected_model = clean;
         sys.thinking_level = clean_effort;
+        sys.slot_models.clear();
         let effective = sys.effective_global_model();
         self.config.save_system(sys).map_err(|e| e.to_string())?;
         self.runtime.block_on(async {
@@ -1673,8 +1667,6 @@ impl RunningState {
                                         .iter()
                                         .map(|p| (p.profile_directory.clone(), p.clone()))
                                         .collect();
-                                    let effective_global = self.snapshot.effective_model.clone();
-                                    let slot_models = self.snapshot.slot_models.clone();
                                     let list_h = ui.available_height().max(120.0);
 
                                     egui::ScrollArea::vertical()
@@ -1684,8 +1676,8 @@ impl RunningState {
                                         .show(ui, |ui| {
                                             let slots_clone = self.snapshot.slots.clone();
                                             let row_w = ui.available_width().max(560.0);
-                                            let id_w = (row_w * 0.31).clamp(215.0, 310.0);
-                                            let quota_w = (row_w * 0.27).clamp(180.0, 260.0);
+                                            let id_w = (row_w * 0.39).clamp(240.0, 380.0);
+                                            let quota_w = (row_w * 0.33).clamp(200.0, 320.0);
 
                                             for s in &slots_clone {
                                                 let ext_ok = readiness_map
@@ -1718,7 +1710,7 @@ impl RunningState {
                                                             ui.horizontal(|ui| {
                                                                 ui.label(
                                                                     egui::RichText::new(
-                                                                        truncate_chars(&account_title, 28),
+                                                                        truncate_chars(&account_title, 34),
                                                                     )
                                                                     .size(15.0)
                                                                     .strong()
@@ -1820,37 +1812,44 @@ impl RunningState {
                                                             }
                                                         });
 
-                                                        // Per-slot Model Override + Quick Actions
+                                                        // Quick Actions: Setup, Bật/Tắt (Green/Red), Gỡ lỗi (if quarantined), Xóa
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(egui::Align::Center),
                                                             |ui| {
-                                                                if ui.add_sized([46.0, 26.0], egui::Button::new("Xóa")).clicked() {
+                                                                if ui.add_sized([50.0, 28.0], egui::Button::new("Xóa")).clicked() {
                                                                     let _ = self.svc.delete_slot(&s.slot_id);
                                                                     self.toast = format!("Đã xóa {}", s.slot_id);
                                                                     self.reload_now();
                                                                 }
                                                                 if s.state == SlotState::Quarantined
-                                                                    && ui.add_sized([88.0, 26.0], egui::Button::new("Gỡ lỗi")).clicked()
+                                                                    && ui.add_sized([76.0, 28.0], egui::Button::new("Gỡ lỗi")).clicked()
                                                                 {
                                                                     let _ = self.svc.release_quarantine(&s.slot_id);
                                                                     self.reload_now();
                                                                 }
+                                                                let (toggle_label, toggle_fill, toggle_stroke, toggle_tip) = if s.enabled {
+                                                                    ("Bật", STATUS_OK_DARK, STATUS_OK, "Đang bật — bấm để tắt profile này")
+                                                                } else {
+                                                                    ("Tắt", STATUS_DANGER_DARK, STATUS_DANGER, "Đang tắt — bấm để bật profile này")
+                                                                };
                                                                 if ui
-                                                                    .add_sized([44.0, 26.0], egui::Button::new(if s.enabled { "Tắt" } else { "Bật" }))
+                                                                    .add_sized(
+                                                                        [58.0, 28.0],
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new(toggle_label)
+                                                                                .strong()
+                                                                                .color(TEXT_PRIMARY),
+                                                                        )
+                                                                        .fill(toggle_fill)
+                                                                        .stroke(egui::Stroke::new(1.0_f32, toggle_stroke)),
+                                                                    )
+                                                                    .on_hover_text(toggle_tip)
                                                                     .clicked()
                                                                 {
                                                                     let _ = self.svc.toggle_slot(&s.slot_id);
                                                                     self.reload_now();
                                                                 }
-                                                                if s.state != SlotState::Offline
-                                                                    && ui.add_sized([40.0, 26.0], egui::Button::new("Đo")).clicked()
-                                                                {
-                                                                    match self.svc.probe_slot_quota(&s.slot_id) {
-                                                                        Ok(_) => self.toast = format!("Đang đo {}", s.slot_id),
-                                                                        Err(e) => self.toast = format!("Lỗi đo: {e}"),
-                                                                    }
-                                                                }
-                                                                if ui.add_sized([58.0, 26.0], egui::Button::new("Setup")).clicked() {
+                                                                if ui.add_sized([62.0, 28.0], egui::Button::new("Setup")).clicked() {
                                                                     ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
                                                                     self.setup_pending.insert(s.profile_directory.clone());
                                                                     match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
@@ -1860,31 +1859,6 @@ impl RunningState {
                                                                             self.toast = format!("Lỗi mở Chrome: {e}");
                                                                         }
                                                                     }
-                                                                }
-                                                                let cur_slot_model = slot_models
-                                                                    .get(&s.slot_id)
-                                                                    .cloned()
-                                                                    .unwrap_or_else(|| format!("Chung ({effective_global})"));
-                                                                let mut next_m = slot_models
-                                                                    .get(&s.slot_id)
-                                                                    .cloned()
-                                                                    .unwrap_or_else(|| "Global".into());
-                                                                egui::ComboBox::from_id_salt(format!("m_{}", s.slot_id))
-                                                                    .width(122.0)
-                                                                    .selected_text(cur_slot_model)
-                                                                    .show_ui(ui, |ui| {
-                                                                        ui.selectable_value(&mut next_m, "Global".into(), "Theo chung");
-                                                                        for m in SLOT_MODEL_CHOICES {
-                                                                            ui.selectable_value(&mut next_m, (*m).to_string(), *m);
-                                                                        }
-                                                                    });
-                                                                let prev_m = slot_models
-                                                                    .get(&s.slot_id)
-                                                                    .cloned()
-                                                                    .unwrap_or_else(|| "Global".into());
-                                                                if next_m != prev_m {
-                                                                    let _ = self.svc.set_slot_model(&s.slot_id, Some(&next_m));
-                                                                    self.reload_now();
                                                                 }
                                                             },
                                                         );
@@ -2119,17 +2093,6 @@ impl RunningState {
                     });
 
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label("Model riêng:");
-                            egui::ComboBox::from_id_salt("modal_model")
-                                .selected_text(&self.modal.preferred_model)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.modal.preferred_model, "Global".into(), "Theo cài đặt chung");
-                                    for m in SLOT_MODEL_CHOICES {
-                                        ui.selectable_value(&mut self.modal.preferred_model, (*m).to_string(), *m);
-                                    }
-                                });
-                        });
                         ui.vertical(|ui| {
                             ui.label("Priority:");
                             ui.text_edit_singleline(&mut self.modal.priority_str);
