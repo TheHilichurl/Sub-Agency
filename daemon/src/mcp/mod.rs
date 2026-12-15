@@ -104,6 +104,28 @@ struct ResetSessionArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct PrewarmWorkersArgs {
+    #[serde(default = "default_prewarm_count")]
+    max_count: usize,
+}
+
+fn default_prewarm_count() -> usize {
+    3
+}
+
+#[derive(Debug, Deserialize)]
+struct SetRuntimeConfigArgs {
+    #[serde(default)]
+    selected_model: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
+    #[serde(default)]
+    gemini_mode: Option<String>,
+    #[serde(default)]
+    hide_chrome_windows: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SpawnAgentSpec {
     #[serde(default)]
     name: Option<String>,
@@ -313,6 +335,29 @@ pub fn mcp_tool_definitions() -> Value {
                     "session_key": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "prewarm_workers",
+            "description": "Wake up idle/offline Chrome worker profiles in the background so parallel sub-workers start immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_count": { "type": "integer", "minimum": 1, "maximum": 10 }
+                }
+            }
+        },
+        {
+            "name": "set_runtime_config",
+            "description": "Switch active Gemini model, thinking level, chat/task mode, or Hide Chrome setting at runtime.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selected_model": { "type": "string" },
+                    "thinking_level": { "type": "string" },
+                    "gemini_mode": { "type": "string", "enum": ["chat", "task"] },
+                    "hide_chrome_windows": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
@@ -478,6 +523,7 @@ where
 {
     let mut line = String::new();
     let mut session_workspace: Option<PathBuf> = None;
+    let mut stream_progress = false;
     loop {
         line.clear();
         let read = reader.read_line(&mut line).await?;
@@ -512,6 +558,9 @@ where
                     session_workspace = Some(PathBuf::from(ws.trim()));
                 }
             }
+            if let Some(sp) = req.params.get("stream_progress").and_then(Value::as_bool) {
+                stream_progress = sp;
+            }
             if let Some(id) = req.id {
                 let resp = JsonRpcResponse {
                     jsonrpc: "2.0",
@@ -535,15 +584,57 @@ where
             continue;
         };
 
-        let resp = handle_request(
-            &broker,
-            id,
-            &req.method,
-            req.params,
-            session_id.as_deref(),
-            session_workspace.clone(),
-        )
-        .await;
+        let resp = if stream_progress {
+            let mut ev_rx = broker.subscribe_events();
+            let req_fut = handle_request(
+                &broker,
+                id,
+                &req.method,
+                req.params,
+                session_id.as_deref(),
+                session_workspace.clone(),
+            );
+            tokio::pin!(req_fut);
+            loop {
+                tokio::select! {
+                    r = &mut req_fut => break r,
+                    ev = ev_rx.recv() => {
+                        if let Ok(crate::broker::BrokerEvent::JobProgress {
+                            job_id,
+                            session_id: ev_sid,
+                            stage,
+                            detail,
+                        }) = ev {
+                            if ev_sid.is_none() || ev_sid == session_id {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "blindbox/progress",
+                                    "params": {
+                                        "job_id": job_id,
+                                        "stage": stage,
+                                        "detail": detail,
+                                    }
+                                });
+                                let mut bytes = serde_json::to_vec(&notif).unwrap_or_default();
+                                bytes.push(b'\n');
+                                let _ = writer.write_all(&bytes).await;
+                                let _ = writer.flush().await;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            handle_request(
+                &broker,
+                id,
+                &req.method,
+                req.params,
+                session_id.as_deref(),
+                session_workspace.clone(),
+            )
+            .await
+        };
         write_json_line(&mut writer, &resp).await?;
     }
     Ok(())
@@ -797,6 +888,26 @@ async fn dispatch_tool_call(
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
             let recycled = broker.reset_session(&args.session_key).await;
             Ok(json!({ "session_key": args.session_key, "recycled": recycled }))
+        }
+        "prewarm_workers" => {
+            let args: PrewarmWorkersArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let warmed = broker.prewarm_slots(args.max_count).await;
+            Ok(json!({ "warmed": warmed }))
+        }
+        "set_runtime_config" => {
+            let args: SetRuntimeConfigArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let res = broker
+                .set_runtime_settings(
+                    args.selected_model,
+                    args.thinking_level,
+                    args.gemini_mode,
+                    args.hide_chrome_windows,
+                )
+                .await
+                .map_err(|e| (-32000, e))?;
+            Ok(res)
         }
         "spawn_agents" => {
             let args: SpawnAgentsArgs = serde_json::from_value(arguments)

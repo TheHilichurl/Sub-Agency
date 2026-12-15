@@ -13,7 +13,9 @@
   "activationEvents": [
     "onStartupFinished",
     "onView:orbitagents.chatView",
-    "onCommand:orbitagents.openRightPanel"
+    "onCommand:orbitagents.openRightPanel",
+    "onCommand:orbitagents.askSelection",
+    "onCommand:orbitagents.fixProblems"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -45,6 +47,14 @@
         "command": "orbitagents.newChat",
         "title": "OrbitAgents: New Chat",
         "icon": "$(add)"
+      },
+      {
+        "command": "orbitagents.askSelection",
+        "title": "OrbitAgents: Ask / Fix / Explain Selection"
+      },
+      {
+        "command": "orbitagents.fixProblems",
+        "title": "OrbitAgents: Fix Workspace Problems (Diagnostics)"
       }
     ],
     "keybindings": [
@@ -52,6 +62,12 @@
         "command": "orbitagents.openRightPanel",
         "key": "ctrl+alt+o",
         "mac": "cmd+alt+o"
+      },
+      {
+        "command": "orbitagents.askSelection",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus"
       }
     ],
     "menus": {
@@ -59,6 +75,13 @@
         {
           "command": "orbitagents.openRightPanel",
           "group": "navigation@100"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "orbitagents.askSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@1"
         }
       ]
     }

@@ -50,6 +50,22 @@ pub enum WorkerContextRequest {
     RunCmd {
         cmd: String,
     },
+    FindFiles {
+        glob: String,
+    },
+    FileOutline {
+        path: String,
+    },
+    GitStatus,
+    GitDiff {
+        path: Option<String>,
+    },
+    WebFetch {
+        url: String,
+    },
+    SaveMemory {
+        note: String,
+    },
     SpawnWorker {
         name: String,
         read_files: Vec<String>,
@@ -392,6 +408,12 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<list_dir",
         "<grep_search",
         "<run_cmd",
+        "<find_files",
+        "<file_outline",
+        "<git_status",
+        "<git_diff",
+        "<web_fetch",
+        "<save_memory",
         "<spawn_worker",
     ];
 
@@ -447,6 +469,45 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     if !cmd.trim().is_empty() {
                         requests.push(WorkerContextRequest::RunCmd { cmd });
                     }
+                }
+            }
+            "<find_files" => {
+                if let Some(glob) = attrs
+                    .get("glob")
+                    .or_else(|| attrs.get("pattern"))
+                    .cloned()
+                {
+                    if !glob.trim().is_empty() {
+                        requests.push(WorkerContextRequest::FindFiles { glob });
+                    }
+                }
+            }
+            "<file_outline" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    if !path.trim().is_empty() {
+                        requests.push(WorkerContextRequest::FileOutline { path });
+                    }
+                }
+            }
+            "<git_status" => {
+                requests.push(WorkerContextRequest::GitStatus);
+            }
+            "<git_diff" => {
+                requests.push(WorkerContextRequest::GitDiff {
+                    path: attrs.get("path").cloned().filter(|p| !p.trim().is_empty()),
+                });
+            }
+            "<web_fetch" => {
+                if let Some(url) = attrs.get("url").cloned() {
+                    if !url.trim().is_empty() {
+                        requests.push(WorkerContextRequest::WebFetch { url });
+                    }
+                }
+            }
+            "<save_memory" => {
+                let note = attrs.get("note").cloned().unwrap_or_default();
+                if !note.trim().is_empty() {
+                    requests.push(WorkerContextRequest::SaveMemory { note });
                 }
             }
             "<spawn_worker" => {
@@ -1166,12 +1227,30 @@ pub fn fulfill_worker_requests(
                 used_bytes += res.len();
                 out.push_str(&res);
             }
+            WorkerContextRequest::FindFiles { glob } => {
+                let res = find_workspace_files_glob(&canon_ws, glob, 200);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::FileOutline { path } => {
+                let res = extract_file_outline(&canon_ws, path);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::SaveMemory { note } => {
+                let res = append_project_memory(&canon_ws, note);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
             WorkerContextRequest::RunCmd { cmd } => {
                 out.push_str(&format!(
                     "\n--- RUN_CMD `{cmd}` SKIPPED (use async fulfill_worker_requests_async) ---\n"
                 ));
             }
-            WorkerContextRequest::SpawnWorker { .. } => {}
+            WorkerContextRequest::GitStatus
+            | WorkerContextRequest::GitDiff { .. }
+            | WorkerContextRequest::WebFetch { .. }
+            | WorkerContextRequest::SpawnWorker { .. } => {}
         }
     }
 
@@ -1290,6 +1369,211 @@ fn grep_workspace_files(
     }
 }
 
+fn find_workspace_files_glob(canon_ws: &Path, glob_pat: &str, max_results: usize) -> String {
+    let mut hits = Vec::new();
+    fn walk_find(ws: &Path, dir: &Path, pat: &str, max_results: usize, out: &mut Vec<String>) {
+        if out.len() >= max_results {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            if out.len() >= max_results {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if should_skip_scan_dir(&name) {
+                    continue;
+                }
+                walk_find(ws, &p, pat, max_results, out);
+            } else if let Ok(rel) = p.strip_prefix(ws) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if matches_glob(pat, &rel_str) || matches_glob(&format!("**/{pat}"), &rel_str) {
+                    out.push(rel_str);
+                }
+            }
+        }
+    }
+    walk_find(canon_ws, canon_ws, glob_pat, max_results, &mut hits);
+    if hits.is_empty() {
+        format!("\n--- FIND_FILES '{glob_pat}': 0 matches ---\n")
+    } else {
+        format!(
+            "\n--- FIND_FILES '{glob_pat}' ({} file(s)) ---\n{}\n",
+            hits.len(),
+            hits.join("\n")
+        )
+    }
+}
+
+fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
+    let rel = match normalize_rel_path(rel_raw, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- FILE_OUTLINE '{rel_raw}' ERROR: {e} ---\n"),
+    };
+    if is_sensitive_or_reserved_path(&rel) {
+        return format!("\n--- FILE_OUTLINE '{rel}' BLOCKED: sensitive path ---\n");
+    }
+    let abs = canon_ws.join(&rel);
+    let Ok(content) = std::fs::read_to_string(&abs) else {
+        return format!("\n--- FILE_OUTLINE '{rel}' ERROR: file not found or binary ---\n");
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let mut symbols = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_sym = trimmed.starts_with("fn ")
+            || trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("async fn ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("pub struct ")
+            || trimmed.starts_with("enum ")
+            || trimmed.starts_with("pub enum ")
+            || trimmed.starts_with("impl ")
+            || trimmed.starts_with("trait ")
+            || trimmed.starts_with("pub trait ")
+            || trimmed.starts_with("function ")
+            || trimmed.starts_with("async function ")
+            || trimmed.starts_with("export function ")
+            || trimmed.starts_with("export async function ")
+            || trimmed.starts_with("export class ")
+            || trimmed.starts_with("export interface ")
+            || trimmed.starts_with("export type ")
+            || trimmed.starts_with("export const ")
+            || trimmed.starts_with("class ")
+            || trimmed.starts_with("interface ")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("async def ")
+            || trimmed.starts_with("local function ")
+            || trimmed.starts_with("func ")
+            || trimmed.starts_with("type ")
+            || trimmed.starts_with("public class ")
+            || trimmed.starts_with("public interface ");
+        if is_sym {
+            let excerpt: String = trimmed.chars().take(120).collect();
+            symbols.push(format!("L{}: {excerpt}", idx + 1));
+            if symbols.len() >= 150 {
+                break;
+            }
+        }
+    }
+    if symbols.is_empty() {
+        format!(
+            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {} bytes, no top-level symbols matched) ---\n",
+            content.len()
+        )
+    } else {
+        format!(
+            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {} symbols) ---\n{}\n",
+            symbols.len(),
+            symbols.join("\n")
+        )
+    }
+}
+
+fn append_project_memory(canon_ws: &Path, note: &str) -> String {
+    let clean = note.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(canon_ws);
+    let mem_path = canon_ws.join("agent-workspace").join("memory.md");
+    let existing = std::fs::read_to_string(&mem_path).unwrap_or_default();
+    let bullet = format!("- {clean}");
+    if existing.lines().any(|l| l.trim() == bullet.trim()) {
+        return format!("\n--- SAVE_MEMORY: already saved ---\n");
+    }
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    lines.push(bullet);
+    if lines.len() > 60 {
+        lines = lines.split_off(lines.len() - 60);
+    }
+    let body = format!("{}\n", lines.join("\n"));
+    match std::fs::write(&mem_path, body.as_bytes()) {
+        Ok(()) => format!("\n--- SAVE_MEMORY: saved to agent-workspace/memory.md ---\n"),
+        Err(e) => format!("\n--- SAVE_MEMORY ERROR: {e} ---\n"),
+    }
+}
+
+pub fn load_project_memory_context(workspace_root: &Path) -> String {
+    let mut sections = Vec::new();
+    for candidate in [".orbitrules", "agent-workspace/memory.md"] {
+        let p = workspace_root.join(candidate);
+        if p.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let excerpt: String = trimmed.chars().take(2500).collect();
+                    sections.push(format!("[{candidate}]\n{excerpt}"));
+                }
+            }
+        }
+    }
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!("[PROJECT RULES & PERSISTENT MEMORY]\n{}\n\n", sections.join("\n\n"))
+    }
+}
+
+async fn run_web_fetch(url: &str) -> String {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return format!("\n--- WEB_FETCH '{trimmed}' BLOCKED: only http:// and https:// allowed ---\n");
+    }
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        tokio::process::Command::new("curl")
+            .args(["-sS", "-L", "--max-time", "10", "--max-filesize", "524288", trimmed])
+            .output(),
+    )
+    .await;
+    match res {
+        Ok(Ok(out)) if out.status.success() => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            // Strip HTML script/style blocks and tags cleanly for compact context
+            let mut plain = String::with_capacity(raw.len().min(16384));
+            let mut in_tag = false;
+            for ch in raw.chars() {
+                if ch == '<' {
+                    in_tag = true;
+                    plain.push(' ');
+                } else if ch == '>' {
+                    in_tag = false;
+                } else if !in_tag {
+                    plain.push(ch);
+                }
+                if plain.len() >= 14_000 {
+                    break;
+                }
+            }
+            let compact = plain
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("\n--- WEB_FETCH '{trimmed}' ({} chars) ---\n{compact}\n", compact.len())
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            format!("\n--- WEB_FETCH '{trimmed}' FAILED: {} ---\n", err.trim())
+        }
+        Ok(Err(e)) => format!("\n--- WEB_FETCH '{trimmed}' ERROR: {e} ---\n"),
+        Err(_) => format!("\n--- WEB_FETCH '{trimmed}' TIMED OUT (12s) ---\n"),
+    }
+}
+
 pub async fn fulfill_worker_requests_async(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
@@ -1298,9 +1582,16 @@ pub async fn fulfill_worker_requests_async(
 ) -> String {
     let mut non_cmd = Vec::new();
     let mut cmds = Vec::new();
+    let mut want_git_status = false;
+    let mut git_diffs: Vec<Option<String>> = Vec::new();
+    let mut fetches: Vec<String> = Vec::new();
+
     for r in requests {
         match r {
             WorkerContextRequest::RunCmd { cmd } => cmds.push(cmd.clone()),
+            WorkerContextRequest::GitStatus => want_git_status = true,
+            WorkerContextRequest::GitDiff { path } => git_diffs.push(path.clone()),
+            WorkerContextRequest::WebFetch { url } => fetches.push(url.clone()),
             WorkerContextRequest::SpawnWorker { .. } => {}
             other => non_cmd.push(other.clone()),
         }
@@ -1310,6 +1601,22 @@ pub async fn fulfill_worker_requests_async(
     } else {
         fulfill_worker_requests(workspace_root, &non_cmd, max_total_bytes)
     };
+
+    if want_git_status {
+        let res = run_verify_command(workspace_root, "git status -sb", 15).await;
+        out.push_str(&format!("\n--- GIT_STATUS (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
+    }
+    for dp in git_diffs {
+        let cmd = match dp {
+            Some(p) if normalize_rel_path(&p, false).is_ok() => format!("git diff -- \"{}\"", p.replace('"', "")),
+            _ => "git diff --stat".to_string(),
+        };
+        let res = run_verify_command(workspace_root, &cmd, 15).await;
+        out.push_str(&format!("\n--- GIT_DIFF `{cmd}` (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
+    }
+    for url in fetches {
+        out.push_str(&run_web_fetch(&url).await);
+    }
 
     for cmd in cmds {
         if !allow_shell {

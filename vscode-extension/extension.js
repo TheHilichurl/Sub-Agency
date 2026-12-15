@@ -19,10 +19,10 @@ function makeSessionKey() {
   return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, onSocket = null) {
+function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, opts = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(PIPE_PATH);
-    if (typeof onSocket === "function") onSocket(socket);
+    if (typeof opts.onSocket === "function") opts.onSocket(socket);
     let buffer = "";
     let settled = false;
 
@@ -57,7 +57,10 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, onSocket = null) {
         JSON.stringify({
           jsonrpc: "2.0",
           method: "blindbox/session_init",
-          params: { workspace_root: wsRoot },
+          params: {
+            workspace_root: wsRoot,
+            stream_progress: Boolean(opts.streamProgress),
+          },
         }) + "\n"
       );
       socket.write(
@@ -79,6 +82,10 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, onSocket = null) {
         if (!line) continue;
         try {
           const msg = JSON.parse(line);
+          if (msg.method === "blindbox/progress" && typeof opts.onProgress === "function") {
+            opts.onProgress(msg.params || {});
+            continue;
+          }
           if (msg.id === 1) {
             if (msg.error) {
               finish(new Error(msg.error.message || JSON.stringify(msg.error)));
@@ -103,7 +110,7 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, onSocket = null) {
             return;
           }
         } catch {
-          // ignore partial / non-JSON lines
+          // ignore partial lines
         }
       }
     });
@@ -161,7 +168,6 @@ function computeLineDiffStats(beforeText, afterText) {
   if (a.length === 0) return { added: b.length, removed: 0 };
   if (b.length === 0) return { added: 0, removed: a.length };
 
-  // Fast prefix/suffix trim + multiset line delta
   let prefix = 0;
   while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
   let suffix = 0;
@@ -248,13 +254,14 @@ class OrbitChatController {
     this._sessionKey = makeSessionKey();
     this._turnCount = 0;
     this._conversationTitle = "New OrbitAgents Chat";
-    this._messages = []; // persisted conversation entries for History & Export
+    this._messages = [];
     this._activeSocket = null;
     this._cancelledRun = false;
     this._attachedFiles = []; // { label, readPath, isExternal }
+    this._didPrewarm = false;
     this._pollTimer = setInterval(() => {
       if (this._sidebarView || this._rightPanel) {
-        void this.pushStatus(true);
+        void this.pushStatus();
       }
     }, 5000);
   }
@@ -298,13 +305,14 @@ class OrbitChatController {
     webviewView.webview.html = this._getHtml(false);
     this._wireWebview(webviewView.webview, false);
     this._syncFullStateTo(webviewView.webview);
-    void this.pushStatus(false);
+    void this.pushStatus();
+    void this._maybePrewarm();
   }
 
   async openRightPanel() {
     if (this._rightPanel) {
       this._rightPanel.reveal(vscode.ViewColumn.Beside, false);
-      void this.pushStatus(false);
+      void this.pushStatus();
       return;
     }
 
@@ -333,7 +341,18 @@ class OrbitChatController {
       // ignore
     }
 
-    void this.pushStatus(false);
+    void this.pushStatus();
+    void this._maybePrewarm();
+  }
+
+  async _maybePrewarm() {
+    if (this._didPrewarm) return;
+    this._didPrewarm = true;
+    try {
+      await callOrbitPipe("prewarm_workers", { max_count: 3 }, 6000);
+    } catch {
+      this._didPrewarm = false;
+    }
   }
 
   _syncFullStateTo(webview) {
@@ -412,6 +431,123 @@ class OrbitChatController {
       content: md,
     });
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+  }
+
+  async askAboutSelection() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      vscode.window.showInformationMessage("Select some code in an editor first.");
+      return;
+    }
+    const ws = getWorkspaceRoot();
+    const sel = editor.selection;
+    const startLine = sel.start.line + 1;
+    const endLine = sel.end.line + 1;
+    const rel = path.relative(ws, editor.document.uri.fsPath).replace(/\\/g, "/");
+    const selectedText = editor.document.getText(sel).trim();
+
+    if (!this._sidebarView && !this._rightPanel) {
+      await this.openRightPanel();
+    } else if (this._rightPanel) {
+      this._rightPanel.reveal(vscode.ViewColumn.Beside, false);
+    }
+
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      this._addAttachedItem({ label: rel, readPath: rel, isExternal: false });
+    }
+
+    const action = await vscode.window.showQuickPick(
+      [
+        { label: "Explain this code", prefix: `Giải thích chi tiết đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
+        { label: "Find & fix bugs", prefix: `Tìm lỗi tiềm ẩn và sửa trực tiếp đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
+        { label: "Refactor & optimize", prefix: `Refactor và tối ưu hiệu năng đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
+        { label: "Custom question (prefill box)", prefix: `Về ${rel} (L${startLine}-L${endLine}): `, prefillOnly: true },
+      ],
+      { placeHolder: `OrbitAgents action for ${rel}:L${startLine}-L${endLine}` }
+    );
+    if (!action) return;
+
+    const snippet = selectedText ? `\n\`\`\`\n${selectedText.slice(0, 2000)}\n\`\`\`` : "";
+    if (action.prefillOnly) {
+      this._broadcast({ type: "prefillPrompt", text: action.prefix });
+    } else {
+      await this.handleUserPrompt(`${action.prefix}${snippet}`, "orchestrator", "", "auto");
+    }
+  }
+
+  async fixWorkspaceProblems() {
+    const ws = getWorkspaceRoot();
+    const allDiags = vscode.languages.getDiagnostics();
+    const lines = [];
+    const affectedFiles = [];
+    for (const [uri, diags] of allDiags) {
+      if (uri.scheme !== "file") continue;
+      const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
+      if (!rel || rel.startsWith("..")) continue;
+      const serious = diags.filter(
+        (d) =>
+          d.severity === vscode.DiagnosticSeverity.Error ||
+          d.severity === vscode.DiagnosticSeverity.Warning
+      );
+      if (serious.length === 0) continue;
+      if (!affectedFiles.includes(rel) && affectedFiles.length < MAX_ATTACHED_FILES) {
+        affectedFiles.push(rel);
+      }
+      for (const d of serious.slice(0, 12)) {
+        const sev = d.severity === vscode.DiagnosticSeverity.Error ? "ERROR" : "WARN";
+        lines.push(`- [${sev}] ${rel}:L${d.range.start.line + 1}: ${d.message}`);
+      }
+      if (lines.length >= 40) break;
+    }
+
+    if (lines.length === 0) {
+      vscode.window.showInformationMessage("No Errors or Warnings found in VS Code Problems!");
+      return;
+    }
+
+    if (!this._sidebarView && !this._rightPanel) {
+      await this.openRightPanel();
+    }
+    for (const f of affectedFiles) {
+      this._addAttachedItem({ label: f, readPath: f, isExternal: false });
+    }
+    const prompt =
+      `Sửa triệt để các lỗi/cảnh báo sau từ VS Code Problems Panel (chia sub-worker nếu nhiều file, sau đó kiểm chứng lại):\n` +
+      lines.join("\n");
+    await this.handleUserPrompt(prompt, "orchestrator", "", "auto");
+  }
+
+  async switchModelQuickPick() {
+    const choices = [
+      { label: "4 Hydrogen (Low)", model: "4 Hydrogen", effort: "Low", mode: "chat" },
+      { label: "4 Hydrogen (Medium)", model: "4 Hydrogen", effort: "Medium", mode: "chat" },
+      { label: "4 Hydrogen (High)", model: "4 Hydrogen", effort: "High", mode: "chat" },
+      { label: "4 Neon (Low)", model: "4 Neon", effort: "Low", mode: "chat" },
+      { label: "4 Neon (Medium)", model: "4 Neon", effort: "Medium", mode: "chat" },
+      { label: "4 Neon (High)", model: "4 Neon", effort: "High", mode: "chat" },
+      { label: "4 Carbon (Ultra)", model: "4 Carbon", effort: "High", mode: "chat" },
+      { label: "Task Mode • 4 Hydrogen (Remote)", model: "4 Hydrogen", effort: "Medium", mode: "task" },
+      { label: "Task Mode • 4 Neon (Remote)", model: "4 Neon", effort: "High", mode: "task" },
+    ];
+    const picked = await vscode.window.showQuickPick(choices, {
+      placeHolder: "Switch Gemini Model & Mode for all OrbitAgents Chrome workers",
+    });
+    if (!picked) return;
+    try {
+      await callOrbitPipe(
+        "set_runtime_config",
+        {
+          selected_model: picked.model,
+          thinking_level: picked.effort,
+          gemini_mode: picked.mode,
+        },
+        8000
+      );
+      vscode.window.setStatusBarMessage(`OrbitAgents switched to ${picked.label}`, 3000);
+      await this.pushStatus();
+    } catch (err) {
+      vscode.window.showErrorMessage(`Model switch failed: ${err.message}`);
+    }
   }
 
   async cancelActiveRun() {
@@ -574,7 +710,7 @@ class OrbitChatController {
   _wireWebview(webview, isRightPanel) {
     webview.onDidReceiveMessage(async (msg) => {
       if (msg.type === "refreshStatus") {
-        await this.pushStatus(false);
+        await this.pushStatus();
       } else if (msg.type === "dockRight") {
         await this.openRightPanel();
         if (!isRightPanel) {
@@ -590,6 +726,10 @@ class OrbitChatController {
         await this.clearHistory();
       } else if (msg.type === "exportMarkdown") {
         await this.exportConversationMarkdown();
+      } else if (msg.type === "switchModel") {
+        await this.switchModelQuickPick();
+      } else if (msg.type === "fixProblems") {
+        await this.fixWorkspaceProblems();
       } else if (msg.type === "pickFiles") {
         await this.pickFilesToAttach();
       } else if (msg.type === "removeFile") {
@@ -602,7 +742,16 @@ class OrbitChatController {
       } else if (msg.type === "stopRun") {
         await this.cancelActiveRun();
       } else if (msg.type === "sendPrompt") {
-        await this.handleUserPrompt(msg.text || "", msg.mode || "orchestrator", msg.verifyCmd || "");
+        await this.handleUserPrompt(
+          msg.text || "",
+          msg.mode || "orchestrator",
+          msg.verifyCmd || "",
+          msg.safetyMode === "safe" ? "staged" : "auto"
+        );
+      } else if (msg.type === "applyStaged") {
+        await this.handleApplyStaged(msg.jobId);
+      } else if (msg.type === "discardStaged") {
+        await this.handleDiscardStaged(msg.jobId);
       } else if (msg.type === "rollback") {
         await this.handleRollback(msg.jobId);
       } else if (msg.type === "openFile") {
@@ -617,6 +766,51 @@ class OrbitChatController {
         vscode.window.setStatusBarMessage("Copied code to clipboard", 2000);
       }
     });
+  }
+
+  async handleApplyStaged(jobId) {
+    if (!jobId) return;
+    try {
+      const rep = await callOrbitPipe("apply_blindbox", { job_id: jobId, dry_run: false }, 15000);
+      await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000).catch(() => {});
+      this._broadcast({
+        type: "stagedActionResult",
+        ok: true,
+        action: "applied",
+        jobId,
+        summary: rep.diff_preview || "Applied staged edits cleanly.",
+      });
+    } catch (err) {
+      this._broadcast({
+        type: "stagedActionResult",
+        ok: false,
+        action: "applied",
+        jobId,
+        error: err.message,
+      });
+    }
+  }
+
+  async handleDiscardStaged(jobId) {
+    if (!jobId) return;
+    try {
+      await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000);
+      this._broadcast({
+        type: "stagedActionResult",
+        ok: true,
+        action: "discarded",
+        jobId,
+        summary: "Discarded staged edits and released file locks.",
+      });
+    } catch (err) {
+      this._broadcast({
+        type: "stagedActionResult",
+        ok: false,
+        action: "discarded",
+        jobId,
+        error: err.message,
+      });
+    }
   }
 
   async openReviewDiff(files) {
@@ -659,14 +853,30 @@ class OrbitChatController {
 
   async openWorkspaceFile(rawPath) {
     const ws = getWorkspaceRoot();
-    const clean = String(rawPath || "")
+    let clean = String(rawPath || "")
+      .replace(/^file:\/+/i, "")
       .replace(/^[+~PR-]\s+/, "")
       .replace(/^["'`]|["'`]$/g, "")
+      .replace(/#L\d+(?:-L?\d+)?$/i, "")
       .trim();
     if (!clean) return;
-    const full = path.isAbsolute(clean) ? clean : path.join(ws, clean);
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      const doc = await vscode.workspace.openTextDocument(full);
+
+    const candidates = [
+      path.isAbsolute(clean) ? clean : path.join(ws, clean),
+      path.join(ws, "agent-workspace", clean),
+    ];
+    let hit = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!hit && !clean.includes("/") && !clean.includes("\\")) {
+      const found = await vscode.workspace.findFiles(
+        `**/${clean}`,
+        "**/{.git,node_modules,target,dist}/**",
+        1
+      );
+      if (found.length > 0) hit = found[0].fsPath;
+    }
+
+    if (hit) {
+      const doc = await vscode.workspace.openTextDocument(hit);
       await vscode.window.showTextDocument(doc, {
         viewColumn: vscode.ViewColumn.One,
         preserveFocus: false,
@@ -717,7 +927,7 @@ class OrbitChatController {
     }
   }
 
-  async handleUserPrompt(text, mode, verifyCmd) {
+  async handleUserPrompt(text, mode, verifyCmd, applyMode = "auto") {
     const prompt = text.trim();
     if (!prompt) return;
 
@@ -740,7 +950,7 @@ class OrbitChatController {
     };
     this._messages.push(userMsg);
     this._broadcast({ type: "userMessage", ...userMsg });
-    this._broadcast({ type: "busy", label: "Connecting to Lead Orchestrator..." });
+    this._broadcast({ type: "busyStart", label: "Connecting to Lead Orchestrator..." });
 
     try {
       const caps = await callOrbitPipe("list_capabilities", {}, 5000);
@@ -759,8 +969,9 @@ class OrbitChatController {
 
       if (isOrches && this._turnCount === 0) {
         this._broadcast({
-          type: "busy",
-          label: `Scanning workspace for Lead Orchestrator (${totalSlots} Chrome acc)...`,
+          type: "busyProgress",
+          stage: "scan",
+          detail: `Scanning workspace for Lead Orchestrator (${totalSlots} Chrome accounts)...`,
         });
         try {
           const scan = await callOrbitPipe(
@@ -778,11 +989,12 @@ class OrbitChatController {
 
       const subCount = Math.max(0, totalSlots - 1);
       this._broadcast({
-        type: "busy",
-        label: isOrches
+        type: "busyProgress",
+        stage: "dispatch",
+        detail: isOrches
           ? subCount > 0
-            ? `Lead Orchestrator working (+ ${subCount} parallel workers)...`
-            : "Lead Orchestrator working..."
+            ? `Lead Orchestrator active (+ ${subCount} parallel sub-workers ready)...`
+            : "Lead Orchestrator active..."
           : "Running direct Chrome worker...",
       });
 
@@ -792,6 +1004,7 @@ class OrbitChatController {
         task: fullTask,
         read_files: attachedNow.map((f) => f.readPath),
         write_files: ["*"],
+        apply_mode: applyMode,
         verify_cmd: verifyCmd.trim() || undefined,
         session_key: isOrches ? this._sessionKey : undefined,
         is_orchestrator: isOrches,
@@ -805,8 +1018,20 @@ class OrbitChatController {
           agents: [agentSpec],
         },
         430000,
-        (sock) => {
-          this._activeSocket = sock;
+        {
+          streamProgress: true,
+          onSocket: (sock) => {
+            this._activeSocket = sock;
+          },
+          onProgress: (ev) => {
+            if (!this._cancelledRun && ev && ev.detail) {
+              this._broadcast({
+                type: "busyProgress",
+                stage: ev.stage || "step",
+                detail: ev.detail,
+              });
+            }
+          },
         }
       );
       this._activeSocket = null;
@@ -826,6 +1051,9 @@ class OrbitChatController {
 
       const wsRoot = getWorkspaceRoot();
       const changeStats = collectChangeStats(wsRoot, enrichedCompleted);
+      const stagedPendingJobs = enrichedCompleted
+        .filter((j) => j.verify_status === "STAGED_PENDING_APPLY")
+        .map((j) => j.job_id);
       const combinedMarkdown = enrichedCompleted
         .map((j) => j.full_markdown || j.full_summary || "")
         .filter(Boolean)
@@ -841,6 +1069,7 @@ class OrbitChatController {
         failed: runRes.failed || [],
         markdown: combinedMarkdown,
         changeStats,
+        stagedPendingJobs,
       };
 
       if (enrichedCompleted.length > 0) {
@@ -853,7 +1082,7 @@ class OrbitChatController {
         type: "assistantResult",
         ...assistantPayload,
       });
-      await this.pushStatus(true);
+      await this.pushStatus();
     } catch (err) {
       this._activeSocket = null;
       if (this._cancelledRun) return;
@@ -872,18 +1101,19 @@ class OrbitChatController {
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
   :root {
-    --bg: #131317;
-    --surface: #1b1b22;
-    --surface-2: #23232d;
-    --border: #2c2c38;
-    --border-soft: #22222c;
+    --bg: #121118;
+    --surface: #1a1824;
+    --surface-2: #232032;
+    --border: #2e2a42;
+    --border-soft: #232033;
     --accent: #8b5cf6;
     --accent-hover: #7c3aed;
     --accent-soft: #c4b5fd;
+    --link: #6cb6ff;
     --amber: #e2b86b;
-    --text: #e6e6ee;
-    --text-soft: #b8b8c8;
-    --muted: #7d7d92;
+    --text: #eae8f3;
+    --text-soft: #bdb8cf;
+    --muted: #827c99;
     --ok: #34d399;
     --err: #f87171;
   }
@@ -895,8 +1125,9 @@ class OrbitChatController {
     background: var(--bg);
     color: var(--text);
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 13.5px;
-    line-height: 1.62;
+    font-size: 13.8px;
+    line-height: 1.66;
+    -webkit-font-smoothing: antialiased;
   }
   .app {
     display: flex;
@@ -906,7 +1137,7 @@ class OrbitChatController {
     position: relative;
   }
 
-  /* Antigravity-exact Header Bar (History | Search | Title | Menu | + | Dock) */
+  /* Antigravity Header Bar (Purple Onyx theme) */
   .topbar {
     display: flex;
     align-items: center;
@@ -914,414 +1145,136 @@ class OrbitChatController {
     gap: 4px;
     padding: 6px 8px;
     border-bottom: 1px solid var(--border-soft);
-    background: #16161b;
+    background: #161420;
     flex-shrink: 0;
   }
-  .top-left, .top-actions {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    flex-shrink: 0;
-  }
-  .title-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex: 1;
-    padding: 0 4px;
-  }
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--muted);
-    flex-shrink: 0;
-  }
-  .dot.on {
-    background: var(--ok);
-    box-shadow: 0 0 7px rgba(52, 211, 153, 0.55);
-  }
-  .conv-title {
-    font-size: 12.8px;
-    font-weight: 600;
-    color: var(--text);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .top-left, .top-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; padding: 0 4px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 7px rgba(52, 211, 153, 0.55); }
+  .conv-title { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .icon-btn {
-    background: transparent;
-    color: var(--text-soft);
-    border: 1px solid transparent;
-    border-radius: 6px;
-    width: 26px;
-    height: 26px;
-    font-size: 13px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    background: transparent; color: var(--text-soft); border: 1px solid transparent;
+    border-radius: 6px; width: 26px; height: 26px; font-size: 13px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
   }
-  .icon-btn:hover {
-    background: var(--surface-2);
-    border-color: var(--border);
-    color: var(--text);
-  }
-  .icon-btn.active {
-    background: rgba(139, 92, 246, 0.18);
-    border-color: rgba(139, 92, 246, 0.45);
-    color: var(--accent-soft);
-  }
+  .icon-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
+  .icon-btn.active { background: rgba(139, 92, 246, 0.2); border-color: rgba(139, 92, 246, 0.45); color: var(--accent-soft); }
+
   .subbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 3px 10px;
-    font-size: 11px;
+    padding: 4px 10px;
+    font-size: 11.2px;
     color: var(--muted);
-    background: #141419;
+    background: #14121d;
     border-bottom: 1px solid var(--border-soft);
     flex-shrink: 0;
   }
-  .subbar span {
+  .model-pill {
+    background: rgba(139, 92, 246, 0.14);
+    border: 1px solid rgba(139, 92, 246, 0.32);
+    color: var(--accent-soft);
+    border-radius: 12px;
+    padding: 1px 8px;
+    font-size: 11px;
+    cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    max-width: 72%;
   }
+  .model-pill:hover { background: rgba(139, 92, 246, 0.26); color: #fff; }
 
-  /* Search & History overlays */
   .search-bar {
-    display: none;
-    padding: 6px 10px;
-    background: #16161d;
-    border-bottom: 1px solid var(--border);
-    gap: 6px;
-    align-items: center;
+    display: none; padding: 6px 10px; background: #171522;
+    border-bottom: 1px solid var(--border); gap: 6px; align-items: center;
   }
   .search-bar.show { display: flex; }
   .search-bar input {
-    flex: 1;
-    background: #111116;
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 12px;
-    outline: none;
+    flex: 1; background: #100f16; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; outline: none;
   }
   .search-bar input:focus { border-color: var(--accent); }
 
   .history-drawer {
-    display: none;
-    max-height: 230px;
-    overflow-y: auto;
-    background: #17171f;
-    border-bottom: 1px solid var(--border);
-    padding: 6px 8px;
-    flex-direction: column;
-    gap: 4px;
+    display: none; max-height: 230px; overflow-y: auto; background: #171522;
+    border-bottom: 1px solid var(--border); padding: 6px 8px; flex-direction: column; gap: 4px;
   }
   .history-drawer.show { display: flex; }
   .hist-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 5px 8px;
-    border-radius: 6px;
-    cursor: pointer;
-    font-size: 12px;
-    color: var(--text-soft);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; color: var(--text-soft);
   }
   .hist-item:hover { background: var(--surface-2); color: #fff; }
   .hist-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
   .hist-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
 
   .more-menu {
-    display: none;
-    position: absolute;
-    top: 38px;
-    right: 10px;
-    background: #1c1c25;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 4px;
-    z-index: 30;
-    min-width: 175px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
-    flex-direction: column;
+    display: none; position: absolute; top: 38px; right: 10px; background: #1d1a2a;
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px; z-index: 30;
+    min-width: 185px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); flex-direction: column;
   }
   .more-menu.show { display: flex; }
   .more-menu button {
-    background: transparent;
-    border: none;
-    color: var(--text-soft);
-    text-align: left;
-    padding: 6px 10px;
-    border-radius: 5px;
-    font-size: 12px;
-    cursor: pointer;
+    background: transparent; border: none; color: var(--text-soft); text-align: left;
+    padding: 6px 10px; border-radius: 5px; font-size: 12px; cursor: pointer;
   }
   .more-menu button:hover { background: var(--surface-2); color: #fff; }
 
   /* Messages area */
   .messages {
-    flex: 1;
-    overflow-y: auto;
-    padding: 14px 14px 18px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
+    flex: 1; overflow-y: auto; padding: 15px 15px 20px;
+    display: flex; flex-direction: column; gap: 18px;
   }
   .messages::-webkit-scrollbar { width: 6px; }
-  .messages::-webkit-scrollbar-thumb { background: #2c2c38; border-radius: 3px; }
+  .messages::-webkit-scrollbar-thumb { background: #2e2a42; border-radius: 3px; }
   .hidden-search { display: none !important; }
 
-  .welcome {
-    margin: auto 0;
-    padding: 16px 8px;
-    text-align: center;
-    color: var(--text-soft);
-  }
-  .welcome h2 { margin: 0 0 6px; font-size: 16.5px; font-weight: 600; color: var(--text); }
-  .welcome p { margin: 0 auto 14px; max-width: 340px; font-size: 12px; color: var(--muted); }
+  .welcome { margin: auto 0; padding: 16px 8px; text-align: center; color: var(--text-soft); }
+  .welcome h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; color: var(--text); }
+  .welcome p { margin: 0 auto 14px; max-width: 340px; font-size: 12.2px; color: var(--muted); }
   .quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
   .quick-chip {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    color: var(--text-soft);
-    border-radius: 14px;
-    padding: 5px 10px;
-    font-size: 11.5px;
-    cursor: pointer;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text-soft);
+    border-radius: 14px; padding: 5px 11px; font-size: 11.8px; cursor: pointer;
   }
-  .quick-chip:hover { border-color: var(--accent); color: var(--text); }
+  .quick-chip:hover { border-color: var(--accent); color: #fff; background: var(--surface-2); }
 
   /* User message */
-  .user-row {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 4px;
-  }
+  .user-row { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
   .user-bubble {
-    background: #232032;
-    border: 1px solid #393159;
-    color: var(--text);
-    border-radius: 12px;
-    padding: 8px 12px;
-    max-width: 92%;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-size: 13px;
+    background: #25203a; border: 1px solid #3f3566; color: var(--text);
+    border-radius: 12px; padding: 8px 13px; max-width: 92%;
+    white-space: pre-wrap; word-break: break-word; font-size: 13.4px;
   }
   .user-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
   .mini-chip {
-    font-size: 10.8px;
-    background: #1c1a27;
-    border: 1px solid #322c4a;
-    color: var(--accent-soft);
-    border-radius: 5px;
-    padding: 1px 6px;
+    font-size: 10.8px; background: #1e1a2e; border: 1px solid #383059;
+    color: var(--accent-soft); border-radius: 5px; padding: 1px 6px;
   }
 
-  /* Assistant response */
-  .assistant-turn { display: flex; flex-direction: column; gap: 8px; }
-  .worked-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    color: var(--muted);
-    cursor: pointer;
-    user-select: none;
-    width: fit-content;
-  }
-  .worked-toggle:hover { color: var(--text-soft); }
-  .worked-details {
-    display: none;
-    background: var(--surface);
-    border: 1px solid var(--border-soft);
-    border-radius: 8px;
-    padding: 7px 10px;
-    font-size: 11.5px;
-    color: var(--text-soft);
-    flex-direction: column;
-    gap: 5px;
-  }
-  .worked-details.open { display: flex; }
-  .worker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 0; }
-
-  .md-body { color: var(--text); font-size: 13.5px; line-height: 1.65; word-break: break-word; }
-  .md-body h1, .md-body h2, .md-body h3 { margin: 12px 0 6px; font-weight: 600; color: #f3f3fa; line-height: 1.35; }
-  .md-body h1 { font-size: 16px; }
-  .md-body h2 { font-size: 14.5px; }
-  .md-body h3 { font-size: 13.5px; color: var(--accent-soft); }
-  .md-body p { margin: 5px 0 9px; }
-  .md-body ul, .md-body ol { margin: 5px 0 9px; padding-left: 19px; }
-  .md-body li { margin: 3px 0; }
-  .md-body strong { color: #ffffff; font-weight: 600; }
-  .md-body code.inline {
-    font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 12px;
-    background: #23222b;
-    color: var(--amber);
-    border: 1px solid #302e3b;
-    border-radius: 4px;
-    padding: 1px 4px;
-  }
-  .code-wrap { margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0e0e12; }
-  .code-hdr {
-    display: flex; justify-content: space-between; align-items: center;
-    padding: 4px 9px; background: #191922; border-bottom: 1px solid var(--border);
-    font-size: 11px; color: var(--muted);
-  }
-  .copy-btn {
-    background: transparent; border: 1px solid var(--border); color: var(--text-soft);
-    border-radius: 4px; padding: 1px 6px; font-size: 10.5px; cursor: pointer;
-  }
-  .copy-btn:hover { background: var(--surface-2); color: var(--text); }
-  .code-wrap pre {
-    margin: 0; padding: 9px 11px; overflow-x: auto;
-    font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; color: #dcdcf0;
-  }
-  .md-body table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px; }
-  .md-body th, .md-body td { border: 1px solid var(--border); padding: 5px 7px; text-align: left; }
-  .md-body th { background: var(--surface); color: var(--accent-soft); }
-
-  /* Antigravity-exact "N files changed +21 -32 >  [ Review ]" bar */
-  .change-card {
-    background: #18181f;
+  /* Live Activity Timeline (Antigravity real-time steps!) */
+  .live-timeline {
+    background: #171522;
     border: 1px solid var(--border);
     border-radius: 10px;
-    overflow: hidden;
-    margin-top: 2px;
-  }
-  .change-bar {
+    padding: 9px 11px;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 10px;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-soft);
   }
-  .change-left {
-    display: inline-flex;
+  .live-step {
+    display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.2px;
-    color: var(--text-soft);
-    cursor: pointer;
-    user-select: none;
-    min-width: 0;
   }
-  .change-left:hover { color: #fff; }
-  .diff-add { color: #4ade80; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
-  .diff-del { color: #f87171; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
-  .review-btn {
-    background: #22222c;
-    border: 1px solid #353546;
-    color: var(--text);
-    border-radius: 7px;
-    padding: 4px 10px;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex-shrink: 0;
-  }
-  .review-btn:hover { background: #2d2b40; border-color: var(--accent); }
-  .change-list {
-    display: none;
-    border-top: 1px solid var(--border-soft);
-    padding: 6px 8px;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .change-list.open { display: flex; }
-  .change-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 4px 6px;
-    border-radius: 6px;
-    font-size: 12px;
-    cursor: pointer;
-  }
-  .change-item:hover { background: var(--surface-2); }
-  .change-item-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    color: #7cc4fa;
-  }
-  .change-item-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ext-badge {
-    font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 9.5px;
-    font-weight: 700;
-    padding: 1px 4px;
-    border-radius: 3px;
-    background: rgba(226, 184, 107, 0.16);
-    color: var(--amber);
-    flex-shrink: 0;
-  }
-
-  /* Antigravity-exact message footer action row (Copy | Undo | Retry | Thumbs | Timestamp) */
-  .msg-footer {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-top: 2px;
-    color: var(--muted);
-    font-size: 11.5px;
-  }
-  .foot-btn {
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--muted);
-    border-radius: 5px;
-    padding: 2px 5px;
-    font-size: 12.5px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .foot-btn:hover { background: var(--surface-2); color: var(--text); }
-  .foot-btn.voted { color: var(--accent-soft); }
-  .foot-time { margin-left: 4px; font-size: 11px; color: var(--muted); }
-
-  .badge { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; }
-  .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
-  .badge.err { background: rgba(248, 113, 113, 0.14); color: var(--err); }
-  .error-box {
-    background: rgba(248, 113, 113, 0.08);
-    border: 1px solid rgba(248, 113, 113, 0.35);
-    color: #fecaca;
-    border-radius: 8px;
-    padding: 9px 11px;
-    font-size: 12px;
-  }
-
-  /* Busy progress bar */
-  .busy-bar {
-    display: none;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    font-size: 11.5px;
-    color: var(--accent-soft);
-    background: rgba(139, 92, 246, 0.08);
-    border-top: 1px solid rgba(139, 92, 246, 0.22);
-    flex-shrink: 0;
-  }
-  .busy-bar.show { display: flex; }
+  .live-step.done { color: var(--muted); }
+  .live-step.active { color: var(--accent-soft); font-weight: 500; }
   .spinner {
     width: 11px; height: 11px;
     border: 2px solid rgba(196, 181, 253, 0.28);
@@ -1332,8 +1285,161 @@ class OrbitChatController {
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Antigravity responsive composer with 10-file attachment bar */
-  .composer-wrap { padding: 8px 10px 10px; border-top: 1px solid var(--border-soft); background: #141419; flex-shrink: 0; }
+  /* Antigravity-exact Typography & Interactive Inline File Links */
+  .assistant-turn { display: flex; flex-direction: column; gap: 8px; }
+  .worked-toggle {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.8px;
+    color: var(--muted); cursor: pointer; user-select: none; width: fit-content;
+  }
+  .worked-toggle:hover { color: var(--text-soft); }
+  .worked-details {
+    display: none; background: var(--surface); border: 1px solid var(--border-soft);
+    border-radius: 8px; padding: 7px 10px; font-size: 11.8px; color: var(--text-soft);
+    flex-direction: column; gap: 5px;
+  }
+  .worked-details.open { display: flex; }
+  .worker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 0; }
+
+  .md-body { color: var(--text); font-size: 13.8px; line-height: 1.68; word-break: break-word; }
+  .md-body h1, .md-body h2, .md-body h3 { margin: 14px 0 6px; font-weight: 600; color: #f5f3ff; line-height: 1.35; }
+  .md-body h1 { font-size: 16.5px; }
+  .md-body h2 { font-size: 15px; }
+  .md-body h3 { font-size: 14px; color: var(--accent-soft); }
+  .md-body p { margin: 5px 0 10px; }
+  .md-body ul, .md-body ol { margin: 6px 0 10px; padding-left: 20px; }
+  .md-body li { margin: 4px 0; }
+  .md-body strong { color: #ffffff; font-weight: 600; }
+  .md-body blockquote {
+    margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--accent);
+    background: rgba(139, 92, 246, 0.08); border-radius: 0 6px 6px 0; color: var(--text-soft);
+  }
+  .md-body code.inline {
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 12.2px;
+    background: #23202e;
+    color: var(--amber);
+    border: 1px solid #332e44;
+    border-radius: 5px;
+    padding: 1px 5px;
+  }
+  /* Clickable Antigravity-style inline file link: 📄 implementation_plan.md */
+  .md-file-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--link);
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: none;
+    border-radius: 4px;
+    padding: 0 3px;
+  }
+  .md-file-link:hover {
+    text-decoration: underline;
+    background: rgba(108, 182, 255, 0.12);
+  }
+  /* Artifact / Document card (like Antigravity's Implementation Plan card) */
+  .artifact-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #1a1826;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 11px;
+    cursor: pointer;
+    color: var(--text);
+    font-size: 12.8px;
+    font-weight: 500;
+  }
+  .artifact-card:hover { border-color: var(--accent); background: #221e33; }
+
+  .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: #0e0d14; }
+  .code-hdr {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 4px 10px; background: #191724; border-bottom: 1px solid var(--border);
+    font-size: 11px; color: var(--muted);
+  }
+  .copy-btn {
+    background: transparent; border: 1px solid var(--border); color: var(--text-soft);
+    border-radius: 4px; padding: 1px 7px; font-size: 10.5px; cursor: pointer;
+  }
+  .copy-btn:hover { background: var(--surface-2); color: #fff; }
+  .code-wrap pre {
+    margin: 0; padding: 10px 12px; overflow-x: auto;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 12.2px; line-height: 1.54; color: #e0ddf5;
+  }
+  .tok-kw { color: #c084fc; font-weight: 500; }
+  .tok-str { color: #86efac; }
+  .tok-num { color: #f59e0b; }
+  .tok-cmt { color: #6c6782; font-style: italic; }
+
+  .md-body table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.4px; }
+  .md-body th, .md-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+  .md-body th { background: var(--surface); color: var(--accent-soft); font-weight: 600; }
+
+  /* Antigravity "N file(s) changed +A -R > [ Review ]" & Safe-Mode Approval Card */
+  .change-card { background: #181622; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-top: 2px; }
+  .change-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; }
+  .change-left { display: inline-flex; align-items: center; gap: 7px; font-size: 12.2px; color: var(--text-soft); cursor: pointer; user-select: none; min-width: 0; }
+  .change-left:hover { color: #fff; }
+  .diff-add { color: #4ade80; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
+  .diff-del { color: #f87171; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
+  .review-btn {
+    background: #232033; border: 1px solid #3a3454; color: var(--text); border-radius: 7px;
+    padding: 4px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+  }
+  .review-btn:hover { background: #312a4d; border-color: var(--accent); }
+  .change-list { display: none; border-top: 1px solid var(--border-soft); padding: 6px 8px; flex-direction: column; gap: 4px; }
+  .change-list.open { display: flex; }
+  .change-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+  .change-item:hover { background: var(--surface-2); }
+  .change-item-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--link); }
+  .change-item-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ext-badge {
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 9.5px; font-weight: 700;
+    padding: 1px 4px; border-radius: 3px; background: rgba(226, 184, 107, 0.16); color: var(--amber); flex-shrink: 0;
+  }
+
+  .approval-card {
+    background: rgba(139, 92, 246, 0.1);
+    border: 1px solid rgba(139, 92, 246, 0.42);
+    border-radius: 10px;
+    padding: 9px 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.2px;
+  }
+  .approval-btns { display: flex; gap: 6px; flex-shrink: 0; }
+  .btn-approve { background: #16a34a; color: #fff; border: none; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .btn-approve:hover { background: #15803d; }
+  .btn-discard { background: transparent; color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4); border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer; }
+  .btn-discard:hover { background: rgba(248, 113, 113, 0.16); }
+
+  .msg-footer { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--muted); font-size: 11.5px; }
+  .foot-btn {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 5px; padding: 2px 5px; font-size: 12.5px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .foot-btn:hover { background: var(--surface-2); color: var(--text); }
+  .foot-btn.voted { color: var(--accent-soft); }
+  .foot-time { margin-left: 4px; font-size: 11px; color: var(--muted); }
+
+  .badge { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; }
+  .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
+  .badge.err { background: rgba(248, 113, 113, 0.14); color: var(--err); }
+  .error-box {
+    background: rgba(248, 113, 113, 0.08); border: 1px solid rgba(248, 113, 113, 0.35);
+    color: #fecaca; border-radius: 8px; padding: 9px 11px; font-size: 12.2px;
+  }
+
+  /* Responsive Purple Onyx Composer */
+  .composer-wrap { padding: 8px 10px 10px; border-top: 1px solid var(--border-soft); background: #14121d; flex-shrink: 0; }
   .composer-box {
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
     padding: 8px 10px 7px; display: flex; flex-direction: column; gap: 6px;
@@ -1344,7 +1450,7 @@ class OrbitChatController {
   .att-count { font-size: 10.5px; color: var(--muted); margin-right: 2px; }
   .att-chip {
     display: inline-flex; align-items: center; gap: 4px;
-    background: #252236; border: 1px solid #3c3460; color: var(--accent-soft);
+    background: #25203a; border: 1px solid #3f3566; color: var(--accent-soft);
     border-radius: 6px; padding: 2px 6px; font-size: 11px;
   }
   .att-chip button { background: none; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 12px; }
@@ -1352,32 +1458,48 @@ class OrbitChatController {
   textarea {
     width: 100%; min-height: 40px; max-height: 160px; resize: none;
     background: transparent; color: var(--text); border: none; outline: none;
-    font-family: inherit; font-size: 13px; line-height: 1.45;
+    font-family: inherit; font-size: 13.2px; line-height: 1.45;
   }
   textarea::placeholder { color: var(--muted); }
   .verify-row { display: none; }
   .verify-row.show { display: flex; }
   .verify-in {
-    width: 100%; background: #14141b; color: var(--text-soft); border: 1px solid var(--border);
+    width: 100%; background: #12101a; color: var(--text-soft); border: 1px solid var(--border);
     border-radius: 6px; padding: 4px 8px; font-size: 11.5px; outline: none;
   }
   .verify-in:focus { border-color: var(--accent); }
-  .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-  .composer-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
+  .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; }
+  .composer-left { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 1; }
   .tool-btn {
     background: transparent; border: 1px solid transparent; color: var(--text-soft);
-    border-radius: 6px; width: 26px; height: 26px; font-size: 14px; cursor: pointer;
+    border-radius: 6px; width: 25px; height: 25px; font-size: 13.5px; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
   .tool-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
-  .tool-btn.active { background: rgba(139, 92, 246, 0.18); border-color: rgba(139, 92, 246, 0.45); color: var(--accent-soft); }
+  .tool-btn.active { background: rgba(139, 92, 246, 0.2); border-color: rgba(139, 92, 246, 0.45); color: var(--accent-soft); }
   select.mode-sel {
     background: transparent; color: var(--text-soft); border: 1px solid transparent;
-    border-radius: 6px; padding: 3px 5px; font-size: 11.5px; outline: none; cursor: pointer;
-    min-width: 0; max-width: 100%; text-overflow: ellipsis;
+    border-radius: 6px; padding: 3px 4px; font-size: 11.2px; outline: none; cursor: pointer;
+    min-width: 0; max-width: 120px; text-overflow: ellipsis;
   }
   select.mode-sel:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
-  select.mode-sel option { background: #1b1b22; color: #e6e6ee; }
+  select.mode-sel option { background: #1a1824; color: #eae8f3; }
+  .safety-pill {
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.32);
+    color: var(--ok);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .safety-pill.safe {
+    background: rgba(226, 184, 107, 0.14);
+    border-color: rgba(226, 184, 107, 0.4);
+    color: var(--amber);
+  }
   .action-btn {
     width: 28px; height: 28px; border-radius: 50%; border: none;
     background: var(--accent); color: #fff; font-size: 14px; font-weight: 700;
@@ -1411,6 +1533,8 @@ class OrbitChatController {
   </div>
 
   <div id="moreMenu" class="more-menu">
+    <button id="menuModel">Switch Gemini Model / Mode...</button>
+    <button id="menuFix">Fix Workspace Problems (Diagnostics)</button>
     <button id="menuExport">Export Chat as Markdown</button>
     <button id="menuRefresh">Refresh Connection</button>
     <button id="menuClearHist">Clear Saved History</button>
@@ -1424,25 +1548,20 @@ class OrbitChatController {
   <div id="historyDrawer" class="history-drawer"></div>
 
   <div class="subbar">
-    <span id="statusText">Connecting to OrbitAgents...</span>
+    <button id="modelPill" class="model-pill" title="Click to switch Gemini model & effort for all Chrome workers">Connecting...</button>
     <span id="wsText"></span>
   </div>
 
   <div id="messages" class="messages">
     <div id="welcome" class="welcome">
       <h2>OrbitAgents</h2>
-      <p>Persistent Lead Orchestrator + parallel Chrome Sub-Workers with terminal commands, Autonomous CRUD, Review Diff &amp; 1-click Undo.</p>
+      <p>Persistent Lead Orchestrator + parallel Chrome Sub-Workers with live progress, Review Diff, Diagnostics &amp; 1-click Undo.</p>
       <div class="quick-chips">
         <button class="quick-chip" data-q="Hãy chia các file trong dự án cho các sub-worker đọc song song rồi tổng hợp chi tiết cấu trúc và chức năng từng file">Phân tích song song dự án</button>
         <button class="quick-chip" data-q="Review codebase hiện tại, tìm bug tiềm ẩn và đề xuất phương án sửa">Review &amp; tìm lỗi</button>
         <button class="quick-chip" data-q="Tạo file README.md chuyên nghiệp mô tả đầy đủ kiến trúc và cách sử dụng dự án này">Tạo README.md</button>
       </div>
     </div>
-  </div>
-
-  <div id="busyBar" class="busy-bar">
-    <span class="spinner"></span>
-    <span id="busyLabel">Working...</span>
   </div>
 
   <div class="composer-wrap">
@@ -1455,11 +1574,13 @@ class OrbitChatController {
       <div class="composer-footer">
         <div class="composer-left">
           <button id="attachBtn" class="tool-btn" title="Attach any file(s) — up to 10 files">＋</button>
-          <select id="mode" class="mode-sel" title="Agent Mode">
-            <option value="orchestrator">Lead Orchestrator</option>
-            <option value="direct">Fast Direct (1 Worker)</option>
-          </select>
+          <button id="fixDiagBtn" class="tool-btn" title="Fix VS Code Problems (Errors & Warnings)">🩺</button>
           <button id="verifyToggle" class="tool-btn" title="Toggle Verify Command">⌘</button>
+          <select id="mode" class="mode-sel" title="Agent Mode">
+            <option value="orchestrator">Orchestrator</option>
+            <option value="direct">Direct (1)</option>
+          </select>
+          <button id="safetyPill" class="safety-pill" title="Turbo: auto-apply CRUD edits with backup | Safe: review & approve before writing to disk">Turbo</button>
         </div>
         <button id="actionBtn" class="action-btn" title="Send (Enter)">↑</button>
       </div>
@@ -1473,16 +1594,16 @@ class OrbitChatController {
   const promptEl = document.getElementById("prompt");
   const actionBtn = document.getElementById("actionBtn");
   const modeEl = document.getElementById("mode");
+  const safetyPill = document.getElementById("safetyPill");
   const verifyEl = document.getElementById("verifyCmd");
   const verifyRow = document.getElementById("verifyRow");
   const verifyToggle = document.getElementById("verifyToggle");
   const attachBtn = document.getElementById("attachBtn");
+  const fixDiagBtn = document.getElementById("fixDiagBtn");
   const attachedRow = document.getElementById("attachedRow");
-  const busyBar = document.getElementById("busyBar");
-  const busyLabel = document.getElementById("busyLabel");
   const dotEl = document.getElementById("dot");
   const convTitleEl = document.getElementById("convTitle");
-  const statusText = document.getElementById("statusText");
+  const modelPill = document.getElementById("modelPill");
   const wsText = document.getElementById("wsText");
   const historyBtn = document.getElementById("historyBtn");
   const historyDrawer = document.getElementById("historyDrawer");
@@ -1492,11 +1613,21 @@ class OrbitChatController {
   const moreBtn = document.getElementById("moreBtn");
   const moreMenu = document.getElementById("moreMenu");
   let isBusy = false;
+  let safetyMode = "turbo"; // "turbo" | "safe"
+  let liveTimelineEl = null;
 
   const dockBtn = document.getElementById("dockRightBtn");
   if (dockBtn) dockBtn.onclick = () => vscode.postMessage({ type: "dockRight" });
   document.getElementById("newChatBtn").onclick = () => vscode.postMessage({ type: "newChat" });
   attachBtn.onclick = () => vscode.postMessage({ type: "pickFiles" });
+  fixDiagBtn.onclick = () => vscode.postMessage({ type: "fixProblems" });
+  modelPill.onclick = () => vscode.postMessage({ type: "switchModel" });
+
+  safetyPill.onclick = () => {
+    safetyMode = safetyMode === "turbo" ? "safe" : "turbo";
+    safetyPill.textContent = safetyMode === "turbo" ? "Turbo" : "Safe";
+    safetyPill.classList.toggle("safe", safetyMode === "safe");
+  };
 
   historyBtn.onclick = () => {
     const on = historyDrawer.classList.toggle("show");
@@ -1516,11 +1647,10 @@ class OrbitChatController {
   };
   searchInput.addEventListener("input", () => applySearchFilter(searchInput.value));
 
-  moreBtn.onclick = (e) => {
-    e.stopPropagation();
-    moreMenu.classList.toggle("show");
-  };
+  moreBtn.onclick = (e) => { e.stopPropagation(); moreMenu.classList.toggle("show"); };
   document.addEventListener("click", () => moreMenu.classList.remove("show"));
+  document.getElementById("menuModel").onclick = () => vscode.postMessage({ type: "switchModel" });
+  document.getElementById("menuFix").onclick = () => vscode.postMessage({ type: "fixProblems" });
   document.getElementById("menuExport").onclick = () => vscode.postMessage({ type: "exportMarkdown" });
   document.getElementById("menuRefresh").onclick = () => vscode.postMessage({ type: "refreshStatus" });
   document.getElementById("menuClearHist").onclick = () => vscode.postMessage({ type: "clearHistory" });
@@ -1549,12 +1679,8 @@ class OrbitChatController {
   function applySearchFilter(query) {
     const q = String(query || "").trim().toLowerCase();
     messagesEl.querySelectorAll(".user-row, .assistant-turn").forEach((el) => {
-      if (!q) {
-        el.classList.remove("hidden-search");
-      } else {
-        const hit = (el.textContent || "").toLowerCase().includes(q);
-        el.classList.toggle("hidden-search", !hit);
-      }
+      if (!q) el.classList.remove("hidden-search");
+      else el.classList.toggle("hidden-search", !(el.textContent || "").toLowerCase().includes(q));
     });
   }
 
@@ -1589,6 +1715,15 @@ class OrbitChatController {
     return parts.length > 1 ? parts.pop().toUpperCase().slice(0, 4) : "FILE";
   }
 
+  function highlightCode(raw) {
+    let s = escHtml(raw);
+    s = s.replace(/(\\/\\/[^\\n]*|--[^\\n]*|#[^\\n]*)/g, '<span class="tok-cmt">$1</span>');
+    s = s.replace(/(&quot;[^&\\n]*?&quot;|'[^'\\n]*?')/g, '<span class="tok-str">$1</span>');
+    s = s.replace(/\\b(function|local|const|let|var|return|async|await|if|else|for|while|end|then|class|struct|enum|impl|pub|fn|def|import|export|from|try|catch|true|false|null|nil|None)\\b/g, '<span class="tok-kw">$1</span>');
+    s = s.replace(/\\b(\\d+(?:\\.\\d+)?)\\b/g, '<span class="tok-num">$1</span>');
+    return s;
+  }
+
   function renderMarkdown(md) {
     const codeBlocks = [];
     let src = String(md || "").replace(/\\r\\n/g, "\\n");
@@ -1612,8 +1747,21 @@ class OrbitChatController {
     };
 
     const inlineFormat = (line) => {
+      // Markdown links [text](path) -> clickable Antigravity file links!
       let out = escHtml(line);
-      out = out.replace(/\`([^\`]+)\`/g, '<code class="inline">$1</code>');
+      out = out.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, (_, label, href) => {
+        if (/^https?:\\/\\//i.test(href)) {
+          return '<a class="md-file-link" href="' + href + '">' + label + "</a>";
+        }
+        return '<span class="md-file-link" data-open-file="' + href + '">📄 ' + label + "</span>";
+      });
+      // Inline code — clickable file pill if it looks like a filename, warm amber code pill otherwise
+      out = out.replace(/\`([^\`]+)\`/g, (_, code) => {
+        if (/^[a-zA-Z0-9_./\\\\-]+\\.(lua|ts|tsx|js|jsx|rs|py|json|toml|md|html|css|txt|ps1|sh|yaml|yml|cs)$/i.test(code.trim()) && !code.includes(" ")) {
+          return '<span class="md-file-link" data-open-file="' + code.trim() + '">📄 ' + code.trim() + "</span>";
+        }
+        return '<code class="inline">' + code + "</code>";
+      });
       out = out.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
       out = out.replace(/(^|[^*])\\*([^*]+)\\*(?!\\*)/g, "$1<em>$2</em>");
       return out;
@@ -1630,12 +1778,18 @@ class OrbitChatController {
           '<div class="code-wrap">' +
             '<div class="code-hdr"><span>' + escHtml(block.lang) + '</span>' +
             '<button class="copy-btn" data-code-b64="' + b64 + '">Copy</button></div>' +
-            '<pre><code>' + escHtml(block.code) + '</code></pre>' +
+            '<pre><code>' + highlightCode(block.code) + '</code></pre>' +
           '</div>';
         continue;
       }
 
       if (!trimmed) { closeLists(); continue; }
+
+      if (trimmed.startsWith("> ")) {
+        closeLists();
+        html += "<blockquote>" + inlineFormat(trimmed.slice(2)) + "</blockquote>";
+        continue;
+      }
 
       if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
         const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
@@ -1695,20 +1849,46 @@ class OrbitChatController {
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 
-  function setBusy(busy, label) {
+  function clearLiveTimeline() {
+    if (liveTimelineEl) {
+      liveTimelineEl.remove();
+      liveTimelineEl = null;
+    }
+  }
+
+  function addLiveStep(detail) {
+    hideWelcome();
+    if (!liveTimelineEl) {
+      liveTimelineEl = document.createElement("div");
+      liveTimelineEl.className = "live-timeline";
+      messagesEl.appendChild(liveTimelineEl);
+    }
+    // Mark previous active step as done
+    liveTimelineEl.querySelectorAll(".live-step.active").forEach((el) => {
+      el.classList.remove("active");
+      el.classList.add("done");
+      const sp = el.querySelector(".spinner");
+      if (sp) sp.outerHTML = "<span>✓</span>";
+    });
+    const row = document.createElement("div");
+    row.className = "live-step active";
+    row.innerHTML = '<span class="spinner"></span><span>' + escHtml(detail) + "</span>";
+    liveTimelineEl.appendChild(row);
+    scrollBottom();
+  }
+
+  function setBusy(busy) {
     isBusy = busy;
-    busyBar.classList.toggle("show", busy);
-    if (label) busyLabel.textContent = label;
     if (busy) {
       actionBtn.classList.add("stop");
       actionBtn.textContent = "■";
       actionBtn.title = "Stop running task";
     } else {
+      clearLiveTimeline();
       actionBtn.classList.remove("stop");
       actionBtn.textContent = "↑";
       actionBtn.title = "Send (Enter)";
     }
-    scrollBottom();
   }
 
   function renderUserMessage(msg) {
@@ -1812,9 +1992,42 @@ class OrbitChatController {
         setTimeout(() => { btn.textContent = "Copy"; }, 1500);
       };
     });
+    mdContainer.querySelectorAll("[data-open-file]").forEach((lnk) => {
+      lnk.onclick = () => {
+        vscode.postMessage({ type: "openFile", path: lnk.getAttribute("data-open-file") });
+      };
+    });
     turn.appendChild(mdContainer);
 
-    // Antigravity-exact "N file(s) changed +A -R >   [ Review ]" bar!
+    // Safe Mode Staged Approval Gate ([ ✓ Apply Changes ] [ ✕ Discard ])
+    const stagedIds = msg.stagedPendingJobs || [];
+    stagedIds.forEach((jid) => {
+      const appCard = document.createElement("div");
+      appCard.className = "approval-card";
+      appCard.innerHTML = '<span>🛡️ Safe Mode: Review &amp; approve staged file edits?</span>';
+      const btns = document.createElement("div");
+      btns.className = "approval-btns";
+      const okBtn = document.createElement("button");
+      okBtn.className = "btn-approve";
+      okBtn.textContent = "✓ Apply";
+      okBtn.onclick = () => {
+        vscode.postMessage({ type: "applyStaged", jobId: jid });
+        appCard.remove();
+      };
+      const noBtn = document.createElement("button");
+      noBtn.className = "btn-discard";
+      noBtn.textContent = "✕ Discard";
+      noBtn.onclick = () => {
+        vscode.postMessage({ type: "discardStaged", jobId: jid });
+        appCard.remove();
+      };
+      btns.appendChild(okBtn);
+      btns.appendChild(noBtn);
+      appCard.appendChild(btns);
+      turn.appendChild(appCard);
+    });
+
+    // Antigravity "N file(s) changed +A -R >   [ 📄 Review ]" bar
     const stats = msg.changeStats || { files: [], totalAdded: 0, totalRemoved: 0 };
     if (stats.files && stats.files.length > 0) {
       const card = document.createElement("div");
@@ -1870,7 +2083,7 @@ class OrbitChatController {
       turn.appendChild(card);
     }
 
-    // Antigravity-exact message footer action row (Copy | Undo | Retry | 👍 | 👎 | Timestamp)
+    // Message footer action row
     const footer = document.createElement("div");
     footer.className = "msg-footer";
 
@@ -1907,6 +2120,7 @@ class OrbitChatController {
             text: msg.promptText,
             mode: modeEl.value,
             verifyCmd: verifyEl.value,
+            safetyMode,
           });
         }
       };
@@ -1916,11 +2130,9 @@ class OrbitChatController {
     const upBtn = document.createElement("button");
     upBtn.className = "foot-btn";
     upBtn.textContent = "👍";
-    upBtn.title = "Good response";
     const downBtn = document.createElement("button");
     downBtn.className = "foot-btn";
     downBtn.textContent = "👎";
-    downBtn.title = "Needs improvement";
     upBtn.onclick = () => { upBtn.classList.toggle("voted"); downBtn.classList.remove("voted"); };
     downBtn.onclick = () => { downBtn.classList.toggle("voted"); upBtn.classList.remove("voted"); };
     footer.appendChild(upBtn);
@@ -1951,6 +2163,7 @@ class OrbitChatController {
       text,
       mode: modeEl.value,
       verifyCmd: verifyEl.value,
+      safetyMode,
     });
   }
 
@@ -1972,14 +2185,15 @@ class OrbitChatController {
         const slots = msg.caps.total_slots || 0;
         const subs = Math.max(0, slots - 1);
         const model = msg.caps.selected_model || msg.caps.active_model || "Gemini";
-        statusText.textContent =
-          slots >= 2
-            ? "1 Lead + " + subs + " Workers • " + model
-            : slots + " Chrome acc • " + model;
+        modelPill.textContent =
+          (slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " acc") + " • " + model + " ▾";
       } else {
         dotEl.classList.remove("on");
-        statusText.textContent = "OFFLINE — waiting for OrbitAgents.exe...";
+        modelPill.textContent = "OFFLINE — waiting for OrbitAgents.exe";
       }
+    } else if (msg.type === "prefillPrompt") {
+      promptEl.value = msg.text || "";
+      promptEl.focus();
     } else if (msg.type === "historyList") {
       const items = msg.items || [];
       historyDrawer.innerHTML = "";
@@ -2042,8 +2256,11 @@ class OrbitChatController {
     } else if (msg.type === "userMessage") {
       renderUserMessage(msg);
       scrollBottom();
-    } else if (msg.type === "busy") {
-      setBusy(true, msg.label);
+    } else if (msg.type === "busyStart") {
+      setBusy(true);
+      addLiveStep(msg.label || "Working...");
+    } else if (msg.type === "busyProgress") {
+      addLiveStep(msg.detail || "Working...");
     } else if (msg.type === "assistantError") {
       hideWelcome();
       setBusy(false);
@@ -2055,6 +2272,14 @@ class OrbitChatController {
     } else if (msg.type === "assistantResult") {
       setBusy(false);
       renderAssistantTurn(msg);
+      scrollBottom();
+    } else if (msg.type === "stagedActionResult") {
+      const box = document.createElement("div");
+      box.className = msg.ok ? "worked-details open" : "error-box";
+      box.textContent = msg.ok
+        ? (msg.action === "applied" ? "✓ " : "✕ ") + msg.summary
+        : "Action failed: " + msg.error;
+      messagesEl.appendChild(box);
       scrollBottom();
     } else if (msg.type === "rollbackResult") {
       const box = document.createElement("div");
@@ -2094,6 +2319,12 @@ function activate(context) {
     ),
     vscode.commands.registerCommand("orbitagents.newChat", () =>
       controller.resetConversation()
+    ),
+    vscode.commands.registerCommand("orbitagents.askSelection", () =>
+      controller.askAboutSelection()
+    ),
+    vscode.commands.registerCommand("orbitagents.fixProblems", () =>
+      controller.fixWorkspaceProblems()
     )
   );
 

@@ -178,6 +178,12 @@ impl WorkerTransport for NoopTransport {
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
     JobUpdated { job_id: String, status: JobStatus },
+    JobProgress {
+        job_id: String,
+        session_id: Option<String>,
+        stage: String,
+        detail: String,
+    },
     SlotUpdated { slot_id: String, state: SlotState },
     SlotQuarantined { slot_id: String, reason: String },
 }
@@ -735,11 +741,22 @@ impl Broker {
                 write_intent: task.write_files,
             };
 
+            let effective_instruction = if spec.is_orchestrator {
+                let mem = crud::load_project_memory_context(&canon_ws);
+                if mem.is_empty() {
+                    task.instruction
+                } else {
+                    format!("{mem}{}", task.instruction)
+                }
+            } else {
+                task.instruction
+            };
+
             let job_dir = match self.packager.package_job_in_dir(
                 &canon_ws,
                 &target_job_dir,
                 &envelope,
-                &task.instruction,
+                &effective_instruction,
                 &raw_target_files,
             ) {
                 Ok(dir) => dir,
@@ -1137,6 +1154,111 @@ impl Broker {
                 status: JobStatus::Queued,
             });
         }
+    }
+
+    pub async fn prewarm_slots(self: &Arc<Self>, max_count: usize) -> usize {
+        let cfg = self.config.get();
+        if !cfg.system.master_switch {
+            return 0;
+        }
+        let launcher = self.current_launcher();
+        let allow_auto = cfg.system.auto_launch_chrome && launcher.can_launch();
+        let mut wakes: Vec<(String, String)> = Vec::new();
+        let mut launches: Vec<SlotRuntime> = Vec::new();
+        {
+            let mut guard = self.state.lock().await;
+            let mut ready = 0usize;
+            for slot in guard.slots.values() {
+                if slot.enabled && matches!(slot.state, SlotState::Idle | SlotState::Busy | SlotState::Waking) {
+                    ready += 1;
+                }
+            }
+            if ready >= max_count {
+                return ready;
+            }
+            let mut need = max_count.saturating_sub(ready);
+            for slot in guard.slots.values_mut() {
+                if need == 0 {
+                    break;
+                }
+                if !slot.enabled {
+                    continue;
+                }
+                if slot.state == SlotState::Hibernated {
+                    slot.state = SlotState::Waking;
+                    wakes.push((slot.slot_id.clone(), slot.target_url.clone()));
+                    need -= 1;
+                } else if slot.state == SlotState::Offline && allow_auto {
+                    slot.state = SlotState::Waking;
+                    slot.last_heartbeat = Some(Utc::now());
+                    launches.push(slot.clone());
+                    need -= 1;
+                }
+            }
+        }
+        let started = wakes.len() + launches.len();
+        for (sid, url) in wakes {
+            let _ = self.transport.send_wake_tab(&sid, &url).await;
+        }
+        for snap in launches {
+            let l = Arc::clone(&launcher);
+            tokio::spawn(async move {
+                let _ = l.launch_slot(&snap).await;
+            });
+        }
+        started
+    }
+
+    pub async fn set_runtime_settings(
+        self: &Arc<Self>,
+        selected_model: Option<String>,
+        thinking_level: Option<String>,
+        gemini_mode: Option<String>,
+        hide_chrome_windows: Option<bool>,
+    ) -> Result<serde_json::Value, String> {
+        let mut updated_model = false;
+        let mut updated_hide: Option<(bool, i32, i32)> = None;
+        let snapshot = self
+            .config
+            .update_system(|sys| {
+                if let Some(m) = selected_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    sys.selected_model = m.to_string();
+                    updated_model = true;
+                }
+                if let Some(t) = thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    sys.thinking_level = t.to_string();
+                    updated_model = true;
+                }
+                if let Some(gm) = gemini_mode.as_deref().map(str::trim) {
+                    if gm.eq_ignore_ascii_case("task") {
+                        sys.gemini_session_mode = crate::config::GeminiSessionMode::Task;
+                        updated_model = true;
+                    } else if gm.eq_ignore_ascii_case("chat") {
+                        sys.gemini_session_mode = crate::config::GeminiSessionMode::Chat;
+                        updated_model = true;
+                    }
+                }
+                if let Some(h) = hide_chrome_windows {
+                    sys.hide_chrome_windows = h;
+                    updated_hide = Some((h, sys.window_width, sys.window_height));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        if let Some((h, w, ht)) = updated_hide {
+            crate::desktop::virtual_desktop::VirtualDesktopManager::set_all_gemini_windows_hidden(
+                h, w, ht,
+            );
+        }
+        if updated_model {
+            let eff = snapshot.system.effective_global_model();
+            let _ = self.broadcast_selected_model(&eff).await;
+        }
+        Ok(serde_json::json!({
+            "selected_model": snapshot.system.effective_global_model(),
+            "gemini_mode": snapshot.system.gemini_session_mode.as_str(),
+            "hide_chrome_windows": snapshot.system.hide_chrome_windows,
+        }))
     }
 
     pub async fn reset_session(self: &Arc<Self>, session_key: &str) -> bool {
@@ -1669,6 +1791,12 @@ impl Broker {
                 || artifact_str.contains("<list_dir path=")
                 || artifact_str.contains("<grep_search query=")
                 || artifact_str.contains("<run_cmd cmd=")
+                || artifact_str.contains("<find_files")
+                || artifact_str.contains("<file_outline")
+                || artifact_str.contains("<git_status")
+                || artifact_str.contains("<git_diff")
+                || artifact_str.contains("<web_fetch")
+                || artifact_str.contains("<save_memory")
                 || artifact_str.contains("<spawn_worker")
             {
                 "request"
@@ -1691,6 +1819,22 @@ impl Broker {
                 if meta.tool_turns < sys_cfg.max_worker_tool_turns {
                     match crud::parse_blindbox_requests(&artifact_str) {
                         Ok(reqs) => {
+                            let local_tool_count = reqs
+                                .iter()
+                                .filter(|r| !matches!(r, crud::WorkerContextRequest::SpawnWorker { .. }))
+                                .count();
+                            if local_tool_count > 0 {
+                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                    job_id: job_id.to_string(),
+                                    session_id: meta.session_id.clone(),
+                                    stage: "tool_exec".into(),
+                                    detail: format!(
+                                        "Turn {} • Running {} local tool(s)...",
+                                        meta.tool_turns + 1,
+                                        local_tool_count
+                                    ),
+                                });
+                            }
                             let mut context_block = crud::fulfill_worker_requests_async(
                                 &meta.workspace_root,
                                 &reqs,
@@ -1721,6 +1865,20 @@ impl Broker {
                                     .collect();
 
                             if !spawn_reqs.is_empty() {
+                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                    job_id: job_id.to_string(),
+                                    session_id: meta.session_id.clone(),
+                                    stage: "subworkers_dispatched".into(),
+                                    detail: format!(
+                                        "Delegated {} parallel sub-worker(s): {}",
+                                        spawn_reqs.len(),
+                                        spawn_reqs
+                                            .iter()
+                                            .map(|s| s.0.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                });
                                 // Keep Lead Orchestrator's heartbeat fresh while sub-workers execute
                                 {
                                     let mut guard = self.state.lock().await;
@@ -1839,6 +1997,16 @@ impl Broker {
                                                         m.sub_applied_files.extend(all_sub_files);
                                                     }
                                                 }
+                                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                                    job_id: job_id.to_string(),
+                                                    session_id: meta.session_id.clone(),
+                                                    stage: "subworkers_done".into(),
+                                                    detail: format!(
+                                                        "Sub-workers finished ({}/{} completed) — Lead Orchestrator synthesizing...",
+                                                        aw.completed.len(),
+                                                        sub_ids.len()
+                                                    ),
+                                                });
                                                 sub_out
                                             }
                                             Err(err) => format!(
@@ -2354,6 +2522,11 @@ impl Broker {
             }
             let active = slot.active_job_id.take();
             let jid_out = job_id.map(str::to_string).or(active);
+            // Auto-Quota Failover: unpin any persistent Lead Orchestrator session attached to this quarantined slot
+            // so requeue_or_fail_job seamlessly migrates the conversation to the next highest-quota Chrome account!
+            guard
+                .pinned_sessions
+                .retain(|_, (pinned_sid, _)| pinned_sid != slot_id);
             if reason == "RATE_LIMITED" {
                 self.persist_quota_snapshot(&guard.slots);
             }
