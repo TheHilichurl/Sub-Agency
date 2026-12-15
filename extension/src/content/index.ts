@@ -14,7 +14,11 @@ import {
   WorkerDomAdapter,
   compileSelectorProfile,
 } from "./domAdapter";
-import { attachContextFiles, injectAndSubmitPrompt } from "./injector";
+import {
+  attachContextFiles,
+  formatContextFilesForPrompt,
+  injectAndSubmitPrompt,
+} from "./injector";
 
 export type ContentJobResponse =
   | {
@@ -86,10 +90,14 @@ export async function executeWorkerJob(
       await adapter.selectModel(cmd.selected_model);
     }
     attachContextFiles(adapter, cmd.context_payloads ?? [], win);
+    const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
+    const fullInstruction = contextBlock
+      ? `${contextBlock}${cmd.instruction_text ?? ""}`
+      : cmd.instruction_text ?? "";
     const wrappedPrompt = buildWorkerPrompt(
       cmd.job_id,
       cmd.delimiter_nonce,
-      cmd.instruction_text ?? "",
+      fullInstruction,
       {
         crudEnabled: cmd.crud_enabled,
         writeFiles: cmd.write_files,

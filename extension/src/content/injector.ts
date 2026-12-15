@@ -28,6 +28,38 @@ export function base64ToBytes(base64: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+export function formatContextFilesForPrompt(payloads: ContextFilePayload[]): string {
+  if (!payloads || payloads.length === 0) return "";
+  const decoder = typeof TextDecoder === "function" ? new TextDecoder("utf-8", { fatal: false }) : null;
+  const sections: string[] = [];
+  for (const item of payloads) {
+    try {
+      const bytes = base64ToBytes(item.content_base64);
+      // Skip obvious binary payloads (NUL byte in first 512 bytes)
+      let isBinary = false;
+      const probeLen = Math.min(bytes.length, 512);
+      for (let i = 0; i < probeLen; i++) {
+        if (bytes[i] === 0) {
+          isBinary = true;
+          break;
+        }
+      }
+      if (isBinary) continue;
+      let text = "";
+      if (decoder) {
+        text = decoder.decode(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+      }
+      sections.push(`<<<FILE path="${item.path}">>>\n${text}\n<<<END_FILE>>>`);
+    } catch {
+      // ignore malformed payload
+    }
+  }
+  if (sections.length === 0) return "";
+  return `[ATTACHED CONTEXT FILES — READ-ONLY SNAPSHOT]\n${sections.join("\n\n")}\n\n`;
+}
+
 export function attachContextFiles(
   adapter: WorkerDomAdapter,
   payloads: ContextFilePayload[],
