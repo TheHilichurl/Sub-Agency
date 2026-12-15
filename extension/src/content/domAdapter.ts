@@ -809,8 +809,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
       const afterBaseText = (this.getActiveModelName() ?? current).toLowerCase();
       if (
-        baseKind === "neon" &&
-        afterBaseText.includes("neon") &&
+        ((baseKind === "neon" && afterBaseText.includes("neon")) ||
+          (baseKind === "hydrogen" && afterBaseText.includes("hydrogen"))) &&
         matchesEffortWord(afterBaseText, effort)
       ) {
         verifiedEffort = formatEffort(effort);

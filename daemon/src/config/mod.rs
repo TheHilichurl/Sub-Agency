@@ -214,6 +214,10 @@ impl SystemConfig {
             return "4 Neon".to_string();
         }
         if base.eq_ignore_ascii_case("4 hydrogen") || base.eq_ignore_ascii_case("hydrogen") {
+            let lvl = self.thinking_level.trim();
+            if !lvl.is_empty() {
+                return format!("4 Hydrogen ({lvl})");
+            }
             return "4 Hydrogen".to_string();
         }
         if base.eq_ignore_ascii_case("4 carbon") || base.eq_ignore_ascii_case("carbon") {

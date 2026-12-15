@@ -1468,7 +1468,8 @@ impl RunningState {
                                         }
 
                                         if self.snapshot.gemini_session_mode == GeminiSessionMode::Chat
-                                            && chosen_model.eq_ignore_ascii_case("4 neon")
+                                            && (chosen_model.eq_ignore_ascii_case("4 neon")
+                                                || chosen_model.eq_ignore_ascii_case("4 hydrogen"))
                                         {
                                             ui.add_space(4.0);
                                             ui.label(
@@ -1493,7 +1494,7 @@ impl RunningState {
                                             if chosen_effort != self.snapshot.thinking_level {
                                                 match self
                                                     .svc
-                                                    .set_selected_model_and_effort("4 Neon", &chosen_effort)
+                                                    .set_selected_model_and_effort(&chosen_model, &chosen_effort)
                                                 {
                                                     Ok(_) => {
                                                         self.toast =
