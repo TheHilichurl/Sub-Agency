@@ -31,15 +31,28 @@ function resolveOrbitInstallRoot() {
 
 function resolveOrbitExePath() {
   const root = resolveOrbitInstallRoot();
-  const candidates = [];
-  if (root) {
-    candidates.push(path.join(root, "OrbitAgents.exe"));
-    candidates.push(path.join(root, "Sub-Agents_Bridge.exe"));
+  const dirs = [];
+  if (root) dirs.push(root);
+  for (const d of ["C:\\OrbitAgents", "C:\\SubAgentsBridge"]) {
+    if (!dirs.includes(d)) dirs.push(d);
   }
-  candidates.push("C:\\OrbitAgents\\OrbitAgents.exe");
-  candidates.push("C:\\SubAgentsBridge\\OrbitAgents.exe");
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return { exePath: c, dataDir: root || path.dirname(c) };
+  for (const d of dirs) {
+    if (!fs.existsSync(d)) continue;
+    const direct = path.join(d, "OrbitAgents.exe");
+    if (fs.existsSync(direct)) return { exePath: direct, dataDir: root || d };
+    try {
+      const versioned = fs
+        .readdirSync(d)
+        .filter((f) => /^OrbitAgents_v.*\.exe$/i.test(f))
+        .map((f) => {
+          const full = path.join(d, f);
+          return { full, mtime: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+      if (versioned.length > 0) return { exePath: versioned[0].full, dataDir: root || d };
+    } catch {}
+    const legacy = path.join(d, "Sub-Agents_Bridge.exe");
+    if (fs.existsSync(legacy)) return { exePath: legacy, dataDir: root || d };
   }
   return null;
 }
@@ -116,9 +129,9 @@ function shutdownOrbitIfUnusedByAntigravity(sessionKey) {
       } catch {}
     }
     const ps =
-      "$shims = Get-CimInstance Win32_Process -Filter \"Name='OrbitAgents.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*--mcp-shim*' }; " +
+      "$shims = Get-CimInstance Win32_Process -Filter \"Name LIKE 'OrbitAgents%.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*--mcp-shim*' }; " +
       "if (-not $shims) { " +
-      "Get-CimInstance Win32_Process -Filter \"Name='OrbitAgents.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } " +
+      "Get-CimInstance Win32_Process -Filter \"Name LIKE 'OrbitAgents%.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } " +
       "}";
     const child = cp.spawn("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
       detached: true,
@@ -2670,7 +2683,9 @@ class OrbitChatController {
         else if (/\\(high\\)/i.test(rawModel)) geminiEffortSel.value = "High";
         syncEffortVisibility();
         renderModelQuota(msg.caps);
-        poolTag.textContent = slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " Chrome acc";
+        const verTag = msg.caps.app_version ? "v" + msg.caps.app_version + " • " : "";
+        poolTag.textContent = verTag + (slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " Chrome acc");
+        poolTag.title = msg.caps.app_version ? "OrbitAgents v" + msg.caps.app_version : "OrbitAgents";
       } else {
         lastCaps = null;
         dotEl.classList.remove("on");

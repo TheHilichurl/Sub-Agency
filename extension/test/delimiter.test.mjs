@@ -214,3 +214,76 @@ test("DefaultDomAdapter auto-accepts Hand off tasks & Connected Apps consent mod
   assert.equal(adapter.tryDismissOnboardingOrConsentDialog(), true);
   assert.equal(clicked, "continue");
 });
+
+test("extractResponsePreservingCode cleanly converts Gemini 4 React/StyleX Markdown without list/bold/code/KaTeX/blockquote corruption", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { extractResponsePreservingCode } = await import("../dist/lib/domAdapter.mjs");
+
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <div class="assistant-turn">
+        <h1>Roblox Blox Fruits Automation</h1>
+        <p>Viết bằng <strong>Luau</strong> cho <strong>Roblox</strong><strong> —</strong><strong> Blox</strong><strong> Fruits</strong> và <strong>Low-GC</strong><strong> (Low</strong><strong> Garbage</strong><strong> Collection)</strong>.</p>
+        <ol>
+          <li><div>1.</div><div><p>Tổng quan kiến trúc dự án</p></div></li>
+          <li>
+            <div>2.</div>
+            <div>
+              <p>Hệ thống giám sát Janus</p>
+              <ul>
+                <li><div><p>Kiến trúc 7 phân hệ</p></div></li>
+                <li><div><p><strong>Vòng lặp giám sát chính </strong><code>1s</code><strong> (</strong><code>runMonitorTick</code><strong>)</strong>: ổn định</p></div></li>
+                <li><div><p><strong>Cơ chế dọn dẹp khi chạy lại (</strong><code>_G.__ModSkinCleanup</code><strong>)</strong>: an toàn</p></div></li>
+                <li><div><p><strong>Xử lý sự kiện đơn nút </strong><strong><span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">O(1)</annotation></semantics></math></span><span class="katex-html">O(1)</span></span></strong> vs <span class="katex"><span class="katex-mathml"><math><semantics><annotation encoding="application/x-tex">O(N^2)</annotation></semantics></math></span><span class="katex-html">O(N2)</span></span></p></div></li>
+              </ul>
+            </div>
+          </li>
+        </ol>
+        <blockquote>
+          <p><strong>External Clock Sync:</strong> gửi GET tới <code>[https://www.google.com/generate_204](https://www.google.com/generate_204)</code>.</p>
+        </blockquote>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>Code snippet</span><button>Copy code</button></div>
+          <pre><code>Auto-Aim/\n└── JanusMonitorBot.lua</code></pre>
+        </div>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>Plaintext</span><button>Copy code</button></div>
+          <pre><code>layer-1 -&gt; layer-2</code></pre>
+        </div>
+      </div>
+    </body></html>`);
+
+  const turn = dom.window.document.querySelector(".assistant-turn");
+  const md = extractResponsePreservingCode(turn);
+
+  // 1. No fragmented bold markers
+  assert.ok(md.includes("**Roblox — Blox Fruits**"), `Expected merged bold, got:\n${md}`);
+  assert.ok(md.includes("**Low-GC (Low Garbage Collection)**"), `Expected merged Low-GC bold, got:\n${md}`);
+  assert.ok(!md.includes("****"), `Must not contain ****:\n${md}`);
+
+  // 2. Bold wrapping inline code cleanly
+  assert.ok(md.includes("**Vòng lặp giám sát chính `1s` (`runMonitorTick`)**:"), `Expected clean bold+code, got:\n${md}`);
+  assert.ok(md.includes("**Cơ chế dọn dẹp khi chạy lại (`_G.__ModSkinCleanup`)**:"), `Expected clean bold+paren code, got:\n${md}`);
+
+  // 3. No duplicated ordered list numbering or blank lines after markers
+  assert.ok(md.includes("1. Tổng quan kiến trúc dự án"), `Expected single-line ordered item, got:\n${md}`);
+  assert.ok(!md.includes("1.\n1."), `Must not duplicate 1.:\n${md}`);
+  assert.ok(md.includes("  - Kiến trúc 7 phân hệ"), `Expected indented nested bullet, got:\n${md}`);
+  assert.ok(!md.includes("- \n\n"), `Must not break line after bullet:\n${md}`);
+
+  // 4. Single-copy KaTeX LaTeX (no O(1)O(1) or O(N2)O(N^2))
+  assert.ok(md.includes("$O(1)$"), `Expected single $O(1)$, got:\n${md}`);
+  assert.ok(md.includes("$O(N^2)$"), `Expected single $O(N^2)$, got:\n${md}`);
+  assert.ok(!md.includes("O(1)O(1)"), `Must not duplicate KaTeX:\n${md}`);
+  assert.ok(!md.includes("O(N2)"), `Must not leak visual mathml duplicate:\n${md}`);
+
+  // 5. Blockquote on same line + unwrapped duplicate URL inside inline code
+  assert.ok(md.includes("> **External Clock Sync:**"), `Expected clean blockquote, got:\n${md}`);
+  assert.ok(!md.includes("> \n\n"), `Must not break line after >:\n${md}`);
+  assert.ok(md.includes("`https://www.google.com/generate_204`"), `Expected clean URL in backticks, got:\n${md}`);
+  assert.ok(!md.includes("[https://www.google.com/generate_204]("), `Must unwrap dup link in backticks:\n${md}`);
+
+  // 6. No leaked "Code snippet" or "Plaintext" text above fences; language promoted to ```plaintext
+  assert.ok(!md.includes("Code snippet"), `Must strip Code snippet label:\n${md}`);
+  assert.ok(md.includes("```plaintext\nlayer-1 -> layer-2\n```"), "Expected plaintext code fence, got:\n" + md);
+});

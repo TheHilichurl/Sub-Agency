@@ -235,7 +235,8 @@ pub fn show_native_window_by_title(title: &str) -> bool {
 pub fn signal_existing_instance_show_window() -> bool {
     #[cfg(windows)]
     {
-        let showed = win32_tray::show_window_by_title("OrbitAgents");
+        let showed = win32_tray::show_window_by_title(crate::APP_WINDOW_TITLE)
+            || win32_tray::show_window_by_title("OrbitAgents");
         let signaled = win32_tray::signal_show_window();
         showed || signaled
     }
@@ -361,7 +362,7 @@ mod win32_tray {
                     CreateWindowExW(
                         0,
                         class_name.as_ptr(),
-                        to_wide("Sub-Agents Bridge").as_ptr(),
+                        to_wide(crate::APP_WINDOW_TITLE).as_ptr(),
                         WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT,
                         CW_USEDEFAULT,
@@ -385,7 +386,7 @@ mod win32_tray {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAYICON;
                 nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-                copy_wide(&mut nid.szTip, "Sub-Agents Bridge");
+                copy_wide(&mut nid.szTip, crate::APP_WINDOW_TITLE);
 
                 let state = Box::new(TrayState {
                     controller: ctrl_thread,
@@ -558,7 +559,7 @@ mod win32_tray {
                 hmenu,
                 MF_STRING,
                 CMD_OPEN_UI,
-                to_wide("Open OrbitAgents").as_ptr(),
+                to_wide(&format!("Open {}", crate::APP_WINDOW_TITLE)).as_ptr(),
             );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
         }

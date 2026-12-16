@@ -616,6 +616,7 @@ impl Broker {
         });
 
         CapabilitiesReport {
+            app_version: crate::APP_VERSION.to_string(),
             app_active: true,
             master_switch: sys.master_switch,
             auto_mcp_delegation: sys.auto_mcp_delegation,

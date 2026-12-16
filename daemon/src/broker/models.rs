@@ -217,6 +217,8 @@ pub struct ModelQuotaStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesReport {
     #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
     pub app_active: bool,
     #[serde(default)]
     pub master_switch: bool,

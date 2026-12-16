@@ -1410,12 +1410,17 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     "SCRIPT",
     "STYLE",
     "NOSCRIPT",
+    "MATH",
+    "ANNOTATION",
     "MODEL-THOUGHTS",
     "THOUGHTS-CONTAINER",
     "MESSAGE-ACTIONS",
     "TTS-CONTROL",
     "RESPONSE-FOOTER",
   ]);
+  const KNOWN_CODE_LANG_RE =
+    /^(?:plaintext|text|txt|lua|luau|json|jsonc|javascript|js|jsx|typescript|ts|tsx|python|py|rust|rs|go|golang|java|kotlin|swift|c|cpp|c\+\+|csharp|c#|cs|bash|sh|shell|zsh|powershell|ps1|cmd|bat|html|htm|css|scss|less|xml|svg|yaml|yml|toml|ini|sql|graphql|markdown|md|diff|dockerfile|docker|makefile|cmake|nginx|http|regex|protobuf|proto|ruby|rb|php|perl|r|dart|elixir|haskell|scala|zig|nim|solidity|glsl|hlsl|wgsl|csv|tsv)$/i;
+  const CODE_SNIPPET_LABEL_RE = /^(?:code\s*snippet|đoạn\s*mã|snippet)$/i;
 
   // Prefer the inner message-content / markdown body when present so we skip Gemini header/thought/action chrome
   const contentRoot =
@@ -1428,7 +1433,7 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     if (el.getAttribute("aria-hidden") === "true") return true;
     const cls = typeof el.className === "string" ? el.className : "";
     if (
-      /\b(code-block-decoration|buttons|action-buttons|response-footer|thought-header|copy-button|feedback-buttons)\b/i.test(
+      /\b(code-block-decoration|katex-mathml|buttons|action-buttons|response-footer|thought-header|copy-button|feedback-buttons)\b/i.test(
         cls
       )
     ) {
@@ -1439,14 +1444,70 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
 
   const hasBlindboxTag = (s: string): boolean => /<\/?blindbox_/i.test(s);
 
+  const getNonButtonText = (el: HTMLElement): string => {
+    let txt = "";
+    for (const child of Array.from(el.childNodes)) {
+      if (child.nodeType === TEXT_NODE) {
+        txt += child.textContent ?? "";
+      } else if (child.nodeType === ELEMENT_NODE) {
+        const ce = child as HTMLElement;
+        const ctag = ce.tagName?.toUpperCase() ?? "";
+        if (ctag === "BUTTON" || ctag === "SVG" || ctag === "MAT-ICON") continue;
+        txt += getNonButtonText(ce);
+      }
+    }
+    return txt;
+  };
+
+  // Detect Gemini 4 React/StyleX code-block header bars (e.g. `<div><span>Code snippet</span><button>Copy</button></div>`)
+  const inspectCodeBlockHeader = (el: HTMLElement): { isHeader: boolean; lang: string } => {
+    const tag = el.tagName?.toUpperCase() ?? "";
+    if (tag !== "DIV" && tag !== "HEADER" && tag !== "SECTION") {
+      return { isHeader: false, lang: "" };
+    }
+    if (el.querySelector("pre, table, p, ul, ol, h1, h2, h3, h4, h5, h6")) {
+      return { isHeader: false, lang: "" };
+    }
+    const nextSib = el.nextElementSibling as HTMLElement | null;
+    const precedesPre =
+      Boolean(nextSib) &&
+      (nextSib!.tagName?.toUpperCase() === "PRE" || Boolean(nextSib!.querySelector("pre")));
+    if (!precedesPre) {
+      return { isHeader: false, lang: "" };
+    }
+    const cleaned = getNonButtonText(el)
+      .replace(/\b(copy code|sao chép mã|copied|đã sao chép|copy|sao chép)\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned || CODE_SNIPPET_LABEL_RE.test(cleaned)) {
+      return { isHeader: true, lang: "" };
+    }
+    if (KNOWN_CODE_LANG_RE.test(cleaned)) {
+      return { isHeader: true, lang: cleaned.toLowerCase() };
+    }
+    return { isHeader: false, lang: "" };
+  };
+
   const detectCodeLang = (preEl: HTMLElement, codeEl: HTMLElement | null): string => {
     const cls = `${codeEl?.className ?? ""} ${preEl.className ?? ""}`;
-    const m = cls.match(/language-([a-zA-Z0-9_+-]+)/);
+    const m = cls.match(/language-([a-zA-Z0-9_+#.-]+)/);
     if (m) return m[1];
     const dec = preEl.parentElement?.querySelector?.(".code-block-decoration span, .code-block-decoration");
-    const decTxt = (dec?.textContent ?? "").replace(/copy code|sao chép.*/gi, "").trim();
-    if (decTxt && decTxt.length <= 16 && /^[a-zA-Z0-9_+-]+$/.test(decTxt)) {
+    const decTxt = (dec?.textContent ?? "")
+      .replace(/\b(copy code|sao chép mã|copied|đã sao chép|copy|sao chép)\b/gi, "")
+      .trim();
+    if (decTxt && KNOWN_CODE_LANG_RE.test(decTxt)) {
       return decTxt.toLowerCase();
+    }
+    const prevSib = preEl.previousElementSibling as HTMLElement | null;
+    if (prevSib) {
+      const hdr = inspectCodeBlockHeader(prevSib);
+      if (hdr.isHeader && hdr.lang) return hdr.lang;
+    }
+    const parentPrev = preEl.parentElement?.previousElementSibling as HTMLElement | null;
+    if (parentPrev) {
+      const hdr = inspectCodeBlockHeader(parentPrev);
+      if (hdr.isHeader && hdr.lang) return hdr.lang;
     }
     return "";
   };
@@ -1465,7 +1526,8 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
   const walk = (
     node: Node,
     listCtx?: { ordered: boolean; index: number },
-    inListItem = false
+    inListItem = false,
+    listDepth = 0
   ): void => {
     if (node.nodeType === TEXT_NODE) {
       const raw = node.textContent ?? "";
@@ -1481,6 +1543,31 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     const el = node as HTMLElement;
     if (isSkippedEl(el)) return;
     const tag = el.tagName?.toUpperCase() ?? "";
+    const cls = typeof el.className === "string" ? el.className : "";
+
+    // KaTeX / Math blocks: extract single LaTeX source from <annotation> instead of duplicating visual + MathML text
+    if (/\b(katex|math-inline|math-block)\b/i.test(cls)) {
+      const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+      const tex = (ann?.textContent ?? "").trim();
+      if (tex) {
+        const isDisplay =
+          /\b(katex-display|math-block)\b/i.test(cls) ||
+          Boolean(el.closest?.(".katex-display, .math-block"));
+        if (isDisplay) {
+          ensureNewline(2);
+          out += `$$\n${tex}\n$$`;
+          ensureNewline(2);
+        } else {
+          out += `$${tex}$`;
+        }
+        return;
+      }
+    }
+
+    // Skip Gemini 4 React code-block header toolbars ("Code snippet", "Plaintext", "Lua", Copy button)
+    if (inspectCodeBlockHeader(el).isHeader) {
+      return;
+    }
 
     if (tag === "BR") {
       out += "\n";
@@ -1508,8 +1595,13 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     }
 
     if (tag === "CODE") {
-      const txt = el.textContent ?? "";
+      let txt = el.textContent ?? "";
       if (!txt) return;
+      // Unwrap auto-linkified duplicate markdown URLs like `[https://...](https://...)`
+      const dupUrl = txt.match(/^\[(https?:\/\/[^\s\]]+)\]\(\1\)$/);
+      if (dupUrl) {
+        txt = dupUrl[1];
+      }
       if (hasBlindboxTag(txt) || txt.includes("\n")) {
         out += txt;
       } else {
@@ -1520,41 +1612,48 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
 
     if (tag === "STRONG" || tag === "B") {
       const startLen = out.length;
-      for (const child of Array.from(el.childNodes)) walk(child, listCtx);
+      for (const child of Array.from(el.childNodes)) {
+        walk(child, listCtx, inListItem, listDepth);
+      }
       const inner = out.slice(startLen);
-      if (inner.trim() && !hasBlindboxTag(inner) && !inner.includes("\n")) {
-        out = out.slice(0, startLen) + `**${inner}**`;
+      const lead = inner.match(/^[ \t]*/)?.[0] ?? "";
+      const trail = inner.match(/[ \t]*$/)?.[0] ?? "";
+      const core = inner.slice(lead.length, inner.length - trail.length);
+      if (core && !hasBlindboxTag(core) && !core.includes("\n")) {
+        out = out.slice(0, startLen) + `${lead}**${core}**${trail}`;
       }
       return;
     }
 
-    if (tag === "H1" || tag === "H2" || tag === "H3" || tag === "H4") {
+    if (tag === "H1" || tag === "H2" || tag === "H3" || tag === "H4" || tag === "H5" || tag === "H6") {
       const lvl = Number(tag[1]);
       ensureNewline(2);
       out += "#".repeat(lvl) + " ";
-      for (const child of Array.from(el.childNodes)) walk(child);
+      for (const child of Array.from(el.childNodes)) walk(child, undefined, false, listDepth);
       ensureNewline(2);
       return;
     }
 
     if (tag === "UL" || tag === "OL") {
+      const nextDepth = inListItem ? listDepth + 1 : listDepth;
       ensureNewline(1);
       let idx = 1;
       for (const child of Array.from(el.childNodes)) {
         if (child.nodeType === ELEMENT_NODE && (child as HTMLElement).tagName?.toUpperCase() === "LI") {
-          walk(child, { ordered: tag === "OL", index: idx++ });
+          walk(child, { ordered: tag === "OL", index: idx++ }, false, nextDepth);
         } else {
-          walk(child);
+          walk(child, undefined, inListItem, nextDepth);
         }
       }
-      ensureNewline(2);
+      ensureNewline(inListItem ? 1 : 2);
       return;
     }
 
     if (tag === "LI") {
       ensureNewline(1);
-      const prefix = listCtx?.ordered ? `${listCtx.index}. ` : "- ";
-      out += prefix;
+      const indent = "  ".repeat(listDepth);
+      const prefix = listCtx?.ordered ? `${indent}${listCtx.index}. ` : `${indent}- `;
+      const bodyStart = out.length;
       let firstP = true;
       for (const child of Array.from(el.childNodes)) {
         if (
@@ -1564,13 +1663,24 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
           if (!firstP) ensureNewline(1);
           firstP = false;
           for (const grand of Array.from(child.childNodes)) {
-            walk(grand, undefined, true);
+            walk(grand, undefined, true, listDepth);
           }
         } else {
-          walk(child, undefined, true);
+          walk(child, undefined, true, listDepth);
         }
       }
-      ensureNewline(1);
+      let body = out.slice(bodyStart);
+      out = out.slice(0, bodyStart);
+      body = body.replace(/^[ \t\n]+/, "").replace(/\n+$/, "");
+      // Strip duplicate visual marker rendered by Gemini 4 React UI inside <li> (e.g. `1.\n\nText`)
+      if (listCtx?.ordered) {
+        body = body
+          .replace(/^\d+[.)][ \t]*(?:\n[ \t]*)+/, "")
+          .replace(new RegExp(`^${listCtx.index}\\.[ \\t]+`), "");
+      } else {
+        body = body.replace(/^[•▪◦‣–—-][ \t]*(?:\n[ \t]*)+/, "");
+      }
+      out += `${prefix}${body}\n`;
       return;
     }
 
@@ -1593,30 +1703,54 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       return;
     }
 
-    if (tag === "P" || tag === "BLOCKQUOTE") {
-      if (!inListItem) ensureNewline(2);
-      if (tag === "BLOCKQUOTE") out += "> ";
-      for (const child of Array.from(el.childNodes)) walk(child, undefined, inListItem);
+    if (tag === "BLOCKQUOTE") {
+      ensureNewline(2);
+      const bqStart = out.length;
+      for (const child of Array.from(el.childNodes)) {
+        walk(child, undefined, false, listDepth);
+      }
+      const inner = out.slice(bqStart).trim();
+      out = out.slice(0, bqStart);
+      if (inner) {
+        const quoted = inner
+          .split("\n")
+          .map((line) => (line.trim().length > 0 ? `> ${line}` : ">"))
+          .join("\n");
+        out += quoted;
+        ensureNewline(2);
+      }
+      return;
+    }
+
+    if (tag === "P") {
+      if (!inListItem) {
+        ensureNewline(2);
+      } else if (out.length > 0 && !out.endsWith("\n")) {
+        ensureNewline(1);
+      }
+      for (const child of Array.from(el.childNodes)) {
+        walk(child, undefined, inListItem, listDepth);
+      }
       ensureNewline(inListItem ? 1 : 2);
       return;
     }
 
-    // Generic container (DIV, SECTION, ARTICLE, SPAN, custom Angular tags):
-    // Do NOT force mid-sentence line breaks unless the container is a top-level block with direct text
+    // Generic container (DIV, SECTION, ARTICLE, SPAN, custom Angular/React tags):
+    // Preserve `inListItem` and `listDepth` so React wrapper <div>s inside <li> never inject blank lines!
     const isGenericBlock = tag === "DIV" || tag === "SECTION" || tag === "ARTICLE";
     const hasBlockChildren =
       isGenericBlock &&
       Array.from(el.children).some((c) =>
-        ["P", "DIV", "PRE", "UL", "OL", "H1", "H2", "H3", "H4", "TABLE", "BLOCKQUOTE"].includes(
+        ["P", "DIV", "PRE", "UL", "OL", "H1", "H2", "H3", "H4", "H5", "H6", "TABLE", "BLOCKQUOTE"].includes(
           c.tagName?.toUpperCase() ?? ""
         )
       );
 
-    if (isGenericBlock && !hasBlockChildren) {
+    if (isGenericBlock && !hasBlockChildren && !inListItem) {
       ensureNewline(1);
     }
     for (const child of Array.from(el.childNodes)) {
-      walk(child, listCtx);
+      walk(child, listCtx, inListItem, listDepth);
     }
     if (isGenericBlock && !hasBlockChildren) {
       ensureNewline(1);
@@ -1624,5 +1758,62 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
   };
 
   walk(contentRoot);
-  return out.replace(/\n{3,}/g, "\n\n").trim();
+  return normalizeExtractedMarkdown(out);
+}
+
+export function normalizeExtractedMarkdown(raw: string): string {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const outLines: string[] = [];
+  let inFence = false;
+  const CODE_SNIPPET_LINE_RE = /^(?:code\s*snippet|đoạn\s*mã|snippet)$/i;
+  const LANG_HEADER_LINE_RE =
+    /^(plaintext|text|txt|lua|luau|json|jsonc|javascript|js|jsx|typescript|ts|tsx|python|py|rust|rs|go|golang|java|kotlin|swift|c|cpp|c\+\+|csharp|c#|cs|bash|sh|shell|zsh|powershell|ps1|cmd|bat|html|htm|css|scss|less|xml|svg|yaml|yml|toml|ini|sql|graphql|markdown|md|diff|dockerfile|docker|makefile|cmake|nginx|http|regex|protobuf|proto|ruby|rb|php|perl|r|dart|elixir|haskell|scala|zig|nim|solidity|glsl|hlsl|wgsl|csv|tsv)$/i;
+
+  const cleanInlineMarkdownLine = (line: string): string => {
+    let s = line;
+    // Unwrap auto-linkified duplicate URLs inside backticks: `[https://x](https://x)` -> `https://x`
+    s = s.replace(/`\[(https?:\/\/[^\s\]]+)\]\(\1\)`/g, "`$1`");
+    // Merge Gemini 4 fragmented bold spans (`**Roblox**** —**** Blox**` -> `**Roblox — Blox**`)
+    // and bold runs split around inline code (`**Cơ chế (**`_G`**)**` -> `**Cơ chế (`_G`)**`)
+    for (let pass = 0; pass < 4; pass++) {
+      const prev = s;
+      s = s.replace(/(?<=\S)\*\*([ \t]*)\*\*(?=\S)/g, "$1");
+      s = s.replace(/(?<=\S)\*\*([ \t]*`[^`\n]+`[ \t]*)\*\*(?=\S)/g, "$1");
+      if (s === prev) break;
+    }
+    return s;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    const trimmed = line.trim();
+
+    if (/^```/.test(trimmed)) {
+      if (!inFence) {
+        // Check if previous non-empty emitted line was a leaked code-block header ("Code snippet" or "Plaintext")
+        if (outLines.length > 0) {
+          let prevIdx = outLines.length - 1;
+          while (prevIdx >= 0 && outLines[prevIdx].trim() === "") prevIdx--;
+          if (prevIdx >= 0) {
+            const prevTrim = outLines[prevIdx].trim();
+            if (CODE_SNIPPET_LINE_RE.test(prevTrim)) {
+              outLines.splice(prevIdx, outLines.length - prevIdx);
+            } else if (trimmed === "```" && LANG_HEADER_LINE_RE.test(prevTrim)) {
+              outLines.splice(prevIdx, outLines.length - prevIdx);
+              line = "```" + prevTrim.toLowerCase();
+            }
+          }
+        }
+        inFence = true;
+      } else {
+        inFence = false;
+      }
+      outLines.push(line);
+      continue;
+    }
+
+    outLines.push(inFence ? line : cleanInlineMarkdownLine(line));
+  }
+
+  return outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }

@@ -3,9 +3,26 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ExtDir = Join-Path $RepoRoot "extension"
 $DaemonDir = Join-Path $RepoRoot "daemon"
 $DistDir = Join-Path $RepoRoot "dist"
-$OutExe = Join-Path $DistDir "OrbitAgents.exe"
 
-Write-Output "[1/4] Typechecking, building, and testing Extension MV3..."
+# Single source of truth for version: read from extension/manifest.json & verify Cargo.toml matches
+$ManifestJson = Get-Content (Join-Path $ExtDir "manifest.json") -Raw | ConvertFrom-Json
+$AppVersion = [string]$ManifestJson.version
+if ([string]::IsNullOrWhiteSpace($AppVersion)) {
+    throw "extension/manifest.json is missing version"
+}
+$CargoToml = Get-Content (Join-Path $DaemonDir "Cargo.toml") -Raw
+if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+    throw "daemon/Cargo.toml is missing package version"
+}
+$CargoVersion = $Matches[1]
+if ($CargoVersion -ne $AppVersion) {
+    throw "Version mismatch: extension/manifest.json=$AppVersion vs daemon/Cargo.toml=$CargoVersion"
+}
+
+$OutName = "OrbitAgents_v$AppVersion.exe"
+$OutExe = Join-Path $DistDir $OutName
+
+Write-Output "[1/4] Typechecking, building, and testing Extension MV3 (v$AppVersion)..."
 Push-Location $ExtDir
 try {
     npm run typecheck
@@ -18,7 +35,7 @@ try {
     Pop-Location
 }
 
-Write-Output "[2/4] Building single consolidated release binary OrbitAgents.exe..."
+Write-Output "[2/4] Building single consolidated release binary $OutName..."
 Push-Location $DaemonDir
 try {
     cargo build --release --bin OrbitAgents
@@ -27,9 +44,9 @@ try {
     Pop-Location
 }
 
-Write-Output "[3/4] Cleaning dist/ so only OrbitAgents.exe exists..."
+Write-Output "[3/4] Cleaning dist/ so only $OutName exists..."
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-Get-CimInstance Win32_Process -Filter "Name='OrbitAgents.exe' OR Name='Sub-Agents_Bridge.exe'" -ErrorAction SilentlyContinue |
+Get-CimInstance Win32_Process -Filter "Name LIKE 'OrbitAgents%.exe' OR Name='Sub-Agents_Bridge.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
         $_.ExecutablePath -and
         $_.ExecutablePath.StartsWith($DistDir, [System.StringComparison]::OrdinalIgnoreCase) -and
@@ -50,7 +67,7 @@ foreach ($item in (Get-ChildItem -Path $DistDir -Force)) {
 $BuiltExe = Join-Path $DaemonDir "target\release\OrbitAgents.exe"
 Copy-Item $BuiltExe $OutExe -Force
 
-# Also sync to C:\SubAgentsBridge\OrbitAgents.exe if installed there so Restart/Startup always runs the latest build!
+# Also sync to C:\SubAgentsBridge\OrbitAgents.exe (stable HKCU/MCP path) + version.txt if installed there!
 $InstalledRoot = "C:\SubAgentsBridge"
 if (Test-Path $InstalledRoot) {
     $InstalledExe = Join-Path $InstalledRoot "OrbitAgents.exe"
@@ -64,15 +81,23 @@ if (Test-Path $InstalledRoot) {
             }
         }
         Copy-Item $BuiltExe $InstalledExe -Force
+        Set-Content -Path (Join-Path $InstalledRoot "version.txt") -Value $AppVersion -NoNewline
     } catch {
         Write-Warning "Could not sync to ${InstalledExe}: $_"
     }
 }
 
+# Also sync VS Code sidebar extension if installed
+$VsCodeExtSrc = Join-Path $RepoRoot "vscode-extension\extension.js"
+$VsCodeExtDst = Join-Path $env:USERPROFILE ".vscode\extensions\orbitagents.orbitagents-sidebar-0.1.0\extension.js"
+if ((Test-Path $VsCodeExtSrc) -and (Test-Path (Split-Path -Parent $VsCodeExtDst))) {
+    Copy-Item $VsCodeExtSrc $VsCodeExtDst -Force
+}
+
 # Verify dist/ contains strictly 1 file
 $distItems = Get-ChildItem -Path $DistDir -Force
-if ($distItems.Count -ne 1 -or $distItems[0].Name -ne "OrbitAgents.exe") {
-    Write-Error "dist/ must contain strictly OrbitAgents.exe"
+if ($distItems.Count -ne 1 -or $distItems[0].Name -ne $OutName) {
+    Write-Error "dist/ must contain strictly $OutName"
     exit 1
 }
 
@@ -88,6 +113,7 @@ if ($subsystem -ne 2) {
 
 $info = Get-Item $OutExe
 Write-Output "[4/4] Single executable ready:"
+Write-Output ("  Version   : v" + $AppVersion)
 Write-Output ("  Path      : " + $info.FullName)
 Write-Output ("  Size      : " + $info.Length + " bytes (" + [math]::Round($info.Length / 1MB, 2) + " MB)")
 Write-Output ("  Subsystem : " + $subsystem + " (WINDOWS_GUI)")

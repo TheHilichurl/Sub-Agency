@@ -16,7 +16,6 @@ use crate::desktop::virtual_desktop::VirtualDesktopManager;
 use crate::native_msg::{
     uninstall_native_host_registry, NativeMessagingMultiplexer, PINNED_EXTENSION_ID,
 };
-use chrono::Utc;
 use eframe::egui;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -78,7 +77,9 @@ impl NativeUiControl {
 
     pub fn request_show_window(&self) {
         self.show_requested.store(true, Ordering::SeqCst);
-        let _ = crate::desktop::tray::show_native_window_by_title("OrbitAgents");
+        if !crate::desktop::tray::show_native_window_by_title(crate::APP_WINDOW_TITLE) {
+            let _ = crate::desktop::tray::show_native_window_by_title("OrbitAgents");
+        }
         if let Some(ctx) = self.repaint_ctx.lock().ok().and_then(|g| g.clone()) {
             ctx.request_repaint();
         }
@@ -673,15 +674,35 @@ impl BridgeUiService {
         let mut launch_exe = cur_exe.clone();
 
         // Pick whichever binary on disk has the newest modified timestamp
+        // (checks current exe, installed C:\SubAgentsBridge\OrbitAgents.exe, and versioned OrbitAgents_v*.exe in cur_exe's folder)
         let mtime = |p: &Path| {
             std::fs::metadata(p)
                 .and_then(|m| m.modified())
                 .ok()
         };
+        let mut candidates: Vec<PathBuf> = vec![cur_exe.clone()];
         if installed_exe.is_file() && installed_exe != cur_exe {
-            if let (Some(tm_cur), Some(tm_inst)) = (mtime(&cur_exe), mtime(&installed_exe)) {
-                if tm_inst > tm_cur {
-                    launch_exe = installed_exe;
+            candidates.push(installed_exe);
+        }
+        if let Some(parent) = cur_exe.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.starts_with("orbitagents_v") && lower.ends_with(".exe") && p.is_file() {
+                            candidates.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let mut best_tm = mtime(&launch_exe);
+        for cand in candidates {
+            if let Some(tm) = mtime(&cand) {
+                if best_tm.map(|b| tm > b).unwrap_or(true) {
+                    best_tm = Some(tm);
+                    launch_exe = cand;
                 }
             }
         }
@@ -1232,9 +1253,12 @@ impl eframe::App for SubAgentsBridgeApp {
                             card_frame().show(ui, |ui| {
                             ui.set_min_width(620.0);
                             ui.heading(
-                                egui::RichText::new("OrbitAgents — First-Time Setup (Single-App)")
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
+                                egui::RichText::new(format!(
+                                    "{} — First-Time Setup (Single-App)",
+                                    crate::APP_WINDOW_TITLE
+                                ))
+                                .color(TEXT_PRIMARY)
+                                .strong(),
                             );
                             ui.add_space(6.0);
                             ui.label(
@@ -1392,6 +1416,19 @@ impl RunningState {
                                             egui::RichText::new("CONTROLS & MODEL")
                                                 .color(ACCENT_LAVENDER)
                                                 .strong(),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "v{}",
+                                                        crate::APP_VERSION
+                                                    ))
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            },
                                         );
                                     })
                                     .response
@@ -2857,12 +2894,12 @@ pub fn run_native_ui_with_setup(
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([960.0, 620.0])
             .with_visible(!start_hidden)
-            .with_title("OrbitAgents"),
+            .with_title(crate::APP_WINDOW_TITLE),
         ..Default::default()
     };
 
     eframe::run_native(
-        "OrbitAgents",
+        crate::APP_WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             configure_vietnamese_fonts(&cc.egui_ctx);
