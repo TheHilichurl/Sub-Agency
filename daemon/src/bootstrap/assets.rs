@@ -6,6 +6,7 @@ pub const EXT_SELECTORS_JSON: &[u8] = include_bytes!("../../../extension/selecto
 pub const EXT_ASSET_DIET_JSON: &[u8] = include_bytes!("../../../extension/rules/asset_diet.json");
 pub const EXT_BACKGROUND_JS: &[u8] = include_bytes!("../../../extension/dist/background.js");
 pub const EXT_CONTENT_JS: &[u8] = include_bytes!("../../../extension/dist/content.js");
+pub const EXT_NET_TAP_JS: &[u8] = include_bytes!("../../../extension/dist/netTap.js");
 pub const CFG_SYSTEM_TOML: &[u8] = include_bytes!("../../../config/system.toml");
 pub const CFG_SELECTORS_JSON: &[u8] = include_bytes!("../../../config/selectors.json");
 
@@ -67,6 +68,7 @@ pub fn extract_embedded_assets(app_data_dir: &Path) -> Result<AssetExtractReport
         ("extension/rules/asset_diet.json", EXT_ASSET_DIET_JSON),
         ("extension/dist/background.js", EXT_BACKGROUND_JS),
         ("extension/dist/content.js", EXT_CONTENT_JS),
+        ("extension/dist/netTap.js", EXT_NET_TAP_JS),
         ("config/selectors.json", CFG_SELECTORS_JSON),
     ];
 

@@ -6,7 +6,7 @@ import {
   FollowupPromptCommand,
   JobResultKind,
 } from "../shared/protocol";
-import { waitForCompletion } from "./completionDetector";
+import { createNetTapHandle, waitForCompletion } from "./completionDetector";
 import { detectQuotaFromDocument } from "./quotaDetector";
 import {
   DEFAULT_EXTERNAL_SELECTORS,
@@ -18,6 +18,7 @@ import {
   attachContextFiles,
   formatContextFilesForPrompt,
   injectAndSubmitPrompt,
+  waitForUploadReady,
 } from "./injector";
 
 export type ContentJobResponse =
@@ -153,6 +154,7 @@ export async function executeWorkerJob(
     };
   }
 
+  const netTap = createNetTapHandle(win);
   try {
     if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
       await new Promise((r) => setTimeout(r, 350));
@@ -166,11 +168,7 @@ export async function executeWorkerJob(
     adapter.tryDismissOnboardingOrConsentDialog?.();
     const attachRes = attachContextFiles(adapter, cmd.context_payloads ?? [], win);
     if (attachRes.attachedCount > 0) {
-      // Gemini may show "Creating content from images and files" -> Agree right after attaching files
-      await new Promise((r) => setTimeout(r, 250));
-      if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
-        await new Promise((r) => setTimeout(r, 300));
-      }
+      await waitForUploadReady(adapter, attachRes.attachedCount);
     }
     const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
     const fullInstruction = contextBlock
@@ -189,6 +187,7 @@ export async function executeWorkerJob(
     );
     await injectAndSubmitPrompt(adapter, wrappedPrompt, win);
   } catch (err) {
+    netTap.dispose();
     return {
       ok: false,
       error_code: "DOM_ERROR",
@@ -204,19 +203,26 @@ export async function executeWorkerJob(
   const abortSignal = { aborted: false };
   activeJobAbort = abortSignal;
 
-  const outcome = await waitForCompletion(adapter, {
-    jobId: cmd.job_id,
-    delimiterNonce: cmd.delimiter_nonce,
-    debounceMs: opts.debounceMs,
-    malformedGraceMs: opts.malformedGraceMs,
-    timeoutMs: opts.timeoutMs,
-    pollIntervalMs: opts.pollIntervalMs,
-    autoApproveTask: cmd.gemini_mode === "task",
-    onRetryUnsent: () => retrySubmitClick(adapter, win),
-    getDiag: () => describeSubmitBtn(adapter),
-    abortSignal,
-    MutationObserverCtor: win.MutationObserver,
-  });
+  let outcome;
+  try {
+    outcome = await waitForCompletion(adapter, {
+      jobId: cmd.job_id,
+      delimiterNonce: cmd.delimiter_nonce,
+      debounceMs: opts.debounceMs,
+      malformedGraceMs: opts.malformedGraceMs,
+      timeoutMs: opts.timeoutMs,
+      pollIntervalMs: opts.pollIntervalMs,
+      autoApproveTask: cmd.gemini_mode === "task",
+      onRetryUnsent: () => retrySubmitClick(adapter, win),
+      getDiag: () => describeSubmitBtn(adapter),
+      abortSignal,
+      win,
+      netTap,
+      MutationObserverCtor: win.MutationObserver,
+    });
+  } finally {
+    netTap.dispose();
+  }
 
   if (outcome.kind === "alert") {
     return {
@@ -312,18 +318,20 @@ export async function executeFollowupTurn(
   await new Promise((r) => setTimeout(r, waitedForStream ? 180 : 80));
 
   const previousText = adapter.getLatestResponseText();
+  const netTap = createNetTapHandle(win);
   try {
     if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
       await new Promise((r) => setTimeout(r, 200));
     }
     if (cmd.context_payloads && cmd.context_payloads.length > 0) {
-      await attachContextFiles(adapter, cmd.context_payloads, win);
-      if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
-        await new Promise((r) => setTimeout(r, 250));
+      const attachRes = attachContextFiles(adapter, cmd.context_payloads, win);
+      if (attachRes.attachedCount > 0) {
+        await waitForUploadReady(adapter, attachRes.attachedCount);
       }
     }
     await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);
   } catch (err) {
+    netTap.dispose();
     return {
       ok: false,
       error_code: "DOM_ERROR",
@@ -338,19 +346,26 @@ export async function executeFollowupTurn(
   const abortSignal = { aborted: false };
   activeJobAbort = abortSignal;
 
-  const outcome = await waitForCompletion(adapter, {
-    jobId: cmd.job_id,
-    delimiterNonce: cmd.delimiter_nonce,
-    debounceMs: opts.debounceMs,
-    malformedGraceMs: opts.malformedGraceMs,
-    timeoutMs: opts.timeoutMs,
-    pollIntervalMs: opts.pollIntervalMs,
-    ignoreText: previousText,
-    onRetryUnsent: () => retrySubmitClick(adapter, win),
-    getDiag: () => describeSubmitBtn(adapter),
-    abortSignal,
-    MutationObserverCtor: win.MutationObserver,
-  });
+  let outcome;
+  try {
+    outcome = await waitForCompletion(adapter, {
+      jobId: cmd.job_id,
+      delimiterNonce: cmd.delimiter_nonce,
+      debounceMs: opts.debounceMs,
+      malformedGraceMs: opts.malformedGraceMs,
+      timeoutMs: opts.timeoutMs,
+      pollIntervalMs: opts.pollIntervalMs,
+      ignoreText: previousText,
+      onRetryUnsent: () => retrySubmitClick(adapter, win),
+      getDiag: () => describeSubmitBtn(adapter),
+      abortSignal,
+      win,
+      netTap,
+      MutationObserverCtor: win.MutationObserver,
+    });
+  } finally {
+    netTap.dispose();
+  }
 
   if (outcome.kind === "alert") {
     return {

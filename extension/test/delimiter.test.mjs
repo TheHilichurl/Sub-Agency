@@ -378,3 +378,109 @@ test("parseWorkerResponse merges combined <blindbox_ops> + <blindbox_request> in
   assert.ok(parsed.requestXml.includes('<read_file path="src/main.ts"'));
   assert.ok(parsed.requestXml.includes('<spawn_worker name="w1"'));
 });
+
+test("netTap parses Gemini StreamGenerate wrb.fr frames, isolates candidate[0], and tracks thinkingChars", async () => {
+  const { createWrbParseState, feedWrbStreamChunk, flushWrbStream } = await import("../dist/lib/netTap.mjs");
+  const st = createWrbParseState();
+
+  const innerFrame1 = JSON.stringify([
+    null,
+    ["c_1", "r_1"],
+    null,
+    null,
+    [
+      [
+        "rc_primary",
+        ['<blindbox_out job_id="job_net" nonce="bbx_net1">Partial'],
+        null, null, null, null, null, null, null, null,
+        null, null, null, null, null, null, null, null,
+        null, null, null, null, null, null, null, null,
+        null, null, null, null, null, null, null, null,
+        null, null, null,
+        ["Thinking step 1 analyzing workspace files"],
+      ],
+      ["rc_draft2", ["Competing Draft B must be ignored"]],
+    ],
+  ]);
+
+  const innerFrame2 = JSON.stringify([
+    null,
+    ["c_1", "r_1"],
+    null,
+    null,
+    [
+      [
+        "rc_primary",
+        ['<blindbox_out job_id="job_net" nonce="bbx_net1">Final raw Markdown</blindbox_out><blindbox_summary nonce="bbx_net1">- Done</blindbox_summary>'],
+      ],
+      ["rc_draft2", ["Competing Draft B must be ignored"]],
+    ],
+  ]);
+
+  const stream =
+    ")]}'\n\n" +
+    "120\n" +
+    JSON.stringify([["wrb.fr", null, innerFrame1, null, null, null, "generic"]]) + "\n" +
+    "240\n" +
+    JSON.stringify([["wrb.fr", null, innerFrame2, null, null, null, "generic"]]) + "\n";
+
+  // Feed in arbitrary split chunks to simulate network streaming
+  feedWrbStreamChunk(st, stream.slice(0, 60));
+  feedWrbStreamChunk(st, stream.slice(60));
+  flushWrbStream(st);
+
+  assert.ok(st.thinkingChars >= 30, `Expected thinkingChars >= 30, got ${st.thinkingChars}`);
+  assert.ok(st.bestText.includes("Final raw Markdown"));
+  assert.ok(!st.bestText.includes("Competing Draft B"));
+});
+
+test("waitForCompletion resolves instantly via Zero-Render NetTap even when DOM stays empty/frozen", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { executeWorkerJob } = await import("../dist/lib/contentPipeline.mjs");
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <main>
+        <div class="ql-editor" contenteditable="true" role="textbox"></div>
+        <button aria-label="Send message" class="send-button"></button>
+      </main>
+    </body></html>`);
+
+  const win = dom.window;
+  // Simulate Zero-Render NetTap posting the completed StreamGenerate payload 60ms after submit
+  // while DOM stays completely empty (e.g. frozen renderer!)
+  setTimeout(() => {
+    win.postMessage(
+      {
+        __orbitNetTap: true,
+        kind: "done",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: '<blindbox_out job_id="job_zr" nonce="bbx_zr99">Zero-render instant answer!</blindbox_out><blindbox_summary nonce="bbx_zr99">- Instant</blindbox_summary>',
+        thinkingChars: 120,
+        bytes: 512,
+      },
+      "*"
+    );
+  }, 60);
+
+  const t0 = Date.now();
+  const res = await executeWorkerJob(
+    {
+      type: "DISPATCH_JOB",
+      slot_id: "slot_1",
+      job_id: "job_zr",
+      instruction_path: "instruction.md",
+      instruction_text: "Test zero render",
+      context_files: [],
+      context_payloads: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_zr99",
+      target_url: "https://gemini.google.com/app",
+    },
+    { win, debounceMs: 50, timeoutMs: 3000 }
+  );
+  const elapsed = Date.now() - t0;
+  assert.equal(res.ok, true);
+  assert.equal(res.artifact, "Zero-render instant answer!");
+  assert.ok(elapsed < 1500, `Expected fast zero-render resolution, took ${elapsed}ms`);
+});

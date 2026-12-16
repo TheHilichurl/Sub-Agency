@@ -46,30 +46,36 @@ export function buildWorkerPrompt(
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `<spawn_worker name="w1" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; optional model="4 Hydrogen (Low)" for fast reads/docs or "4 Neon (High)" for complex code; leave model="" for configured worker default)\n`
+        ? `<spawn_worker name="w1" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; optional model="4 Hydrogen (Low)" for fast reads/docs or "4 Neon (High)" for complex code; leave model="" for default)\n`
         : "";
     const maxPar = Math.min(Math.max(subWorkerCount, 1), 5);
     return `OrbitAgents IDE Assistant (Orchestrator Mode)
-Please help with the software engineering request below and format your reply with the XML tags below so my local IDE extension can parse it cleanly. Reply in the user's language. Allowed write scope: ${scopeList}.
-Guidelines: (1) Minimize round-trips by batching all reads/greps/cmds into ONE <blindbox_request>. (2) For multi-file work, check [POOL CAPACITY] and optionally fan out up to ${maxPar} parallel <spawn_worker> with non-overlapping write_files and smart model choice. (3) For simple 1-file/Q&A tasks, answer directly in 1 turn without spawning extra profiles. (4) For large files, use <file_outline>/<grep_search>/<read_file start_line/end_line/symbol/byte_offset>. (5) Verify code edits with <run_cmd> or <get_diagnostics />. (6) You may combine <blindbox_ops> + <blindbox_request> in the same turn (e.g. edit/delete a file and spawn sub-workers/read files simultaneously).
+Please act as a disciplined senior software engineering agent and format your reply using the XML tags below so my local IDE extension executes each step and reports results back to you. Reply in the user's language. Allowed write scope: ${scopeList}.
+
+Workflow (Antigravity Step-by-Step Protocol):
+1. SINGLE ANSWER: Provide one direct, complete response (avoid presenting duplicate competing drafts unless asked).
+2. PLAN & STEP-BY-STEP EXECUTION: For multi-step work (inspect -> edit/delete/create/move -> run terminal/tests), start with <update_plan steps="Step 1:in_progress|Step 2:pending|Step 3:pending" /> and issue only focused tool calls for the CURRENT step (at most 5-6 calls per turn; never dump 15+ redundant calls at once). Update <update_plan> as each step completes.
+3. STAGED MEDIA / LARGE FILES: If [STAGED ATTACHMENTS] lists extra images/PDFs beyond the first batch, inspect them sequentially (max 3 per turn via <read_file path="..." />). For large source/JSON files, use <file_outline>, <grep_search>, or <read_file start_line/end_line/symbol/byte_offset>.
+4. PARALLEL DELEGATION: Check [POOL CAPACITY]. For independent multi-file subtasks, finalize a brief plan then fan out up to ${maxPar} parallel <spawn_worker> with non-overlapping write_files. For simple 1-file/Q&A tasks, answer directly without spawning extra profiles.
+5. VERIFY, ARTIFACTS & ROLLBACK: After code edits, verify with <run_cmd> or <get_diagnostics />. Use <rollback_last /> to revert a broken edit cleanly, <write_artifact name="walkthrough.md" title="Walkthrough">...</write_artifact> for structured reports/plans, and <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" /> if a key requirement is genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in the same turn.
 
 Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Request tools (batch multiple per turn):
+1) Tools & Step Progress:
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
-FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="200" byte_offset="" tail_lines="" symbol="" /> (reads text, minified via byte_offset, & auto-attaches PNG/PDF/DOCX) | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
-Git/IDE: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="30" /> | <get_diagnostics /> | <save_memory note="..." />
+FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="200" byte_offset="" tail_lines="" symbol="" /> | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
+Git/IDE: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="30" /> | <get_diagnostics /> | <save_memory note="..." /> | <rollback_last />
 Exec/Net/MCP: <run_cmd cmd="..." cwd="." timeout_sec="60" /> | <bg_start id="srv" cmd="..." /> | <bg_logs id="srv" tail="40" /> | <bg_stop id="srv" /> | <web_search query="..." /> | <web_fetch url="..." /> | <http_request method="POST" url="..." headers='{}'>body</http_request> | <mcp_list /> | <mcp_call server="s" tool="t">{}</mcp_call> | <mcp_read_resource server="s" uri="..." />
-UX/Pool: <pool_status /> | <update_plan steps="Step 1:done|Step 2:in_progress" /> | <ask_user question="..." options="Opt A|Opt B" />
+Plan/UX/Artifacts: <pool_status /> | <update_plan steps="Step 1:done|Step 2:in_progress" /> | <write_artifact name="report.md" title="Report">...md...</write_artifact> | <ask_user question="Clarifying question?" options="Choice 1 (Recommended)|Choice 2" />
 ${subWorkerLine}</blindbox_request>
-2) Propose file edits (applied by user's local IDE with auto-backup):
+2) Scoped File Edits (auto-backup & rollback-safe; prefer <file_patch> for edits):
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
 <file_write path="rel/f" op="create">...content...</file_write>
 <file_patch path="rel/f"><search>...old...</search><replace>...new...</replace></file_patch>
 <file_delete path="rel/f" /> | <file_rename from="a" to="b" />
 </blindbox_ops>
 <blindbox_summary nonce="${delimiterNonce}">- concise summary</blindbox_summary>
-3) Final Markdown response:
-<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...answer...</blindbox_out>
+3) Final Markdown Response:
+<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...single canonical answer...</blindbox_out>
 <blindbox_summary nonce="${delimiterNonce}">- 1-2 line summary</blindbox_summary>
 
 User Request:
@@ -78,9 +84,12 @@ ${instructionBody}`;
 
   if (crudEnabled) {
     return `OrbitAgents IDE Assistant (Worker Mode)
-Please help with the software engineering task below and format your reply using the XML tags below so my local IDE extension can apply approved edits or run requested reads.
-Allowed write scope: ${scopeList}. Batch all needed tool reads in one turn and rely strictly on workspace context. Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_diff /><git_log count="5" /><get_diagnostics /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call></blindbox_request>
+Please act as a disciplined software engineering agent executing the task below step-by-step and format your reply using the XML tags below so my local IDE extension executes each step and returns receipts. Reply in the user's language.
+Allowed write scope: ${scopeList}.
+Rules: (1) Provide one direct, complete response (avoid duplicate competing drafts). (2) For multi-step work, emit <update_plan steps="Step 1:in_progress|Step 2:pending" /> and keep each turn focused (max 5-6 tool calls per step) rather than dumping everything in one turn. (3) If [STAGED ATTACHMENTS] lists extra media/files, read them sequentially (max 3 per turn). (4) Verify edits with <run_cmd> or <get_diagnostics />; use <rollback_last /> if an edit breaks build/tests, <write_artifact> for structured docs, or <ask_user> when genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in one turn.
+
+Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
+1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><update_plan steps="Step 1:in_progress|Step 2:pending" /><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_status /><git_diff /><git_log count="5" /><get_diagnostics /><rollback_last /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><web_fetch url="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call><write_artifact name="notes.md" title="Notes">...</write_artifact><ask_user question="Clarifying question?" options="Choice 1 (Recommended)|Choice 2" /></blindbox_request>
 2) File edits (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) Final Markdown response: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 4) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
@@ -90,7 +99,7 @@ ${instructionBody}`;
   }
 
   return `OrbitAgents IDE Assistant (Read-Only Analysis)
-Please help analyze the attached files and task below, formatting your response using the XML tags below so my local IDE extension can parse it cleanly (job_id="${jobId}" nonce="${delimiterNonce}"):
+Please help analyze the attached files and task below with one direct, complete answer, formatting your reply using the XML tags below so my local IDE extension can parse it cleanly (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) Request more files: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="200" /><grep_search query="q" path="f" /><list_dir path="." /></blindbox_request>
 2) Final Markdown response: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...deliverable...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-5 bullets</blindbox_summary>
 3) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
@@ -134,7 +143,7 @@ function normalizeSanitizedTags(raw: string): string {
     s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|spawn_worker)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }
@@ -277,7 +286,7 @@ export function parseWorkerResponse(
       );
       const bareToolMatches = Array.from(
         normalized.matchAll(
-          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user|pool_status)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>/gi
+          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>|<write_artifact\b[^>]*>[\s\S]*?<\/write_artifact>/gi
         )
       );
       if (bareToolMatches.length > 0) {

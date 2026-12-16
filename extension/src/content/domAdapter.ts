@@ -652,6 +652,15 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   public getLatestResponseText(expectedNonce?: string): string {
     const items = this.doc.querySelectorAll<HTMLElement>(this.profile.responseItemSelector);
     if (items.length > 0) {
+      if (expectedNonce && expectedNonce.trim().length > 0) {
+        const needle = expectedNonce.trim();
+        for (let i = items.length - 1; i >= 0; i--) {
+          const candidate = extractResponsePreservingCode(items[i]);
+          if (candidate.includes(needle)) {
+            return candidate;
+          }
+        }
+      }
       const last = items[items.length - 1];
       const text = extractResponsePreservingCode(last);
       if (text.trim().length > 0) {
@@ -690,6 +699,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         txt.includes("[AUTO-FIX ATTEMPT") ||
         txt.includes("Output format (job_id=") ||
         txt.includes('question="..." options="Opt A|Opt B"') ||
+        txt.includes('options="Choice 1 (Recommended)|Choice 2"') ||
+        txt.includes("Workflow (Antigravity Step-by-Step Protocol):") ||
         txt.includes("MANDATORY OUTPUT TAGS for this turn:") ||
         txt.includes("Tiếp tục hoàn thành tác vụ với job_id=")
       ) {

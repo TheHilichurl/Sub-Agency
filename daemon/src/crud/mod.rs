@@ -133,6 +133,12 @@ pub enum WorkerContextRequest {
     SaveMemory {
         note: String,
     },
+    RollbackLast,
+    WriteArtifact {
+        name: String,
+        title: String,
+        content: String,
+    },
     PoolStatus,
     SpawnWorker {
         name: String,
@@ -518,6 +524,8 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<update_plan",
         "<ask_user",
         "<save_memory",
+        "<rollback_last",
+        "<write_artifact",
         "<pool_status",
         "<spawn_worker",
     ];
@@ -871,6 +879,35 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 let note = attrs.get("note").cloned().unwrap_or_default();
                 if !note.trim().is_empty() {
                     requests.push(WorkerContextRequest::SaveMemory { note });
+                }
+            }
+            "<rollback_last" => {
+                requests.push(WorkerContextRequest::RollbackLast);
+            }
+            "<write_artifact" => {
+                let name = attrs
+                    .get("name")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "artifact.md".to_string());
+                let title = attrs
+                    .get("title")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| name.clone());
+                let mut content = attrs.get("content").cloned().unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</write_artifact>") {
+                        content = text[gt_idx + 1..gt_idx + 1 + close_rel].trim().to_string();
+                        cursor = gt_idx + 1 + close_rel + "</write_artifact>".len();
+                        if !content.is_empty() {
+                            requests.push(WorkerContextRequest::WriteArtifact { name, title, content });
+                        }
+                        continue;
+                    }
+                }
+                if !content.is_empty() {
+                    requests.push(WorkerContextRequest::WriteArtifact { name, title, content });
                 }
             }
             "<pool_status" => {
@@ -1545,13 +1582,85 @@ pub fn rollback_backup(workspace_root: &Path, job_id: &str) -> Result<Vec<String
     Ok(restored)
 }
 
+pub fn rollback_latest_backup(
+    workspace_root: &Path,
+    preferred_job_id: &str,
+) -> Result<(String, Vec<String>), String> {
+    if let Ok(restored) = rollback_backup(workspace_root, preferred_job_id) {
+        return Ok((preferred_job_id.to_string(), restored));
+    }
+    let canon_ws = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
+    let backups_root = canon_ws.join("agent-workspace").join("backups");
+    let rd = std::fs::read_dir(&backups_root)
+        .map_err(|_| "no backup history found in agent-workspace/backups".to_string())?;
+    let mut latest: Option<(std::time::SystemTime, String)> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() || !p.join("manifest.json").is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let id = entry.file_name().to_string_lossy().to_string();
+        if latest.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            latest = Some((mtime, id));
+        }
+    }
+    let Some((_, job_id)) = latest else {
+        return Err("no valid backup manifest found to roll back".to_string());
+    };
+    let restored = rollback_backup(workspace_root, &job_id)?;
+    Ok((job_id, restored))
+}
+
+pub fn write_workspace_artifact(
+    workspace_root: &Path,
+    raw_name: &str,
+    content: &str,
+) -> Result<String, String> {
+    let canon_ws = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(&canon_ws);
+    let safe_leaf: String = raw_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("artifact.md")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let final_name = if safe_leaf.is_empty() || safe_leaf.starts_with('.') {
+        "artifact.md".to_string()
+    } else if !safe_leaf.contains('.') {
+        format!("{safe_leaf}.md")
+    } else {
+        safe_leaf
+    };
+    let art_dir = canon_ws.join("agent-workspace").join("artifacts");
+    std::fs::create_dir_all(&art_dir)
+        .map_err(|e| format!("failed to create artifacts dir: {e}"))?;
+    let target = art_dir.join(&final_name);
+    std::fs::write(&target, content.as_bytes())
+        .map_err(|e| format!("failed to write artifact '{final_name}': {e}"))?;
+    Ok(format!("agent-workspace/artifacts/{final_name}"))
+}
+
 #[derive(Debug, Clone)]
 pub struct FulfillWithMedia {
     pub text: String,
     pub media_attachments: Vec<(String, PathBuf)>,
 }
 
-fn is_gemini_attachable_media(rel_path: &str) -> bool {
+pub fn is_gemini_attachable_media(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     for ext in [
         ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
@@ -2116,6 +2225,8 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::BgStop { .. }
             | WorkerContextRequest::UpdatePlan { .. }
             | WorkerContextRequest::AskUser { .. }
+            | WorkerContextRequest::RollbackLast
+            | WorkerContextRequest::WriteArtifact { .. }
             | WorkerContextRequest::PoolStatus
             | WorkerContextRequest::SpawnWorker { .. } => {}
         }
@@ -3103,6 +3214,8 @@ pub async fn fulfill_worker_requests_async(
             | WorkerContextRequest::BgStop { .. } => bg_ops.push(r.clone()),
             WorkerContextRequest::SpawnWorker { .. }
             | WorkerContextRequest::PoolStatus
+            | WorkerContextRequest::RollbackLast
+            | WorkerContextRequest::WriteArtifact { .. }
             | WorkerContextRequest::UpdatePlan { .. }
             | WorkerContextRequest::AskUser { .. } => {}
             other => non_cmd.push(other.clone()),
@@ -4029,5 +4142,32 @@ const a = 2;
         assert!(loaded.contains("[AGENTS.md]"));
         assert!(loaded.contains("Always use strict types."));
         assert!(loaded.contains("[.orbitrules]"));
+    }
+
+    #[test]
+    fn parse_and_write_artifact_and_rollback_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let xml = r#"
+<write_artifact name="implementation_plan.md" title="Refactor Plan">
+# Plan
+- Step 1
+</write_artifact>
+<rollback_last />
+"#;
+        let reqs = parse_blindbox_requests(xml).unwrap();
+        assert_eq!(reqs.len(), 2);
+        match &reqs[0] {
+            WorkerContextRequest::WriteArtifact { name, title, content } => {
+                assert_eq!(name, "implementation_plan.md");
+                assert_eq!(title, "Refactor Plan");
+                assert!(content.contains("- Step 1"));
+                let rel = write_workspace_artifact(ws, name, content).unwrap();
+                assert_eq!(rel, "agent-workspace/artifacts/implementation_plan.md");
+                assert!(ws.join(&rel).is_file());
+            }
+            other => panic!("expected WriteArtifact, got {other:?}"),
+        }
+        assert!(matches!(reqs[1], WorkerContextRequest::RollbackLast));
     }
 }

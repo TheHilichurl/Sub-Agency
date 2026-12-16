@@ -915,8 +915,28 @@ impl Broker {
                 updated_at: now,
             };
 
+            // Staged Media Batching: if the user attached > 3 binary/media files (e.g. 10 screenshots),
+            // upload only the first 3 on Turn 1 so Gemini's web uploader never chokes, and hand the rest
+            // to the AI as a staged manifest so it inspects them sequentially (3 per turn) via <read_file>!
+            const MAX_MEDIA_PER_TURN: usize = 3;
+            let mut immediate_read_files: Vec<String> = Vec::with_capacity(task.read_files.len());
+            let mut staged_attached_media: Vec<String> = Vec::new();
+            let mut staged_deferred_media: Vec<String> = Vec::new();
+            for rf in task.read_files {
+                if crud::is_gemini_attachable_media(&rf) {
+                    if staged_attached_media.len() < MAX_MEDIA_PER_TURN {
+                        staged_attached_media.push(rf.clone());
+                        immediate_read_files.push(rf);
+                    } else {
+                        staged_deferred_media.push(rf);
+                    }
+                } else {
+                    immediate_read_files.push(rf);
+                }
+            }
+
             let raw_target_files = TargetFiles {
-                read_only: task.read_files,
+                read_only: immediate_read_files,
                 write_intent: task.write_files,
             };
 
@@ -975,6 +995,19 @@ impl Broker {
                         prefix_blocks.push_str("\n\n");
                     }
                 }
+            }
+            if !staged_deferred_media.is_empty() {
+                prefix_blocks.push_str(&format!(
+                    "[STAGED ATTACHMENTS ({} media files total)]\n\
+                     - Attached in Turn 1 ({}): {}\n\
+                     - Deferred for sequential inspection ({}): {}\n\
+                     Plan the work first, analyze Turn 1 attachments, then fetch deferred files in batches of at most 3 via <read_file path=\"...\" />.\n\n",
+                    staged_attached_media.len() + staged_deferred_media.len(),
+                    staged_attached_media.len(),
+                    staged_attached_media.join(", "),
+                    staged_deferred_media.len(),
+                    staged_deferred_media.join(", ")
+                ));
             }
             let effective_instruction = if prefix_blocks.is_empty() {
                 task.instruction
@@ -2250,6 +2283,8 @@ impl Broker {
                 || artifact_str.contains("<get_diagnostics")
                 || artifact_str.contains("<update_plan")
                 || artifact_str.contains("<ask_user")
+                || artifact_str.contains("<rollback_last")
+                || artifact_str.contains("<write_artifact")
                 || artifact_str.contains("<pool_status")
                 || artifact_str.contains("<spawn_worker")
             {
@@ -2299,9 +2334,13 @@ impl Broker {
                                         let q = question.trim();
                                         !q.is_empty()
                                             && q != "..."
+                                            && !q.eq_ignore_ascii_case("clarifying question?")
                                             && !(options.len() == 2
                                                 && options[0] == "Opt A"
                                                 && options[1] == "Opt B")
+                                            && !(options.len() == 2
+                                                && options[0] == "Choice 1 (Recommended)"
+                                                && options[1] == "Choice 2")
                                     }
                                     _ => false,
                                 })
@@ -2378,6 +2417,8 @@ impl Broker {
                                         crud::WorkerContextRequest::SpawnWorker { .. }
                                             | crud::WorkerContextRequest::UpdatePlan { .. }
                                             | crud::WorkerContextRequest::AskUser { .. }
+                                            | crud::WorkerContextRequest::RollbackLast
+                                            | crud::WorkerContextRequest::WriteArtifact { .. }
                                             | crud::WorkerContextRequest::PoolStatus
                                     )
                                 })
@@ -2418,9 +2459,75 @@ impl Broker {
                             } else {
                                 format!("{combined_ops_note}{}", fulfilled.text)
                             };
-                            let media_attachments = fulfilled.media_attachments;
+                            let mut media_attachments = fulfilled.media_attachments;
+                            if media_attachments.len() > 3 {
+                                let overflow: Vec<String> = media_attachments
+                                    .split_off(3)
+                                    .into_iter()
+                                    .map(|(p, _)| p)
+                                    .collect();
+                                context_block.push_str(&format!(
+                                    "\n--- MEDIA BATCH CAP: attached first 3 media files this turn; request remaining in next turn: {} ---\n",
+                                    overflow.join(", ")
+                                ));
+                            }
                             if has_plan_update {
                                 context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
+                            }
+                            for r in &reqs {
+                                match r {
+                                    crud::WorkerContextRequest::WriteArtifact { name, title, content } => {
+                                        match crud::write_workspace_artifact(&meta.workspace_root, name, content) {
+                                            Ok(rel_path) => {
+                                                let art_payload = serde_json::json!({
+                                                    "name": name,
+                                                    "title": title,
+                                                    "path": rel_path,
+                                                });
+                                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                                    job_id: job_id.to_string(),
+                                                    session_id: meta.session_id.clone(),
+                                                    stage: "artifact_created".into(),
+                                                    detail: art_payload.to_string(),
+                                                });
+                                                context_block.push_str(&format!(
+                                                    "\n--- WRITE_ARTIFACT '{title}': saved to {rel_path} (clickable card shown in IDE) ---\n"
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                context_block.push_str(&format!(
+                                                    "\n--- WRITE_ARTIFACT ERROR: {err} ---\n"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    crud::WorkerContextRequest::RollbackLast => {
+                                        match crud::rollback_latest_backup(&meta.workspace_root, job_id) {
+                                            Ok((rolled_id, restored)) => {
+                                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                                    job_id: job_id.to_string(),
+                                                    session_id: meta.session_id.clone(),
+                                                    stage: "rollback".into(),
+                                                    detail: format!(
+                                                        "Rolled back {} ({} file(s) restored)",
+                                                        rolled_id,
+                                                        restored.len()
+                                                    ),
+                                                });
+                                                context_block.push_str(&format!(
+                                                    "\n--- ROLLBACK_LAST ({rolled_id}): restored {:?} ---\n",
+                                                    restored
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                context_block.push_str(&format!(
+                                                    "\n--- ROLLBACK_LAST ERROR: {err} ---\n"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             }
                             if reqs.iter().any(|r| matches!(r, crud::WorkerContextRequest::PoolStatus)) {
                                 let snap = self.format_pool_capacity_summary().await;

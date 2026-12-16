@@ -161,8 +161,23 @@ export function attachContextFiles(
     return { attachedCount: 0, method: "none" };
   }
 
+  // Prevent crashing Gemini's 10-file upload limit when a sub-worker receives 10-20 text files:
+  // Text files are already inlined by formatContextFilesForPrompt(), so when > 3 files are present
+  // only browser-upload binary/media attachments (capped at 3 per turn)!
+  const isMediaExt = (p: string): boolean =>
+    /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
+      p
+    );
+  const uploadCandidates =
+    payloads.length <= 3
+      ? payloads
+      : payloads.filter((item) => isMediaExt(item.path)).slice(0, 3);
+  if (uploadCandidates.length === 0) {
+    return { attachedCount: 0, method: "none" };
+  }
+
   const dt = new DataTransferCtor();
-  for (const item of payloads) {
+  for (const item of uploadCandidates) {
     const bytes = base64ToBytes(item.content_base64);
     const fileName = item.path.split("/").pop() || item.path.replace(/\//g, "__");
     const part = new Uint8Array(bytes.byteLength);
@@ -182,7 +197,7 @@ export function attachContextFiles(
       });
     }
     fileInput.dispatchEvent(new win.Event("change", { bubbles: true }));
-    return { attachedCount: payloads.length, method: "file_input" };
+    return { attachedCount: uploadCandidates.length, method: "file_input" };
   }
 
   const inputEl = adapter.getInputElement();
@@ -194,7 +209,7 @@ export function attachContextFiles(
       clipboardData: dt,
     });
     inputEl.dispatchEvent(pasteEvt);
-    return { attachedCount: payloads.length, method: "paste_event" };
+    return { attachedCount: uploadCandidates.length, method: "paste_event" };
   }
 
   const dropZone = adapter.getDropZone();
@@ -207,10 +222,38 @@ export function attachContextFiles(
       });
       dropZone.dispatchEvent(evt);
     }
-    return { attachedCount: payloads.length, method: "drop_event" };
+    return { attachedCount: uploadCandidates.length, method: "drop_event" };
   }
 
   return { attachedCount: 0, method: "none" };
+}
+
+/**
+ * Wait briefly for Gemini's upload UI to finish processing attached binary/media files
+ * before submitting the prompt (prevents sending before images/PDFs finish uploading).
+ */
+export async function waitForUploadReady(
+  adapter: WorkerDomAdapter,
+  attachedCount: number,
+  maxWaitMs = 4500
+): Promise<void> {
+  if (attachedCount <= 0) return;
+  const deadline = Date.now() + Math.min(maxWaitMs, 1200 + attachedCount * 900);
+  // Give Gemini's React/Angular upload handler an initial tick to mount progress spinners
+  await new Promise((r) => setTimeout(r, 350));
+  while (Date.now() < deadline) {
+    adapter.tryDismissOnboardingOrConsentDialog?.();
+    const doc = adapter.getResponseContainer()?.ownerDocument;
+    const uploading = doc?.querySelector(
+      '[aria-label*="Uploading" i], [aria-label*="Đang tải lên" i], mat-progress-spinner, [role="progressbar"]'
+    );
+    const btn = adapter.getSubmitButton();
+    const btnReady = !btn || !isButtonDisabled(btn);
+    if (!uploading && btnReady) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
 }
 
 function isButtonDisabled(btn: HTMLButtonElement): boolean {

@@ -2627,14 +2627,29 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .action-btn.stop:hover { background: #b91c1c; }
   .action-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
 
-  /* Responsive Narrow-Sidebar Safeguards (zero overlap down to 180px!) */
-  @media (max-width: 310px) {
+  .artifact-card {
+    background: linear-gradient(135deg, rgba(139, 92, 246, 0.12), rgba(20, 18, 32, 0.96));
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 8px 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .artifact-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .artifact-title { color: var(--text); font-weight: 600; font-size: 12.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .artifact-path { color: var(--muted); font-size: 10.6px; font-family: "Cascadia Code", Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Responsive Narrow-Sidebar Safeguards (zero overlap/clipping down to 165px!) */
+  @media (max-width: 315px) {
     .topbar { padding: 6px 6px; gap: 4px; }
     .top-left { gap: 5px; }
     .conv-title { display: none; }
     .icon-btn { width: 23px; height: 23px; }
     .icon-btn svg { width: 13.5px; height: 13.5px; }
-    .quota-pill { min-width: 44px; height: 19px; }
+    .quota-pill { min-width: 44px; height: 19px; flex-shrink: 0; }
     .qp-text { font-size: 10px; padding: 0 5px; }
     .ver-tag { font-size: 9.8px; padding: 1px 4px; }
     .composer-wrap { padding: 6px 7px 8px; }
@@ -2645,7 +2660,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     .sparkle-svg { width: 11.5px; height: 11.5px; }
     .action-btn { width: 25px; height: 25px; }
   }
-  @media (max-width: 245px) {
+  @media (max-width: 270px) {
+    #spawnWinBtn { display: none; }
+    .top-left { overflow: visible; }
+    .ver-tag { font-size: 9.2px; padding: 1px 3.5px; }
+    #orchQuickBtn { display: none; }
+    .pill-trigger { height: 22px; padding: 0 4px; font-size: 10.5px; gap: 2px; }
+  }
+  @media (max-width: 225px) {
+    #historyBtn { display: none; }
     .ver-tag { display: none; }
   }
 </style>
@@ -2668,7 +2691,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.4.1${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.5.0${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2703,7 +2726,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.4.1</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.5.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3753,9 +3776,53 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
   let livePlanEl = null;
-  function clearLiveTimeline() {
+  function clearLiveTimeline(finalizePlan) {
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
-    if (livePlanEl) { livePlanEl.remove(); livePlanEl = null; }
+    if (livePlanEl) {
+      if (finalizePlan) {
+        // Keep the completed Task Plan checklist visible above the final answer (like Antigravity!)
+        livePlanEl.querySelectorAll(".plan-step.in_progress").forEach((row) => {
+          row.classList.remove("in_progress");
+          row.classList.add("done");
+          const sp = row.querySelector(".spinner");
+          if (sp) sp.outerHTML = "<span>✓</span>";
+        });
+      } else {
+        livePlanEl.remove();
+      }
+      livePlanEl = null;
+    }
+  }
+
+  function renderArtifactCard(detailJsonStr) {
+    hideWelcome();
+    let info = null;
+    try { info = JSON.parse(detailJsonStr); } catch { return; }
+    if (!info || !info.path) return;
+    const card = document.createElement("div");
+    card.className = "artifact-card";
+    const meta = document.createElement("div");
+    meta.className = "artifact-meta";
+    const t = document.createElement("div");
+    t.className = "artifact-title";
+    t.textContent = "📄 " + (info.title || info.name || "Artifact");
+    const p = document.createElement("div");
+    p.className = "artifact-path";
+    p.textContent = info.path;
+    meta.appendChild(t);
+    meta.appendChild(p);
+    const btn = document.createElement("button");
+    btn.className = "review-btn";
+    btn.textContent = "Open";
+    btn.onclick = () => vscode.postMessage({ type: "openFile", path: info.path });
+    card.appendChild(meta);
+    card.appendChild(btn);
+    if (liveTimelineEl && liveTimelineEl.parentNode) {
+      messagesEl.insertBefore(card, liveTimelineEl);
+    } else {
+      messagesEl.appendChild(card);
+    }
+    scrollBottom();
   }
 
   function renderLivePlan(stepsJsonStr) {
@@ -4247,6 +4314,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     } else if (msg.type === "busyProgress") {
       if (msg.stage === "plan_update") {
         renderLivePlan(msg.detail || "[]");
+      } else if (msg.stage === "artifact_created") {
+        renderArtifactCard(msg.detail || "{}");
       } else {
         addLiveStep(msg.detail || "Working...");
       }
@@ -4262,6 +4331,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         pumpPromptQueue();
       }
     } else if (msg.type === "assistantResult") {
+      clearLiveTimeline(true);
       setBusy(false);
       renderAssistantTurn(msg);
       if (msg.sessionContext && typeof msg.sessionContext.context_percent === "number") {

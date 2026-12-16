@@ -1,5 +1,63 @@
 import { ParsedWorkerResponse, parseWorkerResponse } from "../shared/delimiter";
 import { AlertCondition, WorkerDomAdapter } from "./domAdapter";
+import type { NetTapEvent } from "./netTap";
+
+const GENERIC_REFUSAL_RE =
+  /(tôi (?:chỉ )?là một mô hình ngôn ngữ|tôi không được lập trình để làm điều đó|nằm ngoài (?:khả năng|mục đích)|chỉ có thể tạo văn bản|công nghệ trí tuệ nhân tạo dựa trên văn bản|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|i'm having a hard time fulfilling your request|can i help you with something else instead|seem to be encountering an error|try something else for you|i(?:'m| am) not programmed to do that|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i;
+
+export interface NetTapHandle {
+  getLatest: () => NetTapEvent | null;
+  subscribe: (fn: (ev: NetTapEvent) => void) => () => void;
+  dispose: () => void;
+}
+
+/**
+ * Starts buffering MV3 MAIN-world NetTap events BEFORE prompt submission so ultra-fast
+ * StreamGenerate responses (or start frames arriving during post-click settle) are never missed.
+ */
+export function createNetTapHandle(
+  win?: Window & typeof globalThis,
+  minStartedAt = Date.now() - 1_500
+): NetTapHandle {
+  const target = win ?? (typeof window !== "undefined" ? window : undefined);
+  let latest: NetTapEvent | null = null;
+  const listeners = new Set<(ev: NetTapEvent) => void>();
+
+  const onMsg = (ev: MessageEvent) => {
+    const data = ev?.data as Partial<NetTapEvent> | null;
+    if (!data || data.__orbitNetTap !== true) return;
+    if (typeof data.startedAt === "number" && data.startedAt < minStartedAt) return;
+    const typed = data as NetTapEvent;
+    latest = typed;
+    for (const fn of listeners) {
+      try {
+        fn(typed);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  };
+
+  if (target && typeof target.addEventListener === "function") {
+    target.addEventListener("message", onMsg);
+  }
+
+  return {
+    getLatest: () => latest,
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    dispose: () => {
+      listeners.clear();
+      if (target && typeof target.removeEventListener === "function") {
+        target.removeEventListener("message", onMsg);
+      }
+    },
+  };
+}
 
 export interface CompletionDetectorOptions {
   jobId: string;
@@ -13,6 +71,8 @@ export interface CompletionDetectorOptions {
   onRetryUnsent?: () => void;
   getDiag?: () => string;
   abortSignal?: { aborted: boolean };
+  win?: Window & typeof globalThis;
+  netTap?: NetTapHandle;
   MutationObserverCtor?: typeof MutationObserver;
 }
 
@@ -45,6 +105,16 @@ export async function waitForCompletion(
   let retriedUnsent = false;
   let tickCount = 0;
 
+  // Dual-Channel Zero-Render Network Stream Tap state (from MV3 MAIN-world netTap.ts)
+  const targetWin = opts.win ?? (typeof window !== "undefined" ? window : undefined);
+  let netReqId: number | null = null;
+  let netActive = false;
+  let netDone = false;
+  let netText = "";
+  let netThinkingChars = 0;
+  let netBytes = 0;
+  let netLastEventAt = 0;
+
   return await new Promise<CompletionOutcome>((resolve) => {
     let settled = false;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -52,6 +122,9 @@ export async function waitForCompletion(
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
     const container = adapter.getResponseContainer();
+    // Always observe documentElement when available so React/Angular replacing <main>/<chat-window>
+    // on /app -> /app/<id> navigation NEVER detaches our MutationObserver!
+    const observeRoot = container.ownerDocument?.documentElement ?? container;
     // Ultra-lightweight observer: NEVER walk DOM inside MutationObserver callback (prevents Chrome Page Unresponsive!)
     const observer = new ObserverCtor(() => {
       dirty = true;
@@ -65,21 +138,146 @@ export async function waitForCompletion(
       }, timeoutMs);
     };
 
+    const tryResolveFromNetTap = (isFinal: boolean): boolean => {
+      const trimmed = netText.trim();
+      if (!trimmed) return false;
+      if (opts.ignoreText !== undefined && trimmed === opts.ignoreText.trim()) return false;
+
+      // 1. Zero-render instant strict match (resolves in 0ms without waiting for DOM layout!)
+      const strict = parseWorkerResponse(trimmed, opts.jobId, opts.delimiterNonce, false);
+      if (strict.kind !== "incomplete") {
+        finish({ kind: "parsed", result: strict });
+        return true;
+      }
+
+      if (!isFinal) return false;
+
+      // 2. StreamGenerate HTTP EOF reached: reject refusals immediately or resolve relaxed/clean Markdown!
+      if (trimmed.length < 260 && GENERIC_REFUSAL_RE.test(trimmed)) {
+        finish({
+          kind: "malformed",
+          detail: "Model emitted generic refusal without XML protocol tags (caught via Zero-Render Stream Tap)",
+        });
+        return true;
+      }
+
+      const relaxed = parseWorkerResponse(trimmed, opts.jobId, opts.delimiterNonce, true);
+      if (relaxed.kind !== "incomplete") {
+        finish({ kind: "parsed", result: relaxed });
+        return true;
+      }
+
+      if (
+        opts.malformedGraceMs === undefined &&
+        !/<blindbox_(?:ops|request)\b/i.test(trimmed)
+      ) {
+        const rescued = trimmed
+          .replace(/^[\s\S]*?<blindbox_out\b[^>]*>/i, "")
+          .replace(/<\/blindbox_out>[\s\S]*$/i, "")
+          .replace(/<blindbox_summary\b[\s\S]*$/i, "")
+          .trim();
+        if (rescued.length > 0 && !(rescued.length < 260 && GENERIC_REFUSAL_RE.test(rescued))) {
+          finish({
+            kind: "parsed",
+            result: { kind: "success", artifact: rescued, summary: "" },
+          });
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const handleNetTapEvent = (data: Partial<NetTapEvent>) => {
+      if (settled) return;
+      if (typeof data.startedAt === "number" && data.startedAt < startedAt - 5_000) {
+        return; // Ignore older turn's stream
+      }
+      if (netReqId !== null && data.reqId !== netReqId && data.kind !== "start") {
+        // Accept newer stream if a retry fired
+        if (typeof data.reqId === "number" && data.reqId < netReqId) return;
+      }
+
+      const now = Date.now();
+      netReqId = typeof data.reqId === "number" ? data.reqId : netReqId;
+      netLastEventAt = now;
+      lastAnyDomMutationAt = now;
+      resetInactivityTimeout();
+
+      if (typeof data.thinkingChars === "number" && data.thinkingChars > netThinkingChars) {
+        netThinkingChars = data.thinkingChars;
+      }
+      if (typeof data.bytes === "number" && data.bytes > netBytes) {
+        netBytes = data.bytes;
+      }
+      if (typeof data.text === "string" && data.text.length > 0) {
+        if (data.text !== netText) {
+          netText = data.text;
+          lastMutationAt = now;
+        }
+      }
+
+      if (data.kind === "start" || data.kind === "chunk") {
+        netActive = true;
+        hasEverStreamed = true;
+        tryResolveFromNetTap(false);
+      } else if (data.kind === "done") {
+        netActive = false;
+        netDone = true;
+        hasEverStreamed = true;
+        streamEndedAt = now;
+        if (tryResolveFromNetTap(true)) return;
+        // If stream finished with text that couldn't be parsed immediately (e.g. strict unit test),
+        // feed it into lastObservedText so DOM-path settlement handles it cleanly.
+        if (netText.trim().length > 0 && lastObservedText.trim().length === 0) {
+          lastObservedText = netText;
+          lastMutationAt = now;
+        }
+      } else if (data.kind === "error") {
+        netActive = false;
+      }
+    };
+
+    const onWindowMessage = (ev: MessageEvent) => {
+      const data = ev?.data as Partial<NetTapEvent> | null;
+      if (!data || data.__orbitNetTap !== true) return;
+      handleNetTapEvent(data);
+    };
+
+    let unsubNetTap: (() => void) | null = null;
+    if (opts.netTap) {
+      unsubNetTap = opts.netTap.subscribe(handleNetTapEvent);
+    } else if (targetWin && typeof targetWin.addEventListener === "function") {
+      targetWin.addEventListener("message", onWindowMessage);
+    }
+
     const finish = (outcome: CompletionOutcome) => {
       if (settled) return;
       settled = true;
       observer.disconnect();
+      if (unsubNetTap) {
+        unsubNetTap();
+        unsubNetTap = null;
+      } else if (targetWin && typeof targetWin.removeEventListener === "function") {
+        targetWin.removeEventListener("message", onWindowMessage);
+      }
       if (pollTimer !== null) clearInterval(pollTimer);
       if (keepaliveTimer !== null) clearInterval(keepaliveTimer);
       if (timeoutTimer !== null) clearTimeout(timeoutTimer);
       resolve(outcome);
     };
 
-    observer.observe(container, {
+    observer.observe(observeRoot, {
       childList: true,
       subtree: true,
       characterData: true,
     });
+
+    // Replay any NetTap event that arrived during injectAndSubmitPrompt's post-click settle!
+    const preBuffered = opts.netTap?.getLatest();
+    if (preBuffered) {
+      handleNetTapEvent(preBuffered);
+      if (settled) return;
+    }
 
     const evaluate = () => {
       if (settled) return;
@@ -144,13 +342,15 @@ export async function waitForCompletion(
         }
       }
 
-      // While Gemini is actively streaming, only walk DOM when MutationObserver saw a change (saves CPU & GC!)
+      // While Gemini is actively streaming, extract on DOM mutation (>=200ms) OR unconditionally every 900ms
+      // so respLen NEVER stays stuck at 0 even if React swapped an inner container!
       if (streaming) {
         wasStreaming = true;
         hasEverStreamed = true;
         streamEndedAt = 0;
+        if (netDone && tryResolveFromNetTap(true)) return;
         const hadDomMutation = dirty;
-        if (dirty && now - lastExtractAt >= 200) {
+        if ((dirty && now - lastExtractAt >= 200) || now - lastExtractAt >= 900) {
           dirty = false;
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText(opts.delimiterNonce);
@@ -397,10 +597,7 @@ export async function waitForCompletion(
             plainCandidate
           );
         const isGenericRefusal =
-          plainCandidate.length < 260 &&
-          /(tôi (?:chỉ )?là một mô hình ngôn ngữ|nằm ngoài mục đích mà tôi được tạo ra|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i.test(
-            plainCandidate
-          );
+          plainCandidate.length < 260 && GENERIC_REFUSAL_RE.test(plainCandidate);
         if (plainCandidate.length > 0 && !isOld && !hasPartialXml && !isGenericRefusal) {
           finish({
             kind: "parsed",
@@ -440,10 +637,7 @@ export async function waitForCompletion(
           opts.ignoreText !== undefined && latestUnscoped === opts.ignoreText.trim();
         if (latestUnscoped.length > 0 && !isOldUnscoped) {
           const isRefusal =
-            latestUnscoped.length < 260 &&
-            /(tôi (?:chỉ )?là một mô hình ngôn ngữ|nằm ngoài mục đích mà tôi được tạo ra|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i.test(
-              latestUnscoped
-            );
+            latestUnscoped.length < 260 && GENERIC_REFUSAL_RE.test(latestUnscoped);
           if (isRefusal) {
             finish({
               kind: "malformed",
@@ -493,7 +687,12 @@ export async function waitForCompletion(
           const inLen = inp
             ? ((inp as HTMLTextAreaElement).value ?? inp.textContent ?? "").trim().length
             : -1;
-          const diag = `job_wait(${opts.jobId.slice(-6)}):el=${Math.round((Date.now() - startedAt) / 1000)}s;stream=${adapter.isStreaming()};wasStr=${wasStreaming};inLen=${inLen};respLen=${lastObservedText.length};${opts.getDiag?.() ?? ""}`;
+          const netTag = netDone
+            ? `net=${netText.length}c/${netThinkingChars}th/DONE`
+            : netActive
+              ? `net=${netText.length}c/${netThinkingChars}th/${netBytes}B/LIVE`
+              : "net=idle";
+          const diag = `job_wait(${opts.jobId.slice(-6)}):el=${Math.round((Date.now() - startedAt) / 1000)}s;stream=${adapter.isStreaming()};wasStr=${wasStreaming};inLen=${inLen};respLen=${lastObservedText.length};${netTag};${opts.getDiag?.() ?? ""}`;
           void chrome.runtime.sendMessage({
             type: "CONTENT_KEEPALIVE",
             job_id: opts.jobId,

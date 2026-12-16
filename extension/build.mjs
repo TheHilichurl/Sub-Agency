@@ -23,6 +23,23 @@ await Promise.all([
     sourcemap: true,
   }),
   build({
+    entryPoints: ["src/content/netTap.ts"],
+    outfile: "dist/netTap.js",
+    bundle: true,
+    format: "iife",
+    platform: "browser",
+    target: "chrome120",
+    sourcemap: false,
+  }),
+  build({
+    entryPoints: ["src/content/netTap.ts"],
+    outfile: "dist/lib/netTap.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
+  build({
     entryPoints: ["src/background/nativeClient.ts"],
     outfile: "dist/lib/nativeClient.mjs",
     bundle: true,
