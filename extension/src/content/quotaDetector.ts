@@ -3,6 +3,7 @@ import {
   DEFAULT_EXTERNAL_SELECTORS,
   extractCleanButtonText,
   findModelPickerElement,
+  isAutoModelLabel,
 } from "./domAdapter";
 
 const EXHAUSTED_PATTERNS = [
@@ -239,7 +240,9 @@ export function detectActiveModel(
   const el = findModelPickerElement(doc, selectors);
   if (!el) return null;
   const txt = extractCleanButtonText(el);
-  return txt ? txt.slice(0, 64) : null;
+  if (!txt) return null;
+  if (isAutoModelLabel(txt)) return "Auto";
+  return txt.slice(0, 64);
 }
 
 export function detectQuotaFromDocument(

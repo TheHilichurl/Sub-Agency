@@ -94,6 +94,10 @@ async function findGeminiTabId(): Promise<{
 }
 
 async function ensureGeminiTabSynced(force = false): Promise<void> {
+  // Never overwrite a BUSY slot's per-job model (e.g. a 4 Hydrogen sub-worker running while Lead is 4 Neon!)
+  if (!force && client?.getState() === "BUSY") {
+    return;
+  }
   const model = activeSelectedModel?.trim();
   if (!model) {
     lastSyncDiag = "no_selected_model";
@@ -168,8 +172,17 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
     if (!contentReady) {
       await new Promise((r) => setTimeout(r, 600));
     }
+    if (client?.getState() === "BUSY") {
+      return;
+    }
 
-    let setRes: { ok?: boolean; diag?: string } | undefined;
+    let setRes: {
+      ok?: boolean;
+      diag?: string;
+      active_model?: string | null;
+      downgraded_to_auto?: boolean;
+      fallback_reason?: string | null;
+    } | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       setRes = (await chrome.tabs
         .sendMessage(tabId, {
@@ -177,9 +190,9 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
           model: cleanModel,
           gemini_mode: activeGeminiMode,
         })
-        .catch(() => undefined)) as { ok?: boolean; diag?: string } | undefined;
+        .catch(() => undefined)) as typeof setRes;
       if (setRes?.ok) {
-        syncedTabModel.set(tabId, cleanModel);
+        syncedTabModel.set(tabId, setRes.downgraded_to_auto ? "Auto" : cleanModel);
         break;
       }
       if (attempt < 1) {
@@ -202,7 +215,19 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
       raw_label: null,
       updated_at: new Date().toISOString(),
     };
-    q.raw_label = lastSyncDiag;
+    if (setRes?.downgraded_to_auto) {
+      q.active_model = "Auto";
+      if (
+        setRes.fallback_reason === "locked_or_quota_exhausted" ||
+        setRes.fallback_reason === "forced_to_auto_by_gemini"
+      ) {
+        q.status = "EXHAUSTED";
+        q.remaining_percent = 0;
+      }
+      q.raw_label = `auto_fallback:${setRes.fallback_reason ?? "downgraded"}|${lastSyncDiag}`.slice(0, 380);
+    } else {
+      q.raw_label = lastSyncDiag;
+    }
     client?.sendQuotaUpdate(q);
   } catch (err) {
     lastSyncDiag = ("sync_err:" + (err instanceof Error ? err.message : String(err))).slice(0, 380);
@@ -286,6 +311,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     case "DISPATCH_JOB":
       if (!cmd.selected_model && activeSelectedModel) {
         cmd.selected_model = activeSelectedModel;
+      }
+      if (cmd.selected_model && lifecycle.getWorkerTabId() !== null) {
+        syncedTabModel.set(lifecycle.getWorkerTabId()!, cmd.selected_model);
       }
       if (!cmd.gemini_mode) {
         cmd.gemini_mode = activeGeminiMode;

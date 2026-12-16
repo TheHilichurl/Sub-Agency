@@ -212,6 +212,19 @@ impl Default for SystemConfig {
 }
 
 impl SystemConfig {
+    pub fn is_follow_policy_value(raw: &str) -> bool {
+        let c = raw.trim();
+        c.is_empty()
+            || c.eq_ignore_ascii_case("follow")
+            || c.eq_ignore_ascii_case("follow_all")
+            || c.eq_ignore_ascii_case("global")
+    }
+
+    pub fn is_auto_tier_model(raw: &str) -> bool {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower == "auto" || lower == "gemini auto" || lower == "tự động"
+    }
+
     pub fn format_model_with_effort(
         base_raw: &str,
         effort_raw: &str,
@@ -219,6 +232,9 @@ impl SystemConfig {
     ) -> String {
         let base = base_raw.trim();
         let lvl = effort_raw.trim();
+        if Self::is_auto_tier_model(base) {
+            return "Auto".to_string();
+        }
         if mode == GeminiSessionMode::Task {
             if base.to_ascii_lowercase().contains("hydrogen") {
                 return "4 Hydrogen".to_string();
@@ -246,7 +262,7 @@ impl SystemConfig {
         if base.eq_ignore_ascii_case("4 carbon") || base.eq_ignore_ascii_case("carbon") {
             return "4 Carbon".to_string();
         }
-        if base.is_empty() || base.eq_ignore_ascii_case("auto") {
+        if base.is_empty() {
             return if !lvl.is_empty() {
                 format!("4 Neon ({lvl})")
             } else {
@@ -284,7 +300,7 @@ impl SystemConfig {
         if self.manual_slot_models {
             if let Some(ov) = self.slot_models.get(slot_id) {
                 let clean = ov.trim();
-                if !clean.is_empty() && !clean.eq_ignore_ascii_case("auto") {
+                if !Self::is_follow_policy_value(clean) {
                     return Self::format_model_with_effort(
                         clean,
                         &self.thinking_level,

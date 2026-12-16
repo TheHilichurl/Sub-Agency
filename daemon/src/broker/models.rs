@@ -235,6 +235,10 @@ pub struct SlotModelSummary {
     pub remaining_percent: Option<f64>,
     #[serde(default)]
     pub manual_model: Option<String>,
+    #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

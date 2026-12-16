@@ -163,8 +163,18 @@ export async function executeWorkerJob(
     if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
       await adapter.selectSessionMode?.(cmd.gemini_mode);
     }
-    if (cmd.selected_model && cmd.selected_model.toLowerCase() !== "auto") {
-      await adapter.selectModel(cmd.selected_model);
+    const requestedModel = (cmd.selected_model ?? "").trim();
+    const reqLower = requestedModel.toLowerCase();
+    if (requestedModel && reqLower !== "follow" && reqLower !== "global") {
+      if (typeof adapter.selectModelDetailed === "function") {
+        const mRes = await adapter.selectModelDetailed(requestedModel);
+        if (!mRes.ok && !mRes.downgraded_to_auto) {
+          await new Promise((r) => setTimeout(r, 350));
+          await adapter.selectModelDetailed(requestedModel);
+        }
+      } else {
+        await adapter.selectModel(requestedModel);
+      }
     }
     adapter.tryDismissOnboardingOrConsentDialog?.();
     const attachRes = attachContextFiles(adapter, cmd.context_payloads ?? [], win);
@@ -511,8 +521,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         }
         const res = await adapter.selectModelDetailed(message.model);
         if (res.verified_effort) {
-          lastVerifiedEffort = { baseKind: "neon", effort: res.verified_effort };
-        } else if (!message.model.toLowerCase().includes("neon")) {
+          const bk = message.model.toLowerCase().includes("hydrogen") ? "hydrogen" : "neon";
+          lastVerifiedEffort = { baseKind: bk, effort: res.verified_effort };
+        } else if (
+          res.downgraded_to_auto ||
+          (!message.model.toLowerCase().includes("neon") &&
+            !message.model.toLowerCase().includes("hydrogen"))
+        ) {
           lastVerifiedEffort = null;
         }
         sendResponse(res);

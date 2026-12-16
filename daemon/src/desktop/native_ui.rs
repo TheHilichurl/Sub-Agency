@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-pub const CHAT_MODELS: &[&str] = &["4 Hydrogen", "4 Neon", "4 Carbon"];
-pub const TASK_MODELS: &[&str] = &["4 Hydrogen", "4 Neon"];
+pub const CHAT_MODELS: &[&str] = &["Auto", "4 Hydrogen", "4 Neon", "4 Carbon"];
+pub const TASK_MODELS: &[&str] = &["Auto", "4 Hydrogen", "4 Neon"];
 pub const AVAILABLE_MODELS: &[&str] = CHAT_MODELS;
 pub const AVAILABLE_THINKING_LEVELS: &[&str] = &["Low", "Medium", "High"];
 pub const AVAILABLE_ROLES: &[&str] = &["coder", "architect", "debugger", "reviewer"];
@@ -126,6 +126,7 @@ pub struct BridgeSnapshot {
     pub selected_model: String,
     pub thinking_level: String,
     pub effective_model: String,
+    pub manual_slot_models: bool,
     pub slot_models: std::collections::BTreeMap<String, String>,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
@@ -184,6 +185,7 @@ impl BridgeUiService {
             selected_model: sys.selected_model,
             thinking_level: sys.thinking_level,
             effective_model,
+            manual_slot_models: sys.manual_slot_models,
             slot_models: sys.slot_models,
             asset_diet_enabled: sys.asset_diet_enabled,
             auto_launch_chrome: sys.auto_launch_chrome,
@@ -398,9 +400,27 @@ impl BridgeUiService {
         Ok(())
     }
 
+    pub fn set_manual_slot_models(&self, manual: bool) -> Result<(), String> {
+        let mut sys = self.config.get().system;
+        sys.manual_slot_models = manual;
+        let effective = sys.effective_global_model();
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        self.runtime.block_on(async {
+            let _ = self
+                .controller
+                .broker()
+                .broadcast_selected_model(&effective)
+                .await;
+        });
+        Ok(())
+    }
+
     pub fn set_slot_model(&self, slot_id: &str, model: Option<&str>) -> Result<(), String> {
         let mut sys = self.config.get().system;
-        let effective = match model.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("global")) {
+        let effective = match model
+            .map(str::trim)
+            .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s))
+        {
             Some(m) => {
                 sys.slot_models.insert(slot_id.to_string(), m.to_string());
                 m.to_string()
@@ -1534,9 +1554,60 @@ impl RunningState {
 
                                         ui.add_space(4.0);
                                         ui.label(
-                                            egui::RichText::new("Gemini Model:")
+                                            egui::RichText::new("Model Policy:")
                                                 .small()
                                                 .color(TEXT_MUTED),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            let is_manual = self.snapshot.manual_slot_models;
+                                            let auto_btn = egui::Button::new("Auto (All)").fill(if !is_manual {
+                                                ACCENT_PURPLE
+                                            } else {
+                                                BTN_IDLE
+                                            });
+                                            if ui
+                                                .add_sized([half_w, 26.0], auto_btn)
+                                                .on_hover_text("All Chrome accounts follow the global / VS Code Orchestrator model")
+                                                .clicked()
+                                                && is_manual
+                                            {
+                                                let _ = self.svc.set_manual_slot_models(false);
+                                                self.toast = "Model Policy: Auto (All Profiles)".into();
+                                                self.reload_now();
+                                            }
+                                            let man_btn = egui::Button::new("Manual").fill(if is_manual {
+                                                ACCENT_PURPLE
+                                            } else {
+                                                BTN_IDLE
+                                            });
+                                            if ui
+                                                .add_sized([half_w, 26.0], man_btn)
+                                                .on_hover_text("Pick custom Model & Effort individually on each Chrome profile card")
+                                                .clicked()
+                                                && !is_manual
+                                            {
+                                                let _ = self.svc.set_manual_slot_models(true);
+                                                self.toast = "Model Policy: Manual (Per-Profile Model & Effort)".into();
+                                                self.reload_now();
+                                            }
+                                        });
+                                        if self.snapshot.manual_slot_models {
+                                            ui.label(
+                                                egui::RichText::new("Manual active: configure Model + Effort on each profile card ->")
+                                                    .small()
+                                                    .color(ACCENT_VIOLET_SOFT),
+                                            );
+                                        }
+
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(if self.snapshot.manual_slot_models {
+                                                "Default Fallback Model:"
+                                            } else {
+                                                "Gemini Model:"
+                                            })
+                                            .small()
+                                            .color(TEXT_MUTED),
                                         );
                                         let allowed_models = match self.snapshot.gemini_session_mode {
                                             GeminiSessionMode::Chat => CHAT_MODELS,
@@ -1552,6 +1623,7 @@ impl RunningState {
                                         };
                                         let model_display = |m: &str| -> &'static str {
                                             match m {
+                                                "Auto" => "Auto • Fast / Free Fallback",
                                                 "4 Hydrogen" => "Everyday help • 4 Hydrogen",
                                                 "4 Carbon" => "Code & complex • 4 Carbon (Ultra)",
                                                 _ => "Deeper analysis • 4 Neon",
@@ -2359,6 +2431,36 @@ impl RunningState {
                                                     ),
                                                 };
 
+                                                let auto_or_free_badge: Option<&'static str> = s.quota.as_ref().and_then(|q| {
+                                                    let is_free = q
+                                                        .plan_tier
+                                                        .as_deref()
+                                                        .map(|t| t.to_ascii_lowercase().contains("free"))
+                                                        .unwrap_or(false);
+                                                    let is_auto_fb = q
+                                                        .raw_label
+                                                        .as_deref()
+                                                        .map(|r| r.contains("auto_fallback:"))
+                                                        .unwrap_or(false);
+                                                    let is_auto_mdl = q
+                                                        .active_model
+                                                        .as_deref()
+                                                        .map(|m| {
+                                                            let l = m.trim().to_ascii_lowercase();
+                                                            l == "auto" || l == "tự động"
+                                                        })
+                                                        .unwrap_or(false);
+                                                    if is_auto_fb {
+                                                        Some("[Auto Fallback]")
+                                                    } else if is_free {
+                                                        Some("[Free/Auto]")
+                                                    } else if is_auto_mdl {
+                                                        Some("[Auto]")
+                                                    } else {
+                                                        None
+                                                    }
+                                                });
+
                                                 subcard_frame().show(ui, |ui| {
                                                     ui.allocate_ui_with_layout(
                                                         egui::vec2(card_inner_w, 54.0),
@@ -2402,6 +2504,14 @@ impl RunningState {
                                                                         })
                                                                         .small(),
                                                                     );
+                                                                    if let Some(badge) = auto_or_free_badge {
+                                                                        ui.label(
+                                                                            egui::RichText::new(badge)
+                                                                                .color(STATUS_WARN)
+                                                                                .small()
+                                                                                .strong(),
+                                                                        );
+                                                                    }
                                                                     ui.label(
                                                                         egui::RichText::new(format!(
                                                                             "{} • {} runs",
@@ -2509,6 +2619,91 @@ impl RunningState {
                                                             );
                                                         },
                                                     );
+                                                    if self.snapshot.manual_slot_models {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new("Manual Model:")
+                                                                    .small()
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                            let cur_raw = self
+                                                                .snapshot
+                                                                .slot_models
+                                                                .get(&s.slot_id)
+                                                                .map(|v| v.as_str())
+                                                                .unwrap_or("");
+                                                            let cur_lower = cur_raw.trim().to_ascii_lowercase();
+                                                            let mut cur_base = if cur_lower.is_empty()
+                                                                || cur_lower == "follow"
+                                                                || cur_lower == "global"
+                                                            {
+                                                                "Follow All".to_string()
+                                                            } else if cur_lower == "auto" || cur_lower == "tự động" {
+                                                                "Auto".to_string()
+                                                            } else if cur_lower.contains("hydrogen") {
+                                                                "4 Hydrogen".to_string()
+                                                            } else if cur_lower.contains("carbon") {
+                                                                "4 Carbon".to_string()
+                                                            } else {
+                                                                "4 Neon".to_string()
+                                                            };
+                                                            let mut cur_eff = if cur_lower.contains("low") {
+                                                                "Low".to_string()
+                                                            } else if cur_lower.contains("medium") || cur_lower.contains("med") {
+                                                                "Medium".to_string()
+                                                            } else if cur_lower.contains("high") {
+                                                                "High".to_string()
+                                                            } else {
+                                                                self.snapshot.thinking_level.clone()
+                                                            };
+                                                            let prev_base = cur_base.clone();
+                                                            let prev_eff = cur_eff.clone();
+
+                                                            egui::ComboBox::from_id_salt(format!("slot_mdl_{}", s.slot_id))
+                                                                .width(136.0)
+                                                                .selected_text(&cur_base)
+                                                                .show_ui(ui, |ui| {
+                                                                    for opt in ["Follow All", "Auto", "4 Hydrogen", "4 Neon", "4 Carbon"] {
+                                                                        ui.selectable_value(&mut cur_base, opt.to_string(), opt);
+                                                                    }
+                                                                });
+
+                                                            let needs_effort = cur_base == "4 Hydrogen" || cur_base == "4 Neon";
+                                                            if needs_effort {
+                                                                ui.label(
+                                                                    egui::RichText::new("Effort:")
+                                                                        .small()
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                                egui::ComboBox::from_id_salt(format!("slot_eff_{}", s.slot_id))
+                                                                    .width(90.0)
+                                                                    .selected_text(&cur_eff)
+                                                                    .show_ui(ui, |ui| {
+                                                                        for lvl in AVAILABLE_THINKING_LEVELS {
+                                                                            ui.selectable_value(&mut cur_eff, (*lvl).to_string(), *lvl);
+                                                                        }
+                                                                    });
+                                                            }
+
+                                                            if cur_base != prev_base || (needs_effort && cur_eff != prev_eff) {
+                                                                let new_val: Option<String> = if cur_base == "Follow All" {
+                                                                    None
+                                                                } else if cur_base == "Auto" || cur_base == "4 Carbon" {
+                                                                    Some(cur_base.clone())
+                                                                } else {
+                                                                    Some(format!("{cur_base} ({cur_eff})"))
+                                                                };
+                                                                let _ = self.svc.set_slot_model(&s.slot_id, new_val.as_deref());
+                                                                self.toast = format!(
+                                                                    "{}: {}",
+                                                                    s.profile_directory,
+                                                                    new_val.as_deref().unwrap_or("Follow All")
+                                                                );
+                                                                self.reload_now();
+                                                            }
+                                                        });
+                                                    }
                                                 });
                                                 ui.add_space(4.0);
                                             }

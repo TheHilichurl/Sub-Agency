@@ -10,6 +10,35 @@ fn is_exhausted(s: &SlotRuntime) -> bool {
         .unwrap_or(false)
 }
 
+fn is_auto_fallback_or_free(s: &SlotRuntime) -> bool {
+    s.quota
+        .as_ref()
+        .map(|q| {
+            let free = q
+                .plan_tier
+                .as_deref()
+                .map(|t| t.to_ascii_lowercase().contains("free"))
+                .unwrap_or(false);
+            let downgraded = q
+                .raw_label
+                .as_deref()
+                .map(|r| r.contains("auto_fallback:"))
+                .unwrap_or(false);
+            let auto_zero = q
+                .active_model
+                .as_deref()
+                .map(|m| {
+                    let l = m.trim().to_ascii_lowercase();
+                    l == "auto" || l == "tự động"
+                })
+                .unwrap_or(false)
+                && (q.status == QuotaStatus::Exhausted
+                    || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false));
+            free || downgraded || auto_zero
+        })
+        .unwrap_or(false)
+}
+
 fn remaining_pct(s: &SlotRuntime) -> f64 {
     s.quota
         .as_ref()
@@ -36,6 +65,7 @@ fn state_rank(state: SlotState) -> u8 {
 fn sort_slot_priority_first(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     is_exhausted(a)
         .cmp(&is_exhausted(b))
+        .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
         .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| b.priority.cmp(&a.priority))
         .then_with(|| {
@@ -50,6 +80,7 @@ fn sort_slot_priority_first(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
 fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     is_exhausted(a)
         .cmp(&is_exhausted(b))
+        .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
         .then_with(|| a.jobs_dispatched.cmp(&b.jobs_dispatched))
         .then_with(|| {
             remaining_pct(b)

@@ -693,6 +693,8 @@ impl Broker {
                 state: s.state,
                 remaining_percent: s.quota.as_ref().and_then(|q| q.remaining_percent),
                 manual_model: sys.slot_models.get(&s.slot_id).cloned(),
+                active_model: s.quota.as_ref().and_then(|q| q.active_model.clone()),
+                plan_tier: s.quota.as_ref().and_then(|q| q.plan_tier.clone()),
             })
             .collect();
 
@@ -1552,7 +1554,7 @@ impl Broker {
         if let Some(overrides) = slot_models {
             for (sid, val) in overrides {
                 let clean = val.trim();
-                if clean.is_empty() || clean.eq_ignore_ascii_case("auto") {
+                if crate::config::SystemConfig::is_follow_policy_value(clean) {
                     sys.slot_models.remove(&sid);
                 } else {
                     sys.slot_models.insert(sid, clean.to_string());
@@ -1829,7 +1831,7 @@ impl Broker {
                                 .slot_models
                                 .get(&chosen_id)
                                 .map(|s| s.trim())
-                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                                .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s))
                                 .map(|s| {
                                     crate::config::SystemConfig::format_model_with_effort(
                                         s,
@@ -1858,11 +1860,31 @@ impl Broker {
                         };
 
                         if manual_override.is_none() && cfg.system.smart_quota_routing {
+                            let chosen_is_free_or_exhausted = guard
+                                .slots
+                                .get(&chosen_id)
+                                .and_then(|s| s.quota.as_ref())
+                                .map(|q| {
+                                    let is_free = q
+                                        .plan_tier
+                                        .as_deref()
+                                        .map(|t| t.to_ascii_lowercase().contains("free"))
+                                        .unwrap_or(false);
+                                    let is_downgraded = q
+                                        .raw_label
+                                        .as_deref()
+                                        .map(|r| r.contains("auto_fallback:"))
+                                        .unwrap_or(false);
+                                    let is_zero = q.status == QuotaStatus::Exhausted
+                                        || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false);
+                                    is_free || is_downgraded || is_zero
+                                })
+                                .unwrap_or(false);
+
                             let lower_m = eff_model.to_ascii_lowercase();
                             let is_premium = lower_m.contains("neon") || lower_m.contains("carbon");
                             if is_premium {
-                                // Automatic Model Quota Fallback — ONLY if ALL enabled slots reporting
-                                // this premium model family are at 0% / Exhausted, seamlessly fall back to 4 Hydrogen!
+                                // Tier 1 Auto-Fallback: if ALL slots reporting this premium family are 0% / Exhausted -> step down to 4 Hydrogen
                                 let target_fam = normalize_model_family(&eff_model);
                                 let mut family_reported = 0usize;
                                 let mut family_exhausted = 0usize;
@@ -1901,10 +1923,50 @@ impl Broker {
                                     });
                                 }
                             }
+
+                            // Tier 2 Auto-Fallback Layer: if chosen slot is Free/Exhausted/Auto-downgraded
+                            // OR all Hydrogen slots are exhausted -> seamlessly fall back to Gemini Auto!
+                            let cur_lower = eff_model.to_ascii_lowercase();
+                            if cur_lower != "auto" {
+                                let mut hydro_reported = 0usize;
+                                let mut hydro_exhausted = 0usize;
+                                if cur_lower.contains("hydrogen") {
+                                    for s in guard.slots.values().filter(|s| s.enabled) {
+                                        if let Some(q) = s.quota.as_ref() {
+                                            let fam = q
+                                                .active_model
+                                                .as_deref()
+                                                .map(normalize_model_family)
+                                                .unwrap_or_default();
+                                            if fam == "4 Hydrogen" {
+                                                hydro_reported += 1;
+                                                let is_zero = q.status == QuotaStatus::Exhausted
+                                                    || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false);
+                                                if is_zero {
+                                                    hydro_exhausted += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if chosen_is_free_or_exhausted
+                                    || (hydro_reported > 0 && hydro_exhausted == hydro_reported)
+                                {
+                                    let prev_m = eff_model.clone();
+                                    eff_model = "Auto".to_string();
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: jid.clone(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "quota_fallback".into(),
+                                        detail: format!(
+                                            "{prev_m} unavailable on {chosen_id} (Free/0% quota) — falling back to Auto"
+                                        ),
+                                    });
+                                }
+                            }
                         }
-                        let selected_model = (!eff_model.trim().is_empty()
-                            && !eff_model.trim().eq_ignore_ascii_case("auto"))
-                        .then_some(eff_model);
+                        let selected_model = (!crate::config::SystemConfig::is_follow_policy_value(&eff_model))
+                            .then_some(eff_model);
                         let target_url = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Busy;
@@ -2483,12 +2545,14 @@ impl Broker {
                                 })
                                 .count();
                             if local_tool_count > 0 {
+                                let is_sub = !meta.is_orchestrator && meta.session_key.is_none();
+                                let prefix = if is_sub { "Sub-worker • " } else { "" };
                                 let _ = self.events_tx.send(BrokerEvent::JobProgress {
                                     job_id: job_id.to_string(),
                                     session_id: meta.session_id.clone(),
                                     stage: "tool_exec".into(),
                                     detail: format!(
-                                        "Turn {} • Running {} local tool(s)...",
+                                        "{prefix}Turn {} • Running {} local tool(s)...",
                                         meta.tool_turns + 1,
                                         local_tool_count
                                     ),
@@ -2628,13 +2692,15 @@ impl Broker {
                                     .collect();
 
                             if !spawn_reqs.is_empty() {
+                                let default_wm = sys_cfg.effective_worker_model();
                                 let _ = self.events_tx.send(BrokerEvent::JobProgress {
                                     job_id: job_id.to_string(),
                                     session_id: meta.session_id.clone(),
                                     stage: "subworkers_dispatched".into(),
                                     detail: format!(
-                                        "Delegated {} parallel sub-worker(s): {}",
+                                        "Delegated {} parallel sub-worker(s) [{}]: {}",
                                         spawn_reqs.len(),
+                                        default_wm,
                                         spawn_reqs
                                             .iter()
                                             .map(|s| s.0.as_str())
@@ -3385,24 +3451,41 @@ impl Broker {
         thinking_chars: usize,
         total_chars: usize,
     ) {
-        let session_id = {
+        let (session_id, is_primary) = {
             let guard = self.state.lock().await;
-            guard
-                .job_meta
-                .get(job_id)
-                .and_then(|m| m.session_id.clone())
+            match guard.job_meta.get(job_id) {
+                Some(m) => (m.session_id.clone(), m.is_orchestrator || m.session_key.is_some()),
+                None => (None, false),
+            }
         };
-        let detail = serde_json::json!({
-            "text": text_preview,
-            "thinking_chars": thinking_chars,
-            "total_chars": total_chars,
-        });
-        let _ = self.events_tx.send(BrokerEvent::JobProgress {
-            job_id: job_id.to_string(),
-            session_id,
-            stage: "stream_delta".into(),
-            detail: detail.to_string(),
-        });
+        if is_primary {
+            // Only stream the Lead/Primary agent's answer directly into the user's main chat bubble!
+            let detail = serde_json::json!({
+                "text": text_preview,
+                "thinking_chars": thinking_chars,
+                "total_chars": total_chars,
+            });
+            let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                job_id: job_id.to_string(),
+                session_id,
+                stage: "stream_delta".into(),
+                detail: detail.to_string(),
+            });
+        } else {
+            // Sub-workers emit compact timeline status updates so their intermediate drafts never
+            // flicker or print prematurely inside the user's main answer bubble!
+            let detail = serde_json::json!({
+                "job_id": job_id,
+                "thinking_chars": thinking_chars,
+                "total_chars": total_chars,
+            });
+            let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                job_id: job_id.to_string(),
+                session_id,
+                stage: "subworker_live".into(),
+                detail: detail.to_string(),
+            });
+        }
     }
 
     pub async fn handle_slot_alert(
@@ -3925,7 +4008,7 @@ impl Broker {
 
     pub async fn broadcast_selected_model(&self, model: &str) -> usize {
         let cfg = self.config.get();
-        let online_ids: Vec<String> = {
+        let targets: Vec<(String, String)> = {
             let guard = self.state.lock().await;
             guard
                 .slots
@@ -3934,17 +4017,36 @@ impl Broker {
                     matches!(
                         s.state,
                         SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown
-                    ) && !cfg.system.slot_models.contains_key(&s.slot_id)
+                    )
                 })
-                .map(|s| s.slot_id.clone())
+                .map(|s| {
+                    let eff = if cfg.system.manual_slot_models {
+                        cfg.system
+                            .slot_models
+                            .get(&s.slot_id)
+                            .map(|v| v.trim())
+                            .filter(|v| !crate::config::SystemConfig::is_follow_policy_value(v))
+                            .map(|v| {
+                                crate::config::SystemConfig::format_model_with_effort(
+                                    v,
+                                    &cfg.system.thinking_level,
+                                    cfg.system.gemini_session_mode,
+                                )
+                            })
+                            .unwrap_or_else(|| model.to_string())
+                    } else {
+                        model.to_string()
+                    };
+                    (s.slot_id.clone(), eff)
+                })
                 .collect()
         };
         let gmode = cfg.system.gemini_session_mode.as_str().to_string();
         let mut sent = 0usize;
-        for sid in online_ids {
+        for (sid, eff_m) in targets {
             if self
                 .transport
-                .send_set_model(&sid, model, Some(&gmode))
+                .send_set_model(&sid, &eff_m, Some(&gmode))
                 .await
                 .is_ok()
             {
@@ -4164,7 +4266,9 @@ fn normalize_model_family(raw: &str) -> String {
         return String::new();
     }
     let lower = clean.to_ascii_lowercase();
-    if lower.contains("hydrogen") {
+    if lower == "auto" || lower == "gemini auto" || lower == "tự động" || lower.starts_with("auto ") {
+        "Auto".to_string()
+    } else if lower.contains("hydrogen") {
         "4 Hydrogen".to_string()
     } else if lower.contains("carbon") {
         "4 Carbon".to_string()

@@ -2280,9 +2280,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .tok-num { color: #f59e0b; }
   .tok-cmt { color: #6c6782; font-style: italic; }
 
-  .md-body table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.2px; }
-  .md-body th, .md-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
-  .md-body th { background: var(--surface); color: var(--accent-soft); font-weight: 600; }
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    margin: 10px 0;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: rgba(16, 14, 24, 0.55);
+  }
+  .md-body table { width: 100%; border-collapse: collapse; margin: 0; font-size: 12px; }
+  .md-body th, .md-body td { border-bottom: 1px solid var(--border); border-right: 1px solid var(--border-soft); padding: 6px 9px; text-align: left; vertical-align: top; word-break: normal; overflow-wrap: break-word; }
+  .md-body th:last-child, .md-body td:last-child { border-right: none; }
+  .md-body tr:last-child td { border-bottom: none; }
+  .md-body th { background: var(--surface); color: var(--accent-soft); font-weight: 600; white-space: nowrap; }
+  .md-body td { min-width: 78px; }
 
   /* File Change Card & Approval Gate */
   .change-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-top: 2px; }
@@ -2796,7 +2807,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.6.1${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.6.2${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2831,7 +2842,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.1</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.2</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2891,6 +2902,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               <option value="4 Neon">4 Neon</option>
               <option value="4 Hydrogen">4 Hydrogen</option>
               <option value="4 Carbon">4 Carbon</option>
+              <option value="Auto">Auto (Fallback)</option>
             </select>
             <select id="cfgOrchEffort" class="cfg-sel">
               <option value="Low">Low</option>
@@ -2906,6 +2918,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               <option value="4 Hydrogen">4 Hydrogen</option>
               <option value="4 Neon">4 Neon</option>
               <option value="4 Carbon">4 Carbon</option>
+              <option value="Auto">Auto (Fallback)</option>
             </select>
             <select id="cfgWorkerEffort" class="cfg-sel">
               <option value="Low">Low</option>
@@ -2915,17 +2928,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           </div>
         </div>
         <div class="cfg-row">
-          <span>Auto-Fallback at 0% Quota</span>
+          <span>Auto-Fallback (Pro → Hydrogen → Auto)</span>
           <button id="cfgFallbackBtn" class="toggle-pill on">ON</button>
         </div>
       </div>
 
       <div class="modal-sec">
         <div class="modal-sec-hdr">
-          <span>Manual Per-Profile Models</span>
-          <button id="cfgManualToggle" class="toggle-pill">OFF</button>
+          <span>Profile Model Mode</span>
+          <button id="cfgManualToggle" class="toggle-pill">Auto (All)</button>
         </div>
-        <div class="cfg-note">When ON, each assigned Chrome profile uses its own locked model without conflict. Leave "Auto" to follow the policy above.</div>
+        <div class="cfg-note">Auto (All): every profile follows the policy above. Manual: pick Model + Effort individually per Chrome profile.</div>
         <div id="manualSlotList" class="manual-slot-list" style="display:none;"></div>
       </div>
 
@@ -3052,6 +3065,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
                   <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
                   <span>Gemini 4 Carbon</span>
                   <span class="pop-tag">Ultra</span>
+                </div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" id="autoModelOpt" data-model="Auto">
+                <div class="pop-item-left">
+                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+                  <span>Gemini Auto</span>
+                  <span class="pop-tag">Fallback</span>
                 </div>
                 <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
               </button>
@@ -3244,7 +3265,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       el.classList.toggle("selected", el.getAttribute("data-model") === selectedModel);
     });
 
-    const hideEffort = sessionMode === "task" || selectedModel === "4 Carbon";
+    const hideEffort = sessionMode === "task" || selectedModel === "4 Carbon" || selectedModel === "Auto";
     effortAnchor.style.display = hideEffort ? "none" : "inline-flex";
     effortLabel.textContent = selectedEffort === "Medium" ? "Med" : selectedEffort;
     effortPop.querySelectorAll("[data-effort]").forEach((el) => {
@@ -3274,12 +3295,31 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function syncOrchSummaryBadges() {
-    const oTxt = orchModel === "4 Carbon" ? "4 Carbon" : orchModel + " " + (orchEffort === "Medium" ? "Med" : orchEffort);
-    const wTxt = workerModel === "4 Carbon" ? "4 Carbon" : workerModel + " " + (workerEffort === "Medium" ? "Med" : workerEffort);
+    const fmtM = (m, e) => (m === "4 Carbon" || m === "Auto" ? m : m + " " + (e === "Medium" ? "Med" : e));
+    const oTxt = fmtM(orchModel, orchEffort);
+    const wTxt = fmtM(workerModel, workerEffort);
     popOrchHint.textContent = manualSlotModels ? "Manual per-profile active" : "Lead: " + oTxt + " · Worker: " + wTxt;
     menuPolicyBadge.textContent = manualSlotModels ? "Manual" : "Auto";
     menuPolicyBadge.classList.toggle("safe", manualSlotModels);
     orchQuickBtn.style.display = agentMode === "orchestrator" || manualSlotModels ? "inline-flex" : "none";
+  }
+
+  function parseManualSlotValue(raw) {
+    const s = String(raw || "").trim();
+    const low = s.toLowerCase();
+    if (!s || low === "follow" || low === "follow_all" || low === "global") {
+      return { base: "follow", effort: "Medium" };
+    }
+    if (low === "auto" || low === "gemini auto" || low === "tự động") {
+      return { base: "Auto", effort: "Medium" };
+    }
+    let base = "4 Neon";
+    if (low.includes("hydrogen")) base = "4 Hydrogen";
+    else if (low.includes("carbon")) base = "4 Carbon";
+    let effort = "Medium";
+    if (low.includes("low")) effort = "Low";
+    else if (low.includes("high")) effort = "High";
+    return { base, effort };
   }
 
   function renderManualSlotEditor() {
@@ -3291,36 +3331,67 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       manualSlotList.innerHTML = '<div class="cfg-note">No enabled Chrome profiles detected yet.</div>';
       return;
     }
-    const opts = [
-      { v: "auto", l: "Auto (Follow Policy)" },
-      { v: "4 Neon (High)", l: "4 Neon (High)" },
-      { v: "4 Neon (Medium)", l: "4 Neon (Medium)" },
-      { v: "4 Neon (Low)", l: "4 Neon (Low)" },
-      { v: "4 Hydrogen (High)", l: "4 Hydrogen (High)" },
-      { v: "4 Hydrogen (Medium)", l: "4 Hydrogen (Medium)" },
-      { v: "4 Hydrogen (Low)", l: "4 Hydrogen (Low)" },
+    const modelOpts = [
+      { v: "follow", l: "Follow All" },
+      { v: "4 Neon", l: "4 Neon" },
+      { v: "4 Hydrogen", l: "4 Hydrogen" },
       { v: "4 Carbon", l: "4 Carbon" },
+      { v: "Auto", l: "Auto" },
+    ];
+    const effOpts = [
+      { v: "Low", l: "Low" },
+      { v: "Medium", l: "Med" },
+      { v: "High", l: "High" },
     ];
     slots.forEach((s) => {
       const row = document.createElement("div");
       row.className = "manual-slot-row";
       const pct = typeof s.remaining_percent === "number" ? Math.round(s.remaining_percent) + "%" : "--%";
-      const curVal = slotModelOverrides[s.slot_id] || s.manual_model || "auto";
-      const sel = document.createElement("select");
-      sel.className = "cfg-sel";
-      sel.setAttribute("data-slot-id", s.slot_id);
-      opts.forEach((o) => {
+      const isFreeOrAuto =
+        (s.plan_tier && String(s.plan_tier).toLowerCase().includes("free")) ||
+        (s.active_model && String(s.active_model).toLowerCase() === "auto");
+      const badgeTxt = isFreeOrAuto ? " · Auto" : "";
+      const curRaw = slotModelOverrides[s.slot_id] ?? s.manual_model ?? "follow";
+      const parsed = parseManualSlotValue(curRaw);
+
+      const ctrlWrap = document.createElement("div");
+      ctrlWrap.className = "cfg-controls";
+      const selModel = document.createElement("select");
+      selModel.className = "cfg-sel";
+      selModel.setAttribute("data-slot-model", s.slot_id);
+      modelOpts.forEach((o) => {
         const op = document.createElement("option");
         op.value = o.v;
         op.textContent = o.l;
-        if (o.v.toLowerCase() === String(curVal).toLowerCase()) op.selected = true;
-        sel.appendChild(op);
+        if (o.v.toLowerCase() === parsed.base.toLowerCase()) op.selected = true;
+        selModel.appendChild(op);
       });
+
+      const selEff = document.createElement("select");
+      selEff.className = "cfg-sel";
+      selEff.setAttribute("data-slot-effort", s.slot_id);
+      effOpts.forEach((o) => {
+        const op = document.createElement("option");
+        op.value = o.v;
+        op.textContent = o.l;
+        if (o.v.toLowerCase() === parsed.effort.toLowerCase()) op.selected = true;
+        selEff.appendChild(op);
+      });
+      const syncEffVis = () => {
+        const show = selModel.value === "4 Neon" || selModel.value === "4 Hydrogen";
+        selEff.style.display = show ? "inline-block" : "none";
+      };
+      syncEffVis();
+      selModel.onchange = syncEffVis;
+
+      ctrlWrap.appendChild(selModel);
+      ctrlWrap.appendChild(selEff);
+
       const lbl = document.createElement("span");
       lbl.className = "slot-lbl";
-      lbl.innerHTML = '<span>' + escHtml(s.profile_directory || s.slot_id) + '</span><span class="slot-pct">' + escHtml(pct) + "</span>";
+      lbl.innerHTML = '<span>' + escHtml(s.profile_directory || s.slot_id) + '</span><span class="slot-pct">' + escHtml(pct + badgeTxt) + "</span>";
       row.appendChild(lbl);
-      row.appendChild(sel);
+      row.appendChild(ctrlWrap);
       manualSlotList.appendChild(row);
     });
   }
@@ -3419,11 +3490,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     cfgOrchEffort.value = orchEffort;
     cfgWorkerModel.value = workerModel;
     cfgWorkerEffort.value = workerEffort;
-    cfgOrchEffort.style.display = cfgOrchModel.value === "4 Carbon" ? "none" : "inline-block";
-    cfgWorkerEffort.style.display = cfgWorkerModel.value === "4 Carbon" ? "none" : "inline-block";
+    cfgOrchEffort.style.display = (cfgOrchModel.value === "4 Carbon" || cfgOrchModel.value === "Auto") ? "none" : "inline-block";
+    cfgWorkerEffort.style.display = (cfgWorkerModel.value === "4 Carbon" || cfgWorkerModel.value === "Auto") ? "none" : "inline-block";
     draftManualMode = manualSlotModels;
     draftFallback = smartQuotaEnabled;
-    cfgManualToggle.textContent = draftManualMode ? "ON" : "OFF";
+    cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
     cfgManualToggle.classList.toggle("on", draftManualMode);
     cfgFallbackBtn.textContent = draftFallback ? "ON" : "OFF";
     cfgFallbackBtn.classList.toggle("on", draftFallback);
@@ -3431,11 +3502,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     orchModal.classList.add("show");
   }
 
-  cfgOrchModel.onchange = () => { cfgOrchEffort.style.display = cfgOrchModel.value === "4 Carbon" ? "none" : "inline-block"; };
-  cfgWorkerModel.onchange = () => { cfgWorkerEffort.style.display = cfgWorkerModel.value === "4 Carbon" ? "none" : "inline-block"; };
+  cfgOrchModel.onchange = () => { cfgOrchEffort.style.display = (cfgOrchModel.value === "4 Carbon" || cfgOrchModel.value === "Auto") ? "none" : "inline-block"; };
+  cfgWorkerModel.onchange = () => { cfgWorkerEffort.style.display = (cfgWorkerModel.value === "4 Carbon" || cfgWorkerModel.value === "Auto") ? "none" : "inline-block"; };
   cfgManualToggle.onclick = () => {
     draftManualMode = !draftManualMode;
-    cfgManualToggle.textContent = draftManualMode ? "ON" : "OFF";
+    cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
     cfgManualToggle.classList.toggle("on", draftManualMode);
     renderManualSlotEditor();
   };
@@ -3462,9 +3533,19 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     manualSlotModels = draftManualMode;
     smartQuotaEnabled = draftFallback;
     const nextSlots = {};
-    manualSlotList.querySelectorAll("select[data-slot-id]").forEach((sel) => {
-      const sid = sel.getAttribute("data-slot-id");
-      if (sid) nextSlots[sid] = sel.value || "auto";
+    manualSlotList.querySelectorAll("select[data-slot-model]").forEach((sel) => {
+      const sid = sel.getAttribute("data-slot-model");
+      if (!sid) return;
+      const base = sel.value || "follow";
+      if (base === "follow") {
+        nextSlots[sid] = "follow";
+      } else if (base === "Auto" || base === "4 Carbon") {
+        nextSlots[sid] = base;
+      } else {
+        const effSel = manualSlotList.querySelector('select[data-slot-effort="' + sid.replace(/"/g, '\\"') + '"]');
+        const eff = effSel ? effSel.value : "Medium";
+        nextSlots[sid] = base + " (" + eff + ")";
+      }
     });
     slotModelOverrides = { ...slotModelOverrides, ...nextSlots };
     if (agentMode === "orchestrator") {
@@ -3927,7 +4008,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const closeLists = () => {
       if (inUl) { html += "</ul>"; inUl = false; }
       if (inOl) { html += "</ol>"; inOl = false; }
-      if (inTable) { html += "</tbody></table>"; inTable = false; }
+      if (inTable) { html += "</tbody></table></div>"; inTable = false; }
     };
 
     const inlineFormat = (line) => {
@@ -3973,7 +4054,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         const nextLine = (lines[i + 1] || "").trim();
         if (!inTable && /^\\|?[\\s:-]+(\\|[\\s:-]+)+\\|?$/.test(nextLine)) {
           closeLists();
-          html += "<table><thead><tr>" + cells.map((c) => "<th>" + inlineFormat(c) + "</th>").join("") + "</tr></thead><tbody>";
+          html += '<div class="table-wrap"><table><thead><tr>' + cells.map((c) => "<th>" + inlineFormat(c) + "</th>").join("") + "</tr></thead><tbody>";
           inTable = true;
           i++;
           continue;
@@ -3982,7 +4063,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           continue;
         }
       } else if (inTable) {
-        html += "</tbody></table>";
+        html += "</tbody></table></div>";
         inTable = false;
       }
       const hMatch = trimmed.match(/^(#{1,4})\\s+(.*)$/);
@@ -4017,10 +4098,35 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const w = document.getElementById("welcome");
     if (w) w.remove();
   }
-  function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+  function scrollBottom(force) {
+    if (force === false) {
+      const dist = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+      if (dist > 110) return;
+    }
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
   let livePlanEl = null;
   let liveStreamEl = null;
+  let streamTargetText = "";
+  let streamShownLen = 0;
+  let streamThinkingChars = 0;
+  let streamRafId = null;
+  let streamLastPaintAt = 0;
+  let subworkerCharMap = {};
+
+  function stopLiveStreamAnim() {
+    if (streamRafId !== null) {
+      cancelAnimationFrame(streamRafId);
+      streamRafId = null;
+    }
+    streamTargetText = "";
+    streamShownLen = 0;
+    streamThinkingChars = 0;
+    subworkerCharMap = {};
+  }
+
   function clearLiveTimeline(finalizePlan) {
+    stopLiveStreamAnim();
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
     if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; }
     if (livePlanEl) {
@@ -4039,6 +4145,33 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
   }
 
+  function paintLiveStreamFrame(ts) {
+    streamRafId = null;
+    if (!liveStreamEl) return;
+    if (streamTargetText.length > 0) {
+      if (ts - streamLastPaintAt >= 36 || streamShownLen === 0) {
+        streamLastPaintAt = ts;
+        const remaining = streamTargetText.length - streamShownLen;
+        if (remaining > 0) {
+          const step = Math.max(10, Math.min(96, Math.ceil(remaining * 0.24)));
+          streamShownLen = Math.min(streamTargetText.length, streamShownLen + step);
+        }
+        const slice = streamTargetText.slice(0, streamShownLen);
+        liveStreamEl.innerHTML =
+          '<div class="md-body">' + renderMarkdown(slice) + '<span class="stream-cursor"></span></div>';
+        scrollBottom(false);
+      }
+      if (streamShownLen < streamTargetText.length) {
+        streamRafId = requestAnimationFrame(paintLiveStreamFrame);
+      }
+    } else if (streamThinkingChars > 0) {
+      const k = streamThinkingChars >= 1000 ? (streamThinkingChars / 1000).toFixed(1) + "k" : String(streamThinkingChars);
+      liveStreamEl.innerHTML =
+        '<div class="live-thinking-bar"><span class="spinner"></span><span>Thinking… (' + escHtml(k) + " chars)</span></div>";
+      scrollBottom(false);
+    }
+  }
+
   function renderLiveStream(detailJsonStr) {
     hideWelcome();
     let payload = null;
@@ -4054,14 +4187,48 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       messagesEl.appendChild(liveStreamEl);
     }
     if (text) {
-      liveStreamEl.innerHTML =
-        '<div class="md-body">' + renderMarkdown(text) + '<span class="stream-cursor"></span></div>';
-    } else {
-      const k = thinkingChars >= 1000 ? (thinkingChars / 1000).toFixed(1) + "k" : String(thinkingChars);
-      liveStreamEl.innerHTML =
-        '<div class="live-thinking-bar"><span class="spinner"></span><span>Thinking… (' + escHtml(k) + " chars)</span></div>";
+      // If a brand-new turn started with shorter/different text, reset cursor cleanly
+      if (!text.startsWith(streamTargetText.slice(0, Math.min(24, streamTargetText.length)))) {
+        streamShownLen = 0;
+      }
+      streamTargetText = text;
     }
-    scrollBottom();
+    if (thinkingChars > streamThinkingChars) {
+      streamThinkingChars = thinkingChars;
+    }
+    if (streamRafId === null) {
+      streamRafId = requestAnimationFrame(paintLiveStreamFrame);
+    }
+  }
+
+  function updateSubworkerLiveStatus(detailJsonStr) {
+    let payload = null;
+    try { payload = JSON.parse(detailJsonStr); } catch { return; }
+    if (!payload || !payload.job_id) return;
+    subworkerCharMap[payload.job_id] = Math.max(
+      subworkerCharMap[payload.job_id] || 0,
+      Number(payload.total_chars || 0) + Number(payload.thinking_chars || 0)
+    );
+    const total = Object.values(subworkerCharMap).reduce((a, b) => a + b, 0);
+    const count = Object.keys(subworkerCharMap).length;
+    const k = total >= 1000 ? (total / 1000).toFixed(1) + "k" : String(total);
+    if (!liveTimelineEl) {
+      addLiveStep("Sub-workers analyzing…");
+    }
+    let row = liveTimelineEl.querySelector("[data-sub-live]");
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "live-step active";
+      row.setAttribute("data-sub-live", "1");
+      liveTimelineEl.appendChild(row);
+    }
+    row.innerHTML =
+      '<span class="spinner"></span><span>' +
+      count +
+      " sub-worker(s) streaming (" +
+      escHtml(k) +
+      " chars)…</span>";
+    scrollBottom(false);
   }
 
   function renderArtifactCard(detailJsonStr) {
@@ -4592,9 +4759,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               ? msg.caps.orchestrator_model + (msg.caps.orchestrator_effort ? " (" + msg.caps.orchestrator_effort + ")" : "")
               : (msg.caps.selected_model || msg.caps.active_model || "")
           );
-          if (rawModel.toLowerCase().includes("hydrogen")) selectedModel = "4 Hydrogen";
-          else if (rawModel.toLowerCase().includes("carbon")) selectedModel = "4 Carbon";
-          else if (rawModel.toLowerCase().includes("neon")) selectedModel = "4 Neon";
+          const rawLow = rawModel.trim().toLowerCase();
+          if (rawLow === "auto" || rawLow === "gemini auto" || rawLow.startsWith("auto ") || rawLow === "tự động") {
+            selectedModel = "Auto";
+          } else if (rawLow.includes("hydrogen")) selectedModel = "4 Hydrogen";
+          else if (rawLow.includes("carbon")) selectedModel = "4 Carbon";
+          else if (rawLow.includes("neon")) selectedModel = "4 Neon";
           if (/\\(low\\)/i.test(rawModel)) selectedEffort = "Low";
           else if (/\\(medium\\)/i.test(rawModel)) selectedEffort = "Medium";
           else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
@@ -4705,6 +4875,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         renderArtifactCard(msg.detail || "{}");
       } else if (msg.stage === "stream_delta") {
         renderLiveStream(msg.detail || "{}");
+      } else if (msg.stage === "subworker_live") {
+        updateSubworkerLiveStatus(msg.detail || "{}");
       } else {
         addLiveStep(msg.detail || "Working...");
       }

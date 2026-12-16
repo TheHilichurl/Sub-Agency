@@ -176,7 +176,42 @@ export interface ModelSelectResult {
   picker_found: boolean;
   base_matched: boolean;
   effort_matched: boolean;
+  downgraded_to_auto?: boolean;
+  fallback_reason?: string | null;
   diag: string;
+}
+
+export function isAutoModelLabel(raw: string | null | undefined): boolean {
+  const c = (raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!c) return false;
+  return (
+    c === "auto" ||
+    c === "gemini auto" ||
+    c === "tự động" ||
+    c.startsWith("auto ") ||
+    c.startsWith("tự động ") ||
+    (c.includes("auto") && !c.includes("hydrogen") && !c.includes("neon") && !c.includes("carbon"))
+  );
+}
+
+function isModelOptionLockedOrExhausted(el: HTMLElement, text: string): boolean {
+  const disabledAttr =
+    Boolean((el as HTMLButtonElement).disabled) ||
+    el.getAttribute("aria-disabled") === "true" ||
+    el.classList.contains("mat-mdc-menu-item-disabled") ||
+    el.classList.contains("disabled");
+  if (disabledAttr) return true;
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("upgrade") ||
+    lower.includes("nâng cấp") ||
+    lower.includes("limit reached") ||
+    lower.includes("đạt giới hạn") ||
+    lower.includes("hết hạn mức") ||
+    lower.includes("quota exceeded") ||
+    lower.includes("unavailable") ||
+    lower.includes("không khả dụng")
+  );
 }
 
 const MATERIAL_LIGATURE_RE =
@@ -303,6 +338,7 @@ export interface WorkerDomAdapter {
   checkDomHealth(): DomHealthReport;
   getActiveModelName(): string | null;
   selectModel(targetModel: string): Promise<boolean>;
+  selectModelDetailed?(targetModel: string): Promise<ModelSelectResult>;
   selectSessionMode?(mode: "chat" | "task"): Promise<boolean>;
   tryAutoApproveTaskPrompt?(): boolean;
   tryDismissOnboardingOrConsentDialog?(): boolean;
@@ -973,7 +1009,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       "raw";
     let effort: "low" | "medium" | "high" | null = null;
 
-    if (t === "auto") {
+    if (t === "auto" || t === "gemini auto" || t === "tự động") {
       baseKind = "auto";
     } else if (t.includes("hydrogen") || t.includes("everyday")) {
       baseKind = "hydrogen";
@@ -1173,7 +1209,39 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           bestOptText = txt;
         }
       }
-      if (!bestOpt) {
+      const autoOpt = options.find((opt) => {
+        const txt = extractCleanButtonText(opt);
+        return isAutoModelLabel(txt) && !isModelOptionLockedOrExhausted(opt, txt);
+      });
+      const bestLocked = bestOpt
+        ? isModelOptionLockedOrExhausted(bestOpt, bestOptText)
+        : false;
+
+      if (!bestOpt || (baseKind !== "auto" && bestLocked)) {
+        // Free / Quota-exhausted Fallback Layer: gracefully switch to Auto / Tự động instead of failing!
+        if (baseKind !== "auto") {
+          const reason = bestLocked ? "locked_or_quota_exhausted" : "model_unavailable_free_or_quota";
+          diagParts.push(`fallback_auto=${reason}`);
+          if (autoOpt) {
+            autoOpt.click();
+            await new Promise((r) => setTimeout(r, 160));
+          } else {
+            this.closeOpenMenuOverlays();
+          }
+          const fallbackModel = this.getActiveModelName() ?? "Auto";
+          diagParts.push(`after=${fallbackModel}`);
+          return {
+            ok: true,
+            active_model: isAutoModelLabel(fallbackModel) ? "Auto" : fallbackModel,
+            verified_effort: null,
+            picker_found: true,
+            base_matched: false,
+            effort_matched: false,
+            downgraded_to_auto: true,
+            fallback_reason: reason,
+            diag: diagParts.join(";").slice(0, 380),
+          };
+        }
         diagParts.push(`base=false/none`, this.buildOverlayDiag(picker), `after=${this.getActiveModelName()}`);
         return {
           ok: false,
@@ -1189,6 +1257,25 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       baseMatched = true;
       diagParts.push(`base=true/${bestOptText.slice(0, 28)}`);
       await new Promise((r) => setTimeout(r, 160));
+
+      // Post-click verification: detect if Gemini automatically forced a free/exhausted account back to Auto / Tự động
+      if (baseKind !== "auto") {
+        const postClickModel = this.getActiveModelName();
+        if (postClickModel && isAutoModelLabel(postClickModel)) {
+          diagParts.push(`downgraded_post_click=${postClickModel}`);
+          return {
+            ok: true,
+            active_model: "Auto",
+            verified_effort: null,
+            picker_found: true,
+            base_matched: false,
+            effort_matched: false,
+            downgraded_to_auto: true,
+            fallback_reason: "forced_to_auto_by_gemini",
+            diag: diagParts.join(";").slice(0, 380),
+          };
+        }
+      }
     } else {
       diagParts.push("base=already");
     }
@@ -1872,8 +1959,10 @@ export function normalizeExtractedMarkdown(raw: string): string {
 
   const cleanInlineMarkdownLine = (line: string): string => {
     let s = line;
-    // Unwrap auto-linkified duplicate URLs inside backticks: `[https://x](https://x)` -> `https://x`
+    // Unwrap auto-linkified URLs inside backticks: `[https://x](https://x)` -> `https://x`,
+    // and `[google.com/generate_204](https://google.com/generate_204)` -> `[google.com/generate_204](https://google.com/generate_204)`
     s = s.replace(/`\[(https?:\/\/[^\s\]]+)\]\(\1\)`/g, "`$1`");
+    s = s.replace(/`\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)`/g, "[$1]($2)");
     // Merge Gemini 4 fragmented bold spans (`**Roblox**** —**** Blox**` -> `**Roblox — Blox**`)
     // and bold runs split around inline code (`**Cơ chế (**`_G`**)**` -> `**Cơ chế (`_G`)**`)
     for (let pass = 0; pass < 4; pass++) {
@@ -1914,6 +2003,15 @@ export function normalizeExtractedMarkdown(raw: string): string {
     }
 
     outLines.push(inFence ? line : cleanInlineMarkdownLine(line));
+  }
+
+  // Remove any stray empty/lone pipe lines (e.g. "|" emitted after closing an HTML table)
+  while (outLines.length > 0 && /^\|?\s*\|?$/.test(outLines[outLines.length - 1].trim())) {
+    if (outLines[outLines.length - 1].trim() === "" || outLines[outLines.length - 1].trim() === "|") {
+      outLines.pop();
+    } else {
+      break;
+    }
   }
 
   return outLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
