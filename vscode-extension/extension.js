@@ -962,11 +962,54 @@ class OrbitChatSession {
         detail: isOrches ? "Dispatching to Lead Orchestrator..." : "Running Single Chrome agent...",
       });
 
+      // Smart Turn-1 Auto-Preload (Pass-by-Reference): when the user explicitly names small workspace
+      // text files (<= 18 KB, max 3) and didn't attach files manually, preload them on Turn 1 to save a round-trip!
+      const autoReadFiles = [];
+      if (this._turnCount === 0 && attachedNow.length === 0) {
+        const wsRoot = getWorkspaceRoot();
+        const binExts = new Set([
+          ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".tar", ".gz",
+          ".7z", ".exe", ".dll", ".pdb", ".so", ".dylib", ".wasm", ".mp3", ".mp4", ".wav", ".mov",
+          ".docx", ".xlsx", ".pptx", ".lock",
+        ]);
+        const tryAddAutoRel = (relPath) => {
+          if (autoReadFiles.length >= 3) return;
+          const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+          if (!norm || norm.startsWith("..") || norm.startsWith(".git/") || /(^|\/)\.env(\.|$)/i.test(norm)) return;
+          if (autoReadFiles.includes(norm)) return;
+          const abs = path.join(wsRoot, norm);
+          try {
+            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return;
+            const st = fs.statSync(abs);
+            if (st.size === 0 || st.size > 18 * 1024) return;
+            const ext = path.extname(abs).toLowerCase();
+            if (binExts.has(ext)) return;
+            autoReadFiles.push(norm);
+          } catch {}
+        };
+        const fileTokenRe = /\b([a-zA-Z0-9_.\-\/\\]+\.[a-zA-Z0-9]{1,8})\b/g;
+        let fm;
+        while ((fm = fileTokenRe.exec(prompt)) !== null && autoReadFiles.length < 3) {
+          const cand = fm[1].replace(/\\/g, "/");
+          if (fs.existsSync(path.join(wsRoot, cand))) {
+            tryAddAutoRel(cand);
+          }
+        }
+        if (
+          activeRel &&
+          !activeRel.startsWith("..") &&
+          autoReadFiles.length < 3 &&
+          /(this file|current file|file này|tệp này|file hiện tại|đoạn code|active file)/i.test(prompt)
+        ) {
+          tryAddAutoRel(activeRel);
+        }
+      }
+
       const agentSpec = {
         name: isOrches ? "lead_orchestrator" : "single_agent",
         role: "coder",
         task: fullTask,
-        read_files: attachedNow.map((f) => f.readPath),
+        read_files: attachedNow.length > 0 ? attachedNow.map((f) => f.readPath) : autoReadFiles,
         write_files: ["*"],
         apply_mode: applyMode,
         verify_cmd: verifyCmd.trim() || undefined,
@@ -1080,6 +1123,8 @@ class OrbitChatSession {
         await this._manager.fixWorkspaceProblems(this);
       } else if (msg.type === "openMcpConfig") {
         await this._manager.openMcpConfigFile();
+      } else if (msg.type === "openAgentsMd") {
+        await this._manager.openOrCreateAgentsMd();
       } else if (msg.type === "pickFiles") {
         await this.pickFilesToAttach();
       } else if (msg.type === "removeFile") {
@@ -1315,6 +1360,9 @@ class OrbitChatManager {
   }
 
   async pushStatusAll() {
+    const wsRoot = getWorkspaceRoot();
+    const hasAgentsMd = fs.existsSync(path.join(wsRoot, "AGENTS.md"));
+    const hasOrbitRules = fs.existsSync(path.join(wsRoot, ".orbitrules"));
     let payload;
     try {
       const caps = await callOrbitPipe("list_capabilities", {}, 6000);
@@ -1322,7 +1370,9 @@ class OrbitChatManager {
         type: "status",
         online: true,
         caps,
-        workspace: path.basename(getWorkspaceRoot()),
+        workspace: path.basename(wsRoot),
+        hasAgentsMd,
+        hasOrbitRules,
         openWindows: this.allSessions().length,
       };
     } catch (err) {
@@ -1330,7 +1380,9 @@ class OrbitChatManager {
         type: "status",
         online: false,
         error: err.message,
-        workspace: path.basename(getWorkspaceRoot()),
+        workspace: path.basename(wsRoot),
+        hasAgentsMd,
+        hasOrbitRules,
         openWindows: this.allSessions().length,
       };
     }
@@ -1492,6 +1544,30 @@ class OrbitChatManager {
     }
     const doc = await vscode.workspace.openTextDocument(choice.target);
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+  }
+
+  async openOrCreateAgentsMd() {
+    const ws = getWorkspaceRoot();
+    const target = path.join(ws, "AGENTS.md");
+    if (!fs.existsSync(target)) {
+      const starter = [
+        "# Project Agent Instructions (AGENTS.md)",
+        "",
+        "OrbitAgents automatically reads this file on every conversation turn.",
+        "",
+        "## Coding Conventions",
+        "- Keep changes minimal, clean, and well-tested.",
+        "- Verify edits with the project's build/test command when applicable.",
+        "",
+        "## Architecture Notes",
+        "- Document key directories, commands, and constraints here.",
+        "",
+      ].join("\n");
+      fs.writeFileSync(target, starter, "utf8");
+    }
+    const doc = await vscode.workspace.openTextDocument(target);
+    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+    await this.pushStatusAll();
   }
 
   async openWorkspaceFile(rawPath) {
@@ -1981,6 +2057,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--text);
+  }
+  .welcome-note {
+    font-size: 11.2px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .welcome-note code {
+    font-family: var(--mono);
+    font-size: 10.6px;
+    color: var(--purple-soft);
+    background: rgba(167, 139, 250, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.2);
+    border-radius: 5px;
+    padding: 1px 5px;
   }
 
   /* Live Plan Checklist Card & Interactive Ask-User Card */
@@ -2578,7 +2668,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.3.20${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.4.0${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2603,7 +2693,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   <div id="moreMenu" class="more-menu">
     <button id="menuOrchCfg"><span>Orchestrator &amp; Models</span><span id="menuPolicyBadge" class="menu-pill">Auto</span></button>
     <button id="menuMcpCfg"><span>External MCP Servers…</span></button>
-    <button id="menuCompact"><span>Compact Context</span><span id="menuCtxPct" class="menu-pill">0%</span></button>
     <button id="menuSmartQuota"><span>Quota Fallback</span><span id="menuSmartQuotaPill" class="menu-pill">ON</span></button>
     <button id="menuSafety"><span>Write Mode</span><span id="menuSafetyPill" class="menu-pill">Turbo</span></button>
     <button id="menuVerify"><span>Verify Command</span></button>
@@ -2614,7 +2703,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.20</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.4.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2648,6 +2737,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               <option value="turbo">Turbo (Auto-Apply)</option>
               <option value="safe">Safe (Approve Diff)</option>
             </select>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>Project Rules (<code>AGENTS.md</code>)</span>
+          <div class="cfg-controls">
+            <span id="cfgAgentsMdPill" class="menu-pill">Not set</span>
+            <button id="cfgOpenAgentsMdBtn" class="btn-ghost" style="padding:3px 9px;font-size:11.4px;">Create…</button>
           </div>
         </div>
         <div class="cfg-row">
@@ -2730,6 +2826,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
       </div>
       <div class="welcome-title">OrbitAgents</div>
+      <div class="welcome-note">Auto-loads <code>AGENTS.md</code> · <code>.orbitrules</code> · External MCP</div>
     </div>
   </div>
 
@@ -2889,8 +2986,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const moreBtn = document.getElementById("moreBtn");
   const moreMenu = document.getElementById("moreMenu");
   const menuSafetyPill = document.getElementById("menuSafetyPill");
-  const menuCtxPct = document.getElementById("menuCtxPct");
   const menuSmartQuotaPill = document.getElementById("menuSmartQuotaPill");
+  const cfgAgentsMdPill = document.getElementById("cfgAgentsMdPill");
+  const cfgOpenAgentsMdBtn = document.getElementById("cfgOpenAgentsMdBtn");
   const menuPolicyBadge = document.getElementById("menuPolicyBadge");
   const menuVerNote = document.getElementById("menuVerNote");
   const popOrchHint = document.getElementById("popOrchHint");
@@ -3265,6 +3363,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   if (settingsTopBtn) settingsTopBtn.onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   const cfgOpenMcpBtn = document.getElementById("cfgOpenMcpBtn");
   if (cfgOpenMcpBtn) cfgOpenMcpBtn.onclick = () => { orchModal.classList.remove("show"); vscode.postMessage({ type: "openMcpConfig" }); };
+  if (cfgOpenAgentsMdBtn) cfgOpenAgentsMdBtn.onclick = () => { orchModal.classList.remove("show"); vscode.postMessage({ type: "openAgentsMd" }); };
   orchQuickBtn.onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("popOpenOrchSettings").onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("menuOrchCfg").onclick = () => openOrchModal();
@@ -3316,8 +3415,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   function renderActiveFlags() {
     activeFlags.innerHTML = "";
     const hasSafe = safetyMode === "safe";
-    const showCompactChip = contextPct >= 75;
-    activeFlags.classList.toggle("show", hasSafe || showCompactChip);
+    activeFlags.classList.toggle("show", hasSafe);
     if (hasSafe) {
       const chip = document.createElement("span");
       chip.className = "flag-chip";
@@ -3329,21 +3427,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       };
       activeFlags.appendChild(chip);
     }
-    if (showCompactChip) {
-      const cchip = document.createElement("span");
-      cchip.className = "flag-chip";
-      cchip.textContent = "Compact " + Math.round(contextPct) + "%";
-      cchip.title = "Context nearly full — click to compact & open fresh Chrome session (0 extra quota)";
-      cchip.onclick = () => vscode.postMessage({ type: "compactSession" });
-      activeFlags.appendChild(cchip);
-    }
   }
 
   function syncContextUi(pct) {
+    // Context compaction runs automatically in Daemon strictly on overflow (no manual button needed)
     contextPct = Math.max(0, Math.min(100, Number(pct) || 0));
-    menuCtxPct.textContent = Math.round(contextPct) + "%";
-    menuCtxPct.classList.toggle("safe", contextPct >= 70);
-    renderActiveFlags();
   }
 
   function syncSmartQuotaUi(on) {
@@ -3424,9 +3512,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   document.getElementById("menuMcpCfg").onclick = () => {
     vscode.postMessage({ type: "openMcpConfig" });
-  };
-  document.getElementById("menuCompact").onclick = () => {
-    vscode.postMessage({ type: "compactSession" });
   };
   document.getElementById("menuSmartQuota").onclick = () => {
     syncSmartQuotaUi(!smartQuotaEnabled);
@@ -4078,6 +4163,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         dotEl.classList.remove("on");
         renderModelQuota(null);
       }
+      if (cfgAgentsMdPill && cfgOpenAgentsMdBtn) {
+        const activeAgents = Boolean(msg.hasAgentsMd);
+        cfgAgentsMdPill.textContent = activeAgents ? "Active ✓" : "Not set";
+        cfgAgentsMdPill.classList.toggle("safe", !activeAgents);
+        cfgOpenAgentsMdBtn.textContent = activeAgents ? "Edit…" : "Create…";
+      }
     } else if (msg.type === "prefillPrompt") {
       promptEl.value = msg.text || "";
       promptEl.focus();
@@ -4143,6 +4234,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         '<div id="welcome" class="welcome">' +
           '<div class="welcome-logo"><svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg></div>' +
           '<div class="welcome-title">OrbitAgents</div>' +
+          '<div class="welcome-note">Auto-loads <code>AGENTS.md</code> · <code>.orbitrules</code> · External MCP</div>' +
         "</div>";
       setBusy(false);
       syncContextUi(0);

@@ -35,6 +35,7 @@ export async function waitForCompletion(
 
   const startedAt = Date.now();
   let lastMutationAt = startedAt;
+  let lastAnyDomMutationAt = startedAt;
   let lastObservedText = adapter.getLatestResponseText(opts.delimiterNonce);
   let dirty = true;
   let lastExtractAt = 0;
@@ -54,6 +55,7 @@ export async function waitForCompletion(
     // Ultra-lightweight observer: NEVER walk DOM inside MutationObserver callback (prevents Chrome Page Unresponsive!)
     const observer = new ObserverCtor(() => {
       dirty = true;
+      lastAnyDomMutationAt = Date.now();
     });
 
     const resetInactivityTimeout = () => {
@@ -179,9 +181,53 @@ export async function waitForCompletion(
             return;
           }
         }
-        // Anti-hang guard: if streaming indicator stays stuck with 0 bytes or frozen text for > 90s,
-        // fail cleanly so the Broker retries immediately on another healthy Chrome profile!
-        if (now - lastMutationAt >= 90_000) {
+        // Fast Large-Response Rescue: if Gemini already rendered >= 400 chars and stopped mutating text
+        // for 12s while isStreaming() stays stuck true (e.g. lingering stop button on a 90KB report),
+        // try relaxed parse at 12s and clean-unwrap rescue at 18s instead of discarding 90KB at 90s!
+        if (!isOldObserved && lastObservedText.length >= 400 && now - lastMutationAt >= 12_000) {
+          const relaxedStuck = parseWorkerResponse(
+            lastObservedText,
+            opts.jobId,
+            opts.delimiterNonce,
+            true
+          );
+          if (relaxedStuck.kind !== "incomplete") {
+            finish({ kind: "parsed", result: relaxedStuck });
+            return;
+          }
+          if (
+            opts.malformedGraceMs === undefined &&
+            now - lastMutationAt >= 18_000 &&
+            !/<blindbox_(?:ops|request)\b/i.test(lastObservedText)
+          ) {
+            const rescued = lastObservedText
+              .replace(/^[\s\S]*?<blindbox_out\b[^>]*>/i, "")
+              .replace(/<\/blindbox_out>[\s\S]*$/i, "")
+              .replace(/<blindbox_summary\b[\s\S]*$/i, "")
+              .trim();
+            if (rescued.length >= 200) {
+              finish({
+                kind: "parsed",
+                result: {
+                  kind: "success",
+                  artifact: rescued,
+                  summary: "",
+                },
+              });
+              return;
+            }
+          }
+        }
+        // Thinking-Aware Anti-Hang guard:
+        // - If respLen === 0 (e.g. 4 Neon High server-side thinking with collapsed thoughts drawer),
+        //   allow 120s even with 0 DOM mutations, or up to 240s while DOM mutations are actively streaming!
+        // - If respLen > 0 and frozen for 90s, try relaxed parse or rescue before raising DOM_ERROR.
+        const zeroRespFrozen =
+          lastObservedText.length === 0 &&
+          ((now - lastAnyDomMutationAt >= 120_000 && now - startedAt >= 120_000) ||
+            now - startedAt >= 240_000);
+        const nonEmptyFrozen = lastObservedText.length > 0 && now - lastMutationAt >= 90_000;
+        if (zeroRespFrozen || nonEmptyFrozen) {
           const relaxedDone = parseWorkerResponse(
             lastObservedText,
             opts.jobId,
@@ -196,7 +242,7 @@ export async function waitForCompletion(
             kind: "alert",
             alert: {
               reason: "DOM_ERROR",
-              detail: `Stream stalled for 90s (respLen=${lastObservedText.length}); ${opts.getDiag?.() ?? ""}`,
+              detail: `Stream stalled (respLen=${lastObservedText.length}, domQuiet=${Math.round((now - lastAnyDomMutationAt) / 1000)}s); ${opts.getDiag?.() ?? ""}`,
             },
           });
         }
@@ -351,8 +397,8 @@ export async function waitForCompletion(
             plainCandidate
           );
         const isGenericRefusal =
-          plainCandidate.length < 220 &&
-          /(tôi chỉ là một mô hình ngôn ngữ|i('m| am) (just )?a (large )?language model|as an ai( language model)?, i cannot)/i.test(
+          plainCandidate.length < 260 &&
+          /(tôi (?:chỉ )?là một mô hình ngôn ngữ|nằm ngoài mục đích mà tôi được tạo ra|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i.test(
             plainCandidate
           );
         if (plainCandidate.length > 0 && !isOld && !hasPartialXml && !isGenericRefusal) {
@@ -380,18 +426,59 @@ export async function waitForCompletion(
         return;
       }
 
-      // Fail-fast if Gemini finished streaming but response extractor still saw 0 chars for 25s
+      // Fast unscoped probe 1.5s after stream ends if nonce-scoped text is still empty:
+      // - Catches generic Gemini refusal in 1.5s (instead of waiting 25s!)
+      // - Immediately rescues drifted-nonce XML or adopts plain-text response
       if (
         hasEverStreamed &&
         streamEndedAt > 0 &&
         lastObservedText.trim().length === 0 &&
-        now - streamEndedAt >= 25_000
+        now - streamEndedAt >= 1_500
+      ) {
+        const latestUnscoped = adapter.getLatestResponseText().trim();
+        const isOldUnscoped =
+          opts.ignoreText !== undefined && latestUnscoped === opts.ignoreText.trim();
+        if (latestUnscoped.length > 0 && !isOldUnscoped) {
+          const isRefusal =
+            latestUnscoped.length < 260 &&
+            /(tôi (?:chỉ )?là một mô hình ngôn ngữ|nằm ngoài mục đích mà tôi được tạo ra|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i.test(
+              latestUnscoped
+            );
+          if (isRefusal) {
+            finish({
+              kind: "malformed",
+              detail: "Model emitted generic refusal without XML protocol tags",
+            });
+            return;
+          }
+          const rescuedNow = parseWorkerResponse(
+            latestUnscoped,
+            opts.jobId,
+            opts.delimiterNonce,
+            true
+          );
+          if (rescuedNow.kind !== "incomplete") {
+            finish({ kind: "parsed", result: rescuedNow });
+            return;
+          }
+          lastObservedText = latestUnscoped;
+          lastMutationAt = now;
+          return;
+        }
+      }
+
+      // Fail-fast if Gemini finished streaming but response extractor still saw 0 chars for 15s
+      if (
+        hasEverStreamed &&
+        streamEndedAt > 0 &&
+        lastObservedText.trim().length === 0 &&
+        now - streamEndedAt >= 15_000
       ) {
         finish({
           kind: "alert",
           alert: {
             reason: "DOM_ERROR",
-            detail: `Stream completed but extracted response text remained empty after 25s; ${opts.getDiag?.() ?? ""}`,
+            detail: `Stream completed but extracted response text remained empty after 15s; ${opts.getDiag?.() ?? ""}`,
           },
         });
       }

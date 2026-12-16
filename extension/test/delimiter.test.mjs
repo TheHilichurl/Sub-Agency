@@ -8,11 +8,11 @@ import {
 
 test("buildWorkerPrompt embeds contract, job_id, nonce, and instruction body", () => {
   const prompt = buildWorkerPrompt("job_123", "bbx_deadbeef", "Analyze src/app.ts");
-  assert.ok(prompt.includes("[SYSTEM EXECUTION CONTRACT — BLINDBOX WORKER]"));
+  assert.ok(prompt.includes("OrbitAgents IDE Assistant (Read-Only Analysis)"));
   assert.ok(prompt.includes('<blindbox_out job_id="job_123" nonce="bbx_deadbeef">'));
   assert.ok(prompt.includes('<blindbox_summary nonce="bbx_deadbeef">'));
   assert.ok(prompt.includes('<blindbox_error job_id="job_123" nonce="bbx_deadbeef" code="MISSING_CONTEXT">'));
-  assert.ok(prompt.endsWith("[TASK INSTRUCTION]\nAnalyze src/app.ts"));
+  assert.ok(prompt.endsWith("Task:\nAnalyze src/app.ts"));
 });
 
 test("parseWorkerResponse extracts valid output + summary and rejects mismatched nonce/job_id", () => {
@@ -119,7 +119,7 @@ test("buildWorkerPrompt supports autonomous CRUD mode and parses blindbox_ops / 
     crudEnabled: true,
     writeFiles: ["src/auth/**"],
   });
-  assert.ok(prompt.includes("IDE ASSISTANT — WORKER"));
+  assert.ok(prompt.includes("OrbitAgents IDE Assistant (Worker Mode)"));
   assert.ok(prompt.includes("src/auth/**"));
   assert.ok(prompt.includes('<blindbox_ops job_id="job_crud" nonce="bbx_crud1">'));
   assert.ok(prompt.includes('<blindbox_request job_id="job_crud" nonce="bbx_crud1">'));
@@ -347,4 +347,19 @@ test("parseWorkerResponse relaxed rescue recovers bare tool calls (<read_file>, 
   assert.equal(rescued.kind, "request");
   assert.ok(rescued.requestXml.includes('symbol="main"'));
   assert.ok(rescued.requestXml.includes('server="github"'));
+});
+
+test("parseWorkerResponse merges combined <blindbox_ops> + <blindbox_request> in a single turn", () => {
+  const combined = `<blindbox_ops job_id="job_combo" nonce="bbx_c1">
+<file_delete path="STRUCTURE.md" />
+</blindbox_ops>
+<blindbox_request job_id="job_combo" nonce="bbx_c1">
+<read_file path="src/main.ts" start_line="1" end_line="120" />
+<spawn_worker name="w1" read_files="a.ts" write_files="">Analyze a.ts</spawn_worker>
+</blindbox_request>`;
+  const parsed = parseWorkerResponse(combined, "job_combo", "bbx_c1", false);
+  assert.equal(parsed.kind, "request");
+  assert.ok(parsed.requestXml.includes('<file_delete path="STRUCTURE.md" />'));
+  assert.ok(parsed.requestXml.includes('<read_file path="src/main.ts"'));
+  assert.ok(parsed.requestXml.includes('<spawn_worker name="w1"'));
 });

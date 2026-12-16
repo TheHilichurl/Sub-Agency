@@ -2641,14 +2641,33 @@ fn append_project_memory(canon_ws: &Path, note: &str) -> String {
 
 pub fn load_project_memory_context(workspace_root: &Path) -> String {
     let mut sections = Vec::new();
-    for candidate in [".orbitrules", "agent-workspace/memory.md"] {
+    let has_agents_md = workspace_root.join("AGENTS.md").is_file();
+    let candidates: Vec<(&str, usize)> = if has_agents_md {
+        vec![
+            ("AGENTS.md", 4500),
+            (".orbitrules", 2500),
+            ("agent-workspace/memory.md", 2500),
+        ]
+    } else {
+        vec![
+            ("CLAUDE.md", 3500),
+            (".orbitrules", 2500),
+            ("agent-workspace/memory.md", 2500),
+        ]
+    };
+    for (candidate, max_chars) in candidates {
         let p = workspace_root.join(candidate);
         if p.is_file() {
             if let Ok(raw) = std::fs::read_to_string(&p) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    let excerpt: String = trimmed.chars().take(2500).collect();
-                    sections.push(format!("[{candidate}]\n{excerpt}"));
+                    let excerpt: String = trimmed.chars().take(max_chars).collect();
+                    let truncated_note = if trimmed.chars().count() > max_chars {
+                        "\n...(truncated)"
+                    } else {
+                        ""
+                    };
+                    sections.push(format!("[{candidate}]\n{excerpt}{truncated_note}"));
                 }
             }
         }
@@ -3998,5 +4017,17 @@ const a = 2;
         assert!(ws.join("sub/dir/demo_copy.ts").is_file());
         let diag = read_ide_diagnostics(ws);
         assert!(diag.contains("demo.ts"));
+    }
+
+    #[test]
+    fn load_project_memory_includes_agents_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join("AGENTS.md"), "# Workspace Rules\nAlways use strict types.").unwrap();
+        std::fs::write(ws.join(".orbitrules"), "Prefer concise answers.").unwrap();
+        let loaded = load_project_memory_context(ws);
+        assert!(loaded.contains("[AGENTS.md]"));
+        assert!(loaded.contains("Always use strict types."));
+        assert!(loaded.contains("[.orbitrules]"));
     }
 }

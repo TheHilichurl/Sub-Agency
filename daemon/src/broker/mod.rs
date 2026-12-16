@@ -225,8 +225,8 @@ struct QueuedJobMeta {
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
-const AUTO_COMPACT_PERCENT: f32 = 82.0;
-const AUTO_COMPACT_MAX_TURNS: u32 = 14;
+const AUTO_COMPACT_PERCENT: f32 = 85.0;
+const AUTO_COMPACT_MAX_TURNS: u32 = 16;
 
 #[derive(Debug, Clone, Default)]
 struct SessionContextState {
@@ -2310,6 +2310,58 @@ impl Broker {
                             }
 
                             if !short_circuited_to_complete {
+                            // 1c. Combined <blindbox_ops> + <blindbox_request> in a SINGLE turn!
+                            //     If the AI emitted file edits alongside tool/sub-worker requests, apply
+                            //     the scoped file edits right away so it doesn't waste an extra turn.
+                            let mut combined_ops_note = String::new();
+                            let has_inline_file_ops = artifact_str.contains("<file_write path=")
+                                || artifact_str.contains("<file_patch path=")
+                                || artifact_str.contains("<file_delete path=")
+                                || artifact_str.contains("<file_rename from=");
+                            if has_inline_file_ops && meta.apply_mode == ApplyMode::Auto {
+                                match crud::parse_blindbox_ops(&artifact_str) {
+                                    Ok(ops) if !ops.is_empty() => {
+                                        match crud::apply_crud_ops(
+                                            &meta.workspace_root,
+                                            job_id,
+                                            &ops,
+                                            &meta.write_patterns,
+                                            false,
+                                        ) {
+                                            Ok(rep) => {
+                                                let badges = rep.summary_badges();
+                                                if !badges.is_empty() {
+                                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                                        job_id: job_id.to_string(),
+                                                        session_id: meta.session_id.clone(),
+                                                        stage: "file_ops_applied".into(),
+                                                        detail: format!(
+                                                            "Applied {} file op(s): {}",
+                                                            badges.len(),
+                                                            badges.join(", ")
+                                                        ),
+                                                    });
+                                                    let mut g = self.state.lock().await;
+                                                    if let Some(m) = g.job_meta.get_mut(job_id) {
+                                                        m.sub_applied_files.extend(badges.iter().cloned());
+                                                    }
+                                                }
+                                                combined_ops_note = format!(
+                                                    "[APPLIED FILE OPS IN THIS TURN]\nApplied: {:?}\nBackup ID: {}\n\n",
+                                                    badges,
+                                                    rep.backup_id
+                                                );
+                                            }
+                                            Err(err) => {
+                                                combined_ops_note = format!(
+                                                    "[APPLIED FILE OPS ERROR IN THIS TURN]\n{err}\n\n"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let local_tool_count = reqs
                                 .iter()
                                 .filter(|r| {
@@ -2353,7 +2405,11 @@ impl Broker {
                                 meta.tool_turns + 1,
                             )
                             .await;
-                            let mut context_block = fulfilled.text;
+                            let mut context_block = if combined_ops_note.is_empty() {
+                                fulfilled.text
+                            } else {
+                                format!("{combined_ops_note}{}", fulfilled.text)
+                            };
                             let media_attachments = fulfilled.media_attachments;
                             if has_plan_update {
                                 context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
@@ -2461,13 +2517,19 @@ impl Broker {
                                             loop {
                                                 tick.tick().await;
                                                 let now = Utc::now();
-                                                let mut g = hb_broker.state.lock().await;
-                                                if let Some(s) = g.slots.get_mut(&hb_slot) {
-                                                    s.last_heartbeat = Some(now);
+                                                {
+                                                    let mut g = hb_broker.state.lock().await;
+                                                    if let Some(s) = g.slots.get_mut(&hb_slot) {
+                                                        s.last_heartbeat = Some(now);
+                                                    }
+                                                    if let Some(j) = g.jobs.get_mut(&hb_job) {
+                                                        j.updated_at = now;
+                                                    }
                                                 }
-                                                if let Some(j) = g.jobs.get_mut(&hb_job) {
-                                                    j.updated_at = now;
-                                                }
+                                                // Send a read-only Native Messaging frame to keep the Lead
+                                                // Orchestrator's Chrome MV3 Service Worker awake while
+                                                // waiting on long-running parallel sub-workers.
+                                                let _ = hb_broker.transport.send_probe_quota(&hb_slot).await;
                                             }
                                         });
                                         let awaited = broker_sub
@@ -2560,7 +2622,7 @@ impl Broker {
                             let next_turn = meta.tool_turns + 1;
                             let followup_prompt = format!(
                                 "{context_block}\n\n[TURN {next_turn}/{max} | job_id=\"{job_id}\" nonce=\"{next_nonce}\"]\n\
-                                 Reply using ONE tag: <blindbox_request> (more tools/sub-workers), <blindbox_ops>+<blindbox_summary> (file edits), or <blindbox_out>+<blindbox_summary> (final Markdown answer).",
+                                 Reply using <blindbox_request> (more tools/sub-workers; may combine with <blindbox_ops>), <blindbox_ops>+<blindbox_summary> (file edits), or <blindbox_out>+<blindbox_summary> (final Markdown answer).",
                                 max = sys_cfg.max_worker_tool_turns
                             );
 
@@ -2577,18 +2639,48 @@ impl Broker {
                                 }
                             }
 
-                            if let Err(err) = self
-                                .transport
-                                .send_followup_prompt_with_files(
-                                    slot_id,
-                                    job_id,
-                                    &followup_prompt,
-                                    &next_nonce,
-                                    next_turn,
-                                    &media_attachments,
-                                )
-                                .await
-                            {
+                            // Retry up to 5 times (1s apart) in case Chrome MV3 Service Worker briefly
+                            // reconnected its Native Messaging port during a long sub-worker wait.
+                            let mut send_err: Option<String> = None;
+                            for attempt in 1..=5u32 {
+                                match self
+                                    .transport
+                                    .send_followup_prompt_with_files(
+                                        slot_id,
+                                        job_id,
+                                        &followup_prompt,
+                                        &next_nonce,
+                                        next_turn,
+                                        &media_attachments,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if attempt > 1 {
+                                            tracing::info!(
+                                                job_id = %job_id,
+                                                slot_id = %slot_id,
+                                                attempt = attempt,
+                                                "followup prompt recovered after Native Messaging reconnect"
+                                            );
+                                        }
+                                        send_err = None;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        let transient = err.contains("no active Native Messaging")
+                                            || err.contains("channel closed")
+                                            || err.contains("disconnected");
+                                        send_err = Some(err);
+                                        if transient && attempt < 5 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = send_err {
                                 tracing::warn!(job_id = %job_id, error = %err, "followup prompt transport failed");
                                 self.finish_job_with_error(
                                     slot_id,
