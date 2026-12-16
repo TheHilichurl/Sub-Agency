@@ -2796,7 +2796,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.6.0${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.6.1${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2831,7 +2831,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.0</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.1</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3823,7 +3823,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
 
     // 2. @mention anywhere after start or whitespace
-    const m = prefix.match(/(?:^|\s)@([^\s@]*)$/);
+    const m = prefix.match(/(?:^|\\s)@([^\\s@]*)$/);
     if (m) {
       const q = (m[1] || "").toLowerCase();
       cmdTriggerKind = "@";
@@ -4477,24 +4477,24 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function expandSlashCommand(raw) {
     const t = raw.trim();
-    if (/^\/plan(?:\s+|$)/i.test(t)) {
-      const rest = t.replace(/^\/plan\s*/i, "").trim();
+    if (/^\\/plan(?:\\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\\/plan\\s*/i, "").trim();
       return (
         "Before editing any files, inspect the relevant code and create a clear step-by-step plan using " +
         '<write_artifact name="implementation_plan.md" title="Implementation Plan" request_approval="true">...</write_artifact> ' +
         "and pause for my Proceed/Revise approval. Goal: " + (rest || "Analyze the current task and propose an implementation plan.")
       );
     }
-    if (/^\/fix(?:\s+|$)/i.test(t)) {
-      const rest = t.replace(/^\/fix\s*/i, "").trim();
+    if (/^\\/fix(?:\\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\\/fix\\s*/i, "").trim();
       return "Inspect live IDE errors via <get_diagnostics /> and fix them step-by-step, verifying after edits. " + rest;
     }
-    if (/^\/review(?:\s+|$)/i.test(t)) {
-      const rest = t.replace(/^\/review\s*/i, "").trim();
+    if (/^\\/review(?:\\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\\/review\\s*/i, "").trim();
       return "Run <git_status /> and <git_diff /> to review current workspace changes for bugs, edge cases, and performance issues. " + rest;
     }
-    if (/^\/test(?:\s+|$)/i.test(t)) {
-      const rest = t.replace(/^\/test\s*/i, "").trim();
+    if (/^\\/test(?:\\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\\/test\\s*/i, "").trim();
       return "Run the project's test/build suite via <run_cmd>, inspect any failures, and fix them cleanly. " + rest;
     }
     return t;
@@ -4503,7 +4503,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   function sendCurrent() {
     hideCmdPop();
     const rawText = promptEl.value.trim();
-    if (/^\/agents\s*$/i.test(rawText)) {
+    if (/^\\/agents\\s*$/i.test(rawText)) {
       promptEl.value = "";
       vscode.postMessage({ type: "openAgentsMd" });
       updateActionBtnState();

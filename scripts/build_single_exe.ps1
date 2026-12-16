@@ -40,6 +40,12 @@ try {
     Pop-Location
 }
 
+Write-Output "  Verifying VS Code extension & inline webview script syntax..."
+node --check (Join-Path $RepoRoot "vscode-extension\extension.js")
+if ($LASTEXITCODE -ne 0) { throw "vscode-extension/extension.js syntax check failed" }
+node (Join-Path $RepoRoot "scripts\verify_vscode_webview.mjs") (Join-Path $RepoRoot "vscode-extension\extension.js")
+if ($LASTEXITCODE -ne 0) { throw "VS Code webview inline script syntax check failed" }
+
 Write-Output "[2/4] Building single consolidated release binary $OutName..."
 Push-Location $DaemonDir
 try {
