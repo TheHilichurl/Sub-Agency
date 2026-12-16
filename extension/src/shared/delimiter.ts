@@ -179,40 +179,49 @@ function parseAttributes(attrStr: string): Record<string, string> {
 }
 
 function normalizeSanitizedTags(raw: string): string {
+  // Normalize smart/curly quotes that rich editors sometimes emit inside XML attributes
+  let s = raw.replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'");
   // Handle cases where a rich markdown renderer HTML-escapes angle brackets inside text nodes
   if (
-    !raw.includes("<blindbox_out") &&
-    !raw.includes("<blindbox_ops") &&
-    !raw.includes("<blindbox_request") &&
-    !raw.includes("<blindbox_error") &&
-    (raw.includes("&lt;blindbox_out") ||
-      raw.includes("&lt;blindbox_ops") ||
-      raw.includes("&lt;blindbox_request") ||
-      raw.includes("&lt;blindbox_error"))
+    !s.includes("<blindbox_out") &&
+    !s.includes("<blindbox_ops") &&
+    !s.includes("<blindbox_request") &&
+    !s.includes("<blindbox_error") &&
+    (s.includes("&lt;blindbox_out") ||
+      s.includes("&lt;blindbox_ops") ||
+      s.includes("&lt;blindbox_request") ||
+      s.includes("&lt;blindbox_error"))
   ) {
-    return raw
+    s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename)|search|replace|read_file|list_dir|grep_search|run_cmd)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|file_outline|git_status|git_diff|web_fetch|save_memory|spawn_worker)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }
-  return raw;
+  return s;
 }
 
 export function parseWorkerResponse(
   rawText: string,
   expectedJobId: string,
-  expectedNonce: string
+  expectedNonce: string,
+  allowRelaxed = false
 ): ParsedWorkerResponse {
   const normalized = normalizeSanitizedTags(rawText);
+  const matchesIds = (attrs: Record<string, string>): boolean => {
+    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) return true;
+    // Resilient fallback once stream has fully settled: accept matching job_id even if LLM drifted nonce on Turn 4+
+    if (allowRelaxed && attrs.job_id === expectedJobId) return true;
+    return false;
+  };
 
   // 1. Check <blindbox_error ...> with attributes in any order
   const errOpenRe = /<blindbox_error\b([^>]*)>/g;
   let errOpen: RegExpExecArray | null;
   while ((errOpen = errOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(errOpen[1]);
-    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) {
+    if (matchesIds(attrs)) {
       const startIdx = errOpen.index + errOpen[0].length;
       const closeIdx = normalized.indexOf("</blindbox_error>", startIdx);
       if (closeIdx !== -1) {
@@ -225,12 +234,12 @@ export function parseWorkerResponse(
     }
   }
 
-  // 2. Check <blindbox_request ...> (worker requests extra files/dirs locally via Daemon)
+  // 2. Check <blindbox_request ...> (worker requests extra files/dirs/cmds/sub-workers locally via Daemon)
   const reqOpenRe = /<blindbox_request\b([^>]*)>/g;
   let reqOpen: RegExpExecArray | null;
   while ((reqOpen = reqOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(reqOpen[1]);
-    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) {
+    if (matchesIds(attrs)) {
       const startIdx = reqOpen.index + reqOpen[0].length;
       const closeIdx = normalized.indexOf("</blindbox_request>", startIdx);
       if (closeIdx !== -1) {
@@ -242,13 +251,13 @@ export function parseWorkerResponse(
     }
   }
 
-  // 3. Check <blindbox_ops ...> paired with <blindbox_summary ...>
+  // 3. Check <blindbox_ops ...> paired with <blindbox_summary ...> (or relaxed when stream finished)
   const opsOpenRe = /<blindbox_ops\b([^>]*)>/g;
   let matchedOpsStart = -1;
   let opsMatch: RegExpExecArray | null;
   while ((opsMatch = opsOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(opsMatch[1]);
-    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) {
+    if (matchesIds(attrs)) {
       matchedOpsStart = opsMatch.index + opsMatch[0].length;
       break;
     }
@@ -263,7 +272,7 @@ export function parseWorkerResponse(
     let sumMatch: RegExpExecArray | null;
     while ((sumMatch = sumOpenRe.exec(normalized)) !== null) {
       const attrs = parseAttributes(sumMatch[1]);
-      if (attrs.nonce === expectedNonce) {
+      if (attrs.nonce === expectedNonce || allowRelaxed) {
         matchedSummary = {
           startIdx: sumMatch.index,
           text: sumMatch[2].trim(),
@@ -280,6 +289,15 @@ export function parseWorkerResponse(
           summary: matchedSummary.text,
         };
       }
+    } else if (allowRelaxed) {
+      const opsCloseIdx = normalized.lastIndexOf("</blindbox_ops>");
+      if (opsCloseIdx >= matchedOpsStart) {
+        return {
+          kind: "ops",
+          opsXml: normalized.slice(matchedOpsStart, opsCloseIdx).trim(),
+          summary: "Applied file operations.",
+        };
+      }
     }
   }
 
@@ -289,7 +307,7 @@ export function parseWorkerResponse(
   let outMatch: RegExpExecArray | null;
   while ((outMatch = outOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(outMatch[1]);
-    if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) {
+    if (matchesIds(attrs)) {
       matchedOutStart = outMatch.index + outMatch[0].length;
       break;
     }
@@ -309,12 +327,23 @@ export function parseWorkerResponse(
   let sumMatch: RegExpExecArray | null;
   while ((sumMatch = sumOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(sumMatch[1]);
-    if (attrs.nonce === expectedNonce) {
+    if (attrs.nonce === expectedNonce || allowRelaxed) {
       matchedSummary = {
         startIdx: sumMatch.index,
         text: sumMatch[2].trim(),
       };
       break;
+    }
+  }
+  if (!matchedSummary && allowRelaxed) {
+    const outCloseIdx = normalized.lastIndexOf("</blindbox_out>");
+    if (outCloseIdx >= matchedOutStart) {
+      const rawArtifact = normalized.slice(matchedOutStart, outCloseIdx);
+      return {
+        kind: "success",
+        artifact: unwrapSingleOuterCodeFence(rawArtifact),
+        summary: "",
+      };
     }
   }
 

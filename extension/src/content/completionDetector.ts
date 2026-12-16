@@ -23,16 +23,18 @@ export async function waitForCompletion(
   adapter: WorkerDomAdapter,
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
-  const debounceMs = opts.debounceMs ?? 800;
+  const debounceMs = opts.debounceMs ?? 700;
+  const fastSettleMs = Math.min(debounceMs, 250);
   const malformedGraceMs = opts.malformedGraceMs ?? 18_000;
   const timeoutMs = opts.timeoutMs ?? 600_000;
-  const pollIntervalMs = opts.pollIntervalMs ?? 300;
+  const pollIntervalMs = opts.pollIntervalMs ?? 150;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
   let lastMutationAt = Date.now();
   let lastObservedText = adapter.getLatestResponseText();
   let dirty = true;
   let lastExtractAt = 0;
+  let wasStreaming = false;
   let tickCount = 0;
 
   return await new Promise<CompletionOutcome>((resolve) => {
@@ -74,8 +76,8 @@ export async function waitForCompletion(
       if (settled) return;
       tickCount++;
 
-      // Check alert banners on first tick and every 2nd tick (~600ms) to avoid DOM thrashing
-      if (tickCount === 1 || tickCount % 2 === 0) {
+      // Check alert banners on first tick and every 4th tick (~600ms) to avoid DOM thrashing
+      if (tickCount === 1 || tickCount % 4 === 0) {
         const alert = adapter.detectAlertCondition();
         if (alert) {
           finish({ kind: "alert", alert });
@@ -89,9 +91,11 @@ export async function waitForCompletion(
 
       const streaming = adapter.isStreaming();
       const now = Date.now();
-      // While Gemini is actively streaming, throttle full DOM reads to once per 900ms
+
+      // While Gemini is actively streaming, throttle full DOM reads to once per 800ms
       if (streaming) {
-        if (dirty && now - lastExtractAt >= 900) {
+        wasStreaming = true;
+        if (dirty && now - lastExtractAt >= 800) {
           dirty = false;
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText();
@@ -104,8 +108,14 @@ export async function waitForCompletion(
         return;
       }
 
+      // Stream just transitioned true -> false: force immediate DOM read (0ms dead wait!)
+      if (wasStreaming) {
+        wasStreaming = false;
+        dirty = true;
+      }
+
       // Not streaming: read DOM when dirty or periodically until settled
-      if (dirty || now - lastExtractAt >= pollIntervalMs) {
+      if (dirty || now - lastExtractAt >= 300) {
         dirty = false;
         lastExtractAt = now;
         const currentText = adapter.getLatestResponseText();
@@ -125,20 +135,37 @@ export async function waitForCompletion(
       }
 
       const quietElapsed = now - lastMutationAt;
-      // Signal 2: no text mutation during debounceMs
+
+      // Fast-Path Strict Completion: if valid closed tags already match exact job_id & nonce, resolve after just 250ms!
+      if (quietElapsed >= fastSettleMs) {
+        const strictParsed = parseWorkerResponse(
+          lastObservedText,
+          opts.jobId,
+          opts.delimiterNonce,
+          false
+        );
+        if (strictParsed.kind !== "incomplete") {
+          finish({ kind: "parsed", result: strictParsed });
+          return;
+        }
+      }
+
       if (quietElapsed < debounceMs) {
         return;
       }
 
-      // Signal 3: valid delimiter tags matching exact job_id & delimiter_nonce
-      const parsed = parseWorkerResponse(
-        lastObservedText,
-        opts.jobId,
-        opts.delimiterNonce
-      );
-      if (parsed.kind !== "incomplete") {
-        finish({ kind: "parsed", result: parsed });
-        return;
+      // Relaxed Fallback after 1.5s quiet: accept valid closed tags matching job_id even if LLM omitted summary or drifted nonce
+      if (quietElapsed >= Math.max(debounceMs, 1500)) {
+        const relaxedParsed = parseWorkerResponse(
+          lastObservedText,
+          opts.jobId,
+          opts.delimiterNonce,
+          true
+        );
+        if (relaxedParsed.kind !== "incomplete") {
+          finish({ kind: "parsed", result: relaxedParsed });
+          return;
+        }
       }
 
       // Fail-fast if stream settled with non-empty text but malformed/missing closing tags.

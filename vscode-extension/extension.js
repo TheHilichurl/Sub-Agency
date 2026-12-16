@@ -2,10 +2,134 @@ const vscode = require("vscode");
 const net = require("net");
 const path = require("path");
 const fs = require("fs");
+const cp = require("child_process");
 
 const PIPE_PATH = "\\\\.\\pipe\\blindbox_bridge_mcp";
 const MAX_ATTACHED_FILES = 10;
 const HISTORY_STORAGE_KEY = "orbitagents.savedConversations.v1";
+
+let activeControllerRef = null;
+
+function resolveOrbitInstallRoot() {
+  try {
+    const out = cp.execSync(
+      'reg query "HKCU\\Software\\SubAgentsBridge" /v InstallRoot',
+      { encoding: "utf8", windowsHide: true, timeout: 2000 }
+    );
+    const m = out.match(/InstallRoot\s+REG_SZ\s+(.+)/i);
+    if (m && m[1] && fs.existsSync(m[1].trim())) {
+      return m[1].trim();
+    }
+  } catch {
+    // fallback below
+  }
+  for (const dir of ["C:\\OrbitAgents", "C:\\SubAgentsBridge"]) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return null;
+}
+
+function resolveOrbitExePath() {
+  const root = resolveOrbitInstallRoot();
+  const candidates = [];
+  if (root) {
+    candidates.push(path.join(root, "OrbitAgents.exe"));
+    candidates.push(path.join(root, "Sub-Agents_Bridge.exe"));
+  }
+  candidates.push("C:\\OrbitAgents\\OrbitAgents.exe");
+  candidates.push("C:\\SubAgentsBridge\\OrbitAgents.exe");
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return { exePath: c, dataDir: root || path.dirname(c) };
+  }
+  return null;
+}
+
+async function ensureOrbitBackgroundRunning(onStatus) {
+  try {
+    await callOrbitPipe("list_capabilities", {}, 3000);
+    return { started: false, ok: true };
+  } catch {
+    // Not running -> auto-launch silently in background!
+  }
+  const found = resolveOrbitExePath();
+  if (!found) {
+    return { started: false, ok: false };
+  }
+  try {
+    const quitFlag = path.join(found.dataDir, "manual_quit.flag");
+    if (fs.existsSync(quitFlag)) {
+      try {
+        fs.unlinkSync(quitFlag);
+      } catch {}
+    }
+    if (typeof onStatus === "function") {
+      onStatus("Starting OrbitAgents background service...");
+    }
+    const child = cp.spawn(found.exePath, [], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 450));
+      try {
+        await callOrbitPipe("list_capabilities", {}, 2500);
+        return { started: true, ok: true };
+      } catch {
+        // still booting
+      }
+    }
+  } catch {
+    // launch failed
+  }
+  return { started: false, ok: false };
+}
+
+function shutdownOrbitIfUnusedByAntigravity(sessionKey) {
+  // Release pinned VS Code session first (best-effort)
+  if (sessionKey) {
+    try {
+      const sock = net.createConnection(PIPE_PATH);
+      sock.on("connect", () => {
+        sock.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "reset_session", arguments: { session_key: sessionKey } },
+          }) + "\n"
+        );
+        sock.end();
+      });
+      sock.on("error", () => {});
+    } catch {}
+  }
+  // Auto-stop OrbitAgents.exe background daemon if NO Antigravity IDE --mcp-shim is active
+  try {
+    const found = resolveOrbitExePath();
+    if (found && found.dataDir) {
+      try {
+        fs.writeFileSync(path.join(found.dataDir, "manual_quit.flag"), "vscode_exit");
+      } catch {}
+    }
+    const ps =
+      "$shims = Get-CimInstance Win32_Process -Filter \"Name='OrbitAgents.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*--mcp-shim*' }; " +
+      "if (-not $shims) { " +
+      "Get-CimInstance Win32_Process -Filter \"Name='OrbitAgents.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } " +
+      "}";
+    const child = cp.spawn("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {
+    // ignore cleanup errors
+  }
+}
 
 function getWorkspaceRoot() {
   const folders = vscode.workspace.workspaceFolders;
@@ -312,7 +436,6 @@ class OrbitChatController {
     this._wireWebview(webviewView.webview, false);
     this._syncFullStateTo(webviewView.webview);
     void this.pushStatus();
-    void this._maybePrewarm();
   }
 
   async openRightPanel() {
@@ -348,7 +471,6 @@ class OrbitChatController {
     }
 
     void this.pushStatus();
-    void this._maybePrewarm();
   }
 
   async _maybePrewarm() {
@@ -807,6 +929,7 @@ class OrbitChatController {
   _wireWebview(webview, isRightPanel) {
     webview.onDidReceiveMessage(async (msg) => {
       if (msg.type === "refreshStatus") {
+        await ensureOrbitBackgroundRunning();
         await this.pushStatus();
       } else if (msg.type === "dockRight") {
         await this.openRightPanel();
@@ -1053,9 +1176,15 @@ class OrbitChatController {
     };
     this._messages.push(userMsg);
     this._broadcast({ type: "userMessage", ...userMsg });
-    this._broadcast({ type: "busyStart", label: "Connecting to Lead Orchestrator..." });
+    this._broadcast({ type: "busyStart", label: "Connecting to OrbitAgents..." });
 
     try {
+      const boot = await ensureOrbitBackgroundRunning((label) => {
+        this._broadcast({ type: "busyProgress", stage: "boot", detail: label });
+      });
+      if (boot.started) {
+        await this.pushStatus();
+      }
       const caps = await callOrbitPipe("list_capabilities", {}, 8000);
       const totalSlots = caps.total_slots || 0;
       if (!caps.master_switch || totalSlots === 0) {
@@ -2564,6 +2693,7 @@ class OrbitChatController {
 
 function activate(context) {
   const controller = new OrbitChatController(context);
+  activeControllerRef = controller;
   context.subscriptions.push({ dispose: () => controller.dispose() });
 
   context.subscriptions.push(
@@ -2601,6 +2731,13 @@ function activate(context) {
   context.subscriptions.push(statusItem);
 }
 
-function deactivate() {}
+function deactivate() {
+  const skey = activeControllerRef ? activeControllerRef._sessionKey : null;
+  if (activeControllerRef) {
+    activeControllerRef.dispose();
+    activeControllerRef = null;
+  }
+  shutdownOrbitIfUnusedByAntigravity(skey);
+}
 
 module.exports = { activate, deactivate };

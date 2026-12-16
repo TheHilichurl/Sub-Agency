@@ -12,6 +12,7 @@ export interface TabLike {
   windowId?: number;
   status?: string;
   url?: string;
+  pendingUrl?: string;
   active?: boolean;
 }
 
@@ -123,12 +124,48 @@ export class TabLifecycleController {
     });
   }
 
+  private async closeDuplicateWorkerTabs(keepTabId: number, targetOrigin?: string): Promise<void> {
+    if (!this.tabs.query || !this.tabs.remove) return;
+    try {
+      const keepTab = await this.tabs.get(keepTabId);
+      const allTabs = await this.tabs.query({});
+      for (const t of allTabs) {
+        if (typeof t.id !== "number" || t.id === keepTabId) continue;
+        if (
+          typeof keepTab.windowId === "number" &&
+          typeof t.windowId === "number" &&
+          t.windowId !== keepTab.windowId
+        ) {
+          continue;
+        }
+        const u = (t.url || t.pendingUrl || "").toLowerCase();
+        const isDuplicate =
+          u === "" ||
+          u === "about:blank" ||
+          u.startsWith("chrome://newtab") ||
+          (targetOrigin ? u.startsWith(targetOrigin.toLowerCase()) : false) ||
+          u.includes("gemini.google.com");
+        if (isDuplicate) {
+          if (this.anchorTabId === t.id) this.anchorTabId = null;
+          try {
+            await this.tabs.remove(t.id);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore query failure in mock environments
+    }
+  }
+
   public async wakeTab(targetUrl: string, preserveBusyJobId: string | null = null): Promise<void> {
     if (!preserveBusyJobId) {
       this.client.setState("WAKING");
     }
 
     try {
+      const origin = expectedOriginOf(targetUrl);
       if (this.workerTabId !== null) {
         try {
           await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
@@ -138,17 +175,31 @@ export class TabLifecycleController {
       }
 
       if (this.workerTabId === null && this.tabs.query) {
-        const origin = expectedOriginOf(targetUrl);
-        if (origin) {
-          try {
-            const existing = await this.tabs.query({ url: `${origin}/*` });
-            const found = existing.find((t) => typeof t.id === "number");
-            if (found && typeof found.id === "number") {
-              this.workerTabId = found.id;
+        try {
+          // Query ALL tabs (including pendingUrl & blank/newtab) so we NEVER open a duplicate tab!
+          const allTabs = await this.tabs.query({});
+          const exact = allTabs.find((t) => {
+            const u = t.url || t.pendingUrl || "";
+            return typeof t.id === "number" && origin && u.startsWith(origin);
+          });
+          const reusable =
+            exact ??
+            allTabs.find((t) => {
+              const u = (t.url || t.pendingUrl || "").toLowerCase();
+              return (
+                typeof t.id === "number" &&
+                (u === "about:blank" || u.startsWith("chrome://newtab") || u === "")
+              );
+            });
+          if (reusable && typeof reusable.id === "number") {
+            this.workerTabId = reusable.id;
+            const curU = reusable.url || reusable.pendingUrl || "";
+            if (!origin || !curU.startsWith(origin)) {
+              await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
             }
-          } catch {
-            // ignore query failure and fall back to tabs.create
           }
+        } catch {
+          // fallback below
         }
       }
 
@@ -172,7 +223,7 @@ export class TabLifecycleController {
       }
 
       if (this.workerTabId !== null) {
-        const origin = expectedOriginOf(targetUrl);
+        await this.closeDuplicateWorkerTabs(this.workerTabId, origin);
         await this.waitForTabComplete(this.workerTabId, origin);
 
         const loaded = await this.tabs.get(this.workerTabId);
