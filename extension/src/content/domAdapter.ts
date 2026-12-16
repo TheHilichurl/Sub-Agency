@@ -350,7 +350,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       targetBtn.getAttribute("aria-checked") === "true";
     if (!alreadySelected) {
       targetBtn.click();
-      await new Promise((r) => setTimeout(r, 220));
+      await new Promise((r) => setTimeout(r, 100));
     }
     return true;
   }
@@ -1142,7 +1142,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       bestOpt.click();
       baseMatched = true;
       diagParts.push(`base=true/${bestOptText.slice(0, 28)}`);
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 160));
     } else {
       diagParts.push("base=already");
     }
@@ -1223,7 +1223,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
                   scoreEffortCandidate
                 );
                 if (hit) return hit;
-                await new Promise((r) => setTimeout(r, 120));
+                await new Promise((r) => setTimeout(r, 65));
               }
               return this.findBestEffortOption(
                 this.findMenuOptionItems(),
@@ -1275,7 +1275,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             if (effortOpt) {
               const effText = extractCleanButtonText(effortOpt);
               effortOpt.click();
-              await new Promise((r) => setTimeout(r, 250));
+              await new Promise((r) => setTimeout(r, 120));
               verifiedEffort = formatEffort(effort);
               effortMatched = true;
               diagParts.push(`effort=true/${effText.slice(0, 24)}`);

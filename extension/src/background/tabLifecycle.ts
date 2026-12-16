@@ -75,6 +75,7 @@ export class TabLifecycleController {
   public adoptOpenTab(tabId: number): void {
     if (this.workerTabId === null) {
       this.workerTabId = tabId;
+      void this.closeDuplicateWorkerTabs(tabId, "https://gemini.google.com");
       if (this.client.getState() === "HIBERNATED" || this.client.getState() === "OFFLINE") {
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
@@ -125,7 +126,7 @@ export class TabLifecycleController {
               finish();
               return;
             }
-            if (Date.now() - startedAt >= 2_500 && matchesUrl(t.url)) {
+            if (Date.now() - startedAt >= 500 && matchesUrl(t.url)) {
               const health = (await this.tabs
                 .sendMessage(tabId, { type: "CHECK_DOM_HEALTH" })
                 .catch(() => undefined)) as DomHealthReport | undefined;
@@ -137,7 +138,7 @@ export class TabLifecycleController {
             // ignore transient tabs.get errors while navigating
           }
         })();
-      }, 450);
+      }, 120);
 
       const listener = (updatedId: number, info: { status?: string; url?: string }) => {
         if (updatedId !== tabId || info.status !== "complete") return;
@@ -158,17 +159,9 @@ export class TabLifecycleController {
   private async closeDuplicateWorkerTabs(keepTabId: number, targetOrigin?: string): Promise<void> {
     if (!this.tabs.query || !this.tabs.remove) return;
     try {
-      const keepTab = await this.tabs.get(keepTabId);
       const allTabs = await this.tabs.query({});
       for (const t of allTabs) {
         if (typeof t.id !== "number" || t.id === keepTabId) continue;
-        if (
-          typeof keepTab.windowId === "number" &&
-          typeof t.windowId === "number" &&
-          t.windowId !== keepTab.windowId
-        ) {
-          continue;
-        }
         const u = (t.url || t.pendingUrl || "").toLowerCase();
         const isDuplicate =
           u === "" ||
@@ -292,14 +285,16 @@ export class TabLifecycleController {
         }
 
         // Wait for SPA (Angular rich-textarea) hydration (up to 30s on slow networks)
-        await this.waitForDomHydration(30_000);
+        const hydrated = await this.waitForDomHydration(30_000);
 
         if (preserveBusyJobId) {
           this.client.setState("BUSY", preserveBusyJobId);
         } else {
           this.client.setState("IDLE", null);
           await this.client.emitHeartbeat();
-          await this.runDomHealthCheck();
+          if (!hydrated) {
+            await this.runDomHealthCheck();
+          }
         }
       }
     } catch (err) {
@@ -317,8 +312,8 @@ export class TabLifecycleController {
     }
   }
 
-  private async waitForDomHydration(maxWaitMs: number): Promise<void> {
-    if (this.workerTabId === null) return;
+  private async waitForDomHydration(maxWaitMs: number): Promise<boolean> {
+    if (this.workerTabId === null) return false;
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
       try {
@@ -326,13 +321,14 @@ export class TabLifecycleController {
           type: "CHECK_DOM_HEALTH",
         })) as DomHealthReport | undefined;
         if (report?.ok) {
-          return;
+          return true;
         }
       } catch {
         // content script may still be initializing
       }
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 100));
     }
+    return false;
   }
 
   public async runDomHealthCheck(): Promise<DomHealthReport | null> {
@@ -362,38 +358,21 @@ export class TabLifecycleController {
   public async hibernateTab(): Promise<void> {
     if (this.workerTabId !== null) {
       try {
+        // Strictly keep ONLY 1 tab per profile: park on about:blank (frees Gemini SPA V8 heap)
+        // WITHOUT spawning a 2nd anchor tab!
         await this.tabs.update(this.workerTabId, { url: "about:blank" });
+        await this.closeDuplicateWorkerTabs(this.workerTabId, "https://gemini.google.com");
       } catch {
         this.workerTabId = null;
-        this.client.setState("HIBERNATED", null);
-        return;
       }
-
-      // Safely discard only if tab is not the sole active tab; NEVER null workerTabId if discard throws!
+    }
+    if (this.anchorTabId !== null && this.tabs.remove) {
+      const aid = this.anchorTabId;
+      this.anchorTabId = null;
       try {
-        const tab = await this.tabs.get(this.workerTabId);
-        if (tab.active) {
-          if (this.anchorTabId === null) {
-            try {
-              const anchor = await this.tabs.create({ url: "about:blank", active: true });
-              this.anchorTabId = anchor.id ?? null;
-            } catch {
-              // ignore anchor creation failure
-            }
-          } else {
-            try {
-              await this.tabs.update(this.anchorTabId, { active: true });
-            } catch {
-              this.anchorTabId = null;
-            }
-          }
-        }
-        const refreshed = await this.tabs.get(this.workerTabId);
-        if (!refreshed.active) {
-          await this.tabs.discard(this.workerTabId);
-        }
+        await this.tabs.remove(aid);
       } catch {
-        // Tab remains parked on about:blank (~minimal memory); keep workerTabId intact!
+        // ignore
       }
     }
     this.client.setState("HIBERNATED", null);
@@ -459,6 +438,8 @@ export class TabLifecycleController {
     this.client.setState("BUSY", cmd.job_id);
     if (this.workerTabId === null) {
       await this.wakeTab(cmd.target_url, cmd.job_id);
+    } else {
+      await this.closeDuplicateWorkerTabs(this.workerTabId, expectedOriginOf(cmd.target_url));
     }
     if (this.workerTabId === null) {
       this.client.setState("HIBERNATED", null);

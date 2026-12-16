@@ -26,11 +26,11 @@ export async function waitForCompletion(
   adapter: WorkerDomAdapter,
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
-  const debounceMs = opts.debounceMs ?? 350;
-  const fastSettleMs = Math.min(debounceMs, 100);
+  const debounceMs = opts.debounceMs ?? 220;
+  const fastSettleMs = Math.min(debounceMs, 80);
   const malformedGraceMs = opts.malformedGraceMs ?? 15_000;
   const timeoutMs = opts.timeoutMs ?? 600_000;
-  const pollIntervalMs = opts.pollIntervalMs ?? 100;
+  const pollIntervalMs = opts.pollIntervalMs ?? 60;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
   const startedAt = Date.now();
@@ -148,7 +148,7 @@ export async function waitForCompletion(
         hasEverStreamed = true;
         streamEndedAt = 0;
         const hadDomMutation = dirty;
-        if (dirty && now - lastExtractAt >= 450) {
+        if (dirty && now - lastExtractAt >= 200) {
           dirty = false;
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText(opts.delimiterNonce);
@@ -164,9 +164,9 @@ export async function waitForCompletion(
           }
         }
         // Fast-path: if exact strict closing tags matching job_id & nonce are already fully rendered
-        // and quiet for 220ms (tool requests) or 420ms (final output), resolve immediately!
+        // and quiet for 150ms (tool requests) or 250ms (final output), resolve immediately!
         const isOldObserved = opts.ignoreText !== undefined && lastObservedText === opts.ignoreText;
-        const fastThreshold = lastObservedText.includes("</blindbox_request>") ? 220 : 420;
+        const fastThreshold = lastObservedText.includes("</blindbox_request>") ? 150 : 250;
         if (!isOldObserved && lastObservedText.length > 0 && now - lastMutationAt >= fastThreshold) {
           const strictDone = parseWorkerResponse(
             lastObservedText,
@@ -203,11 +203,30 @@ export async function waitForCompletion(
         return;
       }
 
-      // Stream just transitioned true -> false: force immediate DOM read (0ms dead wait!)
+      // Stream just transitioned true -> false: read DOM immediately & resolve in 0ms if strict tags are closed!
       if (wasStreaming) {
         wasStreaming = false;
         streamEndedAt = now;
-        dirty = true;
+        dirty = false;
+        lastExtractAt = now;
+        const endText = adapter.getLatestResponseText(opts.delimiterNonce);
+        if (opts.ignoreText === undefined || endText !== opts.ignoreText) {
+          if (endText !== lastObservedText) {
+            lastObservedText = endText;
+            lastMutationAt = now;
+            resetInactivityTimeout();
+          }
+          const instantStrict = parseWorkerResponse(
+            lastObservedText,
+            opts.jobId,
+            opts.delimiterNonce,
+            false
+          );
+          if (instantStrict.kind !== "incomplete") {
+            finish({ kind: "parsed", result: instantStrict });
+            return;
+          }
+        }
       }
 
       // Not streaming: read DOM when dirty or periodically until settled

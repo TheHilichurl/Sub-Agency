@@ -133,11 +133,13 @@ pub enum WorkerContextRequest {
     SaveMemory {
         note: String,
     },
+    PoolStatus,
     SpawnWorker {
         name: String,
         read_files: Vec<String>,
         write_files: Vec<String>,
         verify_cmd: Option<String>,
+        model: Option<String>,
         task: String,
     },
 }
@@ -329,6 +331,7 @@ fn unescape_crud_tags(raw: &str) -> String {
             "get_diagnostics",
             "update_plan",
             "ask_user",
+            "pool_status",
             "spawn_worker",
         ] {
             let open_pat = format!("&lt;{tag}");
@@ -515,6 +518,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<update_plan",
         "<ask_user",
         "<save_memory",
+        "<pool_status",
         "<spawn_worker",
     ];
 
@@ -869,6 +873,9 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     requests.push(WorkerContextRequest::SaveMemory { note });
                 }
             }
+            "<pool_status" => {
+                requests.push(WorkerContextRequest::PoolStatus);
+            }
             "<spawn_worker" => {
                 let name = attrs
                     .get("name")
@@ -892,6 +899,10 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     .get("verify_cmd")
                     .cloned()
                     .filter(|s| !s.trim().is_empty());
+                let model = attrs
+                    .get("model")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"));
                 let mut task = attrs.get("task").cloned().unwrap_or_default();
                 if !is_self_closing {
                     if let Some(close_rel) = text[gt_idx + 1..].find("</spawn_worker>") {
@@ -906,6 +917,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                                 read_files,
                                 write_files,
                                 verify_cmd,
+                                model,
                                 task,
                             });
                         }
@@ -918,6 +930,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         read_files,
                         write_files,
                         verify_cmd,
+                        model,
                         task,
                     });
                 }
@@ -2103,6 +2116,7 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::BgStop { .. }
             | WorkerContextRequest::UpdatePlan { .. }
             | WorkerContextRequest::AskUser { .. }
+            | WorkerContextRequest::PoolStatus
             | WorkerContextRequest::SpawnWorker { .. } => {}
         }
     }
@@ -3069,6 +3083,7 @@ pub async fn fulfill_worker_requests_async(
             | WorkerContextRequest::BgLogs { .. }
             | WorkerContextRequest::BgStop { .. } => bg_ops.push(r.clone()),
             WorkerContextRequest::SpawnWorker { .. }
+            | WorkerContextRequest::PoolStatus
             | WorkerContextRequest::UpdatePlan { .. }
             | WorkerContextRequest::AskUser { .. } => {}
             other => non_cmd.push(other.clone()),

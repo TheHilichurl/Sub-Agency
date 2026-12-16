@@ -169,6 +169,8 @@ struct SpawnAgentSpec {
     session_key: Option<String>,
     #[serde(default)]
     is_orchestrator: bool,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn default_spawn_role() -> String {
@@ -1011,6 +1013,7 @@ async fn dispatch_tool_call(
                     auto_release_lock: a.auto_release_lock,
                     session_key: a.session_key,
                     is_orchestrator: a.is_orchestrator,
+                    model_override: a.model,
                 })
                 .collect();
 

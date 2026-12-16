@@ -126,11 +126,11 @@ test("TabLifecycleController maintains anchor tab on hibernate and never leaks w
     assert.equal(client.getState(), "IDLE");
     assert.ok(fakeTabs.calls.some((c) => c.op === "sendMessage" && c.msg.type === "CHECK_DOM_HEALTH"));
 
-    // Hibernate when worker tab was active -> creates anchor tab 101 and keeps workerTabId=100 even if discard throws!
+    // Hibernate parks single worker tab on about:blank without spawning a 2nd anchor tab!
     await lifecycle.hibernateTab();
     assert.equal(client.getState(), "HIBERNATED");
     assert.equal(lifecycle.getWorkerTabId(), 100);
-    assert.equal(lifecycle.getAnchorTabId(), 101);
+    assert.equal(lifecycle.getAnchorTabId(), null);
 
     // Re-waking reuses existing workerTabId=100 instead of leaking a new tab
     await lifecycle.wakeTab("https://gemini.google.com/app");

@@ -220,6 +220,7 @@ struct QueuedJobMeta {
     verify_attempts: u32,
     session_key: Option<String>,
     is_orchestrator: bool,
+    model_override: Option<String>,
     sub_applied_files: Vec<String>,
 }
 
@@ -967,6 +968,13 @@ impl Broker {
                         mcp_names.join(", ")
                     ));
                 }
+                if spec.is_orchestrator {
+                    let pool_line = self.format_pool_capacity_summary().await;
+                    if !pool_line.is_empty() {
+                        prefix_blocks.push_str(&pool_line);
+                        prefix_blocks.push_str("\n\n");
+                    }
+                }
             }
             let effective_instruction = if prefix_blocks.is_empty() {
                 task.instruction
@@ -1022,6 +1030,12 @@ impl Broker {
                             .filter(|s| !s.is_empty())
                             .map(str::to_string),
                         is_orchestrator: spec.is_orchestrator,
+                        model_override: spec
+                            .model_override
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                            .map(str::to_string),
                         sub_applied_files: Vec::new(),
                     },
                 );
@@ -1780,6 +1794,12 @@ impl Broker {
 
                         let mut eff_model = if let Some(m) = manual_override.clone() {
                             m
+                        } else if let Some(ref ov) = meta.model_override {
+                            crate::config::SystemConfig::format_model_with_effort(
+                                ov,
+                                &cfg.system.worker_effort,
+                                cfg.system.gemini_session_mode,
+                            )
                         } else if meta.is_orchestrator {
                             cfg.system.effective_orchestrator_model()
                         } else if meta.session_key.is_none() {
@@ -2230,6 +2250,7 @@ impl Broker {
                 || artifact_str.contains("<get_diagnostics")
                 || artifact_str.contains("<update_plan")
                 || artifact_str.contains("<ask_user")
+                || artifact_str.contains("<pool_status")
                 || artifact_str.contains("<spawn_worker")
             {
                 "request"
@@ -2297,6 +2318,7 @@ impl Broker {
                                         crud::WorkerContextRequest::SpawnWorker { .. }
                                             | crud::WorkerContextRequest::UpdatePlan { .. }
                                             | crud::WorkerContextRequest::AskUser { .. }
+                                            | crud::WorkerContextRequest::PoolStatus
                                     )
                                 })
                                 .count();
@@ -2336,6 +2358,10 @@ impl Broker {
                             if has_plan_update {
                                 context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
                             }
+                            if reqs.iter().any(|r| matches!(r, crud::WorkerContextRequest::PoolStatus)) {
+                                let snap = self.format_pool_capacity_summary().await;
+                                context_block.push_str(&format!("\n--- POOL_STATUS ---\n{snap}\n"));
+                            }
                             if let Some(ref skey) = meta.session_key {
                                 let mut guard = self.state.lock().await;
                                 let ctx = guard.session_contexts.entry(skey.clone()).or_default();
@@ -2344,7 +2370,7 @@ impl Broker {
                             }
 
                             // Execute any <spawn_worker> sub-tasks in parallel across OTHER Chrome accounts!
-                            let spawn_reqs: Vec<(String, Vec<String>, Vec<String>, Option<String>, String)> =
+                            let spawn_reqs: Vec<(String, Vec<String>, Vec<String>, Option<String>, Option<String>, String)> =
                                 reqs.iter()
                                     .filter_map(|r| match r {
                                         crud::WorkerContextRequest::SpawnWorker {
@@ -2352,12 +2378,14 @@ impl Broker {
                                             read_files,
                                             write_files,
                                             verify_cmd,
+                                            model,
                                             task,
                                         } => Some((
                                             name.clone(),
                                             read_files.clone(),
                                             write_files.clone(),
                                             verify_cmd.clone(),
+                                            model.clone(),
                                             task.clone(),
                                         )),
                                         _ => None,
@@ -2390,7 +2418,7 @@ impl Broker {
                                     spawn_reqs.iter().map(|s| s.0.clone()).collect();
                                 let sub_specs: Vec<DispatchTaskSpec> = spawn_reqs
                                     .into_iter()
-                                    .map(|(_, read_files, write_files, verify_cmd, task)| {
+                                    .map(|(_, read_files, write_files, verify_cmd, model, task)| {
                                         DispatchTaskSpec {
                                             base: DispatchTaskInput {
                                                 role: "coder".to_string(),
@@ -2404,6 +2432,7 @@ impl Broker {
                                             auto_release_lock: Some(true),
                                             session_key: None,
                                             is_orchestrator: false,
+                                            model_override: model,
                                         }
                                     })
                                     .collect();
@@ -3512,6 +3541,44 @@ impl Broker {
             }
         }
         sent
+    }
+
+    pub async fn format_pool_capacity_summary(&self) -> String {
+        let cfg = self.config.get();
+        let guard = self.state.lock().await;
+        let enabled_slots: Vec<&SlotRuntime> = guard
+            .slots
+            .values()
+            .filter(|s| s.enabled && s.state != SlotState::Quarantined)
+            .collect();
+        let total = enabled_slots.len();
+        let max_sub = total.saturating_sub(guard.pinned_sessions.len().max(1));
+        let lead_m = cfg.system.effective_orchestrator_model();
+        let worker_m = cfg.system.effective_worker_model();
+
+        let mut prof_parts = Vec::with_capacity(enabled_slots.len());
+        let mut sorted = enabled_slots;
+        sorted.sort_by(|a, b| a.profile_directory.cmp(&b.profile_directory));
+        for s in sorted {
+            let q_desc = match s.quota.as_ref() {
+                Some(q) => {
+                    let pct = q
+                        .remaining_percent
+                        .map(|p| format!("{}%", p.round() as i64))
+                        .unwrap_or_else(|| "?%".into());
+                    match (q.remaining_requests, q.limit_requests) {
+                        (Some(rem), Some(lim)) if lim > 0 => format!("{pct}, ~{rem}/{lim} conv"),
+                        _ => pct,
+                    }
+                }
+                None => "ready".into(),
+            };
+            prof_parts.push(format!("{}({})", s.profile_directory, q_desc));
+        }
+        format!(
+            "[POOL CAPACITY]: enabled_profiles={total}, max_parallel_sub_workers={max_sub}, lead_model=\"{lead_m}\", default_worker_model=\"{worker_m}\" | Profiles: {}",
+            prof_parts.join(", ")
+        )
     }
 
     pub async fn close_setup_window(&self, slot_id: &str) -> Result<(), String> {

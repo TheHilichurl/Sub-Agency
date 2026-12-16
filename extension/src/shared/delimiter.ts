@@ -46,12 +46,12 @@ export function buildWorkerPrompt(
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `<spawn_worker name="w1" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (${subWorkerCount} parallel Chrome workers)\n`
+        ? `<spawn_worker name="w1" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; optional model="4 Hydrogen (Low)" for fast reads/docs or "4 Neon (High)" for complex code; leave model="" for configured worker default)\n`
         : "";
-    const maxPar = Math.min(Math.max(subWorkerCount, 1), 4);
+    const maxPar = Math.min(Math.max(subWorkerCount, 1), 5);
     return `[ORBITAGENTS LEAD ORCHESTRATOR]
-Persistent chat. Reply in user's language. Write scope: ${scopeList}.
-Rules: (1) >=2 files? Immediately fan out 2..${maxPar} parallel <spawn_worker> in Turn 1 (non-overlapping write_files); never hoard big reads. (2) Simple 1-file/Q&A -> answer in 1 turn. (3) Big files -> <file_outline>/<grep_search>/<read_file start_line/end_line>. (4) After code edits -> verify with <run_cmd> or <get_diagnostics />.
+Persistent chat (1 Chrome instance on Step 1; extra Chrome profiles spawn ONLY when you call <spawn_worker>). Reply in user's language. Write scope: ${scopeList}.
+Rules: (1) SPEED FIRST: Minimize turns! Batch ALL reads/greps/cmds into ONE <blindbox_request> turn — never fetch 1 file per turn. (2) Check [POOL CAPACITY]: for multi-file work, finalize a crisp plan then fan out up to ${maxPar} parallel <spawn_worker> with non-overlapping write_files & smart per-worker model choice. (3) Simple 1-file/Q&A -> answer directly in 1 turn without spawning extra profiles. (4) Big files -> <file_outline>/<grep_search>/<read_file start_line/end_line/symbol/byte_offset>. (5) After code edits -> verify with <run_cmd> or <get_diagnostics />.
 
 Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) TOOLS (batch multiple per turn):
@@ -59,7 +59,7 @@ Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
 FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="200" byte_offset="" tail_lines="" symbol="" /> (reads text, minified via byte_offset, & auto-attaches PNG/PDF/DOCX!) | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
 Git/IDE: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="30" /> | <get_diagnostics /> | <save_memory note="..." />
 Exec/Net/MCP: <run_cmd cmd="..." cwd="." timeout_sec="60" /> | <bg_start id="srv" cmd="..." /> | <bg_logs id="srv" tail="40" /> | <bg_stop id="srv" /> | <web_search query="..." /> | <web_fetch url="..." /> | <http_request method="POST" url="..." headers='{}'>body</http_request> | <mcp_list /> | <mcp_call server="s" tool="t">{}</mcp_call> | <mcp_read_resource server="s" uri="..." />
-UX: <update_plan steps="Step 1:done|Step 2:in_progress" /> | <ask_user question="..." options="Opt A|Opt B" />
+UX/Pool: <pool_status /> | <update_plan steps="Step 1:done|Step 2:in_progress" /> | <ask_user question="..." options="Opt A|Opt B" />
 ${subWorkerLine}</blindbox_request>
 2) FILE EDITS (auto-backup):
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
@@ -78,7 +78,7 @@ ${instructionBody}`;
 
   if (crudEnabled) {
     return `[ORBITAGENTS AUTONOMOUS WORKER]
-Scope: ${scopeList}. Be concise; never fabricate code/paths. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
+Scope: ${scopeList}. Be fast & concise: batch ALL needed tools in ONE turn; never fabricate code/paths. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) TOOLS: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_diff /><git_log count="5" /><get_diagnostics /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call></blindbox_request>
 2) CRUD (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) REPORT: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
@@ -133,7 +133,7 @@ function normalizeSanitizedTags(raw: string): string {
     s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|spawn_worker)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|spawn_worker)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }
@@ -271,7 +271,7 @@ export function parseWorkerResponse(
       // Also rescue bare tool calls if Gemini omitted the outer <blindbox_request> wrapper!
       const bareToolMatches = Array.from(
         normalized.matchAll(
-          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>/gi
+          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user|pool_status)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>/gi
         )
       );
       if (bareToolMatches.length > 0) {

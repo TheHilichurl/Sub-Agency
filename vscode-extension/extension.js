@@ -930,6 +930,13 @@ class OrbitChatSession {
 
       const isOrches = mode !== "single" && mode !== "direct";
       let fullTask = prompt;
+      const activeDoc = vscode.window.activeTextEditor?.document;
+      const activeRel =
+        activeDoc && activeDoc.uri.scheme === "file"
+          ? path.relative(getWorkspaceRoot(), activeDoc.uri.fsPath).replace(/\\/g, "/")
+          : "";
+      const activeHeader =
+        activeRel && !activeRel.startsWith("..") ? `[ACTIVE FILE]: ${activeRel}\n` : "";
 
       if (isOrches && this._turnCount === 0) {
         this._post({ type: "busyProgress", stage: "scan", detail: "Scanning workspace..." });
@@ -940,9 +947,13 @@ class OrbitChatSession {
             20000
           );
           if (scan && scan.tree_text) {
-            fullTask = `[WORKSPACE]\n${scan.tree_text}\n\n[REQUEST]\n${prompt}`;
+            fullTask = `${activeHeader}[WORKSPACE]\n${scan.tree_text}\n\n[REQUEST]\n${prompt}`;
+          } else if (activeHeader) {
+            fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
           }
         } catch {}
+      } else if (this._turnCount === 0 && activeHeader) {
+        fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
       }
 
       this._post({
@@ -2257,6 +2268,56 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   .active-flags { display: none; align-items: center; gap: 6px; flex-wrap: wrap; }
   .active-flags.show { display: flex; }
+  .queue-tray {
+    display: none;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 6px;
+    background: #141220;
+    border: 1px solid var(--border-strong);
+    border-radius: 11px;
+    padding: 7px 9px;
+  }
+  .queue-tray.show { display: flex; }
+  .queue-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-soft);
+  }
+  .queue-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-soft);
+    border-radius: 7px;
+    padding: 4px 7px;
+    font-size: 11.8px;
+    color: var(--text-soft);
+  }
+  .queue-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+  }
+  .queue-acts { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .q-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-soft);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+  .q-btn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .q-btn.del:hover { background: #dc2626; border-color: #dc2626; }
   .flag-chip {
     display: inline-flex; align-items: center; gap: 4px;
     font-size: 10.5px; font-weight: 600; padding: 1.5px 7px; border-radius: 999px;
@@ -2517,7 +2578,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.3.18${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.3.19${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2529,6 +2590,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       </button>
       <button class="icon-btn" id="historyBtn" title="History">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      </button>
+      <button class="icon-btn" id="settingsTopBtn" title="OrbitAgents Settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
       <button class="icon-btn" id="moreBtn" title="More">
         <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
@@ -2550,7 +2614,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.18</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.19</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2559,9 +2623,37 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       <div class="modal-hdr">
         <span class="modal-title">
           <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-          Orchestrator &amp; Model Settings
+          OrbitAgents Settings
         </span>
         <button class="icon-btn" id="orchCloseBtn" title="Close">×</button>
+      </div>
+
+      <div class="modal-sec">
+        <div class="modal-sec-hdr">
+          <span>Chat &amp; Queue Behavior</span>
+        </div>
+        <div class="cfg-row">
+          <span>When Sending While Busy</span>
+          <div class="cfg-controls">
+            <select id="cfgQueueMode" class="cfg-sel">
+              <option value="queue">Queue (Wait &amp; Auto-Run)</option>
+              <option value="direct">Direct (Interrupt &amp; Run)</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>File Write Mode</span>
+          <div class="cfg-controls">
+            <select id="cfgSafetyMode" class="cfg-sel">
+              <option value="turbo">Turbo (Auto-Apply)</option>
+              <option value="safe">Safe (Approve Diff)</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>External MCP Servers</span>
+          <button id="cfgOpenMcpBtn" class="btn-ghost" style="padding:3px 9px;font-size:11.4px;">Edit MCP JSON…</button>
+        </div>
       </div>
 
       <div class="modal-sec">
@@ -2642,6 +2734,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   </div>
 
   <div class="composer-wrap">
+    <div id="queueTray" class="queue-tray"></div>
     <div class="composer-box">
       <div id="attachedRow" class="attached-row"></div>
       <div id="activeFlags" class="active-flags"></div>
@@ -3005,8 +3098,96 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     });
   }
 
+  let queueMode = "queue"; // "queue" | "direct"
+  let promptQueue = [];
+  const queueTray = document.getElementById("queueTray");
+  const cfgQueueMode = document.getElementById("cfgQueueMode");
+  const cfgSafetyMode = document.getElementById("cfgSafetyMode");
+  const settingsTopBtn = document.getElementById("settingsTopBtn");
+
+  function renderQueueTray() {
+    if (!queueTray) return;
+    queueTray.innerHTML = "";
+    queueTray.classList.toggle("show", promptQueue.length > 0);
+    if (promptQueue.length === 0) return;
+    const hdr = document.createElement("div");
+    hdr.className = "queue-hdr";
+    hdr.innerHTML =
+      "<span>Queued Prompts (" + promptQueue.length + ")</span>" +
+      '<button class="q-btn" id="toggleQueueModeMini">' + (queueMode === "queue" ? "Mode: Queue" : "Mode: Direct") + "</button>";
+    queueTray.appendChild(hdr);
+    const tBtn = hdr.querySelector("#toggleQueueModeMini");
+    if (tBtn) {
+      tBtn.onclick = () => {
+        queueMode = queueMode === "queue" ? "direct" : "queue";
+        renderQueueTray();
+      };
+    }
+    promptQueue.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = "queue-item";
+      const txt = document.createElement("span");
+      txt.className = "queue-text";
+      txt.textContent = (idx + 1) + ". " + item.text;
+      const acts = document.createElement("div");
+      acts.className = "queue-acts";
+      const nowBtn = document.createElement("button");
+      nowBtn.className = "q-btn";
+      nowBtn.textContent = "Direct";
+      nowBtn.title = "Interrupt current task and run this prompt now";
+      nowBtn.onclick = () => {
+        promptQueue.splice(idx, 1);
+        renderQueueTray();
+        dispatchDirectNow(item);
+      };
+      const delBtn = document.createElement("button");
+      delBtn.className = "q-btn del";
+      delBtn.textContent = "×";
+      delBtn.title = "Remove from queue";
+      delBtn.onclick = () => {
+        promptQueue.splice(idx, 1);
+        renderQueueTray();
+      };
+      acts.appendChild(nowBtn);
+      acts.appendChild(delBtn);
+      row.appendChild(txt);
+      row.appendChild(acts);
+      queueTray.appendChild(row);
+    });
+  }
+
+  function dispatchPromptItem(item) {
+    vscode.postMessage({
+      type: "sendPrompt",
+      text: item.text,
+      mode: item.mode || agentMode,
+      verifyCmd: item.verifyCmd ?? verifyEl.value,
+      safetyMode: item.safetyMode || safetyMode,
+    });
+  }
+
+  function dispatchDirectNow(item) {
+    if (isBusy) {
+      vscode.postMessage({ type: "stopRun" });
+      setTimeout(() => dispatchPromptItem(item), 140);
+    } else {
+      dispatchPromptItem(item);
+    }
+  }
+
+  function pumpPromptQueue() {
+    if (isBusy || promptQueue.length === 0) return;
+    const next = promptQueue.shift();
+    renderQueueTray();
+    if (next) {
+      setTimeout(() => dispatchPromptItem(next), 80);
+    }
+  }
+
   function openOrchModal() {
     closeAllPopovers();
+    if (cfgQueueMode) cfgQueueMode.value = queueMode;
+    if (cfgSafetyMode) cfgSafetyMode.value = safetyMode;
     cfgOrchModel.value = orchModel;
     cfgOrchEffort.value = orchEffort;
     cfgWorkerModel.value = workerModel;
@@ -3040,6 +3221,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   document.getElementById("orchCancelBtn").onclick = () => orchModal.classList.remove("show");
   orchModal.onclick = (e) => { if (e.target === orchModal) orchModal.classList.remove("show"); };
   document.getElementById("orchSaveBtn").onclick = () => {
+    if (cfgQueueMode) queueMode = cfgQueueMode.value || "queue";
+    if (cfgSafetyMode) {
+      safetyMode = cfgSafetyMode.value === "safe" ? "safe" : "turbo";
+      syncSafetyUi();
+    }
+    renderQueueTray();
     modelSyncLockUntil = Date.now() + 3000;
     orchModel = cfgOrchModel.value;
     orchEffort = cfgOrchEffort.value;
@@ -3075,6 +3262,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     });
     orchModal.classList.remove("show");
   };
+  if (settingsTopBtn) settingsTopBtn.onclick = (e) => { e.stopPropagation(); openOrchModal(); };
+  const cfgOpenMcpBtn = document.getElementById("cfgOpenMcpBtn");
+  if (cfgOpenMcpBtn) cfgOpenMcpBtn.onclick = () => { orchModal.classList.remove("show"); vscode.postMessage({ type: "openMcpConfig" }); };
   orchQuickBtn.onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("popOpenOrchSettings").onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("menuOrchCfg").onclick = () => openOrchModal();
@@ -3317,6 +3507,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
     promptEl.style.height = Math.min(promptEl.scrollHeight, 160) + "px";
+    updateActionBtnState();
   });
 
   syncControlLabels();
@@ -3530,18 +3721,31 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     scrollBottom();
   }
 
-  function setBusy(busy) {
-    isBusy = busy;
-    if (busy) {
+  function updateActionBtnState() {
+    const hasDraft = promptEl.value.trim().length > 0;
+    if (isBusy && !hasDraft) {
       actionBtn.classList.add("stop");
       actionIcon.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>';
       actionBtn.title = "Stop";
+    } else if (isBusy && hasDraft) {
+      actionBtn.classList.remove("stop");
+      actionIcon.innerHTML = queueMode === "direct"
+        ? '<path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>'
+        : '<path d="M12 19V5M5 12l7-7 7 7"/>';
+      actionBtn.title = queueMode === "direct" ? "Direct Send (interrupt current)" : "Add to Queue (Enter)";
     } else {
-      clearLiveTimeline();
       actionBtn.classList.remove("stop");
       actionIcon.innerHTML = '<path d="M12 19V5M5 12l7-7 7 7"/>';
       actionBtn.title = "Send (Enter)";
     }
+  }
+
+  function setBusy(busy) {
+    isBusy = busy;
+    if (!busy) {
+      clearLiveTimeline();
+    }
+    updateActionBtnState();
   }
 
   function renderUserMessage(msg) {
@@ -3793,28 +3997,36 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function sendCurrent() {
+    const text = promptEl.value.trim();
     if (isBusy) {
-      vscode.postMessage({ type: "stopRun" });
+      if (!text) {
+        vscode.postMessage({ type: "stopRun" });
+        return;
+      }
+      promptEl.value = "";
+      promptEl.style.height = "auto";
+      const item = { text, mode: agentMode, verifyCmd: verifyEl.value, safetyMode };
+      if (queueMode === "direct") {
+        dispatchDirectNow(item);
+      } else {
+        promptQueue.push(item);
+        renderQueueTray();
+      }
+      updateActionBtnState();
       return;
     }
-    const text = promptEl.value.trim();
     if (!text) return;
     promptEl.value = "";
     promptEl.style.height = "auto";
-    vscode.postMessage({
-      type: "sendPrompt",
-      text,
-      mode: agentMode,
-      verifyCmd: verifyEl.value,
-      safetyMode,
-    });
+    dispatchPromptItem({ text, mode: agentMode, verifyCmd: verifyEl.value, safetyMode });
+    updateActionBtnState();
   }
 
   actionBtn.onclick = sendCurrent;
   promptEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!isBusy) sendCurrent();
+      sendCurrent();
     }
   });
 
@@ -3924,6 +4136,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     } else if (msg.type === "setTitle") {
       convTitleEl.textContent = msg.title || "";
     } else if (msg.type === "resetChat") {
+      promptQueue = [];
+      renderQueueTray();
       convTitleEl.textContent = "";
       messagesEl.innerHTML =
         '<div id="welcome" class="welcome">' +
@@ -3952,6 +4166,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       box.textContent = msg.error;
       messagesEl.appendChild(box);
       scrollBottom();
+      if (msg.error !== "Stopped by user.") {
+        pumpPromptQueue();
+      }
     } else if (msg.type === "assistantResult") {
       setBusy(false);
       renderAssistantTurn(msg);
@@ -3965,6 +4182,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         }
       }
       scrollBottom();
+      pumpPromptQueue();
     } else if (msg.type === "contextCompacted") {
       const pct = msg.stats && typeof msg.stats.context_percent === "number" ? msg.stats.context_percent : 0;
       syncContextUi(pct);
