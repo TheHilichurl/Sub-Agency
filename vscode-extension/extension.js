@@ -858,6 +858,33 @@ class OrbitChatSession {
     const prompt = text.trim();
     if (!prompt) return;
 
+    // Auto-snapshot live VS Code Problems into agent-workspace/ide_diagnostics.json so AI <get_diagnostics /> sees live IDE errors!
+    try {
+      const ws = getWorkspaceRoot();
+      const diags = [];
+      for (const [uri, list] of vscode.languages.getDiagnostics()) {
+        if (!uri || uri.scheme !== "file") continue;
+        const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
+        if (rel.startsWith("..")) continue;
+        for (const d of list) {
+          if (d.severity > vscode.DiagnosticSeverity.Warning) continue;
+          diags.push({
+            file: rel,
+            line: d.range.start.line + 1,
+            col: d.range.start.character + 1,
+            severity: d.severity === vscode.DiagnosticSeverity.Error ? "error" : "warning",
+            source: d.source || "",
+            message: d.message,
+          });
+          if (diags.length >= 40) break;
+        }
+        if (diags.length >= 40) break;
+      }
+      const awDir = path.join(ws, "agent-workspace");
+      fs.mkdirSync(awDir, { recursive: true });
+      fs.writeFileSync(path.join(awDir, "ide_diagnostics.json"), JSON.stringify(diags, null, 2), "utf8");
+    } catch {}
+
     this._manager.markActiveSession(this);
     this._cancelledRun = false;
     const attachedNow = [...this._attachedFiles];
@@ -1897,24 +1924,55 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     letter-spacing: -0.01em;
     color: var(--text);
   }
-  .quick-chips {
+
+  /* Live Plan Checklist Card & Interactive Ask-User Card */
+  .plan-card {
+    background: #141220;
+    border: 1px solid var(--border-strong);
+    border-radius: 11px;
+    padding: 9px 11px;
     display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 7px;
-    max-width: 380px;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
   }
-  .quick-chip {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    color: var(--text-soft);
+  .plan-hdr {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-soft);
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    margin-bottom: 2px;
+  }
+  .plan-step { display: flex; align-items: center; gap: 7px; color: var(--text-soft); }
+  .plan-step.done { color: var(--ok); }
+  .plan-step.in_progress { color: #fff; font-weight: 500; }
+  .plan-step.failed { color: var(--err); }
+  .plan-step.pending { color: var(--muted); }
+  .ask-card {
+    background: rgba(139, 92, 246, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.42);
+    border-radius: 11px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ask-q { font-size: 13px; font-weight: 600; color: #f6f4ff; }
+  .ask-opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ask-opt-btn {
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
     border-radius: 999px;
     padding: 5px 12px;
-    font-size: 11.8px;
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
   }
-  .quick-chip:hover { border-color: var(--accent); color: #fff; background: var(--surface-2); }
+  .ask-opt-btn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .ask-opt-btn:disabled { opacity: 0.45; cursor: default; }
 
   /* User Bubble */
   .user-row { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
@@ -2412,7 +2470,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.3.16${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.3.17${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2444,7 +2502,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.16</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.17</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2532,11 +2590,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
       </div>
       <div class="welcome-title">OrbitAgents</div>
-      <div class="quick-chips">
-        <button class="quick-chip" data-q="Chia các file trong dự án cho các sub-worker đọc song song rồi tổng hợp cấu trúc và chức năng từng file">Phân tích dự án</button>
-        <button class="quick-chip" data-q="Review codebase hiện tại, tìm bug tiềm ẩn và đề xuất cách sửa">Review &amp; tìm lỗi</button>
-        <button class="quick-chip" data-q="Tạo file README.md chuyên nghiệp mô tả kiến trúc và cách dùng dự án này">Tạo README.md</button>
-      </div>
     </div>
   </div>
 
@@ -3215,15 +3268,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     promptEl.style.height = Math.min(promptEl.scrollHeight, 160) + "px";
   });
 
-  function wireQuickChips() {
-    document.querySelectorAll(".quick-chip").forEach((btn) => {
-      btn.onclick = () => {
-        promptEl.value = btn.getAttribute("data-q") || "";
-        sendCurrent();
-      };
-    });
-  }
-  wireQuickChips();
   syncControlLabels();
   syncSafetyUi();
   syncOrchSummaryBadges();
@@ -3381,8 +3425,38 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (w) w.remove();
   }
   function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+  let livePlanEl = null;
   function clearLiveTimeline() {
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
+    if (livePlanEl) { livePlanEl.remove(); livePlanEl = null; }
+  }
+
+  function renderLivePlan(stepsJsonStr) {
+    hideWelcome();
+    let steps = [];
+    try { steps = JSON.parse(stepsJsonStr); } catch { return; }
+    if (!Array.isArray(steps) || steps.length === 0) return;
+    if (!livePlanEl) {
+      livePlanEl = document.createElement("div");
+      livePlanEl.className = "plan-card";
+      if (liveTimelineEl && liveTimelineEl.parentNode) {
+        messagesEl.insertBefore(livePlanEl, liveTimelineEl);
+      } else {
+        messagesEl.appendChild(livePlanEl);
+      }
+    }
+    let html = '<div class="plan-hdr">Task Plan</div>';
+    steps.forEach((st) => {
+      const s = String(st.status || "pending");
+      const icon =
+        s === "done" ? "<span>✓</span>" :
+        s === "in_progress" ? '<span class="spinner"></span>' :
+        s === "failed" ? "<span>✕</span>" :
+        "<span>○</span>";
+      html += '<div class="plan-step ' + escHtml(s) + '">' + icon + '<span>' + escHtml(st.title || "") + "</span></div>";
+    });
+    livePlanEl.innerHTML = html;
+    scrollBottom();
   }
 
   function addLiveStep(detail) {
@@ -3485,16 +3559,54 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       msg.markdown ||
       completed.map((j) => j.full_markdown || j.full_summary || "").filter(Boolean).join("\\n\\n");
 
+    const askMatch = fullMd.match(/^<!--ORBIT_ASK_USER:([\\s\\S]*?)-->/);
+    if (askMatch) {
+      let askObj = null;
+      try { askObj = JSON.parse(askMatch[1]); } catch {}
+      if (askObj && askObj.question) {
+        const askCard = document.createElement("div");
+        askCard.className = "ask-card";
+        const qEl = document.createElement("div");
+        qEl.className = "ask-q";
+        qEl.textContent = askObj.question;
+        askCard.appendChild(qEl);
+        if (Array.isArray(askObj.options) && askObj.options.length > 0) {
+          const optsDiv = document.createElement("div");
+          optsDiv.className = "ask-opts";
+          askObj.options.forEach((opt) => {
+            const b = document.createElement("button");
+            b.className = "ask-opt-btn";
+            b.textContent = String(opt);
+            b.onclick = () => {
+              if (isBusy) return;
+              optsDiv.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+              vscode.postMessage({
+                type: "sendPrompt",
+                text: String(opt),
+                mode: agentMode,
+                verifyCmd: verifyEl.value,
+                safetyMode,
+              });
+            };
+            optsDiv.appendChild(b);
+          });
+          askCard.appendChild(optsDiv);
+        }
+        turn.appendChild(askCard);
+      }
+    }
+
+    const displayMd = askMatch ? fullMd.replace(/^<!--ORBIT_ASK_USER:[\\s\\S]*?-->\\s*/, "").replace(/^\\*\\*[^*]+\\*\\*\\s*/, "") : fullMd;
     const mdContainer = document.createElement("div");
     mdContainer.className = "md-body";
-    if (fullMd) {
-      mdContainer.innerHTML = renderMarkdown(fullMd);
-    } else if (failed.length > 0) {
+    if (displayMd.trim()) {
+      mdContainer.innerHTML = renderMarkdown(displayMd);
+    } else if (!askMatch && failed.length > 0) {
       mdContainer.innerHTML =
         '<div class="error-box">' +
         failed.map((f) => escHtml((f.error_code || "FAILED") + (f.summary ? ": " + f.summary : ""))).join("<br/>") +
         "</div>";
-    } else {
+    } else if (!askMatch) {
       mdContainer.innerHTML = "<p>Done.</p>";
     }
 
@@ -3776,7 +3888,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       setBusy(true);
       addLiveStep(msg.label || "Working...");
     } else if (msg.type === "busyProgress") {
-      addLiveStep(msg.detail || "Working...");
+      if (msg.stage === "plan_update") {
+        renderLivePlan(msg.detail || "[]");
+      } else {
+        addLiveStep(msg.detail || "Working...");
+      }
     } else if (msg.type === "assistantError") {
       hideWelcome();
       setBusy(false);

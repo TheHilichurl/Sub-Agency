@@ -2191,10 +2191,22 @@ impl Broker {
                 || artifact_str.contains("<run_cmd cmd=")
                 || artifact_str.contains("<find_files")
                 || artifact_str.contains("<file_outline")
+                || artifact_str.contains("<file_info")
+                || artifact_str.contains("<mkdir")
+                || artifact_str.contains("<copy_file")
                 || artifact_str.contains("<git_status")
                 || artifact_str.contains("<git_diff")
+                || artifact_str.contains("<git_log")
+                || artifact_str.contains("<git_blame")
                 || artifact_str.contains("<web_fetch")
+                || artifact_str.contains("<http_request")
                 || artifact_str.contains("<save_memory")
+                || artifact_str.contains("<bg_start")
+                || artifact_str.contains("<bg_logs")
+                || artifact_str.contains("<bg_stop")
+                || artifact_str.contains("<get_diagnostics")
+                || artifact_str.contains("<update_plan")
+                || artifact_str.contains("<ask_user")
                 || artifact_str.contains("<spawn_worker")
             {
                 "request"
@@ -2210,16 +2222,60 @@ impl Broker {
         });
 
         let sys_cfg = self.config.get().system;
+        let mut override_artifact: Option<Vec<u8>> = None;
+        let mut override_summary: Option<String> = None;
 
         // 1. Multi-turn self-context / terminal / parallel sub-worker delegation (<blindbox_request>)
         if resolved_kind == "request" {
+            let mut short_circuited_to_complete = false;
             if let Some(meta) = meta_opt.as_ref() {
                 if meta.tool_turns < sys_cfg.max_worker_tool_turns {
                     match crud::parse_blindbox_requests(&artifact_str) {
                         Ok(reqs) => {
+                            // 1a. Emit live plan checklist updates straight to IDE UI
+                            let mut has_plan_update = false;
+                            for r in &reqs {
+                                if let crud::WorkerContextRequest::UpdatePlan { steps_raw } = r {
+                                    has_plan_update = true;
+                                    let plan_json = crud::parse_plan_steps_json(steps_raw);
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: job_id.to_string(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "plan_update".into(),
+                                        detail: plan_json.to_string(),
+                                    });
+                                }
+                            }
+
+                            // 1b. If AI wants to ask the user a clarifying question, complete turn cleanly
+                            //     keeping the pinned Gemini session alive so the user's answer continues right here.
+                            if let Some(crud::WorkerContextRequest::AskUser { question, options }) =
+                                reqs.iter().find(|r| {
+                                    matches!(r, crud::WorkerContextRequest::AskUser { .. })
+                                })
+                            {
+                                let payload = serde_json::json!({
+                                    "question": question,
+                                    "options": options,
+                                });
+                                let ask_md =
+                                    format!("<!--ORBIT_ASK_USER:{payload}-->\n**{question}**\n");
+                                override_artifact = Some(ask_md.into_bytes());
+                                override_summary = Some(format!("- Asking user: {question}"));
+                                short_circuited_to_complete = true;
+                            }
+
+                            if !short_circuited_to_complete {
                             let local_tool_count = reqs
                                 .iter()
-                                .filter(|r| !matches!(r, crud::WorkerContextRequest::SpawnWorker { .. }))
+                                .filter(|r| {
+                                    !matches!(
+                                        r,
+                                        crud::WorkerContextRequest::SpawnWorker { .. }
+                                            | crud::WorkerContextRequest::UpdatePlan { .. }
+                                            | crud::WorkerContextRequest::AskUser { .. }
+                                    )
+                                })
                                 .count();
                             if local_tool_count > 0 {
                                 let _ = self.events_tx.send(BrokerEvent::JobProgress {
@@ -2252,6 +2308,9 @@ impl Broker {
                                 meta.tool_turns + 1,
                             )
                             .await;
+                            if has_plan_update {
+                                context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
+                            }
                             if let Some(ref skey) = meta.session_key {
                                 let mut guard = self.state.lock().await;
                                 let ctx = guard.session_contexts.entry(skey.clone()).or_default();
@@ -2485,6 +2544,7 @@ impl Broker {
                                 .await;
                             }
                             return Ok(());
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(job_id = %job_id, error = %err, "invalid blindbox_request");
@@ -2492,9 +2552,11 @@ impl Broker {
                     }
                 }
             }
-            self.finish_job_with_error(slot_id, job_id, "TOOL_TURN_LIMIT_EXCEEDED", should_recycle)
-                .await;
-            return Ok(());
+            if !short_circuited_to_complete {
+                self.finish_job_with_error(slot_id, job_id, "TOOL_TURN_LIMIT_EXCEEDED", should_recycle)
+                    .await;
+                return Ok(());
+            }
         }
 
         // 2. Structured CRUD ops (<blindbox_ops>): auto-apply (with verify loop) or staged
@@ -2641,17 +2703,24 @@ impl Broker {
             }
         }
 
+        let final_artifact_bytes: &[u8] = override_artifact.as_deref().unwrap_or(artifact);
+        let final_summary_str: &str = override_summary.as_deref().unwrap_or(summary);
+        let final_expected_sha = if override_artifact.is_some() {
+            None
+        } else {
+            expected_sha256
+        };
         let write_res = self.packager.write_output_once_in_dir(
             &job_dir,
             job_id,
-            artifact,
-            summary,
-            expected_sha256,
+            final_artifact_bytes,
+            final_summary_str,
+            final_expected_sha,
         );
 
         match write_res {
             Ok(out) => {
-                let preview: String = summary.trim().chars().take(400).collect();
+                let preview: String = final_summary_str.trim().chars().take(400).collect();
                 let persistent_session_key: Option<String>;
                 let mut should_auto_compact_now = false;
                 let mut auto_compact_ws: Option<PathBuf> = None;
@@ -3426,6 +3495,10 @@ impl Broker {
     /// Cleanly closes all active managed Chrome worker windows via Native Messaging
     /// when OrbitAgents exits completely (never touches Edge or non-worker windows).
     pub async fn close_all_worker_windows(&self) -> usize {
+        let stopped_bg = crate::crud::stop_all_bg_processes();
+        if stopped_bg > 0 {
+            tracing::info!(stopped_bg, "terminated managed background processes on shutdown");
+        }
         let slot_ids: Vec<String> = {
             let guard = self.state.lock().await;
             guard

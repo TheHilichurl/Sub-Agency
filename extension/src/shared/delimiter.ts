@@ -51,12 +51,15 @@ export function buildWorkerPrompt(
     const maxPar = Math.min(Math.max(subWorkerCount, 1), 4);
     return `[ORBITAGENTS LEAD ORCHESTRATOR]
 Persistent chat. Reply in user's language. Write scope: ${scopeList}.
-Rules: (1) >=2 files? Immediately fan out 2..${maxPar} parallel <spawn_worker> in Turn 1 (non-overlapping write_files); never hoard big reads. (2) Simple 1-file/Q&A -> answer in 1 turn. (3) Big files -> <file_outline>/<grep_search>/<read_file start_line/end_line>. (4) After code edits -> verify with <run_cmd>.
+Rules: (1) >=2 files? Immediately fan out 2..${maxPar} parallel <spawn_worker> in Turn 1 (non-overlapping write_files); never hoard big reads. (2) Simple 1-file/Q&A -> answer in 1 turn. (3) Big files -> <file_outline>/<grep_search>/<read_file start_line/end_line>. (4) After code edits -> verify with <run_cmd> or <get_diagnostics />.
 
 Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) TOOLS:
+1) TOOLS (batch multiple per turn):
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
-<list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <read_file path="f" start_line="1" end_line="200" /> | <grep_search query="q" path="." /> | <git_status /> | <git_diff /> | <run_cmd cmd="npm test" /> | <web_fetch url="http://localhost:3000" /> | <save_memory note="..." />
+FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="200" /> | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
+Git/IDE: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="30" /> | <get_diagnostics /> | <save_memory note="..." />
+Exec/Net: <run_cmd cmd="..." cwd="." timeout_sec="60" /> | <bg_start id="srv" cmd="..." /> | <bg_logs id="srv" tail="40" /> | <bg_stop id="srv" /> | <web_fetch url="..." /> | <http_request method="POST" url="..." headers='{}'>body</http_request>
+UX: <update_plan steps="Step 1:done|Step 2:in_progress" /> | <ask_user question="..." options="Opt A|Opt B" />
 ${subWorkerLine}</blindbox_request>
 2) FILE EDITS (auto-backup):
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
@@ -76,8 +79,8 @@ ${instructionBody}`;
   if (crudEnabled) {
     return `[ORBITAGENTS AUTONOMOUS WORKER]
 Scope: ${scopeList}. Be concise; never fabricate code/paths. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) TOOLS: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><read_file path="f" start_line="1" end_line="200" /><file_outline path="f" /><list_dir path="." /><grep_search query="q" path="." /><run_cmd cmd="..." /></blindbox_request>
-2) CRUD (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
+1) TOOLS: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><read_file path="f" start_line="1" end_line="200" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_diff /><git_log count="5" /><get_diagnostics /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><http_request method="GET" url="..." /></blindbox_request>
+2) CRUD (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) REPORT: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 4) MISSING: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
 
@@ -130,7 +133,7 @@ function normalizeSanitizedTags(raw: string): string {
     s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|file_outline|git_status|git_diff|web_fetch|save_memory|spawn_worker)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|web_fetch|http_request|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|spawn_worker)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }

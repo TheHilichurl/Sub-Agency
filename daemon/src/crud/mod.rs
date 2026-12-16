@@ -46,9 +46,12 @@ pub enum WorkerContextRequest {
     GrepSearch {
         query: String,
         path: Option<String>,
+        case_sensitive: bool,
     },
     RunCmd {
         cmd: String,
+        cwd: Option<String>,
+        timeout_sec: Option<u64>,
     },
     FindFiles {
         glob: String,
@@ -56,12 +59,57 @@ pub enum WorkerContextRequest {
     FileOutline {
         path: String,
     },
+    FileInfo {
+        path: String,
+    },
+    Mkdir {
+        path: String,
+    },
+    CopyFile {
+        from: String,
+        to: String,
+    },
     GitStatus,
     GitDiff {
         path: Option<String>,
     },
+    GitLog {
+        count: usize,
+        path: Option<String>,
+    },
+    GitBlame {
+        path: String,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    },
     WebFetch {
         url: String,
+    },
+    HttpRequest {
+        method: String,
+        url: String,
+        headers: Option<String>,
+        body: Option<String>,
+    },
+    BgStart {
+        id: String,
+        cmd: String,
+        cwd: Option<String>,
+    },
+    BgLogs {
+        id: String,
+        tail: usize,
+    },
+    BgStop {
+        id: String,
+    },
+    GetDiagnostics,
+    UpdatePlan {
+        steps_raw: String,
+    },
+    AskUser {
+        question: String,
+        options: Vec<String>,
     },
     SaveMemory {
         note: String,
@@ -225,12 +273,7 @@ fn strip_edge_single_newline(raw: &str) -> String {
 }
 
 fn unescape_crud_tags(raw: &str) -> String {
-    if raw.contains("&lt;file_")
-        || raw.contains("&lt;read_file")
-        || raw.contains("&lt;list_dir")
-        || raw.contains("&lt;grep_search")
-        || raw.contains("&lt;run_cmd")
-    {
+    if raw.contains("&lt;") {
         let mut out = raw.replace("&quot;", "\"");
         for tag in [
             "blindbox_ops",
@@ -245,6 +288,25 @@ fn unescape_crud_tags(raw: &str) -> String {
             "list_dir",
             "grep_search",
             "run_cmd",
+            "find_files",
+            "file_outline",
+            "file_info",
+            "mkdir",
+            "copy_file",
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_blame",
+            "web_fetch",
+            "http_request",
+            "save_memory",
+            "bg_start",
+            "bg_logs",
+            "bg_stop",
+            "get_diagnostics",
+            "update_plan",
+            "ask_user",
+            "spawn_worker",
         ] {
             let open_pat = format!("&lt;{tag}");
             let open_rep = format!("<{tag}");
@@ -410,9 +472,21 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<run_cmd",
         "<find_files",
         "<file_outline",
+        "<file_info",
+        "<mkdir",
+        "<copy_file",
         "<git_status",
         "<git_diff",
+        "<git_log",
+        "<git_blame",
         "<web_fetch",
+        "<http_request",
+        "<bg_start",
+        "<bg_logs",
+        "<bg_stop",
+        "<get_diagnostics",
+        "<update_plan",
+        "<ask_user",
         "<save_memory",
         "<spawn_worker",
     ];
@@ -455,11 +529,20 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 }
             }
             "<grep_search" => {
-                if let Some(query) = attrs.get("query").cloned() {
+                if let Some(query) = attrs
+                    .get("query")
+                    .or_else(|| attrs.get("pattern"))
+                    .cloned()
+                {
                     if !query.trim().is_empty() {
+                        let case_sensitive = attrs
+                            .get("case_sensitive")
+                            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                            .unwrap_or(false);
                         requests.push(WorkerContextRequest::GrepSearch {
                             query,
                             path: attrs.get("path").cloned().filter(|p| !p.trim().is_empty()),
+                            case_sensitive,
                         });
                     }
                 }
@@ -467,7 +550,17 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
             "<run_cmd" => {
                 if let Some(cmd) = attrs.get("cmd").cloned() {
                     if !cmd.trim().is_empty() {
-                        requests.push(WorkerContextRequest::RunCmd { cmd });
+                        let cwd = attrs.get("cwd").cloned().filter(|s| !s.trim().is_empty());
+                        let timeout_sec = attrs
+                            .get("timeout_sec")
+                            .or_else(|| attrs.get("timeout"))
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|t| t.clamp(5, 300));
+                        requests.push(WorkerContextRequest::RunCmd {
+                            cmd,
+                            cwd,
+                            timeout_sec,
+                        });
                     }
                 }
             }
@@ -489,6 +582,27 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     }
                 }
             }
+            "<file_info" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    if !path.trim().is_empty() {
+                        requests.push(WorkerContextRequest::FileInfo { path });
+                    }
+                }
+            }
+            "<mkdir" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    if !path.trim().is_empty() {
+                        requests.push(WorkerContextRequest::Mkdir { path });
+                    }
+                }
+            }
+            "<copy_file" => {
+                if let (Some(from), Some(to)) = (attrs.get("from").cloned(), attrs.get("to").cloned()) {
+                    if !from.trim().is_empty() && !to.trim().is_empty() {
+                        requests.push(WorkerContextRequest::CopyFile { from, to });
+                    }
+                }
+            }
             "<git_status" => {
                 requests.push(WorkerContextRequest::GitStatus);
             }
@@ -497,11 +611,155 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     path: attrs.get("path").cloned().filter(|p| !p.trim().is_empty()),
                 });
             }
+            "<git_log" => {
+                let count = attrs
+                    .get("count")
+                    .or_else(|| attrs.get("n"))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(10)
+                    .clamp(1, 50);
+                requests.push(WorkerContextRequest::GitLog {
+                    count,
+                    path: attrs.get("path").cloned().filter(|p| !p.trim().is_empty()),
+                });
+            }
+            "<git_blame" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    if !path.trim().is_empty() {
+                        let start_line = attrs.get("start_line").and_then(|s| s.trim().parse().ok());
+                        let end_line = attrs.get("end_line").and_then(|s| s.trim().parse().ok());
+                        requests.push(WorkerContextRequest::GitBlame {
+                            path,
+                            start_line,
+                            end_line,
+                        });
+                    }
+                }
+            }
             "<web_fetch" => {
                 if let Some(url) = attrs.get("url").cloned() {
                     if !url.trim().is_empty() {
                         requests.push(WorkerContextRequest::WebFetch { url });
                     }
+                }
+            }
+            "<http_request" => {
+                if let Some(url) = attrs.get("url").cloned() {
+                    if !url.trim().is_empty() {
+                        let method = attrs
+                            .get("method")
+                            .cloned()
+                            .unwrap_or_else(|| "GET".to_string())
+                            .to_ascii_uppercase();
+                        let headers = attrs.get("headers").cloned().filter(|s| !s.trim().is_empty());
+                        let mut body = attrs.get("body").cloned().filter(|s| !s.trim().is_empty());
+                        if !is_self_closing {
+                            if let Some(close_rel) = text[gt_idx + 1..].find("</http_request>") {
+                                let b = text[gt_idx + 1..gt_idx + 1 + close_rel].trim();
+                                if !b.is_empty() {
+                                    body = Some(b.to_string());
+                                }
+                                cursor = gt_idx + 1 + close_rel + "</http_request>".len();
+                                requests.push(WorkerContextRequest::HttpRequest {
+                                    method,
+                                    url,
+                                    headers,
+                                    body,
+                                });
+                                continue;
+                            }
+                        }
+                        requests.push(WorkerContextRequest::HttpRequest {
+                            method,
+                            url,
+                            headers,
+                            body,
+                        });
+                    }
+                }
+            }
+            "<bg_start" => {
+                if let Some(cmd) = attrs.get("cmd").cloned() {
+                    if !cmd.trim().is_empty() {
+                        let id = attrs
+                            .get("id")
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("bg_{}", requests.len() + 1));
+                        let cwd = attrs.get("cwd").cloned().filter(|s| !s.trim().is_empty());
+                        requests.push(WorkerContextRequest::BgStart { id, cmd, cwd });
+                    }
+                }
+            }
+            "<bg_logs" => {
+                let id = attrs
+                    .get("id")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "bg_1".to_string());
+                let tail = attrs
+                    .get("tail")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(60)
+                    .clamp(5, 300);
+                requests.push(WorkerContextRequest::BgLogs { id, tail });
+            }
+            "<bg_stop" => {
+                let id = attrs
+                    .get("id")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "all".to_string());
+                requests.push(WorkerContextRequest::BgStop { id });
+            }
+            "<get_diagnostics" => {
+                requests.push(WorkerContextRequest::GetDiagnostics);
+            }
+            "<update_plan" => {
+                let mut steps_raw = attrs.get("steps").cloned().unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</update_plan>") {
+                        let body = text[gt_idx + 1..gt_idx + 1 + close_rel].trim();
+                        if !body.is_empty() {
+                            steps_raw = body.to_string();
+                        }
+                        cursor = gt_idx + 1 + close_rel + "</update_plan>".len();
+                        if !steps_raw.trim().is_empty() {
+                            requests.push(WorkerContextRequest::UpdatePlan { steps_raw });
+                        }
+                        continue;
+                    }
+                }
+                if !steps_raw.trim().is_empty() {
+                    requests.push(WorkerContextRequest::UpdatePlan { steps_raw });
+                }
+            }
+            "<ask_user" => {
+                let mut question = attrs.get("question").cloned().unwrap_or_default();
+                let options: Vec<String> = attrs
+                    .get("options")
+                    .map(|raw| {
+                        raw.split('|')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</ask_user>") {
+                        let body = text[gt_idx + 1..gt_idx + 1 + close_rel].trim();
+                        if !body.is_empty() && question.trim().is_empty() {
+                            question = body.to_string();
+                        }
+                        cursor = gt_idx + 1 + close_rel + "</ask_user>".len();
+                        if !question.trim().is_empty() {
+                            requests.push(WorkerContextRequest::AskUser { question, options });
+                        }
+                        continue;
+                    }
+                }
+                if !question.trim().is_empty() {
+                    requests.push(WorkerContextRequest::AskUser { question, options });
                 }
             }
             "<save_memory" => {
@@ -759,31 +1017,99 @@ fn apply_patch_hunks_in_memory(
     hunks: &[PatchHunk],
 ) -> Result<String, String> {
     let mut current = original.to_string();
+    let use_crlf = original.contains("\r\n");
+
     for (idx, h) in hunks.iter().enumerate() {
         if let Some(pos) = current.find(&h.search) {
             current.replace_range(pos..pos + h.search.len(), &h.replace);
-        } else {
-            let cur_lf = current.replace("\r\n", "\n");
-            let search_lf = h.search.replace("\r\n", "\n");
-            if let Some(pos) = cur_lf.find(&search_lf) {
-                let rep_lf = h.replace.replace("\r\n", "\n");
-                let mut next = cur_lf;
-                next.replace_range(pos..pos + search_lf.len(), &rep_lf);
-                current = if original.contains("\r\n") {
+            continue;
+        }
+        let cur_lf = current.replace("\r\n", "\n");
+        let search_lf = h.search.replace("\r\n", "\n");
+        let rep_lf = h.replace.replace("\r\n", "\n");
+        if let Some(pos) = cur_lf.find(&search_lf) {
+            let mut next = cur_lf;
+            next.replace_range(pos..pos + search_lf.len(), &rep_lf);
+            current = if use_crlf {
+                next.replace('\n', "\r\n")
+            } else {
+                next
+            };
+            continue;
+        }
+
+        // Self-healing fuzzy match: unique line-by-line trailing-whitespace-trimmed match
+        let cur_lines: Vec<&str> = cur_lf.lines().collect();
+        let srch_lines: Vec<&str> = search_lf.lines().collect();
+        if !srch_lines.is_empty() && srch_lines.len() <= cur_lines.len() {
+            let mut matched_starts: Vec<usize> = Vec::new();
+            for start in 0..=(cur_lines.len() - srch_lines.len()) {
+                let ok = srch_lines
+                    .iter()
+                    .enumerate()
+                    .all(|(k, sl)| cur_lines[start + k].trim_end() == sl.trim_end());
+                if ok {
+                    matched_starts.push(start);
+                }
+            }
+            if matched_starts.len() == 1 {
+                let start = matched_starts[0];
+                let mut rebuilt: Vec<String> = Vec::with_capacity(cur_lines.len());
+                for l in &cur_lines[..start] {
+                    rebuilt.push((*l).to_string());
+                }
+                for rl in rep_lf.lines() {
+                    rebuilt.push(rl.to_string());
+                }
+                for l in &cur_lines[start + srch_lines.len()..] {
+                    rebuilt.push((*l).to_string());
+                }
+                let mut next = rebuilt.join("\n");
+                if cur_lf.ends_with('\n') && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                current = if use_crlf {
                     next.replace('\n', "\r\n")
                 } else {
                     next
                 };
-            } else {
-                let preview: String = h.search.chars().take(120).collect();
-                return Err(format!(
-                    "PATCH_MISMATCH: hunk #{} in '{}' not found (search starts with: {:?})",
-                    idx + 1,
-                    rel_path,
-                    preview
-                ));
+                continue;
             }
         }
+
+        // Contextual error hint: find closest lines in file so AI can fix the patch immediately!
+        let anchor = srch_lines
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| s.len() >= 4)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut hints = Vec::new();
+        if !anchor.is_empty() {
+            let key_token: String = anchor.chars().take(28).collect();
+            for (li, line) in cur_lines.iter().enumerate() {
+                if line.to_ascii_lowercase().contains(&key_token) {
+                    let lo = li.saturating_sub(2);
+                    let hi = (li + 6).min(cur_lines.len());
+                    for k in lo..hi {
+                        hints.push(format!("L{}: {}", k + 1, cur_lines[k]));
+                    }
+                    break;
+                }
+            }
+        }
+        let preview: String = h.search.chars().take(120).collect();
+        let hint_block = if hints.is_empty() {
+            String::new()
+        } else {
+            format!("\nClosest lines in '{rel_path}':\n{}", hints.join("\n"))
+        };
+        return Err(format!(
+            "PATCH_MISMATCH: hunk #{} in '{}' not found (search starts with: {:?}){hint_block}",
+            idx + 1,
+            rel_path,
+            preview
+        ));
     }
     Ok(current)
 }
@@ -1250,8 +1576,18 @@ pub fn fulfill_worker_requests(
                     }
                 }
             }
-            WorkerContextRequest::GrepSearch { query, path } => {
-                let res = grep_workspace_files(&canon_ws, query, path.as_deref(), 60);
+            WorkerContextRequest::GrepSearch {
+                query,
+                path,
+                case_sensitive,
+            } => {
+                let res = grep_workspace_files(
+                    &canon_ws,
+                    query,
+                    path.as_deref(),
+                    *case_sensitive,
+                    60,
+                );
                 used_bytes += res.len();
                 out.push_str(&res);
             }
@@ -1265,19 +1601,47 @@ pub fn fulfill_worker_requests(
                 used_bytes += res.len();
                 out.push_str(&res);
             }
+            WorkerContextRequest::FileInfo { path } => {
+                let res = inspect_file_info(&canon_ws, path);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::Mkdir { path } => {
+                let res = create_workspace_dir(&canon_ws, path);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::CopyFile { from, to } => {
+                let res = copy_workspace_file(&canon_ws, from, to);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::GetDiagnostics => {
+                let res = read_ide_diagnostics(&canon_ws);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
             WorkerContextRequest::SaveMemory { note } => {
                 let res = append_project_memory(&canon_ws, note);
                 used_bytes += res.len();
                 out.push_str(&res);
             }
-            WorkerContextRequest::RunCmd { cmd } => {
+            WorkerContextRequest::RunCmd { cmd, .. } => {
                 out.push_str(&format!(
                     "\n--- RUN_CMD `{cmd}` SKIPPED (use async fulfill_worker_requests_async) ---\n"
                 ));
             }
             WorkerContextRequest::GitStatus
             | WorkerContextRequest::GitDiff { .. }
+            | WorkerContextRequest::GitLog { .. }
+            | WorkerContextRequest::GitBlame { .. }
             | WorkerContextRequest::WebFetch { .. }
+            | WorkerContextRequest::HttpRequest { .. }
+            | WorkerContextRequest::BgStart { .. }
+            | WorkerContextRequest::BgLogs { .. }
+            | WorkerContextRequest::BgStop { .. }
+            | WorkerContextRequest::UpdatePlan { .. }
+            | WorkerContextRequest::AskUser { .. }
             | WorkerContextRequest::SpawnWorker { .. } => {}
         }
     }
@@ -1309,14 +1673,124 @@ pub fn is_dangerous_shell_command(cmd: &str) -> Option<&'static str> {
     None
 }
 
+/// Strips ANSI terminal escape codes and collapses carriage-return progress bar noise.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc.is_ascii_alphabetic() || nc == '~' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if nc == '\x07' {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    // Collapse \r-overwritten spinner lines while keeping clean \n lines
+    out.replace("\r\n", "\n")
+        .split('\n')
+        .map(|ln| ln.rsplit('\r').next().unwrap_or(ln))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Smart Head + Tail compression for shell/test logs so compiler & test errors at the end are NEVER lost.
+pub fn compress_cmd_output(raw: &str, head_chars: usize, tail_chars: usize) -> String {
+    let clean = strip_ansi_codes(raw);
+    let total = clean.chars().count();
+    if total <= head_chars + tail_chars + 120 {
+        return clean;
+    }
+    let head: String = clean.chars().take(head_chars).collect();
+    let tail: String = clean
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+    format!("{head}\n... [{omitted} chars omitted — showing tail] ...\n{tail}")
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn line_matches_query(line: &str, query: &str, case_sensitive: bool) -> bool {
+    let hay = if case_sensitive {
+        std::borrow::Cow::Borrowed(line)
+    } else {
+        std::borrow::Cow::Owned(line.to_ascii_lowercase())
+    };
+    let needle_raw = if case_sensitive {
+        std::borrow::Cow::Borrowed(query)
+    } else {
+        std::borrow::Cow::Owned(query.to_ascii_lowercase())
+    };
+    // Support lightweight regex-like alternation (`a|b`) and wildcards (`foo*bar`)
+    for alt in needle_raw.split('|') {
+        let pat = alt.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('*') || pat.contains('?') {
+            if wildcard_match(&format!("*{pat}*"), &hay) {
+                return true;
+            }
+        } else if hay.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Streaming BufReader grep supporting multi-100MB files (up to 256MB), binary detection,
+/// alternation (`a|b`), wildcards (`*`), and optional case sensitivity.
 fn grep_workspace_files(
     canon_ws: &Path,
     query: &str,
     subpath: Option<&str>,
+    case_sensitive: bool,
     max_matches: usize,
 ) -> String {
-    let q_lower = query.to_ascii_lowercase();
-    if q_lower.trim().is_empty() {
+    use std::io::{BufRead, Read};
+
+    if query.trim().is_empty() {
         return "\n--- GREP ERROR: empty query ---\n".to_string();
     }
     let start_dir = match subpath {
@@ -1331,11 +1805,13 @@ fn grep_workspace_files(
         _ => canon_ws.to_path_buf(),
     };
 
+    const MAX_STREAM_FILE_BYTES: u64 = 256 * 1024 * 1024;
     let mut matches = Vec::new();
     fn walk_grep(
         ws: &Path,
         dir: &Path,
-        q_lower: &str,
+        query: &str,
+        case_sensitive: bool,
         max_matches: usize,
         out: &mut Vec<String>,
     ) {
@@ -1345,20 +1821,45 @@ fn grep_workspace_files(
         if dir.is_file() {
             if let Ok(rel) = dir.strip_prefix(ws) {
                 let rel_s = rel.to_string_lossy().replace('\\', "/");
-                if !is_sensitive_or_reserved_path(&rel_s) {
-                    if let Ok(bytes) = std::fs::read(dir) {
-                        if bytes.len() <= 512 * 1024 && !bytes.iter().take(512).any(|b| *b == 0) {
-                            let txt = String::from_utf8_lossy(&bytes);
-                            for (idx, line) in txt.lines().enumerate() {
-                                if line.to_ascii_lowercase().contains(q_lower) {
-                                    let trimmed: String = line.trim().chars().take(180).collect();
-                                    out.push(format!("{rel_s}:{}: {trimmed}", idx + 1));
-                                    if out.len() >= max_matches {
-                                        return;
-                                    }
+                if is_sensitive_or_reserved_path(&rel_s) {
+                    return;
+                }
+                let Ok(meta) = std::fs::metadata(dir) else {
+                    return;
+                };
+                if meta.len() > MAX_STREAM_FILE_BYTES {
+                    return;
+                }
+                let Ok(mut f) = std::fs::File::open(dir) else {
+                    return;
+                };
+                let mut probe = [0u8; 512];
+                let n = f.read(&mut probe).unwrap_or(0);
+                if probe[..n].contains(&0) {
+                    return; // skip binary file
+                }
+                let Ok(f2) = std::fs::File::open(dir) else {
+                    return;
+                };
+                let mut reader = std::io::BufReader::with_capacity(64 * 1024, f2);
+                let mut buf = Vec::with_capacity(1024);
+                let mut line_no = 0usize;
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            line_no += 1;
+                            let line = String::from_utf8_lossy(&buf);
+                            if line_matches_query(&line, query, case_sensitive) {
+                                let trimmed: String = line.trim().chars().take(180).collect();
+                                out.push(format!("{rel_s}:{line_no}: {trimmed}"));
+                                if out.len() >= max_matches {
+                                    return;
                                 }
                             }
                         }
+                        Err(_) => break,
                     }
                 }
             }
@@ -1374,18 +1875,14 @@ fn grep_workspace_files(
                 return;
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if p.is_dir() {
-                if should_skip_scan_dir(name) {
-                    continue;
-                }
-                walk_grep(ws, &p, q_lower, max_matches, out);
-            } else {
-                walk_grep(ws, &p, q_lower, max_matches, out);
+            if p.is_dir() && should_skip_scan_dir(name) {
+                continue;
             }
+            walk_grep(ws, &p, query, case_sensitive, max_matches, out);
         }
     }
 
-    walk_grep(canon_ws, &start_dir, &q_lower, max_matches, &mut matches);
+    walk_grep(canon_ws, &start_dir, query, case_sensitive, max_matches, &mut matches);
     if matches.is_empty() {
         format!("\n--- GREP '{query}': 0 matches ---\n")
     } else {
@@ -1394,6 +1891,109 @@ fn grep_workspace_files(
             matches.len(),
             matches.join("\n")
         )
+    }
+}
+
+fn inspect_file_info(canon_ws: &Path, raw_path: &str) -> String {
+    use std::io::Read;
+    let rel = match normalize_rel_path(raw_path, true) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- FILE_INFO '{raw_path}' ERROR: {e} ---\n"),
+    };
+    if !rel.is_empty() && is_sensitive_or_reserved_path(&rel) {
+        return format!("\n--- FILE_INFO '{rel}' BLOCKED ---\n");
+    }
+    let abs = if rel.is_empty() {
+        canon_ws.to_path_buf()
+    } else {
+        canon_ws.join(&rel)
+    };
+    if !abs.exists() {
+        return format!("\n--- FILE_INFO '{rel}': does not exist ---\n");
+    }
+    let Ok(meta) = std::fs::metadata(&abs) else {
+        return format!("\n--- FILE_INFO '{rel}': metadata unavailable ---\n");
+    };
+    if meta.is_dir() {
+        let count = std::fs::read_dir(&abs).map(|rd| rd.count()).unwrap_or(0);
+        return format!("\n--- FILE_INFO '{rel}': directory ({count} entries) ---\n");
+    }
+    let size = meta.len();
+    let mut is_binary = false;
+    let mut lines_note = String::new();
+    if let Ok(mut f) = std::fs::File::open(&abs) {
+        let mut probe = [0u8; 512];
+        let n = f.read(&mut probe).unwrap_or(0);
+        is_binary = probe[..n].contains(&0);
+    }
+    if !is_binary && size <= 16 * 1024 * 1024 {
+        if let Ok(f) = std::fs::File::open(&abs) {
+            use std::io::BufRead;
+            let cnt = std::io::BufReader::new(f).lines().count();
+            lines_note = format!(", lines={cnt}");
+        }
+    }
+    format!(
+        "\n--- FILE_INFO '{rel}': file, bytes={size}, binary={is_binary}{lines_note} ---\n"
+    )
+}
+
+fn create_workspace_dir(canon_ws: &Path, raw_path: &str) -> String {
+    let rel = match normalize_rel_path(raw_path, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- MKDIR '{raw_path}' ERROR: {e} ---\n"),
+    };
+    if is_sensitive_or_reserved_path(&rel) {
+        return format!("\n--- MKDIR '{rel}' BLOCKED ---\n");
+    }
+    match std::fs::create_dir_all(canon_ws.join(&rel)) {
+        Ok(()) => format!("\n--- MKDIR '{rel}': created ---\n"),
+        Err(e) => format!("\n--- MKDIR '{rel}' ERROR: {e} ---\n"),
+    }
+}
+
+fn copy_workspace_file(canon_ws: &Path, from_raw: &str, to_raw: &str) -> String {
+    let from = match normalize_rel_path(from_raw, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- COPY_FILE ERROR: {e} ---\n"),
+    };
+    let to = match normalize_rel_path(to_raw, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- COPY_FILE ERROR: {e} ---\n"),
+    };
+    if is_sensitive_or_reserved_path(&from) || is_sensitive_or_reserved_path(&to) {
+        return format!("\n--- COPY_FILE '{from}' -> '{to}' BLOCKED ---\n");
+    }
+    let src = canon_ws.join(&from);
+    let dst = canon_ws.join(&to);
+    if !src.is_file() {
+        return format!("\n--- COPY_FILE ERROR: source '{from}' not found ---\n");
+    }
+    if let Some(p) = dst.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    match std::fs::copy(&src, &dst) {
+        Ok(n) => format!("\n--- COPY_FILE '{from}' -> '{to}': copied {n} bytes ---\n"),
+        Err(e) => format!("\n--- COPY_FILE ERROR: {e} ---\n"),
+    }
+}
+
+fn read_ide_diagnostics(canon_ws: &Path) -> String {
+    let diag_path = canon_ws.join("agent-workspace").join("ide_diagnostics.json");
+    if !diag_path.is_file() {
+        return "\n--- IDE_DIAGNOSTICS: no IDE errors/warnings snapshot available (run build/test cmd to check) ---\n".to_string();
+    }
+    match std::fs::read_to_string(&diag_path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "[]" {
+                "\n--- IDE_DIAGNOSTICS: 0 errors/warnings in VS Code Problems ---\n".to_string()
+            } else {
+                let excerpt: String = trimmed.chars().take(6000).collect();
+                format!("\n--- IDE_DIAGNOSTICS ---\n{excerpt}\n")
+            }
+        }
+        Err(e) => format!("\n--- IDE_DIAGNOSTICS ERROR: {e} ---\n"),
     }
 }
 
@@ -1602,6 +2202,259 @@ async fn run_web_fetch(url: &str) -> String {
     }
 }
 
+struct BgProcEntry {
+    pid: u32,
+    cmd: String,
+    log_path: PathBuf,
+    child: std::process::Child,
+}
+
+fn bg_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, BgProcEntry>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, BgProcEntry>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn kill_pid_tree(pid: u32, child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub fn stop_all_bg_processes() -> usize {
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let n = guard.len();
+    for (_, mut entry) in guard.drain() {
+        kill_pid_tree(entry.pid, &mut entry.child);
+    }
+    n
+}
+
+pub fn parse_plan_steps_json(steps_raw: &str) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = steps_raw
+        .split(['|', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(12)
+        .map(|part| {
+            if let Some((title, st)) = part.rsplit_once(':') {
+                let norm_st = match st.trim().to_ascii_lowercase().as_str() {
+                    "done" | "completed" | "ok" => "done",
+                    "in_progress" | "running" | "active" => "in_progress",
+                    "failed" | "error" => "failed",
+                    "skipped" => "skipped",
+                    _ => "pending",
+                };
+                json!({ "title": title.trim(), "status": norm_st })
+            } else {
+                json!({ "title": part, "status": "pending" })
+            }
+        })
+        .collect();
+    json!(items)
+}
+
+fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str>, allow_shell: bool) -> String {
+    if !allow_shell {
+        return format!("\n--- BG_START '{id}' BLOCKED: Worker Shell is turned OFF ---\n");
+    }
+    if let Some(reason) = is_dangerous_shell_command(cmd) {
+        return format!("\n--- BG_START '{id}' BLOCKED: {reason} ---\n");
+    }
+    let work_dir = match cwd {
+        Some(c) if !c.trim().is_empty() => match normalize_rel_path(c, true) {
+            Ok(rel) if rel.is_empty() => workspace_root.to_path_buf(),
+            Ok(rel) if !is_sensitive_or_reserved_path(&rel) => workspace_root.join(rel),
+            Ok(rel) => return format!("\n--- BG_START '{id}' ERROR: cwd '{rel}' blocked ---\n"),
+            Err(e) => return format!("\n--- BG_START '{id}' ERROR: {e} ---\n"),
+        },
+        _ => workspace_root.to_path_buf(),
+    };
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(workspace_root);
+    let bg_dir = workspace_root.join("agent-workspace").join("bg_logs");
+    let _ = std::fs::create_dir_all(&bg_dir);
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let log_path = bg_dir.join(format!("{safe_id}.log"));
+
+    let Ok(log_file) = std::fs::File::create(&log_path) else {
+        return format!("\n--- BG_START '{id}' ERROR: cannot create log file ---\n");
+    };
+    let Ok(log_err) = log_file.try_clone() else {
+        return format!("\n--- BG_START '{id}' ERROR: cannot clone log handle ---\n");
+    };
+
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = std::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", cmd]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    command
+        .current_dir(&work_dir)
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err));
+
+    match command.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut old) = guard.remove(&safe_id) {
+                kill_pid_tree(old.pid, &mut old.child);
+            }
+            guard.insert(
+                safe_id.clone(),
+                BgProcEntry {
+                    pid,
+                    cmd: cmd.to_string(),
+                    log_path,
+                    child,
+                },
+            );
+            format!("\n--- BG_START '{safe_id}': running (pid={pid}) `{cmd}` ---\n")
+        }
+        Err(e) => format!("\n--- BG_START '{id}' FAILED: {e} ---\n"),
+    }
+}
+
+fn bg_read_logs(id: &str, tail_lines: usize) -> String {
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.get_mut(&safe_id) else {
+        return format!("\n--- BG_LOGS '{safe_id}': not found ---\n");
+    };
+    let status = match entry.child.try_wait() {
+        Ok(Some(st)) => format!("EXITED({})", st.code().unwrap_or(-1)),
+        Ok(None) => format!("RUNNING(pid={})", entry.pid),
+        Err(e) => format!("UNKNOWN({e})"),
+    };
+    let raw = std::fs::read_to_string(&entry.log_path).unwrap_or_default();
+    let clean = strip_ansi_codes(&raw);
+    let lines: Vec<&str> = clean.lines().collect();
+    let start = lines.len().saturating_sub(tail_lines);
+    let body: String = lines[start..].join("\n").chars().take(6000).collect();
+    format!(
+        "\n--- BG_LOGS '{safe_id}' [{status}] (`{}`) ---\n{body}\n",
+        entry.cmd
+    )
+}
+
+fn bg_stop_process(id: &str) -> String {
+    if id.eq_ignore_ascii_case("all") {
+        let n = stop_all_bg_processes();
+        return format!("\n--- BG_STOP all: stopped {n} background process(es) ---\n");
+    }
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut entry) = guard.remove(&safe_id) {
+        kill_pid_tree(entry.pid, &mut entry.child);
+        format!("\n--- BG_STOP '{safe_id}': terminated (pid={}) ---\n", entry.pid)
+    } else {
+        format!("\n--- BG_STOP '{safe_id}': not running ---\n")
+    }
+}
+
+async fn run_http_request(
+    method: &str,
+    url: &str,
+    headers_json: Option<&str>,
+    body: Option<&str>,
+) -> String {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return format!("\n--- HTTP_REQUEST '{trimmed}' BLOCKED: only http/https allowed ---\n");
+    }
+    let allowed = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
+    let meth = method.trim().to_ascii_uppercase();
+    if !allowed.contains(&meth.as_str()) {
+        return format!("\n--- HTTP_REQUEST BLOCKED: unsupported method '{meth}' ---\n");
+    }
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "-L".into(),
+        "-i".into(),
+        "--max-time".into(),
+        "15".into(),
+        "--max-filesize".into(),
+        "524288".into(),
+        "-X".into(),
+        meth.clone(),
+    ];
+    if let Some(hdrs) = headers_json {
+        if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(hdrs) {
+            for (k, v) in map {
+                if let Some(vs) = v.as_str() {
+                    args.push("-H".into());
+                    args.push(format!("{k}: {vs}"));
+                }
+            }
+        }
+    }
+    if let Some(b) = body {
+        args.push("--data-raw".into());
+        args.push(b.to_string());
+    }
+    args.push(trimmed.to_string());
+
+    #[cfg(windows)]
+    let mut command = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = tokio::process::Command::new("curl.exe");
+        c.args(&args);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = tokio::process::Command::new("curl");
+        c.args(&args);
+        c
+    };
+
+    match tokio::time::timeout(std::time::Duration::from_secs(18), command.output()).await {
+        Ok(Ok(out)) => {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let err = String::from_utf8_lossy(&out.stderr);
+            let body_excerpt = compress_cmd_output(&raw, 2000, 6000);
+            if out.status.success() {
+                format!("\n--- HTTP_REQUEST {meth} {trimmed} ---\n{body_excerpt}\n")
+            } else {
+                format!(
+                    "\n--- HTTP_REQUEST {meth} {trimmed} FAILED ---\n{}\n{body_excerpt}\n",
+                    err.trim()
+                )
+            }
+        }
+        Ok(Err(e)) => format!("\n--- HTTP_REQUEST {meth} {trimmed} ERROR: {e} ---\n"),
+        Err(_) => format!("\n--- HTTP_REQUEST {meth} {trimmed} TIMED OUT (18s) ---\n"),
+    }
+}
+
 pub async fn fulfill_worker_requests_async(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
@@ -1609,18 +2462,36 @@ pub async fn fulfill_worker_requests_async(
     max_total_bytes: usize,
 ) -> String {
     let mut non_cmd = Vec::new();
-    let mut cmds = Vec::new();
+    let mut cmds: Vec<(String, Option<String>, Option<u64>)> = Vec::new();
     let mut want_git_status = false;
     let mut git_diffs: Vec<Option<String>> = Vec::new();
+    let mut git_logs: Vec<(usize, Option<String>)> = Vec::new();
+    let mut git_blames: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
     let mut fetches: Vec<String> = Vec::new();
+    let mut http_reqs: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut bg_ops: Vec<WorkerContextRequest> = Vec::new();
 
     for r in requests {
         match r {
-            WorkerContextRequest::RunCmd { cmd } => cmds.push(cmd.clone()),
+            WorkerContextRequest::RunCmd { cmd, cwd, timeout_sec } => {
+                cmds.push((cmd.clone(), cwd.clone(), *timeout_sec))
+            }
             WorkerContextRequest::GitStatus => want_git_status = true,
             WorkerContextRequest::GitDiff { path } => git_diffs.push(path.clone()),
+            WorkerContextRequest::GitLog { count, path } => git_logs.push((*count, path.clone())),
+            WorkerContextRequest::GitBlame { path, start_line, end_line } => {
+                git_blames.push((path.clone(), *start_line, *end_line))
+            }
             WorkerContextRequest::WebFetch { url } => fetches.push(url.clone()),
-            WorkerContextRequest::SpawnWorker { .. } => {}
+            WorkerContextRequest::HttpRequest { method, url, headers, body } => {
+                http_reqs.push((method.clone(), url.clone(), headers.clone(), body.clone()))
+            }
+            WorkerContextRequest::BgStart { .. }
+            | WorkerContextRequest::BgLogs { .. }
+            | WorkerContextRequest::BgStop { .. } => bg_ops.push(r.clone()),
+            WorkerContextRequest::SpawnWorker { .. }
+            | WorkerContextRequest::UpdatePlan { .. }
+            | WorkerContextRequest::AskUser { .. } => {}
             other => non_cmd.push(other.clone()),
         }
     }
@@ -1642,11 +2513,53 @@ pub async fn fulfill_worker_requests_async(
         let res = run_verify_command(workspace_root, &cmd, 15).await;
         out.push_str(&format!("\n--- GIT_DIFF `{cmd}` (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
     }
+    for (count, lp) in git_logs {
+        let cmd = match lp {
+            Some(p) if normalize_rel_path(&p, false).is_ok() => {
+                format!("git log --oneline -n {count} -- \"{}\"", p.replace('"', ""))
+            }
+            _ => format!("git log --oneline -n {count}"),
+        };
+        let res = run_verify_command(workspace_root, &cmd, 15).await;
+        out.push_str(&format!("\n--- GIT_LOG (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
+    }
+    for (bp, sl, el) in git_blames {
+        if let Ok(rel) = normalize_rel_path(&bp, false) {
+            let range = match (sl, el) {
+                (Some(s), Some(e)) => format!("-L {s},{e} "),
+                (Some(s), None) => format!("-L {s},+40 "),
+                _ => "-L 1,40 ".to_string(),
+            };
+            let cmd = format!("git blame --line-porcelain=0 {range}-- \"{}\"", rel.replace('"', ""));
+            let cmd_clean = cmd.replace("--line-porcelain=0 ", "");
+            let res = run_verify_command(workspace_root, &cmd_clean, 15).await;
+            out.push_str(&format!("\n--- GIT_BLAME `{rel}` (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
+        }
+    }
+    for bg in bg_ops {
+        match bg {
+            WorkerContextRequest::BgStart { id, cmd, cwd } => {
+                out.push_str(&bg_start_process(workspace_root, &id, &cmd, cwd.as_deref(), allow_shell));
+            }
+            WorkerContextRequest::BgLogs { id, tail } => {
+                out.push_str(&bg_read_logs(&id, tail));
+            }
+            WorkerContextRequest::BgStop { id } => {
+                out.push_str(&bg_stop_process(&id));
+            }
+            _ => {}
+        }
+    }
     for url in fetches {
         out.push_str(&run_web_fetch(&url).await);
     }
+    for (meth, url, hdrs, body) in http_reqs {
+        out.push_str(&run_http_request(&meth, &url, hdrs.as_deref(), body.as_deref()).await);
+    }
 
-    for cmd in cmds {
+    // Run batched <run_cmd> commands in parallel for faster multi-check execution!
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, (cmd, cwd, timeout_opt)) in cmds.into_iter().enumerate() {
         if !allow_shell {
             out.push_str(&format!(
                 "\n--- RUN_CMD `{cmd}` BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n"
@@ -1659,7 +2572,28 @@ pub async fn fulfill_worker_requests_async(
             ));
             continue;
         }
-        let res = run_verify_command(workspace_root, &cmd, 45).await;
+        let work_dir = match cwd {
+            Some(ref c) if !c.trim().is_empty() => match normalize_rel_path(c, true) {
+                Ok(rel) if rel.is_empty() => workspace_root.to_path_buf(),
+                Ok(rel) if !is_sensitive_or_reserved_path(&rel) => workspace_root.join(rel),
+                _ => workspace_root.to_path_buf(),
+            },
+            _ => workspace_root.to_path_buf(),
+        };
+        let t_sec = timeout_opt.unwrap_or(60).clamp(5, 300);
+        join_set.spawn(async move {
+            let res = run_verify_command(&work_dir, &cmd, t_sec).await;
+            (idx, res)
+        });
+    }
+    let mut cmd_results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(pair) = joined {
+            cmd_results.push(pair);
+        }
+    }
+    cmd_results.sort_by_key(|(idx, _)| *idx);
+    for (_, res) in cmd_results {
         out.push_str(&format!(
             "\n--- RUN_CMD `{}` (exit {}, {}ms) ---\n{}\n",
             res.command, res.exit_code, res.duration_ms, res.output_excerpt
@@ -1903,7 +2837,7 @@ pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u
                 }
                 combined.push_str(&stderr);
             }
-            let excerpt: String = combined.chars().take(4096).collect();
+            let excerpt = compress_cmd_output(&combined, 1200, 3200);
             VerifyResult {
                 command: trimmed.to_string(),
                 passed: out.status.success(),
@@ -2125,5 +3059,78 @@ const a = 2;
         let t3 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 3).await;
         assert!(t3.contains("UPDATED_V2"));
         assert!(!t3.contains("UNCHANGED"));
+    }
+
+    #[tokio::test]
+    async fn test_new_tools_streaming_grep_ansi_fuzzy_patch_and_parsers() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // 1. ANSI strip + Head/Tail compression keeps tail error
+        let noisy = format!("\x1b[32mCompiling...\x1b[0m\n{}\n\x1b[31merror[E0308]: mismatched types\x1b[0m", "ok line\n".repeat(700));
+        let comp = compress_cmd_output(&noisy, 400, 400);
+        assert!(!comp.contains("\x1b["));
+        assert!(comp.contains("error[E0308]: mismatched types"));
+        assert!(comp.contains("omitted"));
+
+        // 2. Streaming grep finds match inside a >600KB file (previously skipped at 512KB!)
+        let mut big = "padding line 1234567890\n".repeat(28_000);
+        big.push_str("const SECRET_NEEDLE_BIG = 42;\n");
+        std::fs::write(ws.join("huge.json"), &big).unwrap();
+        let grep_res = grep_workspace_files(ws, "SECRET_NEEDLE_BIG", None, false, 10);
+        assert!(grep_res.contains("huge.json:"), "Expected streaming grep hit: {grep_res}");
+
+        // 3. Fuzzy file_patch (trailing whitespace tolerance) + contextual mismatch hint
+        std::fs::write(ws.join("demo.ts"), "export function alpha() {   \n  return 1;\n}\n").unwrap();
+        let ok_patch = apply_patch_hunks_in_memory(
+            "demo.ts",
+            "export function alpha() {   \n  return 1;\n}\n",
+            &[PatchHunk {
+                search: "export function alpha() {\n  return 1;".into(),
+                replace: "export function alpha() {\n  return 2;".into(),
+            }],
+        )
+        .unwrap();
+        assert!(ok_patch.contains("return 2;"));
+
+        let err_patch = apply_patch_hunks_in_memory(
+            "demo.ts",
+            "export function alpha() {\n  return 1;\n}\n",
+            &[PatchHunk {
+                search: "export function alpha() {\n  return 999;".into(),
+                replace: "x".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err_patch.contains("Closest lines in 'demo.ts'"));
+
+        // 4. Parse all new tool tags cleanly
+        let xml = r#"
+<file_info path="demo.ts" />
+<mkdir path="sub/dir" />
+<copy_file from="demo.ts" to="sub/dir/demo_copy.ts" />
+<git_log count="5" />
+<git_blame path="demo.ts" start_line="1" end_line="5" />
+<http_request method="POST" url="http://localhost:8080/ping">{"ok":true}</http_request>
+<bg_start id="srv" cmd="echo hi" />
+<bg_logs id="srv" tail="20" />
+<bg_stop id="srv" />
+<get_diagnostics />
+<update_plan steps="Step A:done|Step B:in_progress" />
+<ask_user question="Pick DB?" options="Postgres|SQLite" />
+"#;
+        let parsed = parse_blindbox_requests(xml).unwrap();
+        assert_eq!(parsed.len(), 12);
+
+        // 5. Execute file_info, mkdir, copy_file, get_diagnostics
+        std::fs::create_dir_all(ws.join("agent-workspace")).unwrap();
+        std::fs::write(ws.join("agent-workspace/ide_diagnostics.json"), "[{\"file\":\"demo.ts\",\"msg\":\"err\"}]").unwrap();
+        let exec = fulfill_worker_requests(ws, &parsed[0..3], 32768);
+        assert!(exec.contains("FILE_INFO 'demo.ts'"));
+        assert!(exec.contains("MKDIR 'sub/dir': created"));
+        assert!(exec.contains("COPY_FILE 'demo.ts' -> 'sub/dir/demo_copy.ts'"));
+        assert!(ws.join("sub/dir/demo_copy.ts").is_file());
+        let diag = read_ide_diagnostics(ws);
+        assert!(diag.contains("demo.ts"));
     }
 }
