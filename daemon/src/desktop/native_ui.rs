@@ -119,6 +119,7 @@ pub struct BridgeSnapshot {
     pub worker_write_mode: WorkerWriteMode,
     pub allow_worker_shell: bool,
     pub smart_quota_routing: bool,
+    pub quota_auto_reset_tracker: bool,
     pub hide_chrome_windows: bool,
     pub start_with_windows: bool,
     pub chrome_detected: bool,
@@ -178,6 +179,7 @@ impl BridgeUiService {
             worker_write_mode: sys.worker_write_mode,
             allow_worker_shell: sys.allow_worker_shell,
             smart_quota_routing: sys.smart_quota_routing,
+            quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             hide_chrome_windows: sys.hide_chrome_windows,
             start_with_windows: sys.start_with_windows,
             chrome_detected,
@@ -411,6 +413,22 @@ impl BridgeUiService {
                 .broker()
                 .broadcast_selected_model(&effective)
                 .await;
+        });
+        Ok(())
+    }
+
+    pub fn toggle_quota_auto_reset_tracker(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.quota_auto_reset_tracker = !sys.quota_auto_reset_tracker;
+        let val = sys.quota_auto_reset_tracker;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(val)
+    }
+
+    pub fn cancel_slot_job(&self, job_id: &str) -> Result<(), String> {
+        let jid = job_id.to_string();
+        self.runtime.block_on(async {
+            let _ = self.controller.broker().cancel_job(vec![jid]).await;
         });
         Ok(())
     }
@@ -1726,6 +1744,34 @@ impl RunningState {
                                             self.reload_now();
                                         }
 
+                                        if ui
+                                            .add_sized(
+                                                [inner_w, 26.0],
+                                                egui::Button::new(if self.snapshot.quota_auto_reset_tracker {
+                                                    "Quota Auto-Reset (Opt): ON"
+                                                } else {
+                                                    "Quota Auto-Reset (Opt): OFF"
+                                                })
+                                                .fill(if self.snapshot.quota_auto_reset_tracker {
+                                                    BTN_ACTIVE
+                                                } else {
+                                                    BTN_IDLE
+                                                }),
+                                            )
+                                            .on_hover_text(
+                                                "Optional: automatically restore Exhausted / Auto-Fallback slots once their reset window passes",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Ok(on) = self.svc.toggle_quota_auto_reset_tracker() {
+                                                self.toast = format!(
+                                                    "Quota Auto-Reset Tracker: {}",
+                                                    if on { "ON" } else { "OFF" }
+                                                );
+                                                self.reload_now();
+                                            }
+                                        }
+
                                         ui.label(
                                             egui::RichText::new(
                                                 "Fair Round-Robin • Highest Usage First",
@@ -2619,6 +2665,54 @@ impl RunningState {
                                                             );
                                                         },
                                                     );
+                                                    // A4: Live Agent Activity Mini-HUD when this Chrome profile is actively running a job
+                                                    if s.state == SlotState::Busy {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            let elapsed = s
+                                                                .active_job_started_at
+                                                                .map(|t| (chrono::Utc::now() - t).num_seconds().max(0))
+                                                                .unwrap_or(0);
+                                                            let hud_lbl = s
+                                                                .active_role_label
+                                                                .as_deref()
+                                                                .unwrap_or("Active Agent");
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "● LIVE  {hud_lbl}  •  {elapsed}s"
+                                                                ))
+                                                                .small()
+                                                                .strong()
+                                                                .color(ACCENT_LAVENDER),
+                                                            );
+                                                            if let Some(ref jid) = s.active_job_id {
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                                    |ui| {
+                                                                        if ui
+                                                                            .add_sized(
+                                                                                [54.0, 22.0],
+                                                                                egui::Button::new(
+                                                                                    egui::RichText::new("Stop")
+                                                                                        .small()
+                                                                                        .strong()
+                                                                                        .color(TEXT_PRIMARY),
+                                                                                )
+                                                                                .fill(STATUS_DANGER_DARK)
+                                                                                .stroke(egui::Stroke::new(1.0_f32, STATUS_DANGER)),
+                                                                            )
+                                                                            .on_hover_text("Cancel active job on this Chrome profile")
+                                                                            .clicked()
+                                                                        {
+                                                                            let _ = self.svc.cancel_slot_job(jid);
+                                                                            self.toast = format!("Stopped job on {}", s.profile_directory);
+                                                                            self.reload_now();
+                                                                        }
+                                                                    },
+                                                                );
+                                                            }
+                                                        });
+                                                    }
                                                     if self.snapshot.manual_slot_models {
                                                         ui.add_space(4.0);
                                                         ui.horizontal(|ui| {

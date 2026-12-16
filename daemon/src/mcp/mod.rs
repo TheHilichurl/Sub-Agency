@@ -79,7 +79,12 @@ struct ApplyBlindboxArgs {
 
 #[derive(Debug, Deserialize)]
 struct RollbackBlindboxArgs {
-    job_id: String,
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    backup_ids: Vec<String>,
+    #[serde(default)]
+    file_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +137,8 @@ struct SetRuntimeConfigArgs {
     hide_chrome_windows: Option<bool>,
     #[serde(default)]
     smart_quota_routing: Option<bool>,
+    #[serde(default)]
+    quota_auto_reset_tracker: Option<bool>,
     #[serde(default)]
     orchestrator_model: Option<String>,
     #[serde(default)]
@@ -259,12 +266,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "rollback_blindbox",
-            "description": "Restore all modified/deleted files and remove newly created files for a job using its hidden agent-workspace backup manifest.",
+            "description": "Restore all modified/deleted files and remove newly created files for a job, a multi-turn backup_ids checkpoint chain, or a single file_path using hidden agent-workspace backup manifests.",
             "inputSchema": {
                 "type": "object",
-                "required": ["job_id"],
                 "properties": {
-                    "job_id": { "type": "string" }
+                    "job_id": { "type": "string" },
+                    "backup_ids": { "type": "array", "items": { "type": "string" } },
+                    "file_path": { "type": "string" }
                 }
             }
         },
@@ -866,11 +874,18 @@ async fn dispatch_tool_call(
             let args: RollbackBlindboxArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
             let restored = broker
-                .rollback_job_ops(&args.job_id)
+                .rollback_checkpoint(
+                    session_workspace,
+                    args.job_id.as_deref(),
+                    &args.backup_ids,
+                    args.file_path.as_deref(),
+                )
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
             Ok(json!({
                 "job_id": args.job_id,
+                "backup_ids": args.backup_ids,
+                "file_path": args.file_path,
                 "rolled_back": true,
                 "restored_files": restored,
             }))
@@ -955,6 +970,7 @@ async fn dispatch_tool_call(
                     args.gemini_mode,
                     args.hide_chrome_windows,
                     args.smart_quota_routing,
+                    args.quota_auto_reset_tracker,
                     args.orchestrator_model,
                     args.orchestrator_effort,
                     args.worker_model,
@@ -1015,6 +1031,7 @@ async fn dispatch_tool_call(
                     is_orchestrator: a.is_orchestrator,
                     model_override: a.model,
                     spawn_depth: 0,
+                    role_badge: None,
                 })
                 .collect();
 
@@ -1030,7 +1047,7 @@ async fn dispatch_tool_call(
                     args.batch_id,
                     tasks,
                     session_id.map(str::to_string),
-                    session_workspace,
+                    session_workspace.clone(),
                 )
                 .await
                 .map_err(|e| (-32000, e.to_string()))?;
@@ -1059,23 +1076,33 @@ async fn dispatch_tool_call(
                     .await_blindbox(job_ids, AwaitMode::All, args.timeout_sec)
                     .await
                     .map_err(|e| (-32000, e.to_string()))?;
-                let compact_completed: Vec<Value> = awaited
-                    .completed
-                    .iter()
-                    .map(|e| {
-                        json!({
-                            "job_id": e.job_id,
-                            "status": e.status,
-                            "assigned_slot_id": e.assigned_slot_id,
-                            "applied_files": e.applied_files,
-                            "backup_id": e.backup_id,
-                            "verify_status": e.verify_status,
-                            "summary": e.summary_preview.as_deref().unwrap_or(""),
-                            "output_ref": e.output_ref,
-                            "tool_turns": e.tool_turns,
-                        })
-                    })
-                    .collect();
+                let mut compact_completed: Vec<Value> = Vec::with_capacity(awaited.completed.len());
+                for e in &awaited.completed {
+                    let mut bids = e.backup_ids.clone();
+                    if let Some(ref b) = e.backup_id {
+                        if !b.is_empty() && !bids.contains(b) {
+                            bids.push(b.clone());
+                        }
+                    }
+                    let file_diffs = if bids.is_empty() {
+                        Vec::new()
+                    } else {
+                        broker.inspect_job_diffs(session_workspace.clone(), &bids).await
+                    };
+                    compact_completed.push(json!({
+                        "job_id": e.job_id,
+                        "status": e.status,
+                        "assigned_slot_id": e.assigned_slot_id,
+                        "applied_files": e.applied_files,
+                        "backup_id": e.backup_id,
+                        "backup_ids": bids,
+                        "file_diffs": file_diffs,
+                        "verify_status": e.verify_status,
+                        "summary": e.summary_preview.as_deref().unwrap_or(""),
+                        "output_ref": e.output_ref,
+                        "tool_turns": e.tool_turns,
+                    }));
+                }
                 let compact_failed: Vec<Value> = awaited
                     .failed
                     .iter()

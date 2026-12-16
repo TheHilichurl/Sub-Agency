@@ -152,6 +152,19 @@ function getWorkspaceRoot() {
   return process.cwd();
 }
 
+const UI_PREFS_STORAGE_KEY = "orbitagents.uiPrefs.v1";
+const DEFAULT_UI_PREFS = {
+  theme: "purple-onyx",
+  accent: "#8b5cf6",
+  density: "comfortable",
+  fontSize: 13.5,
+  streamMode: "smooth",
+  showQuota: true,
+  showSpawn: true,
+  showVersion: true,
+  showVerify: false,
+};
+
 function makeSessionKey() {
   return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -480,6 +493,7 @@ class OrbitChatSession {
 
   _syncFullStateTo(webview) {
     const hist = this._manager.loadHistoryList();
+    webview.postMessage({ type: "uiPrefs", prefs: this._manager.loadUiPrefs() });
     webview.postMessage({ type: "historyList", items: this._manager.summarizeHistory(hist) });
     webview.postMessage({
       type: "attachedFiles",
@@ -854,6 +868,134 @@ class OrbitChatSession {
     }
   }
 
+  async handleUndoToPoint(msgId) {
+    if (!msgId) return;
+    const idx = this._messages.findIndex((m) => m.kind === "user" && m.msgId === msgId);
+    if (idx < 0) return;
+    const targetMsg = this._messages[idx];
+    const tail = this._messages.slice(idx);
+    const backupChain = [];
+    for (const m of tail) {
+      if (m.kind !== "assistant") continue;
+      for (const bid of m.backupIds || []) {
+        if (bid && !backupChain.includes(bid)) backupChain.push(bid);
+      }
+      for (const j of m.completed || []) {
+        for (const bid of j.backup_ids || []) {
+          if (bid && !backupChain.includes(bid)) backupChain.push(bid);
+        }
+        if (j.backup_id && !backupChain.includes(j.backup_id)) {
+          backupChain.push(j.backup_id);
+        }
+      }
+    }
+
+    let restored = [];
+    if (backupChain.length > 0) {
+      try {
+        const res = await callOrbitPipe("rollback_blindbox", { backup_ids: backupChain }, 25000);
+        restored = res.restored_files || [];
+      } catch (err) {
+        vscode.window.showWarningMessage(`Rollback warning: ${err.message}`);
+      }
+    }
+
+    const oldKey = this._sessionKey;
+    this._messages = this._messages.slice(0, idx);
+    this._turnCount = this._messages.filter((m) => m.kind === "assistant").length;
+    this._sessionKey = makeSessionKey();
+    await this._saveCurrentConversation();
+    callOrbitPipe("reset_session", { session_key: oldKey }, 4000).catch(() => {});
+
+    this._post({
+      type: "hydrateConversation",
+      title: this._messages.length > 0 ? this._conversationTitle : "",
+      messages: this._messages,
+      prefillPrompt: targetMsg.text || "",
+    });
+    const note =
+      restored.length > 0
+        ? `Undone to checkpoint (${restored.length} file change(s) reverted)`
+        : "Undone conversation to checkpoint";
+    vscode.window.setStatusBarMessage(note, 3500);
+  }
+
+  async handleRevertSingleFile(backupId, relPath) {
+    if (!backupId || !relPath) return;
+    try {
+      const res = await callOrbitPipe(
+        "rollback_blindbox",
+        { backup_ids: [backupId], file_path: relPath },
+        15000
+      );
+      this._post({
+        type: "singleFileReverted",
+        ok: true,
+        path: relPath,
+        restored: res.restored_files || [],
+      });
+      vscode.window.setStatusBarMessage(`Reverted ${relPath}`, 2500);
+    } catch (err) {
+      vscode.window.showErrorMessage(`Revert failed for ${relPath}: ${err.message}`);
+    }
+  }
+
+  async handleOpenNativeDiff(diffItem) {
+    if (!diffItem || !diffItem.path) return;
+    const ws = getWorkspaceRoot();
+    const stripWinPrefix = (p) => String(p || "").replace(/^\\\\\?\\/, "");
+    const rightPath = stripWinPrefix(diffItem.current_file_abs || path.join(ws, diffItem.path));
+    const leftPath = stripWinPrefix(diffItem.backup_file_abs || "");
+    try {
+      if (leftPath && fs.existsSync(leftPath) && fs.existsSync(rightPath)) {
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          vscode.Uri.file(leftPath),
+          vscode.Uri.file(rightPath),
+          `${diffItem.path} (Before ↔ OrbitAgents)`
+        );
+      } else if (fs.existsSync(rightPath)) {
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(rightPath));
+        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+      } else if (leftPath && fs.existsSync(leftPath)) {
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(leftPath));
+        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+      }
+    } catch (err) {
+      vscode.window.showWarningMessage(`Diff failed: ${err.message}`);
+    }
+  }
+
+  async handleApplyCodeToEditor(code) {
+    const text = String(code || "");
+    if (!text) return;
+    const editor = vscode.window.activeTextEditor;
+    if (editor) {
+      await editor.edit((eb) => {
+        if (!editor.selection.isEmpty) {
+          eb.replace(editor.selection, text);
+        } else {
+          eb.insert(editor.selection.active, text);
+        }
+      });
+      vscode.window.setStatusBarMessage("Applied code to active editor", 2000);
+    } else {
+      const doc = await vscode.workspace.openTextDocument({ content: text });
+      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+    }
+  }
+
+  handleRunCodeInTerminal(code) {
+    const cmd = String(code || "").trim();
+    if (!cmd) return;
+    let term = vscode.window.terminals.find((t) => t.name === "OrbitAgents");
+    if (!term) {
+      term = vscode.window.createTerminal({ name: "OrbitAgents", cwd: getWorkspaceRoot() });
+    }
+    term.show(false);
+    term.sendText(cmd, true);
+  }
+
   async handleUserPrompt(text, mode, verifyCmd, applyMode = "auto") {
     const prompt = text.trim();
     if (!prompt) return;
@@ -902,6 +1044,7 @@ class OrbitChatSession {
 
     const userMsg = {
       kind: "user",
+      msgId: "u_" + startedAt + "_" + Math.random().toString(36).slice(2, 6),
       text: prompt,
       files: attachedNow.map((f) => f.label),
       timestamp: startedAt,
@@ -909,6 +1052,7 @@ class OrbitChatSession {
     this._messages.push(userMsg);
     this._post({ type: "userMessage", ...userMsg });
     this._post({ type: "busyStart", label: "Connecting..." });
+    const capturedSteps = [];
 
     try {
       const boot = await ensureOrbitBackgroundRunning((label) => {
@@ -1089,9 +1233,13 @@ class OrbitChatSession {
           },
           onProgress: (ev) => {
             if (!this._cancelledRun && ev && ev.detail) {
+              const st = ev.stage || "step";
+              if (st !== "stream_delta" && st !== "subworker_live" && capturedSteps.length < 30) {
+                capturedSteps.push({ stage: st, detail: String(ev.detail).slice(0, 220) });
+              }
               this._post({
                 type: "busyProgress",
-                stage: ev.stage || "step",
+                stage: st,
                 detail: ev.detail,
               });
             }
@@ -1115,6 +1263,23 @@ class OrbitChatSession {
 
       const wsRoot = getWorkspaceRoot();
       const changeStats = collectChangeStats(wsRoot, enrichedCompleted);
+      const backupIds = [];
+      const fileDiffs = [];
+      const seenDiffPaths = new Set();
+      for (const j of enrichedCompleted) {
+        for (const bid of j.backup_ids || []) {
+          if (bid && !backupIds.includes(bid)) backupIds.push(bid);
+        }
+        if (j.backup_id && !backupIds.includes(j.backup_id)) {
+          backupIds.push(j.backup_id);
+        }
+        for (const d of j.file_diffs || []) {
+          if (d && d.path && !seenDiffPaths.has(d.path)) {
+            seenDiffPaths.add(d.path);
+            fileDiffs.push(d);
+          }
+        }
+      }
       const stagedPendingJobs = enrichedCompleted
         .filter((j) => j.verify_status === "STAGED_PENDING_APPLY")
         .map((j) => j.job_id);
@@ -1133,6 +1298,9 @@ class OrbitChatSession {
         failed: runRes.failed || [],
         markdown: combinedMarkdown,
         changeStats,
+        backupIds,
+        fileDiffs,
+        stepLog: capturedSteps,
         stagedPendingJobs,
         sessionContext: runRes.session_context || null,
       };
@@ -1232,6 +1400,18 @@ class OrbitChatSession {
         await this.handleDiscardStaged(msg.jobId);
       } else if (msg.type === "rollback") {
         await this.handleRollback(msg.jobId);
+      } else if (msg.type === "undoToPoint") {
+        await this.handleUndoToPoint(msg.msgId);
+      } else if (msg.type === "openNativeDiff") {
+        await this.handleOpenNativeDiff(msg.diff);
+      } else if (msg.type === "revertSingleFile") {
+        await this.handleRevertSingleFile(msg.backupId, msg.path);
+      } else if (msg.type === "applyCodeToEditor") {
+        await this.handleApplyCodeToEditor(msg.code || "");
+      } else if (msg.type === "runCodeInTerminal") {
+        this.handleRunCodeInTerminal(msg.code || "");
+      } else if (msg.type === "saveUiPrefs") {
+        await this._manager.saveUiPrefs(msg.prefs || {});
       } else if (msg.type === "openFile") {
         await this._manager.openWorkspaceFile(msg.path || "");
       } else if (msg.type === "reviewFiles") {
@@ -1290,6 +1470,19 @@ class OrbitChatManager {
   markActiveSession(session) {
     if (session && !session._disposed) {
       this.activeSession = session;
+    }
+  }
+
+  loadUiPrefs() {
+    const saved = this.context.globalState.get(UI_PREFS_STORAGE_KEY, null);
+    return { ...DEFAULT_UI_PREFS, ...(saved && typeof saved === "object" ? saved : {}) };
+  }
+
+  async saveUiPrefs(partial) {
+    const next = { ...this.loadUiPrefs(), ...(partial || {}) };
+    await this.context.globalState.update(UI_PREFS_STORAGE_KEY, next);
+    for (const s of this.allSessions()) {
+      s._post({ type: "uiPrefs", prefs: next });
     }
   }
 
@@ -1424,6 +1617,10 @@ class OrbitChatManager {
           smart_quota_routing:
             typeof payload.smart_quota_routing === "boolean"
               ? payload.smart_quota_routing
+              : undefined,
+          quota_auto_reset_tracker:
+            typeof payload.quota_auto_reset_tracker === "boolean"
+              ? payload.quota_auto_reset_tracker
               : undefined,
         },
         8000
@@ -1708,7 +1905,50 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     --muted: #7a7494;
     --ok: #34d399;
     --err: #f87171;
+    --chat-font-size: 13.5px;
+    --msg-gap: 14px;
   }
+  body[data-theme="midnight-slate"] {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #1f2630;
+    --surface-3: #2a3342;
+    --border: rgba(148, 163, 184, 0.18);
+    --border-strong: rgba(148, 163, 184, 0.36);
+    --text: #e6edf3;
+    --text-soft: #9fb0c4;
+    --muted: #6e7f94;
+  }
+  body[data-theme="emerald-noir"] {
+    --bg: #0a1210;
+    --surface: #111d19;
+    --surface-2: #182923;
+    --surface-3: #21372f;
+    --border: rgba(52, 211, 153, 0.18);
+    --border-strong: rgba(52, 211, 153, 0.36);
+    --text: #e8f7f1;
+    --text-soft: #9ec8b8;
+    --muted: #648c7d;
+  }
+  body[data-theme="vscode-sync"] {
+    --bg: var(--vscode-sideBar-background, #1e1e1e);
+    --surface: var(--vscode-editor-background, #252526);
+    --surface-2: var(--vscode-input-background, #2d2d30);
+    --surface-3: var(--vscode-list-hoverBackground, #37373d);
+    --border: var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
+    --border-strong: var(--vscode-focusBorder, rgba(139, 92, 246, 0.5));
+    --text: var(--vscode-foreground, #cccccc);
+    --text-soft: var(--vscode-descriptionForeground, #9d9d9d);
+    --muted: var(--vscode-disabledForeground, #777777);
+  }
+  body[data-density="compact"] { --msg-gap: 8px; }
+  body[data-density="compact"] .messages { padding: 8px 10px 14px; gap: 8px; }
+  body[data-density="compact"] .user-bubble { padding: 6px 10px; }
+  body[data-density="compact"] .composer-wrap { padding: 5px 8px 7px; }
+  body[data-density="compact"] .composer-box { padding: 7px 9px 6px; }
+  body.hide-quota #quotaPill { display: none !important; }
+  body.hide-spawn #spawnWinBtn { display: none !important; }
+  body.hide-version #verTag { display: none !important; }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
@@ -1717,7 +1957,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     background: var(--bg);
     color: var(--text);
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 13.5px;
+    font-size: var(--chat-font-size);
     line-height: 1.62;
     -webkit-font-smoothing: antialiased;
   }
@@ -2325,11 +2565,92 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     padding: 4px 10px; background: #161420; border-bottom: 1px solid var(--border-soft);
     font-size: 11px; color: var(--muted);
   }
+  .code-acts { display: flex; align-items: center; gap: 4px; }
   .copy-btn {
     background: transparent; border: 1px solid var(--border); color: var(--text-soft);
     border-radius: 5px; padding: 1px 7px; font-size: 10.5px; cursor: pointer;
   }
   .copy-btn:hover { background: var(--surface-2); color: #fff; }
+  .copy-btn.run { border-color: rgba(52, 211, 153, 0.4); color: var(--ok); }
+  .copy-btn.apply { border-color: var(--border-strong); color: var(--accent-soft); }
+
+  /* Per-User-Message Undo-to-this-point Checkpoint Controls */
+  .user-actions {
+    display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+    margin-top: 3px; opacity: 0.42; transition: opacity 0.14s ease;
+  }
+  .user-row:hover .user-actions, .user-actions.confirming { opacity: 1; }
+  .undo-pt-btn {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 6px; padding: 1px 6px; font-size: 10.6px; cursor: pointer;
+  }
+  .undo-pt-btn:hover { background: var(--surface-2); border-color: var(--border); color: var(--accent-soft); }
+  .undo-pt-confirm {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 10.8px; color: var(--amber);
+    background: var(--surface); border: 1px solid rgba(230, 190, 115, 0.35); border-radius: 7px; padding: 2px 7px;
+  }
+  .undo-pt-confirm button {
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; padding: 1px 6px; font-size: 10.5px; cursor: pointer;
+  }
+  .undo-pt-confirm button.yes { background: rgba(248, 113, 113, 0.22); border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
+
+  /* A1: Inline Review Changes Bar above Composer */
+  .review-bar {
+    display: none; flex-direction: column; margin-bottom: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .review-bar.show { display: flex; }
+  .review-bar-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 9px; font-size: 11.4px; cursor: pointer;
+  }
+  .review-bar-hdr:hover { background: var(--surface-2); }
+  .review-bar-left { display: flex; align-items: center; gap: 6px; min-width: 0; font-weight: 500; }
+  .review-bar-list { display: none; flex-direction: column; border-top: 1px solid var(--border-soft); max-height: 150px; overflow-y: auto; }
+  .review-bar-list.open { display: flex; }
+  .review-file-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 4px 9px; font-size: 11.3px; border-bottom: 1px solid var(--border-soft);
+  }
+  .review-file-row:last-child { border-bottom: none; }
+  .review-file-row:hover { background: var(--surface-2); }
+  .review-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; color: var(--link); flex: 1; }
+  .review-file-acts { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .rf-btn {
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-soft);
+    border-radius: 5px; padding: 1px 6px; font-size: 10.4px; cursor: pointer;
+  }
+  .rf-btn:hover { border-color: var(--accent); color: #fff; }
+  .rf-btn.revert:hover { border-color: var(--err); color: #fecaca; }
+
+  /* A2: Color-coded Role Chips */
+  .role-chips { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-left: 5px; }
+  .role-chip {
+    font-size: 9.8px; font-weight: 600; padding: 0 5px; border-radius: 999px;
+    border: 1px solid var(--border); text-transform: capitalize;
+  }
+  .role-chip.lead { color: #d8b4fe; border-color: rgba(168, 85, 247, 0.45); background: rgba(168, 85, 247, 0.14); }
+  .role-chip.coder { color: #93c5fd; border-color: rgba(59, 130, 246, 0.45); background: rgba(59, 130, 246, 0.14); }
+  .role-chip.reviewer { color: #fcd34d; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.14); }
+  .role-chip.researcher { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.14); }
+  .role-chip.tester, .role-chip.debugger { color: #fda4af; border-color: rgba(244, 63, 94, 0.45); background: rgba(244, 63, 94, 0.14); }
+  .role-chip.architect { color: #67e8f9; border-color: rgba(6, 182, 212, 0.45); background: rgba(6, 182, 212, 0.14); }
+  .step-log-line { font-size: 11px; color: var(--text-soft); padding: 2px 0; border-bottom: 1px dashed var(--border-soft); }
+  .step-log-line:last-child { border-bottom: none; }
+
+  /* B1-B3: Accent Swatches & Customization Toggles */
+  .swatch-row { display: flex; align-items: center; gap: 6px; }
+  .swatch-dot {
+    width: 17px; height: 17px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0;
+  }
+  .swatch-dot.active { border-color: #fff; transform: scale(1.12); }
+  .toolbar-checks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .tb-check {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-soft);
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 2px 7px; cursor: pointer;
+  }
+  .tb-check input { margin: 0; accent-color: var(--accent); }
   .code-wrap pre {
     margin: 0; padding: 10px 12px; overflow-x: auto;
     font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.54; color: #e2dff6;
@@ -2866,7 +3187,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.6.3${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.7.0${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2901,7 +3222,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.3</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.7.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2990,6 +3311,65 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <span>Auto-Fallback (Pro → Hydrogen → Auto)</span>
           <button id="cfgFallbackBtn" class="toggle-pill on">ON</button>
         </div>
+        <div class="cfg-row">
+          <span>Quota Auto-Reset Tracker (Optional)</span>
+          <button id="cfgQuotaResetBtn" class="toggle-pill">OFF</button>
+        </div>
+      </div>
+
+      <div class="modal-sec">
+        <div class="modal-sec-hdr">
+          <span>Appearance &amp; UI Customization</span>
+        </div>
+        <div class="cfg-row">
+          <span>Theme</span>
+          <select id="cfgTheme" class="cfg-sel">
+            <option value="purple-onyx">Purple Onyx</option>
+            <option value="midnight-slate">Midnight Slate</option>
+            <option value="emerald-noir">Emerald Noir</option>
+            <option value="vscode-sync">Sync with VS Code</option>
+          </select>
+        </div>
+        <div class="cfg-row">
+          <span>Accent Color</span>
+          <div id="cfgAccentSwatches" class="swatch-row">
+            <button type="button" class="swatch-dot active" data-accent="#8b5cf6" style="background:#8b5cf6" title="Violet"></button>
+            <button type="button" class="swatch-dot" data-accent="#6366f1" style="background:#6366f1" title="Indigo"></button>
+            <button type="button" class="swatch-dot" data-accent="#10b981" style="background:#10b981" title="Emerald"></button>
+            <button type="button" class="swatch-dot" data-accent="#06b6d4" style="background:#06b6d4" title="Cyan"></button>
+            <button type="button" class="swatch-dot" data-accent="#f59e0b" style="background:#f59e0b" title="Amber"></button>
+            <button type="button" class="swatch-dot" data-accent="#f43f5e" style="background:#f43f5e" title="Rose"></button>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>Density &amp; Font</span>
+          <div class="cfg-controls">
+            <select id="cfgDensity" class="cfg-sel">
+              <option value="comfortable">Comfortable</option>
+              <option value="compact">Compact</option>
+            </select>
+            <select id="cfgFontSize" class="cfg-sel">
+              <option value="12">12px</option>
+              <option value="13">13px</option>
+              <option value="13.5">13.5px</option>
+              <option value="14">14px</option>
+              <option value="15">15px</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>Streaming Style</span>
+          <select id="cfgStreamMode" class="cfg-sel">
+            <option value="smooth">Smooth (60fps)</option>
+            <option value="instant">Instant</option>
+          </select>
+        </div>
+        <div class="toolbar-checks">
+          <label class="tb-check"><input type="checkbox" id="cfgShowQuota" checked /> Quota</label>
+          <label class="tb-check"><input type="checkbox" id="cfgShowSpawn" checked /> New Window</label>
+          <label class="tb-check"><input type="checkbox" id="cfgShowVersion" checked /> Version</label>
+          <label class="tb-check"><input type="checkbox" id="cfgShowVerify" /> Verify Bar</label>
+        </div>
       </div>
 
       <div class="modal-sec">
@@ -3032,6 +3412,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   <div class="composer-wrap">
     <div id="cmdPop" class="cmd-pop"></div>
+    <div id="reviewChangesBar" class="review-bar"></div>
     <div id="queueTray" class="queue-tray"></div>
     <div class="composer-box">
       <div id="attachedRow" class="attached-row"></div>
@@ -3160,10 +3541,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             </div>
           </div>
 
-          <!-- Compact 1-click Auto-Fallback pill + Orchestrator Settings shortcut right in Composer -->
-          <button id="fallbackQuickBtn" class="pill-trigger" title="Auto-Fallback (Pro → Hydrogen → Auto): ON — click to toggle">
-            <span id="fallbackQuickLabel">Fallback</span>
-          </button>
+          <!-- Orchestrator Settings shortcut right in Composer (Fallback kept cleanly inside Model popover & Settings) -->
           <button id="orchQuickBtn" class="tool-btn" title="Orchestrator &amp; Per-Profile Model Settings">
             <svg viewBox="0 0 24 24" style="width:13.5px;height:13.5px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           </button>
@@ -3251,10 +3629,141 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const effortBtn = document.getElementById("effortBtn");
   const effortPop = document.getElementById("effortPop");
   const effortLabel = document.getElementById("effortLabel");
-  const fallbackQuickBtn = document.getElementById("fallbackQuickBtn");
-  const fallbackQuickLabel = document.getElementById("fallbackQuickLabel");
   const popToggleFallback = document.getElementById("popToggleFallback");
   const popFallbackPill = document.getElementById("popFallbackPill");
+  const reviewChangesBar = document.getElementById("reviewChangesBar");
+  const cfgQuotaResetBtn = document.getElementById("cfgQuotaResetBtn");
+  const cfgTheme = document.getElementById("cfgTheme");
+  const cfgAccentSwatches = document.getElementById("cfgAccentSwatches");
+  const cfgDensity = document.getElementById("cfgDensity");
+  const cfgFontSize = document.getElementById("cfgFontSize");
+  const cfgStreamMode = document.getElementById("cfgStreamMode");
+  const cfgShowQuota = document.getElementById("cfgShowQuota");
+  const cfgShowSpawn = document.getElementById("cfgShowSpawn");
+  const cfgShowVersion = document.getElementById("cfgShowVersion");
+  const cfgShowVerify = document.getElementById("cfgShowVerify");
+
+  let quotaAutoResetEnabled = false;
+  let draftQuotaReset = false;
+  let uiPrefs = {
+    theme: "purple-onyx",
+    accent: "#8b5cf6",
+    density: "comfortable",
+    fontSize: 13.5,
+    streamMode: "smooth",
+    showQuota: true,
+    showSpawn: true,
+    showVersion: true,
+    showVerify: false,
+  };
+  let draftAccent = "#8b5cf6";
+  let sessionDiffsMap = new Map();
+
+  function applyUiPrefs(next) {
+    uiPrefs = { ...uiPrefs, ...(next || {}) };
+    document.body.setAttribute("data-theme", uiPrefs.theme || "purple-onyx");
+    document.body.setAttribute("data-density", uiPrefs.density || "comfortable");
+    document.documentElement.style.setProperty("--chat-font-size", (uiPrefs.fontSize || 13.5) + "px");
+    if (uiPrefs.accent) {
+      document.documentElement.style.setProperty("--accent", uiPrefs.accent);
+      document.documentElement.style.setProperty("--accent-hover", uiPrefs.accent);
+    }
+    document.body.classList.toggle("hide-quota", uiPrefs.showQuota === false);
+    document.body.classList.toggle("hide-spawn", uiPrefs.showSpawn === false);
+    document.body.classList.toggle("hide-version", uiPrefs.showVersion === false);
+    if (typeof verifyRow !== "undefined" && verifyRow) {
+      verifyRow.classList.toggle("show", Boolean(uiPrefs.showVerify));
+    }
+  }
+
+  function renderReviewChangesBar() {
+    if (!reviewChangesBar) return;
+    const diffs = Array.from(sessionDiffsMap.values());
+    reviewChangesBar.innerHTML = "";
+    reviewChangesBar.classList.toggle("show", diffs.length > 0);
+    if (diffs.length === 0) return;
+
+    const totalAdd = diffs.reduce((a, d) => a + (d.added_lines || 0), 0);
+    const totalDel = diffs.reduce((a, d) => a + (d.removed_lines || 0), 0);
+
+    const hdr = document.createElement("div");
+    hdr.className = "review-bar-hdr";
+    const left = document.createElement("div");
+    left.className = "review-bar-left";
+    left.innerHTML =
+      "<span>" + diffs.length + (diffs.length === 1 ? " file modified" : " files modified") + "</span>" +
+      '<span class="diff-add">+' + totalAdd + "</span>" +
+      '<span class="diff-del">-' + totalDel + "</span>" +
+      '<span class="chev">▸</span>';
+    const clearB = document.createElement("button");
+    clearB.className = "rf-btn";
+    clearB.textContent = "Hide";
+    clearB.onclick = (e) => {
+      e.stopPropagation();
+      sessionDiffsMap.clear();
+      renderReviewChangesBar();
+    };
+    hdr.appendChild(left);
+    hdr.appendChild(clearB);
+
+    const list = document.createElement("div");
+    list.className = "review-bar-list";
+    hdr.onclick = () => {
+      const open = list.classList.toggle("open");
+      const ch = left.querySelector(".chev");
+      if (ch) ch.textContent = open ? "▾" : "▸";
+    };
+
+    diffs.forEach((d) => {
+      const row = document.createElement("div");
+      row.className = "review-file-row";
+      const nm = document.createElement("span");
+      nm.className = "review-file-name";
+      nm.textContent = d.path;
+      nm.title = "Open VS Code Native Diff: " + d.path;
+      nm.onclick = () => vscode.postMessage({ type: "openNativeDiff", diff: d });
+
+      const acts = document.createElement("div");
+      acts.className = "review-file-acts";
+      acts.innerHTML = '<span class="diff-add">+' + (d.added_lines || 0) + '</span><span class="diff-del">-' + (d.removed_lines || 0) + "</span>";
+      const diffB = document.createElement("button");
+      diffB.className = "rf-btn";
+      diffB.textContent = "Diff";
+      diffB.onclick = () => vscode.postMessage({ type: "openNativeDiff", diff: d });
+      const revB = document.createElement("button");
+      revB.className = "rf-btn revert";
+      revB.textContent = "Revert";
+      revB.onclick = () => vscode.postMessage({ type: "revertSingleFile", backupId: d.backup_id, path: d.path });
+      acts.appendChild(diffB);
+      acts.appendChild(revB);
+
+      row.appendChild(nm);
+      row.appendChild(acts);
+      list.appendChild(row);
+    });
+
+    reviewChangesBar.appendChild(hdr);
+    reviewChangesBar.appendChild(list);
+  }
+
+  function ingestTurnDiffs(diffs) {
+    if (!Array.isArray(diffs)) return;
+    diffs.forEach((d) => {
+      if (d && d.path) {
+        if (!sessionDiffsMap.has(d.path)) {
+          sessionDiffsMap.set(d.path, d);
+        } else {
+          const prev = sessionDiffsMap.get(d.path);
+          sessionDiffsMap.set(d.path, {
+            ...d,
+            backup_id: prev.backup_id || d.backup_id,
+            backup_file_abs: prev.backup_file_abs || d.backup_file_abs,
+          });
+        }
+      }
+    });
+    renderReviewChangesBar();
+  }
 
   const ALL_POPS = [
     [sessionModeBtn, sessionModePop],
@@ -3550,12 +4059,49 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     cfgWorkerEffort.style.display = (cfgWorkerModel.value === "4 Carbon" || cfgWorkerModel.value === "Auto") ? "none" : "inline-block";
     draftManualMode = manualSlotModels;
     draftFallback = smartQuotaEnabled;
+    draftQuotaReset = quotaAutoResetEnabled;
     cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
     cfgManualToggle.classList.toggle("on", draftManualMode);
     cfgFallbackBtn.textContent = draftFallback ? "ON" : "OFF";
     cfgFallbackBtn.classList.toggle("on", draftFallback);
+    if (cfgQuotaResetBtn) {
+      cfgQuotaResetBtn.textContent = draftQuotaReset ? "ON" : "OFF";
+      cfgQuotaResetBtn.classList.toggle("on", draftQuotaReset);
+    }
+    if (cfgTheme) cfgTheme.value = uiPrefs.theme || "purple-onyx";
+    if (cfgDensity) cfgDensity.value = uiPrefs.density || "comfortable";
+    if (cfgFontSize) cfgFontSize.value = String(uiPrefs.fontSize || 13.5);
+    if (cfgStreamMode) cfgStreamMode.value = uiPrefs.streamMode || "smooth";
+    if (cfgShowQuota) cfgShowQuota.checked = uiPrefs.showQuota !== false;
+    if (cfgShowSpawn) cfgShowSpawn.checked = uiPrefs.showSpawn !== false;
+    if (cfgShowVersion) cfgShowVersion.checked = uiPrefs.showVersion !== false;
+    if (cfgShowVerify) cfgShowVerify.checked = Boolean(uiPrefs.showVerify);
+    draftAccent = uiPrefs.accent || "#8b5cf6";
+    if (cfgAccentSwatches) {
+      cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-accent") === draftAccent);
+      });
+    }
     renderManualSlotEditor();
     orchModal.classList.add("show");
+  }
+
+  if (cfgQuotaResetBtn) {
+    cfgQuotaResetBtn.onclick = () => {
+      draftQuotaReset = !draftQuotaReset;
+      cfgQuotaResetBtn.textContent = draftQuotaReset ? "ON" : "OFF";
+      cfgQuotaResetBtn.classList.toggle("on", draftQuotaReset);
+    };
+  }
+  if (cfgAccentSwatches) {
+    cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((b) => {
+      b.onclick = () => {
+        draftAccent = b.getAttribute("data-accent") || "#8b5cf6";
+        cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((x) => {
+          x.classList.toggle("active", x === b);
+        });
+      };
+    });
   }
 
   cfgOrchModel.onchange = () => { cfgOrchEffort.style.display = (cfgOrchModel.value === "4 Carbon" || cfgOrchModel.value === "Auto") ? "none" : "inline-block"; };
@@ -3588,6 +4134,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     workerEffort = cfgWorkerEffort.value;
     manualSlotModels = draftManualMode;
     smartQuotaEnabled = draftFallback;
+    quotaAutoResetEnabled = draftQuotaReset;
+    const nextPrefs = {
+      theme: cfgTheme ? cfgTheme.value : uiPrefs.theme,
+      accent: draftAccent || uiPrefs.accent,
+      density: cfgDensity ? cfgDensity.value : uiPrefs.density,
+      fontSize: cfgFontSize ? Number(cfgFontSize.value) || 13.5 : uiPrefs.fontSize,
+      streamMode: cfgStreamMode ? cfgStreamMode.value : uiPrefs.streamMode,
+      showQuota: cfgShowQuota ? cfgShowQuota.checked : true,
+      showSpawn: cfgShowSpawn ? cfgShowSpawn.checked : true,
+      showVersion: cfgShowVersion ? cfgShowVersion.checked : true,
+      showVerify: cfgShowVerify ? cfgShowVerify.checked : false,
+    };
+    applyUiPrefs(nextPrefs);
+    vscode.postMessage({ type: "saveUiPrefs", prefs: nextPrefs });
     const nextSlots = {};
     manualSlotList.querySelectorAll("select[data-slot-model]").forEach((sel) => {
       const sid = sel.getAttribute("data-slot-model");
@@ -3623,6 +4183,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       manual_slot_models: manualSlotModels,
       slot_models: nextSlots,
       smart_quota_routing: smartQuotaEnabled,
+      quota_auto_reset_tracker: quotaAutoResetEnabled,
     });
     orchModal.classList.remove("show");
   };
@@ -3665,7 +4226,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     vscode.postMessage({ type: "toggleSmartQuota", enabled: next });
   }
   if (popToggleFallback) popToggleFallback.onclick = toggleFallbackQuick;
-  if (fallbackQuickBtn) fallbackQuickBtn.onclick = toggleFallbackQuick;
   effortPop.querySelectorAll("[data-effort]").forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -3709,12 +4269,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (popFallbackPill) {
       popFallbackPill.textContent = smartQuotaEnabled ? "ON" : "OFF";
       popFallbackPill.classList.toggle("safe", !smartQuotaEnabled);
-    }
-    if (fallbackQuickBtn && fallbackQuickLabel) {
-      fallbackQuickBtn.style.color = smartQuotaEnabled ? "#c4b5fd" : "var(--muted)";
-      fallbackQuickBtn.style.borderColor = smartQuotaEnabled ? "rgba(167,139,250,0.42)" : "transparent";
-      fallbackQuickBtn.title = "Auto-Fallback (Pro → Hydrogen → Auto): " + (smartQuotaEnabled ? "ON" : "OFF") + " — click to toggle";
-      fallbackQuickLabel.textContent = smartQuotaEnabled ? "Fallback" : "Fallback Off";
     }
   }
 
@@ -4103,10 +4657,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         closeLists();
         const block = codeBlocks[Number(cbMatch[1])];
         const b64 = btoa(unescape(encodeURIComponent(block.code)));
+        const langLow = String(block.lang || "").toLowerCase();
+        const isShell = /^(bash|sh|zsh|shell|powershell|ps1|pwsh|cmd|bat)$/.test(langLow);
         html +=
           '<div class="code-wrap">' +
             '<div class="code-hdr"><span>' + escHtml(block.lang) + '</span>' +
-            '<button class="copy-btn" data-code-b64="' + b64 + '">Copy</button></div>' +
+            '<div class="code-acts">' +
+              (isShell ? '<button class="copy-btn run" data-run-b64="' + b64 + '">Run</button>' : '') +
+              '<button class="copy-btn apply" data-apply-b64="' + b64 + '">Apply</button>' +
+              '<button class="copy-btn" data-code-b64="' + b64 + '">Copy</button>' +
+            '</div></div>' +
             '<pre><code>' + highlightCode(block.code) + '</code></pre>' +
           '</div>';
         continue;
@@ -4220,7 +4780,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       if (ts - streamLastPaintAt >= 36 || streamShownLen === 0) {
         streamLastPaintAt = ts;
         const remaining = streamTargetText.length - streamShownLen;
-        if (remaining > 0) {
+        if (uiPrefs.streamMode === "instant") {
+          streamShownLen = streamTargetText.length;
+        } else if (remaining > 0) {
           const step = Math.max(10, Math.min(96, Math.ceil(remaining * 0.24)));
           streamShownLen = Math.min(streamTargetText.length, streamShownLen + step);
         }
@@ -4424,7 +4986,54 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     bubble.className = "user-bubble";
     bubble.textContent = msg.text;
     row.appendChild(bubble);
+
+    if (msg.msgId) {
+      const acts = document.createElement("div");
+      acts.className = "user-actions";
+      const undoBtn = document.createElement("button");
+      undoBtn.className = "undo-pt-btn";
+      undoBtn.textContent = "↩ Undo to this point";
+      undoBtn.title = "Revert file edits & conversation back to this message";
+      undoBtn.onclick = () => {
+        if (isBusy) return;
+        acts.classList.add("confirming");
+        acts.innerHTML = "";
+        const box = document.createElement("span");
+        box.className = "undo-pt-confirm";
+        box.textContent = "Revert files & chat from here?";
+        const yes = document.createElement("button");
+        yes.className = "yes";
+        yes.textContent = "Undo";
+        yes.onclick = () => vscode.postMessage({ type: "undoToPoint", msgId: msg.msgId });
+        const no = document.createElement("button");
+        no.textContent = "Cancel";
+        no.onclick = () => {
+          acts.classList.remove("confirming");
+          acts.innerHTML = "";
+          acts.appendChild(undoBtn);
+        };
+        box.appendChild(yes);
+        box.appendChild(no);
+        acts.appendChild(box);
+      };
+      acts.appendChild(undoBtn);
+      row.appendChild(acts);
+    }
     messagesEl.appendChild(row);
+  }
+
+  function extractRoleChipsFromSteps(stepLog, isOrchestrator) {
+    const roles = [];
+    if (isOrchestrator) roles.push("lead");
+    (stepLog || []).forEach((s) => {
+      const d = String(s.detail || "");
+      const mAll = d.match(/\\[(coder|reviewer|researcher|architect|tester|debugger)\\b/gi) || [];
+      mAll.forEach((tok) => {
+        const r = tok.replace("[", "").toLowerCase();
+        if (!roles.includes(r)) roles.push(r);
+      });
+    });
+    return roles;
   }
 
   function renderAssistantTurn(msg) {
@@ -4436,17 +5045,24 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const failed = msg.failed || [];
     const secs = msg.elapsedSec || 1;
     const turnsUsed = completed.reduce((acc, j) => acc + (j.tool_turns || 0), 0);
-    const stepTxt = turnsUsed > 0 ? " · " + turnsUsed + " steps" : "";
+    const stepLog = Array.isArray(msg.stepLog) ? msg.stepLog : [];
+    const stepCount = Math.max(turnsUsed, stepLog.length);
+    const stepTxt = stepCount > 0 ? " · " + stepCount + " steps" : "";
+    const roleChips = extractRoleChipsFromSteps(stepLog, Boolean(msg.isOrchestrator));
+    const chipsHtml = roleChips.length > 0
+      ? '<span class="role-chips">' + roleChips.map((r) => '<span class="role-chip ' + escHtml(r) + '">' + escHtml(r) + "</span>").join("") + "</span>"
+      : "";
 
     const toggle = document.createElement("div");
     toggle.className = "worked-toggle";
-    toggle.textContent = "Worked " + secs + "s" + stepTxt + " ▸";
+    toggle.innerHTML = '<span>Worked ' + secs + "s" + escHtml(stepTxt) + "</span>" + chipsHtml + ' <span class="wt-chev">▸</span>';
 
     const details = document.createElement("div");
     details.className = "worked-details";
     toggle.onclick = () => {
       const open = details.classList.toggle("open");
-      toggle.textContent = "Worked " + secs + "s" + stepTxt + (open ? " ▾" : " ▸");
+      const c = toggle.querySelector(".wt-chev");
+      if (c) c.textContent = open ? "▾" : "▸";
     };
 
     completed.forEach((job) => {
@@ -4457,6 +5073,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       wRow.innerHTML = '<span><span class="badge ok">DONE</span> ' + escHtml((job.task_name || "Agent") + slot + vStatus) + "</span>";
       details.appendChild(wRow);
     });
+    if (stepLog.length > 0) {
+      stepLog.forEach((st) => {
+        const sl = document.createElement("div");
+        sl.className = "step-log-line";
+        sl.textContent = "✓ " + st.detail;
+        details.appendChild(sl);
+      });
+    }
     failed.forEach((job) => {
       const wRow = document.createElement("div");
       wRow.className = "worker-row";
@@ -4532,12 +5156,28 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       mdContainer.innerHTML = "<p>Done.</p>";
     }
 
-    mdContainer.querySelectorAll(".copy-btn").forEach((btn) => {
+    mdContainer.querySelectorAll("[data-code-b64]").forEach((btn) => {
       btn.onclick = () => {
         const b64 = btn.getAttribute("data-code-b64") || "";
         vscode.postMessage({ type: "copyCode", code: decodeURIComponent(escape(atob(b64))) });
         btn.textContent = "Copied";
         setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+      };
+    });
+    mdContainer.querySelectorAll("[data-apply-b64]").forEach((btn) => {
+      btn.onclick = () => {
+        const b64 = btn.getAttribute("data-apply-b64") || "";
+        vscode.postMessage({ type: "applyCodeToEditor", code: decodeURIComponent(escape(atob(b64))) });
+        btn.textContent = "Applied";
+        setTimeout(() => { btn.textContent = "Apply"; }, 1400);
+      };
+    });
+    mdContainer.querySelectorAll("[data-run-b64]").forEach((btn) => {
+      btn.onclick = () => {
+        const b64 = btn.getAttribute("data-run-b64") || "";
+        vscode.postMessage({ type: "runCodeInTerminal", code: decodeURIComponent(escape(atob(b64))) });
+        btn.textContent = "Running";
+        setTimeout(() => { btn.textContent = "Run"; }, 1400);
       };
     });
     mdContainer.querySelectorAll("[data-open-file]").forEach((lnk) => {
@@ -4839,6 +5479,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           if (typeof msg.caps.smart_quota_routing === "boolean") {
             syncSmartQuotaUi(msg.caps.smart_quota_routing);
           }
+          if (typeof msg.caps.quota_auto_reset_tracker === "boolean") {
+            quotaAutoResetEnabled = msg.caps.quota_auto_reset_tracker;
+          }
           syncControlLabels();
           syncOrchSummaryBadges();
         }
@@ -4882,13 +5525,30 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           historyDrawer.appendChild(row);
         });
       }
+    } else if (msg.type === "uiPrefs") {
+      applyUiPrefs(msg.prefs || {});
+    } else if (msg.type === "singleFileReverted") {
+      if (msg.ok && msg.path) {
+        sessionDiffsMap.delete(msg.path);
+        renderReviewChangesBar();
+      }
     } else if (msg.type === "hydrateConversation") {
       convTitleEl.textContent = msg.title || "";
       messagesEl.innerHTML = "";
+      sessionDiffsMap.clear();
       (msg.messages || []).forEach((m) => {
         if (m.kind === "user") renderUserMessage(m);
-        else if (m.kind === "assistant") renderAssistantTurn(m);
+        else if (m.kind === "assistant") {
+          renderAssistantTurn(m);
+          if (Array.isArray(m.fileDiffs)) ingestTurnDiffs(m.fileDiffs);
+        }
       });
+      renderReviewChangesBar();
+      if (typeof msg.prefillPrompt === "string") {
+        promptEl.value = msg.prefillPrompt;
+        promptEl.focus();
+        updateActionBtnState();
+      }
       scrollBottom();
     } else if (msg.type === "attachedFiles") {
       const files = msg.files || [];
@@ -4918,6 +5578,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     } else if (msg.type === "resetChat") {
       promptQueue = [];
       renderQueueTray();
+      sessionDiffsMap.clear();
+      renderReviewChangesBar();
       convTitleEl.textContent = "";
       messagesEl.innerHTML =
         '<div id="welcome" class="welcome">' +
@@ -4963,6 +5625,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       clearLiveTimeline(true);
       setBusy(false);
       renderAssistantTurn(msg);
+      if (Array.isArray(msg.fileDiffs) && msg.fileDiffs.length > 0) {
+        ingestTurnDiffs(msg.fileDiffs);
+      }
       if (msg.sessionContext && typeof msg.sessionContext.context_percent === "number") {
         syncContextUi(msg.sessionContext.context_percent);
         if (msg.sessionContext.auto_compacted) {

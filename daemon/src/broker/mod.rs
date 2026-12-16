@@ -222,7 +222,10 @@ struct QueuedJobMeta {
     is_orchestrator: bool,
     model_override: Option<String>,
     spawn_depth: u8,
+    role_badge: String,
+    failed_slots: HashSet<String>,
     sub_applied_files: Vec<String>,
+    sub_backup_ids: Vec<String>,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
@@ -705,6 +708,7 @@ impl Broker {
             master_switch: sys.master_switch,
             auto_mcp_delegation: sys.auto_mcp_delegation,
             smart_quota_routing: sys.smart_quota_routing,
+            quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             load_balancing_mode: sys.load_balancing_mode,
             worker_write_mode: sys.worker_write_mode,
             hide_chrome_windows: sys.hide_chrome_windows,
@@ -911,6 +915,7 @@ impl Broker {
                 error_code: None,
                 applied_files: Vec::new(),
                 backup_id: None,
+                backup_ids: Vec::new(),
                 verify_status: None,
                 tool_turns: 0,
                 summary_preview: None,
@@ -1073,7 +1078,18 @@ impl Broker {
                             .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s))
                             .map(str::to_string),
                         spawn_depth: spec.spawn_depth,
+                        role_badge: spec.role_badge.clone().unwrap_or_else(|| {
+                            if spec.is_orchestrator {
+                                "Lead".to_string()
+                            } else if spec.session_key.is_some() {
+                                "Agent".to_string()
+                            } else {
+                                "Worker".to_string()
+                            }
+                        }),
+                        failed_slots: HashSet::new(),
                         sub_applied_files: Vec::new(),
+                        sub_backup_ids: Vec::new(),
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -1333,6 +1349,8 @@ impl Broker {
                         if let Some(slot) = state.slots.get_mut(&slot_id) {
                             if slot.active_job_id.as_deref() == Some(jid.as_str()) {
                                 slot.active_job_id = None;
+                                slot.active_role_label = None;
+                                slot.active_job_started_at = None;
                                 if slot.state == SlotState::Busy {
                                     slot.state = SlotState::Idle;
                                     slot.idle_since = Some(Utc::now());
@@ -1498,6 +1516,95 @@ impl Broker {
         started
     }
 
+    /// C2: Background pre-warming for Orchestrator mode — wakes/prepares up to `max_standby`
+    /// standby Chrome profiles onto `worker_model` while Lead Orchestrator is planning Turn 0!
+    pub async fn prewarm_worker_standby(self: &Arc<Self>, max_standby: usize, worker_model: String) {
+        let cfg = self.config.get();
+        if !cfg.system.master_switch || max_standby == 0 {
+            return;
+        }
+        let launcher = self.current_launcher();
+        let allow_auto = cfg.system.auto_launch_chrome && launcher.can_launch();
+        let gmode = cfg.system.gemini_session_mode.as_str().to_string();
+        let mut idle_to_sync: Vec<String> = Vec::new();
+        let mut wakes: Vec<(String, String)> = Vec::new();
+        let mut launches: Vec<SlotRuntime> = Vec::new();
+
+        {
+            let mut guard = self.state.lock().await;
+            let pinned: HashSet<String> = guard
+                .pinned_sessions
+                .values()
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let mut candidates: Vec<(String, u8, i32)> = guard
+                .slots
+                .values()
+                .filter(|s| {
+                    s.enabled
+                        && !pinned.contains(&s.slot_id)
+                        && matches!(s.state, SlotState::Idle | SlotState::Hibernated | SlotState::Offline)
+                })
+                .map(|s| {
+                    let tier = match s.state {
+                        SlotState::Idle => 0u8,
+                        SlotState::Hibernated => 1u8,
+                        _ => 2u8,
+                    };
+                    let pct = s
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.remaining_percent)
+                        .unwrap_or(50.0)
+                        .round() as i32;
+                    (s.slot_id.clone(), tier, pct)
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+            let mut count = 0usize;
+            for (sid, _, _) in candidates {
+                if count >= max_standby {
+                    break;
+                }
+                if let Some(slot) = guard.slots.get_mut(&sid) {
+                    match slot.state {
+                        SlotState::Idle => {
+                            if !cfg.system.manual_slot_models {
+                                idle_to_sync.push(slot.slot_id.clone());
+                            }
+                            count += 1;
+                        }
+                        SlotState::Hibernated => {
+                            slot.state = SlotState::Waking;
+                            wakes.push((slot.slot_id.clone(), slot.target_url.clone()));
+                            count += 1;
+                        }
+                        SlotState::Offline if allow_auto => {
+                            slot.state = SlotState::Waking;
+                            slot.last_heartbeat = Some(Utc::now());
+                            launches.push(slot.clone());
+                            count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        for sid in idle_to_sync {
+            let _ = self.transport.send_set_model(&sid, &worker_model, Some(&gmode)).await;
+        }
+        for (sid, url) in wakes {
+            let _ = self.transport.send_wake_tab(&sid, &url).await;
+        }
+        for snap in launches {
+            let l = Arc::clone(&launcher);
+            tokio::spawn(async move {
+                let _ = l.launch_slot(&snap).await;
+            });
+        }
+    }
+
     pub async fn set_runtime_settings(
         self: &Arc<Self>,
         selected_model: Option<String>,
@@ -1505,6 +1612,7 @@ impl Broker {
         gemini_mode: Option<String>,
         hide_chrome_windows: Option<bool>,
         smart_quota_routing: Option<bool>,
+        quota_auto_reset_tracker: Option<bool>,
         orchestrator_model: Option<String>,
         orchestrator_effort: Option<String>,
         worker_model: Option<String>,
@@ -1571,6 +1679,9 @@ impl Broker {
         if let Some(sqr) = smart_quota_routing {
             sys.smart_quota_routing = sqr;
         }
+        if let Some(qar) = quota_auto_reset_tracker {
+            sys.quota_auto_reset_tracker = qar;
+        }
 
         // Persist atomically to system.toml so file hot-reload NEVER reverts VS Code / MCP model changes!
         let snapshot = self.config.save_system(sys).map_err(|e| e.to_string())?;
@@ -1593,6 +1704,7 @@ impl Broker {
             "slot_models": snapshot.system.slot_models,
             "hide_chrome_windows": snapshot.system.hide_chrome_windows,
             "smart_quota_routing": snapshot.system.smart_quota_routing,
+            "quota_auto_reset_tracker": snapshot.system.quota_auto_reset_tracker,
         }))
     }
 
@@ -1730,7 +1842,10 @@ impl Broker {
                     let existing = guard.pinned_sessions.get(skey).cloned();
                     let valid_existing = existing.and_then(|(sid, started)| {
                         guard.slots.get(&sid).and_then(|s| {
-                            if s.enabled && s.state != SlotState::Quarantined {
+                            if s.enabled
+                                && s.state != SlotState::Quarantined
+                                && !meta.failed_slots.contains(&sid)
+                            {
                                 Some((sid, started))
                             } else {
                                 None
@@ -1751,11 +1866,25 @@ impl Broker {
                             guard
                                 .slots
                                 .values()
-                                .filter(|s| !other_reserved.contains(&s.slot_id)),
+                                .filter(|s| {
+                                    !other_reserved.contains(&s.slot_id)
+                                        && !meta.failed_slots.contains(&s.slot_id)
+                                }),
                             &env.role_required,
                             cfg.system.load_balancing_mode,
                             allow_auto_launch,
                         )
+                        .or_else(|| {
+                            select_fair_slot(
+                                guard
+                                    .slots
+                                    .values()
+                                    .filter(|s| !other_reserved.contains(&s.slot_id)),
+                                &env.role_required,
+                                cfg.system.load_balancing_mode,
+                                allow_auto_launch,
+                            )
+                        })
                         .or_else(|| {
                             select_fair_slot(
                                 guard.slots.values(),
@@ -1786,13 +1915,20 @@ impl Broker {
                     let has_non_reserved = guard
                         .slots
                         .values()
-                        .any(|s| s.enabled && !reserved.contains(&s.slot_id));
+                        .any(|s| {
+                            s.enabled
+                                && !reserved.contains(&s.slot_id)
+                                && !meta.failed_slots.contains(&s.slot_id)
+                        });
                     if has_non_reserved {
                         select_fair_slot(
                             guard
                                 .slots
                                 .values()
-                                .filter(|s| !reserved.contains(&s.slot_id)),
+                                .filter(|s| {
+                                    !reserved.contains(&s.slot_id)
+                                        && !meta.failed_slots.contains(&s.slot_id)
+                                }),
                             &env.role_required,
                             cfg.system.load_balancing_mode,
                             allow_auto_launch,
@@ -1800,11 +1936,22 @@ impl Broker {
                         .map(|s| s.slot_id.clone())
                     } else {
                         select_fair_slot(
-                            guard.slots.values(),
+                            guard
+                                .slots
+                                .values()
+                                .filter(|s| !meta.failed_slots.contains(&s.slot_id)),
                             &env.role_required,
                             cfg.system.load_balancing_mode,
                             allow_auto_launch,
                         )
+                        .or_else(|| {
+                            select_fair_slot(
+                                guard.slots.values(),
+                                &env.role_required,
+                                cfg.system.load_balancing_mode,
+                                allow_auto_launch,
+                            )
+                        })
                         .map(|s| s.slot_id.clone())
                     }
                 };
@@ -1969,10 +2116,17 @@ impl Broker {
                         }
                         let selected_model = (!crate::config::SystemConfig::is_follow_policy_value(&eff_model))
                             .then_some(eff_model);
+                        let hud_label = format!(
+                            "{} · {}",
+                            meta.role_badge,
+                            selected_model.as_deref().unwrap_or("Auto")
+                        );
                         let target_url = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Busy;
                             slot.active_job_id = Some(jid.clone());
+                            slot.active_role_label = Some(hud_label);
+                            slot.active_job_started_at = Some(Utc::now());
                             slot.idle_since = None;
                             slot.last_heartbeat = Some(Utc::now());
                             slot.jobs_dispatched = slot.jobs_dispatched.saturating_add(1);
@@ -2133,6 +2287,8 @@ impl Broker {
                             if let Some(slot) = guard.slots.get_mut(&payload.slot_id) {
                                 if slot.active_job_id.as_deref() == Some(jid.as_str()) {
                                     slot.active_job_id = None;
+                                    slot.active_role_label = None;
+                                    slot.active_job_started_at = None;
                                     if slot.state == SlotState::Busy {
                                         slot.state = SlotState::Idle;
                                         slot.idle_since = Some(Utc::now());
@@ -2178,6 +2334,16 @@ impl Broker {
                         )
                         .await;
                 } else {
+                    // C2: While Lead Orchestrator plans Turn 0, silently pre-warm up to 2 standby profiles
+                    // onto `worker_model` (e.g. 4 Hydrogen) so <spawn_worker> starts with ~0s cold latency!
+                    if payload.is_orchestrator {
+                        let prewarm_broker = Arc::clone(&broker);
+                        let wm = broker.config.get().system.effective_worker_model();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                            prewarm_broker.prewarm_worker_standby(2, wm).await;
+                        });
+                    }
                     let mut guard = broker.state.lock().await;
                     let jd = guard
                         .job_meta
@@ -2516,6 +2682,9 @@ impl Broker {
                                                     let mut g = self.state.lock().await;
                                                     if let Some(m) = g.job_meta.get_mut(job_id) {
                                                         m.sub_applied_files.extend(badges.iter().cloned());
+                                                        if !rep.backup_id.is_empty() && !m.sub_backup_ids.contains(&rep.backup_id) {
+                                                            m.sub_backup_ids.push(rep.backup_id.clone());
+                                                        }
                                                     }
                                                 }
                                                 combined_ops_note = format!(
@@ -2725,6 +2894,7 @@ impl Broker {
                                         is_orchestrator: false,
                                         model_override: capped_model,
                                         spawn_depth: meta.spawn_depth.saturating_add(1),
+                                        role_badge: Some(norm_role.clone()),
                                     };
                                     prepared_subs.push((wname, norm_role, display_m, spec));
                                 }
@@ -2804,6 +2974,7 @@ impl Broker {
                                                 let mut sub_out =
                                                     String::from("\n[SUB-WORKER RESULTS]\n");
                                                 let mut all_sub_files: Vec<String> = Vec::new();
+                                                let mut all_sub_backups: Vec<String> = Vec::new();
                                                 for (idx, sid_job) in sub_ids.iter().enumerate() {
                                                     let wname = sub_names
                                                         .get(idx)
@@ -2817,6 +2988,16 @@ impl Broker {
                                                         all_sub_files.extend(
                                                             env.applied_files.iter().cloned(),
                                                         );
+                                                        for bid in &env.backup_ids {
+                                                            if !bid.is_empty() && !all_sub_backups.contains(bid) {
+                                                                all_sub_backups.push(bid.clone());
+                                                            }
+                                                        }
+                                                        if let Some(ref bid) = env.backup_id {
+                                                            if !bid.is_empty() && !all_sub_backups.contains(bid) {
+                                                                all_sub_backups.push(bid.clone());
+                                                            }
+                                                        }
                                                         let full_art = std::fs::read_to_string(
                                                             &env.output_ref,
                                                         )
@@ -2849,10 +3030,15 @@ impl Broker {
                                                         ));
                                                     }
                                                 }
-                                                if !all_sub_files.is_empty() {
+                                                if !all_sub_files.is_empty() || !all_sub_backups.is_empty() {
                                                     let mut g = self.state.lock().await;
                                                     if let Some(m) = g.job_meta.get_mut(job_id) {
                                                         m.sub_applied_files.extend(all_sub_files);
+                                                        for bid in all_sub_backups {
+                                                            if !m.sub_backup_ids.contains(&bid) {
+                                                                m.sub_backup_ids.push(bid);
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 let _ = self.events_tx.send(BrokerEvent::JobProgress {
@@ -3191,11 +3377,16 @@ impl Broker {
                 let mut auto_compact_ws: Option<PathBuf> = None;
                 {
                     let mut guard = self.state.lock().await;
-                    let sub_files = guard
+                    let (sub_files, mut all_backup_ids) = guard
                         .job_meta
                         .get(job_id)
-                        .map(|m| m.sub_applied_files.clone())
+                        .map(|m| (m.sub_applied_files.clone(), m.sub_backup_ids.clone()))
                         .unwrap_or_default();
+                    if let Some(ref bid) = backup_id {
+                        if !bid.is_empty() && !all_backup_ids.contains(bid) {
+                            all_backup_ids.push(bid.clone());
+                        }
+                    }
                     persistent_session_key = guard
                         .job_meta
                         .get(job_id)
@@ -3272,7 +3463,8 @@ impl Broker {
                         job.checksum_sha256 = Some(out.checksum_sha256);
                         job.error_code = None;
                         job.applied_files = applied_badges;
-                        job.backup_id = backup_id;
+                        job.backup_id = backup_id.or_else(|| all_backup_ids.last().cloned());
+                        job.backup_ids = all_backup_ids;
                         job.verify_status = verify_status;
                         if !preview.is_empty() {
                             job.summary_preview = Some(preview);
@@ -3283,6 +3475,8 @@ impl Broker {
                     let default_limit = self.config.get().system.default_slot_quota_limit;
                     if let Some(slot) = guard.slots.get_mut(slot_id) {
                         slot.active_job_id = None;
+                        slot.active_role_label = None;
+                        slot.active_job_started_at = None;
                         if slot.state != SlotState::Quarantined {
                             if persistent_session_key.is_some() && !should_auto_compact_now {
                                 // Persistent Lead Orchestrator: keep Gemini conversation ALIVE!
@@ -3417,6 +3611,85 @@ impl Broker {
         Ok(restored)
     }
 
+    pub async fn rollback_checkpoint(
+        self: &Arc<Self>,
+        workspace_root: Option<PathBuf>,
+        job_id: Option<&str>,
+        backup_ids: &[String],
+        file_path: Option<&str>,
+    ) -> Result<Vec<String>, BrokerError> {
+        let ws = if let Some(w) = workspace_root {
+            w
+        } else if let Some(jid) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let guard = self.state.lock().await;
+            guard
+                .job_meta
+                .get(jid)
+                .map(|m| m.workspace_root.clone())
+                .unwrap_or_else(|| self.packager.workspace_root().to_path_buf())
+        } else {
+            self.packager.workspace_root().to_path_buf()
+        };
+
+        if let Some(rel) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let target_bid = backup_ids
+                .first()
+                .map(String::as_str)
+                .or(job_id)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| BrokerError::InvalidRequest("backup_id or job_id required for single-file revert".into()))?;
+            let item = crud::rollback_single_file(&ws, target_bid, rel)
+                .map_err(BrokerError::InvalidRequest)?;
+            return Ok(vec![item]);
+        }
+
+        let mut chain: Vec<String> = backup_ids.to_vec();
+        if let Some(jid) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let extra = {
+                let guard = self.state.lock().await;
+                guard
+                    .jobs
+                    .get(jid)
+                    .map(|j| j.backup_ids.clone())
+                    .unwrap_or_default()
+            };
+            for bid in extra {
+                if !chain.contains(&bid) {
+                    chain.push(bid);
+                }
+            }
+            if !chain.contains(&jid.to_string()) {
+                chain.push(jid.to_string());
+            }
+        }
+        if chain.is_empty() {
+            return Err(BrokerError::InvalidRequest("no job_id or backup_ids provided for rollback".into()));
+        }
+        let restored = crud::rollback_backup_chain(&ws, &chain).map_err(BrokerError::InvalidRequest)?;
+        if let Some(jid) = job_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut guard = self.state.lock().await;
+            let jd = guard.job_meta.get(jid).map(|m| m.job_dir.clone());
+            if let Some(job) = guard.jobs.get_mut(jid) {
+                job.verify_status = Some("ROLLED_BACK".to_string());
+                job.updated_at = Utc::now();
+                if let Some(job_dir) = jd {
+                    let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                }
+            }
+        }
+        Ok(restored)
+    }
+
+    pub async fn inspect_job_diffs(
+        self: &Arc<Self>,
+        workspace_root: Option<PathBuf>,
+        backup_ids: &[String],
+    ) -> Vec<crud::BackupDiffEntry> {
+        let ws = workspace_root.unwrap_or_else(|| self.packager.workspace_root().to_path_buf());
+        crud::inspect_backup_diffs(&ws, backup_ids)
+    }
+
     async fn finish_job_with_error(
         self: &Arc<Self>,
         slot_id: &str,
@@ -3428,6 +3701,8 @@ impl Broker {
             let mut guard = self.state.lock().await;
             if let Some(slot) = guard.slots.get_mut(slot_id) {
                 slot.active_job_id = None;
+                slot.active_role_label = None;
+                slot.active_job_started_at = None;
                 if slot.state != SlotState::Quarantined {
                     slot.state = SlotState::Recycling;
                 }
@@ -3652,11 +3927,34 @@ impl Broker {
             }
             if job.attempt < job.max_retries {
                 let state = &mut *guard;
+                let prev_slot = job.assigned_slot_id.clone();
+                let mut sess_for_event: Option<String> = None;
                 let jd = state
                     .job_meta
-                    .get(job_id)
-                    .map(|m| m.job_dir.clone())
+                    .get_mut(job_id)
+                    .map(|m| {
+                        // C3: Cross-profile Auto-Failover — remember the failing slot so the scheduler
+                        // routes this retry onto a DIFFERENT healthy Chrome profile!
+                        if let Some(ref ps) = prev_slot {
+                            m.failed_slots.insert(ps.clone());
+                        }
+                        sess_for_event = m.session_id.clone();
+                        m.job_dir.clone()
+                    })
                     .unwrap_or_else(|| self.packager.job_dir(job_id));
+                if let Some(ref ps) = prev_slot {
+                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                        job_id: job_id.to_string(),
+                        session_id: sess_for_event,
+                        stage: "failover".into(),
+                        detail: format!(
+                            "Auto-failover: slot {ps} failed ({}) — re-routing to another healthy profile (attempt {}/{})",
+                            error_code.as_deref().unwrap_or("TRANSIENT"),
+                            job.attempt + 1,
+                            job.max_retries
+                        ),
+                    });
+                }
                 if let Some(j) = state.jobs.get_mut(job_id) {
                     j.attempt += 1;
                     j.assigned_slot_id = None;
@@ -3882,6 +4180,24 @@ impl Broker {
                             slot.state = SlotState::Hibernated;
                             slot.idle_since = None;
                             to_hibernate.push(slot.slot_id.clone());
+                        }
+                    }
+                }
+            }
+            // C5 (Optional): Auto-restore Exhausted / Auto-Fallback slots once their reset window has elapsed
+            if self.config.get().system.quota_auto_reset_tracker {
+                for slot in guard.slots.values_mut() {
+                    if let Some(q) = slot.quota.as_mut() {
+                        if q.status == QuotaStatus::Exhausted {
+                            if let Some(ref rst) = q.reset_at {
+                                if is_quota_reset_elapsed(rst, q.updated_at, now) {
+                                    q.status = QuotaStatus::Ok;
+                                    q.remaining_percent = Some(100.0);
+                                    q.reset_at = None;
+                                    q.raw_label = Some("auto_reset_restored".to_string());
+                                    q.updated_at = now;
+                                }
+                            }
                         }
                     }
                 }
@@ -4452,6 +4768,51 @@ fn cap_subworker_model(
         ));
     }
     None
+}
+
+/// C5 (Optional): Checks whether a reported quota reset timestamp/duration has elapsed since `updated_at`.
+fn is_quota_reset_elapsed(
+    reset_raw: &str,
+    updated_at: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let clean = reset_raw.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(clean) {
+        return now >= dt.with_timezone(&Utc);
+    }
+    let lower = clean.to_ascii_lowercase();
+    let elapsed_secs = (now - updated_at).num_seconds();
+    // Handle relative forms like "30 minutes", "2 hours", "45m", "1h 30m", "2 giờ", "30 phút"
+    let mut total_wait_secs: i64 = 0;
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some(num_s) = tok.strip_suffix('h') {
+            if let Ok(v) = num_s.parse::<i64>() {
+                total_wait_secs += v * 3600;
+            }
+        } else if let Some(num_s) = tok.strip_suffix('m') {
+            if let Ok(v) = num_s.parse::<i64>() {
+                total_wait_secs += v * 60;
+            }
+        } else if let Ok(v) = tok.parse::<i64>() {
+            if let Some(unit) = tokens.get(i + 1) {
+                if unit.starts_with("hour") || unit.starts_with("hr") || *unit == "giờ" || *unit == "gio" {
+                    total_wait_secs += v * 3600;
+                    i += 1;
+                } else if unit.starts_with("min") || *unit == "phút" || *unit == "phut" {
+                    total_wait_secs += v * 60;
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    total_wait_secs > 0 && elapsed_secs >= total_wait_secs
 }
 
 /// Detects vanilla chatbot refusals where Gemini forgot it has OrbitAgents local file tools.

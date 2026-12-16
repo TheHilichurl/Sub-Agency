@@ -162,6 +162,8 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
             .unwrap_or_else(|| "https://example.invalid/worker".to_string()),
         state: SlotState::Offline,
         active_job_id: None,
+        active_role_label: None,
+        active_job_started_at: None,
         tab_id: None,
         heap_mb: None,
         browser_pid: None,

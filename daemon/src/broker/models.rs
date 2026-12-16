@@ -92,6 +92,8 @@ pub struct Envelope {
     #[serde(default)]
     pub backup_id: Option<String>,
     #[serde(default)]
+    pub backup_ids: Vec<String>,
+    #[serde(default)]
     pub verify_status: Option<String>,
     #[serde(default)]
     pub tool_turns: u32,
@@ -179,6 +181,10 @@ pub struct SlotRuntime {
     pub target_url: String,
     pub state: SlotState,
     pub active_job_id: Option<String>,
+    #[serde(default)]
+    pub active_role_label: Option<String>,
+    #[serde(default)]
+    pub active_job_started_at: Option<DateTime<Utc>>,
     pub tab_id: Option<i64>,
     pub heap_mb: Option<f64>,
     pub browser_pid: Option<u32>,
@@ -254,6 +260,8 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub smart_quota_routing: bool,
     #[serde(default)]
+    pub quota_auto_reset_tracker: bool,
+    #[serde(default)]
     pub load_balancing_mode: LoadBalancingMode,
     #[serde(default)]
     pub worker_write_mode: WorkerWriteMode,
@@ -323,6 +331,8 @@ pub struct DispatchTaskSpec {
     pub model_override: Option<String>,
     #[serde(default)]
     pub spawn_depth: u8,
+    #[serde(default)]
+    pub role_badge: Option<String>,
 }
 
 impl From<DispatchTaskInput> for DispatchTaskSpec {
@@ -336,6 +346,7 @@ impl From<DispatchTaskInput> for DispatchTaskSpec {
             is_orchestrator: false,
             model_override: None,
             spawn_depth: 0,
+            role_badge: None,
         }
     }
 }

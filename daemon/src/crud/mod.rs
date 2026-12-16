@@ -1605,6 +1605,203 @@ pub fn rollback_backup(workspace_root: &Path, job_id: &str) -> Result<Vec<String
     Ok(restored)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupDiffEntry {
+    pub path: String,
+    pub op: String,
+    pub backup_id: String,
+    pub backup_file_abs: Option<String>,
+    pub current_file_abs: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+}
+
+fn count_line_delta(old_bytes: &[u8], new_bytes: &[u8]) -> (usize, usize) {
+    let old_str = String::from_utf8_lossy(old_bytes);
+    let new_str = String::from_utf8_lossy(new_bytes);
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    let new_lines: Vec<&str> = new_str.lines().collect();
+    let mut old_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for l in &old_lines {
+        *old_counts.entry(*l).or_insert(0) += 1;
+    }
+    let mut common = 0usize;
+    for l in &new_lines {
+        if let Some(c) = old_counts.get_mut(*l) {
+            if *c > 0 {
+                *c -= 1;
+                common += 1;
+            }
+        }
+    }
+    (
+        new_lines.len().saturating_sub(common),
+        old_lines.len().saturating_sub(common),
+    )
+}
+
+/// Rolls back multiple backup IDs in strict reverse chronological (LIFO) order for Undo-to-this-point checkpoints.
+pub fn rollback_backup_chain(
+    workspace_root: &Path,
+    backup_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let mut all_restored = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for bid in backup_ids.iter().rev() {
+        let clean = bid.trim();
+        if clean.is_empty() || !seen.insert(clean.to_string()) {
+            continue;
+        }
+        match rollback_backup(workspace_root, clean) {
+            Ok(files) => all_restored.extend(files),
+            Err(_) => {
+                // Skip jobs in the chain that didn't mutate files (no backup manifest)
+            }
+        }
+    }
+    Ok(all_restored)
+}
+
+/// Reverts a single file from a specific backup manifest (A1 per-file Revert).
+pub fn rollback_single_file(
+    workspace_root: &Path,
+    backup_id: &str,
+    rel_raw: &str,
+) -> Result<String, String> {
+    let rel = normalize_rel_path(rel_raw, false)?;
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let backup_dir = canon_ws
+        .join("agent-workspace")
+        .join("backups")
+        .join(backup_id.trim());
+    let manifest_path = backup_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(format!("no backup manifest found for '{backup_id}'"));
+    }
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read backup manifest: {e}"))?;
+    let manifest: BackupManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt backup manifest: {e}"))?;
+
+    if manifest
+        .created_paths
+        .iter()
+        .any(|p| normalize_rel_path(p, false).ok().as_deref() == Some(rel.as_str()))
+    {
+        let target = canon_ws.join(&rel);
+        if target.is_file() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("failed to remove created file '{rel}': {e}"))?;
+        }
+        return Ok(format!("- {rel}"));
+    }
+
+    let files_dir = backup_dir.join("files");
+    if let Some(entry) = manifest.entries.iter().find(|e| e.rel_path == rel && e.existed) {
+        if let Some(b_rel) = &entry.backup_rel {
+            let src = files_dir.join(b_rel);
+            let dst = canon_ws.join(&rel);
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to recreate parent for '{rel}': {e}"))?;
+                }
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| format!("failed to restore '{rel}': {e}"))?;
+                return Ok(format!("~ {rel}"));
+            }
+        }
+    }
+    Err(format!("file '{rel}' not found in backup '{backup_id}'"))
+}
+
+/// Inspects pre-edit backup snapshots vs current files across one or more backup IDs for VS Code Native Diff Editor.
+pub fn inspect_backup_diffs(
+    workspace_root: &Path,
+    backup_ids: &[String],
+) -> Vec<BackupDiffEntry> {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut by_path: std::collections::BTreeMap<String, BackupDiffEntry> =
+        std::collections::BTreeMap::new();
+
+    for bid in backup_ids {
+        let clean = bid.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let backup_dir = canon_ws
+            .join("agent-workspace")
+            .join("backups")
+            .join(clean);
+        let manifest_path = backup_dir.join("manifest.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<BackupManifest>(&raw) else {
+            continue;
+        };
+        let files_dir = backup_dir.join("files");
+
+        for created_rel in &manifest.created_paths {
+            let Ok(rel) = normalize_rel_path(created_rel, false) else {
+                continue;
+            };
+            if by_path.contains_key(&rel) {
+                continue;
+            }
+            let cur_abs = canon_ws.join(&rel);
+            let cur_bytes = std::fs::read(&cur_abs).unwrap_or_default();
+            let (added, removed) = count_line_delta(&[], &cur_bytes);
+            by_path.insert(
+                rel.clone(),
+                BackupDiffEntry {
+                    path: rel,
+                    op: "created".to_string(),
+                    backup_id: clean.to_string(),
+                    backup_file_abs: None,
+                    current_file_abs: cur_abs.to_string_lossy().to_string(),
+                    added_lines: added,
+                    removed_lines: removed,
+                },
+            );
+        }
+
+        for entry in &manifest.entries {
+            if !entry.existed || by_path.contains_key(&entry.rel_path) {
+                continue;
+            }
+            let Some(b_rel) = &entry.backup_rel else {
+                continue;
+            };
+            let bak_abs = files_dir.join(b_rel);
+            if !bak_abs.is_file() {
+                continue;
+            }
+            let cur_abs = canon_ws.join(&entry.rel_path);
+            let old_bytes = std::fs::read(&bak_abs).unwrap_or_default();
+            let cur_bytes = std::fs::read(&cur_abs).unwrap_or_default();
+            let op = if cur_abs.is_file() { "modified" } else { "deleted" };
+            let (added, removed) = count_line_delta(&old_bytes, &cur_bytes);
+            by_path.insert(
+                entry.rel_path.clone(),
+                BackupDiffEntry {
+                    path: entry.rel_path.clone(),
+                    op: op.to_string(),
+                    backup_id: clean.to_string(),
+                    backup_file_abs: Some(bak_abs.to_string_lossy().to_string()),
+                    current_file_abs: cur_abs.to_string_lossy().to_string(),
+                    added_lines: added,
+                    removed_lines: removed,
+                },
+            );
+        }
+    }
+
+    by_path.into_values().collect()
+}
+
 pub fn rollback_latest_backup(
     workspace_root: &Path,
     preferred_job_id: &str,
@@ -2652,6 +2849,79 @@ fn find_workspace_files_glob(canon_ws: &Path, glob_pat: &str, max_results: usize
 }
 
 /// Streaming BufReader outline extractor (handles up to 64 MB files without loading into RAM).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistentOutlineEntry {
+    sig: String,
+    total_lines: usize,
+    file_len: u64,
+    symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistentOutlineIndex {
+    entries: std::collections::BTreeMap<String, PersistentOutlineEntry>,
+}
+
+fn format_outline_output(rel: &str, total_lines: usize, file_len: u64, symbols: &[String]) -> String {
+    if symbols.is_empty() {
+        format!(
+            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {file_len} bytes, no top-level symbols matched) ---\n"
+        )
+    } else {
+        format!(
+            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {} symbols) ---\n{}\n",
+            symbols.len(),
+            symbols.join("\n")
+        )
+    }
+}
+
+fn read_cached_outline(canon_ws: &Path, rel: &str, sig: &str) -> Option<String> {
+    let idx_path = canon_ws.join("agent-workspace").join("index.json");
+    let raw = std::fs::read_to_string(&idx_path).ok()?;
+    let idx: PersistentOutlineIndex = serde_json::from_str(&raw).ok()?;
+    let entry = idx.entries.get(rel)?;
+    if entry.sig == sig {
+        Some(format_outline_output(rel, entry.total_lines, entry.file_len, &entry.symbols))
+    } else {
+        None
+    }
+}
+
+fn write_cached_outline(
+    canon_ws: &Path,
+    rel: &str,
+    sig: String,
+    total_lines: usize,
+    file_len: u64,
+    symbols: Vec<String>,
+) {
+    let aw_dir = canon_ws.join("agent-workspace");
+    let _ = std::fs::create_dir_all(&aw_dir);
+    let idx_path = aw_dir.join("index.json");
+    let mut idx: PersistentOutlineIndex = std::fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if idx.entries.len() >= 400 && !idx.entries.contains_key(rel) {
+        if let Some(first_key) = idx.entries.keys().next().cloned() {
+            idx.entries.remove(&first_key);
+        }
+    }
+    idx.entries.insert(
+        rel.to_string(),
+        PersistentOutlineEntry {
+            sig,
+            total_lines,
+            file_len,
+            symbols,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&idx) {
+        let _ = std::fs::write(&idx_path, json);
+    }
+}
+
 fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
     use std::io::{BufRead, Read, Seek, SeekFrom};
     let rel = match normalize_rel_path(rel_raw, false) {
@@ -2671,6 +2941,12 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
             "\n--- FILE_OUTLINE '{rel}' SKIPPED: file too large ({:.1} MB > 64 MB; use <grep_search> or <read_file byte_offset=\"0\" />) ---\n",
             file_len as f64 / (1024.0 * 1024.0)
         );
+    }
+    let mtime_sig = file_mtime_sig(canon_ws, &rel);
+    if let Some(ref sig) = mtime_sig {
+        if let Some(cached) = read_cached_outline(canon_ws, &rel, sig) {
+            return cached;
+        }
     }
     let mut probe = [0u8; 512];
     let n = file.read(&mut probe).unwrap_or(0);
@@ -2736,17 +3012,11 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
             symbols.push(format!("L{total_lines}: {excerpt}"));
         }
     }
-    if symbols.is_empty() {
-        format!(
-            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {file_len} bytes, no top-level symbols matched) ---\n"
-        )
-    } else {
-        format!(
-            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {} symbols) ---\n{}\n",
-            symbols.len(),
-            symbols.join("\n")
-        )
+    let formatted = format_outline_output(&rel, total_lines, file_len, &symbols);
+    if let Some(sig) = mtime_sig {
+        write_cached_outline(canon_ws, &rel, sig, total_lines, file_len, symbols);
     }
+    formatted
 }
 
 fn append_project_memory(canon_ws: &Path, note: &str) -> String {
@@ -4267,5 +4537,56 @@ const a = 2;
         assert!(mem.contains("[WORKSPACE SKILLS"));
         assert!(mem.contains("perf-auditor"));
         assert!(mem.contains(".agent/skills/perf-auditor/SKILL.md"));
+    }
+
+    #[test]
+    fn test_v070_checkpoint_chain_single_revert_diffs_and_outline_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::write(ws.join("app.rs"), "pub fn v1() {}\n").unwrap();
+
+        // Turn 1 edit (creates helper.rs + modifies app.rs)
+        let ops1 = parse_blindbox_ops(
+            r#"
+<file_write path="app.rs" op="update">pub fn v2() {}
+pub fn extra() {}
+</file_write>
+<file_write path="helper.rs" op="create">pub fn help() {}</file_write>
+"#,
+        )
+        .unwrap();
+        let rep1 = apply_crud_ops(ws, "job_turn_1", &ops1, &["*".into()], false).unwrap();
+        assert_eq!(rep1.backup_id, "job_turn_1");
+
+        // Turn 2 edit (modifies app.rs again)
+        let ops2 = parse_blindbox_ops(
+            r#"<file_write path="app.rs" op="update">pub fn v3() {}</file_write>"#,
+        )
+        .unwrap();
+        let rep2 = apply_crud_ops(ws, "job_turn_2", &ops2, &["*".into()], false).unwrap();
+        assert_eq!(rep2.backup_id, "job_turn_2");
+
+        // A1: inspect_backup_diffs across both turns captures app.rs (earliest backup = v1) and helper.rs (created)
+        let diffs = inspect_backup_diffs(ws, &["job_turn_1".into(), "job_turn_2".into()]);
+        assert_eq!(diffs.len(), 2);
+        let app_diff = diffs.iter().find(|d| d.path == "app.rs").unwrap();
+        assert_eq!(app_diff.op, "modified");
+        assert!(app_diff.backup_file_abs.is_some());
+
+        // C4: Persistent outline index builds & persists agent-workspace/index.json
+        let outline1 = extract_file_outline(ws, "app.rs");
+        assert!(outline1.contains("pub fn v3()"));
+        assert!(ws.join("agent-workspace").join("index.json").is_file());
+        let outline2 = extract_file_outline(ws, "app.rs");
+        assert_eq!(outline1, outline2);
+
+        // A1: Single-file revert on helper.rs removes only helper.rs
+        rollback_single_file(ws, "job_turn_1", "helper.rs").unwrap();
+        assert!(!ws.join("helper.rs").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("app.rs")).unwrap(), "pub fn v3() {}");
+
+        // C1: Multi-turn LIFO checkpoint chain rollback restores app.rs all the way back to v1!
+        rollback_backup_chain(ws, &["job_turn_1".into(), "job_turn_2".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("app.rs")).unwrap(), "pub fn v1() {}\n");
     }
 }
