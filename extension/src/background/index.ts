@@ -335,6 +335,14 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     }
     case "RECYCLE_TAB":
       await lifecycle.recycleTab(cmd.mode);
+      // Async background pre-warm so standby tab stays ready on its target model (~0s cold start)
+      if (activeSelectedModel && client?.getState() !== "BUSY") {
+        setTimeout(() => {
+          if (client?.getState() !== "BUSY") {
+            void ensureGeminiTabSynced(false);
+          }
+        }, 700);
+      }
       break;
     case "HIBERNATE_TAB":
       await lifecycle.hibernateTab();
@@ -498,6 +506,8 @@ async function bootstrap(): Promise<void> {
         text_preview?: string;
         thinking_chars?: number;
         total_chars?: number;
+        thinking_text?: string;
+        thinking_sec?: number;
       }) => {
         if (msg?.type === "CONTENT_KEEPALIVE") {
           if (typeof msg.diag === "string" && msg.diag.trim()) {
@@ -510,7 +520,9 @@ async function bootstrap(): Promise<void> {
             msg.job_id,
             typeof msg.text_preview === "string" ? msg.text_preview.slice(0, 4000) : "",
             typeof msg.thinking_chars === "number" ? msg.thinking_chars : 0,
-            typeof msg.total_chars === "number" ? msg.total_chars : 0
+            typeof msg.total_chars === "number" ? msg.total_chars : 0,
+            typeof msg.thinking_text === "string" ? msg.thinking_text.slice(0, 1200) : undefined,
+            typeof msg.thinking_sec === "number" ? msg.thinking_sec : undefined
           );
         }
         return false;

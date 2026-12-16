@@ -489,9 +489,19 @@ impl NativeMessagingMultiplexer {
                 text_preview,
                 thinking_chars,
                 total_chars,
+                thinking_text,
+                thinking_sec,
             } => {
                 broker
-                    .handle_stream_progress(&slot_id, &job_id, &text_preview, thinking_chars, total_chars)
+                    .handle_stream_progress(
+                        &slot_id,
+                        &job_id,
+                        &text_preview,
+                        thinking_chars,
+                        total_chars,
+                        thinking_text.as_deref(),
+                        thinking_sec,
+                    )
                     .await;
                 Ok(())
             }

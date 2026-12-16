@@ -1,4 +1,8 @@
-import { ParsedWorkerResponse, parseWorkerResponse } from "../shared/delimiter";
+import {
+  ParsedWorkerResponse,
+  parseWorkerResponse,
+  sanitizeLiveStreamPreview,
+} from "../shared/delimiter";
 import { AlertCondition, WorkerDomAdapter } from "./domAdapter";
 import type { NetTapEvent } from "./netTap";
 
@@ -112,12 +116,31 @@ export async function waitForCompletion(
   let netDone = false;
   let netText = "";
   let netThinkingChars = 0;
+  let netThinkingText = "";
+  let thinkingStartedAt = 0;
+  let thinkingEndedAt = 0;
   let netBytes = 0;
   let netEndpoint = "";
   let netLastEventAt = 0;
   let lastStreamEmitAt = 0;
   let lastStreamEmitSig = "";
   let lastRenderNudgeAt = startedAt;
+
+  const extractDomThinkingText = (): string => {
+    try {
+      const doc = adapter.getResponseContainer()?.ownerDocument;
+      if (!doc) return "";
+      const nodes = doc.querySelectorAll(
+        'model-thoughts, .thought-content, [data-test-id="thought-content"], .thoughts-content'
+      );
+      if (!nodes || nodes.length === 0) return "";
+      const last = nodes[nodes.length - 1] as HTMLElement;
+      const txt = (last?.innerText || last?.textContent || "").trim();
+      return txt.slice(0, 1200);
+    } catch {
+      return "";
+    }
+  };
 
   // Anti-Throttle Render-Nudge for hidden Chrome windows (WS_EX_LAYERED alpha=0):
   // Chromium throttles rAF & virtualized infinite-scroller on hidden tabs, leaving finished
@@ -145,23 +168,24 @@ export async function waitForCompletion(
   const emitLiveStreamPreview = (rawCandidate: string, thinkingChars: number) => {
     if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
     const now = Date.now();
-    if (now - lastStreamEmitAt < 450) return;
+    if (now - lastStreamEmitAt < 400) return;
 
-    const trimmed = rawCandidate.trim();
-    // Don't stream raw internal tool/CRUD XML tags into the user's chat bubble — show clean Markdown only!
-    let preview = "";
-    const isInternalXml = /^\s*<(?:blindbox_request|blindbox_ops|file_write|file_patch|read_file|spawn_worker)\b/i.test(
-      trimmed
-    );
-    if (!isInternalXml && trimmed.length > 0) {
-      preview = trimmed
-        .replace(/^[\s\S]*?<blindbox_out\b[^>]*>/i, "")
-        .replace(/<\/blindbox_out>[\s\S]*$/i, "")
-        .replace(/<blindbox_summary\b[\s\S]*$/i, "")
-        .trim();
+    const preview = sanitizeLiveStreamPreview(rawCandidate);
+    const thoughtText = (netThinkingText || extractDomThinkingText()).slice(0, 1200);
+    const effectiveThinkingChars = Math.max(thinkingChars, thoughtText.length);
+    if (effectiveThinkingChars > 0 && thinkingStartedAt === 0) {
+      thinkingStartedAt = startedAt;
     }
-    const sig = `${preview.length}:${thinkingChars}`;
-    if (sig === lastStreamEmitSig || (preview.length === 0 && thinkingChars === 0)) return;
+    if (preview.length > 0 && thinkingStartedAt > 0 && thinkingEndedAt === 0) {
+      thinkingEndedAt = now;
+    }
+    const thinkingSec =
+      thinkingStartedAt > 0
+        ? Math.max(1, Math.round(((thinkingEndedAt || now) - thinkingStartedAt) / 1000))
+        : 0;
+
+    const sig = `${preview.length}:${effectiveThinkingChars}:${thoughtText.length}:${thinkingSec}`;
+    if (sig === lastStreamEmitSig || (preview.length === 0 && effectiveThinkingChars === 0)) return;
     lastStreamEmitAt = now;
     lastStreamEmitSig = sig;
     try {
@@ -169,8 +193,10 @@ export async function waitForCompletion(
         type: "STREAM_PROGRESS",
         job_id: opts.jobId,
         text_preview: preview.slice(0, 4000),
-        thinking_chars: thinkingChars,
+        thinking_chars: effectiveThinkingChars,
         total_chars: preview.length,
+        thinking_text: thoughtText,
+        thinking_sec: thinkingSec,
       });
     } catch {
       // ignore if runtime unavailable
@@ -267,6 +293,11 @@ export async function waitForCompletion(
 
       if (typeof data.thinkingChars === "number" && data.thinkingChars > netThinkingChars) {
         netThinkingChars = data.thinkingChars;
+        if (thinkingStartedAt === 0) thinkingStartedAt = startedAt;
+      }
+      if (typeof data.thinkingText === "string" && data.thinkingText.length > netThinkingText.length) {
+        netThinkingText = data.thinkingText;
+        if (thinkingStartedAt === 0) thinkingStartedAt = startedAt;
       }
       if (typeof data.bytes === "number" && data.bytes > netBytes) {
         netBytes = data.bytes;

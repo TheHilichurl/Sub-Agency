@@ -81,6 +81,10 @@ pub enum ExtToDaemonMessage {
         thinking_chars: usize,
         #[serde(default)]
         total_chars: usize,
+        #[serde(default)]
+        thinking_text: Option<String>,
+        #[serde(default)]
+        thinking_sec: Option<u32>,
     },
 }
 

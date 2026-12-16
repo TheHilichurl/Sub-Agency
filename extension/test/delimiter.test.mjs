@@ -4,11 +4,12 @@ import {
   buildWorkerPrompt,
   parseWorkerResponse,
   computeSha256Hex,
+  sanitizeLiveStreamPreview,
 } from "../dist/lib/delimiter.mjs";
 
 test("buildWorkerPrompt embeds contract, job_id, nonce, and instruction body", () => {
   const prompt = buildWorkerPrompt("job_123", "bbx_deadbeef", "Analyze src/app.ts");
-  assert.ok(prompt.includes("OrbitAgents IDE Assistant (Read-Only Analysis)"));
+  assert.ok(prompt.includes("You are OrbitAgents"));
   assert.ok(prompt.includes('<blindbox_out job_id="job_123" nonce="bbx_deadbeef">'));
   assert.ok(prompt.includes('<blindbox_summary nonce="bbx_deadbeef">'));
   assert.ok(prompt.includes('<blindbox_error job_id="job_123" nonce="bbx_deadbeef" code="MISSING_CONTEXT">'));
@@ -119,7 +120,7 @@ test("buildWorkerPrompt supports autonomous CRUD mode and parses blindbox_ops / 
     crudEnabled: true,
     writeFiles: ["src/auth/**"],
   });
-  assert.ok(prompt.includes("OrbitAgents IDE Assistant (Worker Mode)"));
+  assert.ok(prompt.includes("You are OrbitAgents"));
   assert.ok(prompt.includes("src/auth/**"));
   assert.ok(prompt.includes('<blindbox_ops job_id="job_crud" nonce="bbx_crud1">'));
   assert.ok(prompt.includes('<blindbox_request job_id="job_crud" nonce="bbx_crud1">'));
@@ -483,4 +484,76 @@ test("waitForCompletion resolves instantly via Zero-Render NetTap even when DOM 
   assert.equal(res.ok, true);
   assert.equal(res.artifact, "Zero-render instant answer!");
   assert.ok(elapsed < 1500, `Expected fast zero-render resolution, took ${elapsed}ms`);
+});
+
+test("sanitizeLiveStreamPreview strips unclosed blindbox_request/ops/tool tags even after Vietnamese preamble", () => {
+  const leaked = `Kế hoạch thực hiện ngắn:
+1. Phân tích song song modskin.lua
+2. Tổng hợp báo cáo
+
+<blindbox_request job_id="job_01MA0888" nonce="bbx_41782111">
+<update_plan steps="Step 1:in_progress" />
+<file_info path="modskin.lua" />`;
+  const clean = sanitizeLiveStreamPreview(leaked);
+  assert.ok(!clean.includes("<blindbox_request"), `Leaked blindbox_request: ${clean}`);
+  assert.ok(!clean.includes("<update_plan"), `Leaked update_plan: ${clean}`);
+  assert.ok(!clean.includes("<file_info"), `Leaked file_info: ${clean}`);
+  assert.ok(clean.includes("Kế hoạch thực hiện ngắn:"));
+
+  // Pure tool call with partial tag streaming
+  assert.equal(sanitizeLiveStreamPreview('<blindbox_request job_id="j1"'), "");
+  assert.equal(sanitizeLiveStreamPreview("Hello world <blindbox_"), "Hello world");
+  assert.equal(sanitizeLiveStreamPreview("Done.<file_patch"), "Done.");
+
+  // Clean unwrap of <blindbox_out> while streaming
+  assert.equal(
+    sanitizeLiveStreamPreview(
+      '<blindbox_out job_id="j1" nonce="bbx_1">## Final Report\n- OK</blindbox_out><blindbox_summary nonce="bbx_1">- s'
+    ),
+    "## Final Report\n- OK"
+  );
+});
+
+test("NetTap v3 extracts thinkingText and double-encoded batchexecute JSON candidates", async () => {
+  const { createWrbParseState, feedWrbStreamChunk, flushWrbStream } = await import("../dist/lib/netTap.mjs");
+  const st = createWrbParseState();
+  const deepInner = JSON.stringify([
+    null,
+    null,
+    null,
+    null,
+    [
+      [
+        "rc_deep01",
+        ["Decoded double-encoded Gemini 4 output"],
+        ...new Array(35).fill(null),
+        [["Inspecting modskin.lua outline first", "Then checking memory leaks"]],
+      ],
+    ],
+  ]);
+  // Outer Gemini 4 RPC array where inner payload is double-encoded inside an array
+  const line = JSON.stringify([["rpc", "x", [deepInner]]]) + "\n";
+  feedWrbStreamChunk(st, line);
+  flushWrbStream(st);
+  assert.equal(st.bestText, "Decoded double-encoded Gemini 4 output");
+  assert.ok(st.thinkingText.includes("Inspecting modskin.lua outline first"));
+  assert.ok(st.thinkingChars >= st.thinkingText.length);
+});
+
+test("DefaultDomAdapter ignores v0.9.0 lean user prompt & slim Turn-2+ bubbles containing example XML tags", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter } = await import("../dist/lib/domAdapter.mjs");
+
+  const userPrompt = buildWorkerPrompt("job_v090", "bbx_v090", "Check daemon/Cargo.toml");
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <main>
+        <div class="x1n2onr6">${userPrompt.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</div>
+        <div class="x1n2onr6">[REQUESTED CONTEXT]\n[T1/12 job_id="job_v090" nonce="bbx_next"] Emit &lt;blindbox_out&gt;.</div>
+      </main>
+    </body></html>`);
+
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const extracted = adapter.getLatestResponseText("bbx_v090");
+  assert.equal(extracted, "", `Expected empty response before model replies, got: ${extracted.slice(0, 120)}`);
 });

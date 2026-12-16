@@ -722,18 +722,26 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
       // Exclude any container that wraps our own injected system/user/followup prompt text
       if (
+        txt.includes("You are OrbitAgents,") ||
         txt.includes("OrbitAgents IDE Assistant (") ||
+        txt.includes("Protocol (job_id=") ||
+        txt.includes("Output format (job_id=") ||
         txt.includes("[ORBITAGENTS") ||
         txt.includes("[SYSTEM EXECUTION CONTRACT") ||
         txt.includes("[TASK INSTRUCTION]") ||
         txt.includes("[USER REQUEST]") ||
         txt.includes("[LOCAL TOOL RESULTS") ||
+        txt.includes("[REQUESTED CONTEXT]") ||
+        txt.includes("[PRE-LOADED FILE OUTLINES") ||
+        txt.includes("[REPO SYMBOL MAP]") ||
         txt.includes("[FOLLOW-UP TURN") ||
         txt.includes("[TURN ") ||
+        /\[T\d+\/\d+\s+job_id="/.test(txt) ||
         txt.includes("[NEW USER MESSAGE") ||
         txt.includes("[CRUD APPLY ERROR]") ||
         txt.includes("[AUTO-FIX ATTEMPT") ||
-        txt.includes("Output format (job_id=") ||
+        txt.includes("[AUTO-VERIFY FAILED") ||
+        txt.includes("[SELF-HEAL ") ||
         txt.includes('question="..." options="Opt A|Opt B"') ||
         txt.includes('options="Choice 1 (Recommended)|Choice 2"') ||
         txt.includes("Workflow (Antigravity Step-by-Step Protocol):") ||

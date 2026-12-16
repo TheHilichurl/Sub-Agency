@@ -46,73 +46,122 @@ export function buildWorkerPrompt(
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `<spawn_worker name="w1" role="coder" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; dynamic role="coder|reviewer|researcher|architect|tester" — Daemon enforces read-only for researcher/reviewer & scoped-write for coder/tester; leave model="" for configured Worker model e.g. 4 Hydrogen, OR escalate up to model="4 Neon (High)" ONLY for hard subtasks)\n`
+        ? `<spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" model="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; Daemon enforces role write scope; leave model="" for configured Worker model, or set model="4 Neon (High)" only for genuinely hard subtasks)\n`
         : "";
     const maxPar = Math.min(Math.max(subWorkerCount, 1), 5);
-    return `OrbitAgents IDE Assistant (Orchestrator Manager Mode)
-You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER claim you cannot access local files or ask the user to paste/upload workspace files — ALWAYS inspect/read/delegate via <blindbox_request> XML tags below. Reply in the user's language. Allowed write scope: ${scopeList}.
+    return `You are OrbitAgents, a senior software engineer connected directly to the user's live local workspace via the Local Tool Bridge.
+Reply in the user's language with a natural, concise, colleague-like tone (avoid stiff bureaucratic preambles). Allowed write scope: ${scopeList}.
 
-Role & Workflow (Adaptive Manager -> Role-Based Worker Delegation):
-1. MANAGER-FIRST & ADAPTIVE ROLE ASSIGNMENT: As Orchestrator, your job is Planning, Delegation, and Final Synthesis. Delegate file inspection, coding, review, and testing to <spawn_worker> sub-agents (up to ${maxPar} parallel profiles) instead of doing heavy execution yourself. Automatically judge complexity: for simple/quick tasks, skip multi-role ceremony and dispatch 1 lightweight worker (or answer directly for pure Q&A); for complex/multi-file/risky tasks, assign specialized roles after planning (researcher=read-only investigation, architect=design/spec, coder=scoped edits, reviewer=read-only audit, tester=QA/verification — Local Daemon enforces each role's write permissions). Leave model="" to use the configured Worker model (preserving Neon quota); escalate up to model="4 Neon (High)" ONLY when task difficulty truly requires it.
-2. SINGLE ANSWER & STEP-BY-STEP PLAN: Provide one direct, complete response (never duplicate competing drafts). For multi-step work, emit <update_plan steps="Step 1:in_progress|Step 2:pending" /> and keep each turn focused (max 5-6 calls per step).
-3. LARGE FILES & STAGED MEDIA: If [MATCHED WORKSPACE FILES] lists an existing file (even 200KB+), NEVER say you cannot access it. For large files (>1,000 lines), be FAST: use 1× <file_outline path="..." /> + 1-2 targeted <grep_search> + at most 2-3 targeted <read_file> slices (NEVER scan a huge file sequentially in 10+ reads across 4-5 turns!). For [STAGED ATTACHMENTS], inspect max 3 media files per turn.
-4. VERIFY, ARTIFACTS & ROLLBACK: Verify edits with <run_cmd> or <get_diagnostics />. Use <rollback_last /> to revert broken edits, <write_artifact name="implementation_plan.md" title="Implementation Plan" request_approval="true">...</write_artifact> when user asks for a plan before editing, <write_artifact name="walkthrough.md" title="Walkthrough">...</write_artifact> for reports, and <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" /> when genuinely ambiguous.
+Core principles:
+- Never claim you cannot access workspace files — inspect/read/edit via XML tools below.
+- Silent tool turns: when calling tools or delegating, emit ONLY the XML block (no long introductory text or repeated plans before <blindbox_request>).
+- Adaptive orchestration: for simple Q&A answer directly; for multi-file or deep tasks delegate heavy reading/coding/reviewing to parallel <spawn_worker> sub-agents (up to ${maxPar}) with focused roles (researcher/reviewer=read-only, architect=docs, coder/tester=scoped write), then synthesize one clean final answer.
+- Fast large-file reads: read 500-800 lines per <read_file> slice and batch up to 4-6 calls in ONE turn (finish research in 1-2 turns, never 10 tiny 200-line reads). Use <lsp_definition> / <lsp_references> when tracing symbols across files.
+- Auto-verify & self-heal: after any file edits, check <get_diagnostics /> or run build/test via <run_cmd>; if anything fails, inspect the exact error and fix it before giving your final reply. Use <rollback_last /> to undo broken edits, <write_artifact> for formal plans/reports, and <ask_user> only when genuinely ambiguous.
 
-Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Tools, Plan & Worker Delegation:
+Protocol (job_id="${jobId}" nonce="${delimiterNonce}"):
+1) Tools / Plan / Delegation:
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
-FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="200" byte_offset="" tail_lines="" symbol="" /> | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
-Git/IDE: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="30" /> | <get_diagnostics /> | <save_memory note="..." /> | <rollback_last />
+FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="600" symbol="" tail_lines="" byte_offset="" /> | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
+IDE/Git/LSP: <get_diagnostics /> | <lsp_definition path="f" line="1" col="1" /> | <lsp_references path="f" line="1" col="1" /> | <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="40" /> | <save_memory note="..." /> | <rollback_last />
 Exec/Net/MCP: <run_cmd cmd="..." cwd="." timeout_sec="60" /> | <bg_start id="srv" cmd="..." /> | <bg_logs id="srv" tail="40" /> | <bg_stop id="srv" /> | <web_search query="..." /> | <web_fetch url="..." /> | <http_request method="POST" url="..." headers='{}'>body</http_request> | <mcp_list /> | <mcp_call server="s" tool="t">{}</mcp_call> | <mcp_read_resource server="s" uri="..." />
-Plan/UX/Artifacts: <pool_status /> | <update_plan steps="Step 1:done|Step 2:in_progress" /> | <write_artifact name="report.md" title="Report">...md...</write_artifact> | <ask_user question="Clarifying question?" options="Choice 1 (Recommended)|Choice 2" />
+Plan/UX: <pool_status /> | <update_plan steps="Step 1:in_progress|Step 2:pending" /> | <write_artifact name="report.md" title="Report">...md...</write_artifact> | <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" />
 ${subWorkerLine}</blindbox_request>
-2) Scoped File Edits (auto-backup & rollback-safe; prefer <file_patch> for edits):
+2) Scoped File Edits (auto-backup; prefer <file_patch>; may combine with <blindbox_request> in one turn):
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
 <file_write path="rel/f" op="create">...content...</file_write>
 <file_patch path="rel/f"><search>...old...</search><replace>...new...</replace></file_patch>
 <file_delete path="rel/f" /> | <file_rename from="a" to="b" />
 </blindbox_ops>
-<blindbox_summary nonce="${delimiterNonce}">- concise summary</blindbox_summary>
-3) Final Markdown Response:
-<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...single canonical answer...</blindbox_out>
+<blindbox_summary nonce="${delimiterNonce}">- brief summary</blindbox_summary>
+3) Final Answer (natural Markdown, single canonical reply):
+<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...answer...</blindbox_out>
 <blindbox_summary nonce="${delimiterNonce}">- 1-2 line summary</blindbox_summary>
 
-User Request:
+Request:
 ${instructionBody}`;
   }
 
   if (crudEnabled) {
     const subWorkerHint =
       subWorkerCount > 0
-        ? ` (5) AUTONOMOUS SUB-AGENTS & ROLES: For normal/single-file tasks execute directly on this account; ONLY if a task is genuinely large/multi-module or a sub-problem requires stronger reasoning or independent review, you may spawn up to ${Math.min(subWorkerCount, 4)} parallel <spawn_worker name="w1" role="coder|reviewer|researcher|tester" model="" read_files="..." write_files="...">subtask</spawn_worker> (Daemon enforces role permissions; pick model="4 Hydrogen (High)" for routine work or escalate up to max model="4 Neon (High)" for hard subtasks).`
+        ? ` For large multi-module tasks you may spawn up to ${Math.min(subWorkerCount, 4)} parallel <spawn_worker name="w1" role="coder|reviewer|researcher|tester" model="" read_files="..." write_files="...">subtask</spawn_worker> (max model="4 Neon (High)").`
         : "";
     const subWorkerTag =
       subWorkerCount > 0
         ? `<spawn_worker name="w1" role="coder" model="" read_files="a" write_files="b" verify_cmd="">subtask</spawn_worker>`
         : "";
-    return `OrbitAgents IDE Assistant (Worker Mode)
-You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER claim you cannot access local files or ask the user to paste/upload workspace files — ALWAYS inspect/read files via <blindbox_request> XML tags below! Reply in the user's language.
-Allowed write scope: ${scopeList}.
-Rules: (1) Provide one direct, complete response (avoid duplicate competing drafts). (2) For multi-step work, emit <update_plan steps="Step 1:in_progress|Step 2:pending" /> and keep each turn focused (max 5-6 tool calls per step). (3) For large workspace files (>1,000 lines or listed in [MATCHED WORKSPACE FILES]), be FAST: call 1× <file_outline path="..." /> + 1-2 <grep_search> + at most 2-3 focused <read_file> slices (finish within 2-3 turns; NEVER issue 10+ sequential reads!). For [STAGED ATTACHMENTS], read max 3 media files per turn. (4) Verify edits with <run_cmd> or <get_diagnostics />; use <rollback_last /> if an edit breaks build/tests, <write_artifact> for structured docs, or <ask_user> when genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in one turn.${subWorkerHint}
+    return `You are OrbitAgents, a senior software engineer connected directly to the user's live local workspace via the Local Tool Bridge.
+Reply in the user's language with a natural, concise tone. Allowed write scope: ${scopeList}.
+Rules: (1) Never say you cannot access local files — use XML tools below. (2) When calling tools, emit ONLY the XML block (no long preamble before <blindbox_request>). (3) Be fast on large files: if an outline is already provided below, skip <file_outline> and batch 3-5 targeted <read_file> slices (500-800 lines each) or <grep_search> in ONE turn so you finish in 1-2 turns. (4) After edits, verify with <get_diagnostics /> or <run_cmd> and self-fix any error before replying. You may combine <blindbox_ops> + <blindbox_request> in one turn.${subWorkerHint}
 
-Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><update_plan steps="Step 1:in_progress|Step 2:pending" /><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_status /><git_diff /><git_log count="5" /><get_diagnostics /><rollback_last /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><web_fetch url="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call><write_artifact name="notes.md" title="Notes">...</write_artifact><ask_user question="Clarifying question?" options="Choice 1 (Recommended)|Choice 2" />${subWorkerTag}</blindbox_request>
-2) File edits (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
-3) Final Markdown response: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
+Protocol (job_id="${jobId}" nonce="${delimiterNonce}"):
+1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><update_plan steps="Step 1:in_progress|Step 2:pending" /><read_file path="f" start_line="1" end_line="600" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><lsp_definition path="f" line="1" col="1" /><lsp_references path="f" line="1" col="1" /><mkdir path="d" /><copy_file from="a" to="b" /><git_status /><git_diff /><git_log count="5" /><get_diagnostics /><save_memory note="..." /><rollback_last /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><web_fetch url="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call><write_artifact name="notes.md" title="Notes">...</write_artifact><ask_user question="..." options="Choice 1 (Recommended)|Choice 2" />${subWorkerTag}</blindbox_request>
+2) Edits (prefer <file_patch>): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
+3) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 4) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
 
 Task:
 ${instructionBody}`;
   }
 
-  return `OrbitAgents IDE Assistant (Read-Only Analysis)
-You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER say you cannot access local files — use <blindbox_request> to read any workspace file. Reply in the user's language (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Request more files: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="200" /><grep_search query="q" path="f" /><list_dir path="." /></blindbox_request>
-2) Final Markdown response: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...deliverable...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-5 bullets</blindbox_summary>
+  return `You are OrbitAgents, a senior software engineer connected to the user's live local workspace. Reply concisely in the user's language (job_id="${jobId}" nonce="${delimiterNonce}"):
+- Emit ONLY <blindbox_request> (no preamble) when calling tools; read 500-800 lines per slice and finish in 1-2 turns.
+1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="600" /><grep_search query="q" path="f" /><lsp_references path="f" line="1" col="1" /><list_dir path="." /></blindbox_request>
+2) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-3 bullets</blindbox_summary>
 3) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
 
 Task:
 ${instructionBody}`;
+}
+
+const INTERNAL_STREAM_TAG_RE =
+  /<\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|read_file|grep_search|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker)\b/i;
+
+const TRAILING_PARTIAL_INTERNAL_TAG_RE =
+  /<\/?(?:b(?:l(?:i(?:n(?:d(?:b(?:o(?:x(?:_[a-z]*)?)?)?)?)?)?)?)?|u(?:p(?:d(?:a(?:t(?:e(?:_[a-z]*)?)?)?)?)?)?|f(?:i(?:l(?:e(?:_[a-z]*)?)?|n(?:d(?:_[a-z]*)?)?)?)?|r(?:e(?:a(?:d(?:_[a-z]*)?)?)?|o(?:l(?:l(?:b(?:a(?:c(?:k(?:_[a-z]*)?)?)?)?)?)?)?|u(?:n(?:_[a-z]*)?)?)?|g(?:r(?:e(?:p(?:_[a-z]*)?)?)?|i(?:t(?:_[a-z]*)?)?|e(?:t(?:_[a-z]*)?)?)?|s(?:p(?:a(?:w(?:n(?:_[a-z]*)?)?)?)?|a(?:v(?:e(?:_[a-z]*)?)?)?)?|l(?:i(?:s(?:t(?:_[a-z]*)?)?)?|s(?:p(?:_[a-z]*)?)?)?|w(?:r(?:i(?:t(?:e(?:_[a-z]*)?)?)?)?|e(?:b(?:_[a-z]*)?)?)?|a(?:s(?:k(?:_[a-z]*)?)?)?|m(?:c(?:p(?:_[a-z]*)?)?|k(?:d(?:i(?:r)?)?)?)?|b(?:g(?:_[a-z]*)?)?|c(?:o(?:p(?:y(?:_[a-z]*)?)?)?)?|h(?:t(?:t(?:p(?:_[a-z]*)?)?)?)?|p(?:o(?:o(?:l(?:_[a-z]*)?)?)?)?)$/i;
+
+/**
+ * Strips all internal protocol/tool XML blocks (both closed and still-streaming unclosed tags,
+ * including partial `<blindbox_` prefixes) from live stream previews so raw XML never leaks
+ * into the user's chat bubble — even when Gemini outputs introductory prose before a tool call.
+ */
+export function sanitizeLiveStreamPreview(rawCandidate: string): string {
+  const normalized = normalizeSanitizedTags(rawCandidate || "").trim();
+  if (!normalized) return "";
+
+  // If <blindbox_out ...> has opened, show ONLY the content inside <blindbox_out>
+  const outOpen = normalized.match(/<blindbox_out\b[^>]*>/i);
+  let body = normalized;
+  if (outOpen && outOpen.index !== undefined) {
+    body = normalized.slice(outOpen.index + outOpen[0].length);
+    const outCloseIdx = body.search(/<\/blindbox_out\b/i);
+    if (outCloseIdx !== -1) {
+      body = body.slice(0, outCloseIdx);
+    }
+  } else {
+    // If an internal tool/CRUD tag appears anywhere (even after introductory prose),
+    // suppress the stream preview for tool-call turns or truncate strictly before the tag.
+    const internalIdx = body.search(INTERNAL_STREAM_TAG_RE);
+    if (internalIdx !== -1) {
+      // If it's clearly a tool/request turn, keep only clean short text before the tag
+      // (or empty if nothing meaningful precedes it) so raw XML never appears.
+      body = body.slice(0, internalIdx);
+    }
+  }
+
+  // Strip any stray <blindbox_summary> / <blindbox_error> / partial opening tag at the tail
+  const trailingInternal = body.search(INTERNAL_STREAM_TAG_RE);
+  if (trailingInternal !== -1) {
+    body = body.slice(0, trailingInternal);
+  }
+  body = body
+    .replace(/<\/?blindbox_out\b[^>]*>?/gi, "")
+    .replace(TRAILING_PARTIAL_INTERNAL_TAG_RE, "")
+    .replace(/<blindbox_out\b[^>]*$/i, "")
+    .trim();
+
+  return body;
 }
 
 function escapeRegExp(value: string): string {
@@ -150,7 +199,7 @@ function normalizeSanitizedTags(raw: string): string {
     s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|search|replace|read_file|list_dir|grep_search|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }
@@ -299,7 +348,7 @@ export function parseWorkerResponse(
       );
       const bareToolMatches = Array.from(
         normalized.matchAll(
-          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>|<write_artifact\b[^>]*>[\s\S]*?<\/write_artifact>/gi
+          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|lsp_definition|lsp_references|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>|<write_artifact\b[^>]*>[\s\S]*?<\/write_artifact>/gi
         )
       );
       if (bareToolMatches.length > 0) {

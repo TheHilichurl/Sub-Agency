@@ -17,6 +17,7 @@ export interface NetTapEvent {
   startedAt: number;
   text: string;
   thinkingChars: number;
+  thinkingText?: string;
   bytes: number;
   endpoint?: string;
   detail?: string;
@@ -26,6 +27,7 @@ export interface WrbParseState {
   buffer: string;
   bestText: string;
   thinkingChars: number;
+  thinkingText: string;
   framesParsed: number;
 }
 
@@ -34,24 +36,27 @@ export function createWrbParseState(): WrbParseState {
     buffer: "",
     bestText: "",
     thinkingChars: 0,
+    thinkingText: "",
     framesParsed: 0,
   };
 }
 
 /**
- * Extract primary candidate[0] text & thinking char count from a parsed Gemini
- * `wrb.fr` inner JSON payload. Always selects candidate[0] only (never merges
- * multiple drafts).
+ * Extract primary candidate[0] text, thinking char count & thinking text preview
+ * from a parsed Gemini `wrb.fr` or double-encoded `batchexecute` RPC payload.
+ * Always selects candidate[0] only (never merges multiple drafts).
  */
-export function extractGeminiCandidateFromPayload(inner: unknown): {
+export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0): {
   text: string;
   thinkingChars: number;
+  thinkingText: string;
 } {
   let text = "";
   let thinkingChars = 0;
+  let thinkingText = "";
 
   if (!Array.isArray(inner)) {
-    return { text, thinkingChars };
+    return { text, thinkingChars, thinkingText };
   }
 
   // Canonical Gemini Web structure: inner[4] = candidates array, candidates[0] = ["rc_...", [text, ...], ...]
@@ -65,18 +70,39 @@ export function extractGeminiCandidateFromPayload(inner: unknown): {
     // Gemini 3/4 thought blocks often sit at primary[37] (nested array of thought strings)
     const thoughtSlot = primary[37];
     if (thoughtSlot != null) {
-      thinkingChars = measureNestedTextChars(thoughtSlot, 0);
+      thinkingText = collectNestedThoughtText(thoughtSlot, 0);
+      thinkingChars = thinkingText.length || measureNestedTextChars(thoughtSlot, 0);
     }
     if (text.length > 0 || thinkingChars > 0) {
-      return { text, thinkingChars };
+      return { text, thinkingChars, thinkingText };
     }
   }
 
-  // Resilient fallback: walk shallowly for the first ["rc_...", [text, ...]] tuple
+  // Resilient fallback: walk shallowly for ["rc_...", [text, ...]] OR double-encoded JSON strings in Gemini 4 batchexecute
   const stack: Array<{ node: unknown; depth: number }> = [{ node: inner, depth: 0 }];
   while (stack.length > 0) {
     const { node, depth } = stack.pop()!;
-    if (!Array.isArray(node) || depth > 7) continue;
+    if (depth > 8 || node == null) continue;
+    if (typeof node === "string") {
+      if (
+        parseDepth < 2 &&
+        node.length > 24 &&
+        (node.startsWith("[") || node.startsWith("{")) &&
+        (node.includes("rc_") || node.includes("blindbox_") || node.includes('"candidates"'))
+      ) {
+        try {
+          const nested = JSON.parse(node);
+          const res = extractGeminiCandidateFromPayload(nested, parseDepth + 1);
+          if (res.text.length > text.length || res.thinkingChars > thinkingChars) {
+            return res;
+          }
+        } catch {
+          // not valid JSON
+        }
+      }
+      continue;
+    }
+    if (!Array.isArray(node)) continue;
     if (
       node.length >= 2 &&
       typeof node[0] === "string" &&
@@ -86,18 +112,37 @@ export function extractGeminiCandidateFromPayload(inner: unknown): {
     ) {
       text = node[1][0];
       if (node.length > 37 && node[37] != null) {
-        thinkingChars = measureNestedTextChars(node[37], 0);
+        thinkingText = collectNestedThoughtText(node[37], 0);
+        thinkingChars = thinkingText.length || measureNestedTextChars(node[37], 0);
       }
-      return { text, thinkingChars };
+      return { text, thinkingChars, thinkingText };
     }
     for (let i = node.length - 1; i >= 0; i--) {
-      if (Array.isArray(node[i])) {
+      if (Array.isArray(node[i]) || typeof node[i] === "string") {
         stack.push({ node: node[i], depth: depth + 1 });
       }
     }
   }
 
-  return { text, thinkingChars };
+  return { text, thinkingChars, thinkingText };
+}
+
+function collectNestedThoughtText(node: unknown, depth: number): string {
+  if (depth > 6 || node == null) return "";
+  if (typeof node === "string") {
+    const t = node.trim();
+    if (!t || /^rc_[a-z0-9_]+$/i.test(t) || /^https?:\/\//i.test(t)) return "";
+    return t;
+  }
+  if (Array.isArray(node)) {
+    const parts: string[] = [];
+    for (let i = 0; i < node.length; i++) {
+      const sub = collectNestedThoughtText(node[i], depth + 1);
+      if (sub) parts.push(sub);
+    }
+    return parts.join("\n").trim();
+  }
+  return "";
 }
 
 function measureNestedTextChars(node: unknown, depth: number): number {
@@ -159,6 +204,10 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
           }
           state.framesParsed++;
           const extracted = extractGeminiCandidateFromPayload(inner);
+          if (extracted.thinkingText.length > state.thinkingText.length) {
+            state.thinkingText = extracted.thinkingText;
+            changed = true;
+          }
           if (extracted.thinkingChars > state.thinkingChars) {
             state.thinkingChars = extracted.thinkingChars;
             changed = true;
@@ -174,6 +223,10 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
         if (!matchedWrb) {
           // Newer Gemini 4 RPC array frame without wrb.fr wrapper
           const direct = extractGeminiCandidateFromPayload(outer);
+          if (direct.thinkingText.length > state.thinkingText.length) {
+            state.thinkingText = direct.thinkingText;
+            changed = true;
+          }
           if (direct.thinkingChars > state.thinkingChars) {
             state.thinkingChars = direct.thinkingChars;
             changed = true;
@@ -193,17 +246,20 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
           const content = c0.content as Record<string, unknown> | undefined;
           const parts = Array.isArray(content?.parts) ? content!.parts : [];
           let chunkTxt = "";
-          let chunkThought = 0;
+          let chunkThought = "";
           for (const p of parts) {
             if (!p || typeof p !== "object") continue;
             const po = p as Record<string, unknown>;
             if (typeof po.text === "string") {
-              if (po.thought === true) chunkThought += po.text.length;
+              if (po.thought === true) chunkThought += po.text;
               else chunkTxt += po.text;
             }
           }
-          if (chunkThought > 0) {
-            state.thinkingChars += chunkThought;
+          if (chunkThought) {
+            state.thinkingText = chunkThought.startsWith(state.thinkingText)
+              ? chunkThought
+              : state.thinkingText + chunkThought;
+            state.thinkingChars = Math.max(state.thinkingChars, state.thinkingText.length);
             changed = true;
           }
           if (chunkTxt) {
@@ -341,6 +397,7 @@ function installMainWorldNetTap(): void {
                 startedAt,
                 text: st.bestText,
                 thinkingChars: st.thinkingChars,
+                thinkingText: st.thinkingText.slice(0, 1200),
                 bytes: full.length,
               });
               return;
@@ -367,6 +424,7 @@ function installMainWorldNetTap(): void {
                     startedAt,
                     text: st.bestText,
                     thinkingChars: st.thinkingChars,
+                    thinkingText: st.thinkingText.slice(0, 1200),
                     bytes: totalBytes,
                     endpoint,
                   });
@@ -383,6 +441,7 @@ function installMainWorldNetTap(): void {
               startedAt,
               text: st.bestText,
               thinkingChars: st.thinkingChars,
+              thinkingText: st.thinkingText.slice(0, 1200),
               bytes: totalBytes,
               endpoint,
             });
@@ -464,6 +523,7 @@ function installMainWorldNetTap(): void {
                   startedAt,
                   text: st.bestText,
                   thinkingChars: st.thinkingChars,
+                  thinkingText: st.thinkingText.slice(0, 1200),
                   bytes: consumed,
                   endpoint,
                 });
@@ -479,6 +539,7 @@ function installMainWorldNetTap(): void {
                   startedAt,
                   text: st.bestText,
                   thinkingChars: st.thinkingChars,
+                  thinkingText: st.thinkingText.slice(0, 1200),
                   bytes: consumed,
                   endpoint,
                 });

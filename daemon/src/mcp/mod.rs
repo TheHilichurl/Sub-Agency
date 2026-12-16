@@ -140,6 +140,12 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     quota_auto_reset_tracker: Option<bool>,
     #[serde(default)]
+    auto_verify_edits: Option<bool>,
+    #[serde(default)]
+    safe_cmd_gate: Option<bool>,
+    #[serde(default)]
+    stop_bg_process: Option<String>,
+    #[serde(default)]
     orchestrator_model: Option<String>,
     #[serde(default)]
     orchestrator_effort: Option<String>,
@@ -971,6 +977,9 @@ async fn dispatch_tool_call(
                     args.hide_chrome_windows,
                     args.smart_quota_routing,
                     args.quota_auto_reset_tracker,
+                    args.auto_verify_edits,
+                    args.safe_cmd_gate,
+                    args.stop_bg_process,
                     args.orchestrator_model,
                     args.orchestrator_effort,
                     args.worker_model,

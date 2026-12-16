@@ -226,6 +226,9 @@ struct QueuedJobMeta {
     failed_slots: HashSet<String>,
     sub_applied_files: Vec<String>,
     sub_backup_ids: Vec<String>,
+    recent_tool_sigs: Vec<String>,
+    last_thought_sec: u32,
+    last_thought_text: String,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
@@ -709,6 +712,9 @@ impl Broker {
             auto_mcp_delegation: sys.auto_mcp_delegation,
             smart_quota_routing: sys.smart_quota_routing,
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
+            auto_verify_edits: sys.auto_verify_edits,
+            safe_cmd_gate: sys.safe_cmd_gate,
+            bg_processes: crate::crud::list_active_bg_processes(),
             load_balancing_mode: sys.load_balancing_mode,
             worker_write_mode: sys.worker_write_mode,
             hide_chrome_windows: sys.hide_chrome_windows,
@@ -989,6 +995,12 @@ impl Broker {
                 if !mem.is_empty() {
                     prefix_blocks.push_str(&mem);
                 }
+                // X2: Inject compact mtime-cached Semantic Repo Map on Turn 0 so Lead/Agent knows
+                // where symbols live without burning Turn 1 grep calls!
+                let repo_map = crud::build_semantic_repo_map(&canon_ws, 14, 3000);
+                if !repo_map.is_empty() {
+                    prefix_blocks.push_str(&repo_map);
+                }
                 let mcp_names = crate::mcp_client::list_configured_server_names(&canon_ws);
                 if !mcp_names.is_empty() {
                     prefix_blocks.push_str(&format!(
@@ -1002,6 +1014,18 @@ impl Broker {
                         prefix_blocks.push_str(&pool_line);
                         prefix_blocks.push_str("\n\n");
                     }
+                }
+            }
+            // P2 Zero-Turn Context Bundle: pre-inject cached outlines for large read_files (> 8 KB)
+            // right into Turn 1 of both Lead & Sub-Workers so they skip <file_outline> Turn 1 completely!
+            if !raw_target_files.read_only.is_empty() {
+                let preloaded_outlines = crud::build_zero_turn_file_bundle(
+                    &canon_ws,
+                    &raw_target_files.read_only,
+                    7500,
+                );
+                if !preloaded_outlines.is_empty() {
+                    prefix_blocks.push_str(&preloaded_outlines);
                 }
             }
             if !staged_deferred_media.is_empty() {
@@ -1090,6 +1114,9 @@ impl Broker {
                         failed_slots: HashSet::new(),
                         sub_applied_files: Vec::new(),
                         sub_backup_ids: Vec::new(),
+                        recent_tool_sigs: Vec::new(),
+                        last_thought_sec: 0,
+                        last_thought_text: String::new(),
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -1613,6 +1640,9 @@ impl Broker {
         hide_chrome_windows: Option<bool>,
         smart_quota_routing: Option<bool>,
         quota_auto_reset_tracker: Option<bool>,
+        auto_verify_edits: Option<bool>,
+        safe_cmd_gate: Option<bool>,
+        stop_bg_process: Option<String>,
         orchestrator_model: Option<String>,
         orchestrator_effort: Option<String>,
         worker_model: Option<String>,
@@ -1682,6 +1712,15 @@ impl Broker {
         if let Some(qar) = quota_auto_reset_tracker {
             sys.quota_auto_reset_tracker = qar;
         }
+        if let Some(ave) = auto_verify_edits {
+            sys.auto_verify_edits = ave;
+        }
+        if let Some(scg) = safe_cmd_gate {
+            sys.safe_cmd_gate = scg;
+        }
+        if let Some(bg_id) = stop_bg_process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = crate::crud::stop_bg_process_by_id(bg_id);
+        }
 
         // Persist atomically to system.toml so file hot-reload NEVER reverts VS Code / MCP model changes!
         let snapshot = self.config.save_system(sys).map_err(|e| e.to_string())?;
@@ -1705,6 +1744,9 @@ impl Broker {
             "hide_chrome_windows": snapshot.system.hide_chrome_windows,
             "smart_quota_routing": snapshot.system.smart_quota_routing,
             "quota_auto_reset_tracker": snapshot.system.quota_auto_reset_tracker,
+            "auto_verify_edits": snapshot.system.auto_verify_edits,
+            "safe_cmd_gate": snapshot.system.safe_cmd_gate,
+            "bg_processes": crate::crud::list_active_bg_processes(),
         }))
     }
 
@@ -2647,7 +2689,63 @@ impl Broker {
                                 }
                             }
 
+                            // F3 Command Safety Gate: if enabled, ask interactive user approval before running destructive commands
+                            if !short_circuited_to_complete && sys_cfg.safe_cmd_gate {
+                                if let Some((risky_cmd, reason)) = reqs.iter().find_map(|r| match r {
+                                    crud::WorkerContextRequest::RunCmd { cmd, .. } => {
+                                        crud::is_risky_shell_command_for_gate(cmd)
+                                            .map(|why| (cmd.clone(), why))
+                                    }
+                                    _ => None,
+                                }) {
+                                    let payload = serde_json::json!({
+                                        "command": risky_cmd,
+                                        "reason": reason,
+                                    });
+                                    let gate_md = format!(
+                                        "<!--ORBIT_CMD_APPROVAL:{payload}-->\nCommand requires confirmation ({reason}):\n```powershell\n{risky_cmd}\n```\n"
+                                    );
+                                    override_artifact = Some(gate_md.into_bytes());
+                                    override_summary = Some(format!("- Waiting for command approval: {risky_cmd}"));
+                                    short_circuited_to_complete = true;
+                                }
+                            }
+
                             if !short_circuited_to_complete {
+                            // F1 Granular Per-Tool Activity: emit structured activity items + thought duration
+                            // so VS Code renders an ultra-clean Antigravity-style collapsible tree!
+                            let activity_items: Vec<serde_json::Value> = reqs
+                                .iter()
+                                .filter_map(crud::describe_tool_activity)
+                                .collect();
+                            let (thought_sec_snap, thought_text_snap) = {
+                                let mut g = self.state.lock().await;
+                                if let Some(m) = g.job_meta.get_mut(job_id) {
+                                    let ts = m.last_thought_sec;
+                                    let tt = std::mem::take(&mut m.last_thought_text);
+                                    m.last_thought_sec = 0;
+                                    (ts, tt)
+                                } else {
+                                    (0, String::new())
+                                }
+                            };
+                            if !activity_items.is_empty() || thought_sec_snap > 0 {
+                                let act_payload = serde_json::json!({
+                                    "role": meta.role_badge,
+                                    "is_subworker": !meta.is_orchestrator && meta.session_key.is_none(),
+                                    "turn": meta.tool_turns + 1,
+                                    "thought_sec": thought_sec_snap,
+                                    "thought_preview": thought_text_snap.chars().take(600).collect::<String>(),
+                                    "items": activity_items,
+                                });
+                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                    job_id: job_id.to_string(),
+                                    session_id: meta.session_id.clone(),
+                                    stage: "tool_activity".into(),
+                                    detail: act_payload.to_string(),
+                                });
+                            }
+
                             // 1c. Combined <blindbox_ops> + <blindbox_request> in a SINGLE turn!
                             //     If the AI emitted file edits alongside tool/sub-worker requests, apply
                             //     the scoped file edits right away so it doesn't waste an extra turn.
@@ -3065,12 +3163,36 @@ impl Broker {
                                 context_block.push_str(&sub_result_text);
                             }
 
+                            // X4 Stuck & Loop Circuit Breaker: detect repeated identical tool signatures
+                            let turn_sig = format!("{:?}", reqs);
+                            let mut loop_nudge = String::new();
+                            {
+                                let mut guard = self.state.lock().await;
+                                if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                    let repeat_count = m
+                                        .recent_tool_sigs
+                                        .iter()
+                                        .filter(|s| s.as_str() == turn_sig.as_str())
+                                        .count();
+                                    m.recent_tool_sigs.push(turn_sig);
+                                    if m.recent_tool_sigs.len() > 6 {
+                                        m.recent_tool_sigs.remove(0);
+                                    }
+                                    if repeat_count >= 1 {
+                                        loop_nudge = "\n[LOOP GUARD]: You just issued the exact same tool call as a prior turn. Do NOT repeat it — switch strategy, inspect a different line range/file, or synthesize your final answer now.\n".to_string();
+                                    }
+                                }
+                            }
+                            if !loop_nudge.is_empty() {
+                                context_block.push_str(&loop_nudge);
+                            }
+
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
+                            // P2 Slim Turn-2+ continuation prompt (zero repeated boilerplate!)
                             let followup_prompt = format!(
-                                "{context_block}\n\n[TURN {next_turn}/{max} | job_id=\"{job_id}\" nonce=\"{next_nonce}\"]\n\
-                                 Reply using <blindbox_request> (more tools/sub-workers; may combine with <blindbox_ops>), <blindbox_ops>+<blindbox_summary> (file edits), or <blindbox_out>+<blindbox_summary> (final Markdown answer).",
+                                "{context_block}\n\n[T{next_turn}/{max} job_id=\"{job_id}\" nonce=\"{next_nonce}\"] Emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary>, or <blindbox_out>+<blindbox_summary>.",
                                 max = sys_cfg.max_worker_tool_turns
                             );
 
@@ -3180,21 +3302,90 @@ impl Broker {
                             applied_badges = rep.summary_badges();
                             backup_id = Some(rep.backup_id);
 
-                            if let Some(ref vcmd) = meta.verify_cmd {
+                            // X1 Autonomous Auto-Verify & Self-Heal:
+                            // Run explicit verify_cmd OR auto-detected quick syntax/compile check + VS Code live LSP diagnostics!
+                            let effective_vcmd: Option<(String, bool)> = if let Some(ref vcmd) = meta.verify_cmd {
+                                Some((vcmd.clone(), true))
+                            } else if sys_cfg.auto_verify_edits && sys_cfg.allow_worker_shell && !applied_badges.is_empty() {
+                                crud::auto_detect_quick_verify_cmd(&meta.workspace_root, &applied_badges)
+                                    .map(|c| (c, false))
+                            } else {
+                                None
+                            };
+
+                            let mut verify_failure_report: Option<(String, String)> = None;
+                            if let Some((ref vcmd, _is_explicit)) = effective_vcmd {
+                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                    job_id: job_id.to_string(),
+                                    session_id: meta.session_id.clone(),
+                                    stage: "tool_activity".into(),
+                                    detail: serde_json::json!({
+                                        "role": meta.role_badge,
+                                        "is_subworker": !meta.is_orchestrator && meta.session_key.is_none(),
+                                        "turn": meta.tool_turns + 1,
+                                        "items": [{ "kind": "verify", "label": format!("Auto-verifying ({vcmd})") }],
+                                    })
+                                    .to_string(),
+                                });
                                 let vres =
                                     crud::run_verify_command(&meta.workspace_root, vcmd, 60).await;
-                                if vres.passed {
+                                if !vres.passed {
+                                    verify_failure_report = Some((
+                                        format!("`{vcmd}` exit {}", vres.exit_code),
+                                        vres.output_excerpt,
+                                    ));
+                                } else {
                                     verify_status = Some("PASS".to_string());
-                                    should_auto_release = meta.auto_release_lock;
-                                } else if meta.verify_attempts < sys_cfg.max_verify_retries {
+                                    if meta.verify_attempts > 0 {
+                                        crud::auto_record_learned_memory(
+                                            &meta.workspace_root,
+                                            &format!("Verified command `{vcmd}` passes after auto-repair."),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Also check VS Code live LSP red errors on touched files when auto_verify_edits is enabled!
+                            if verify_failure_report.is_none()
+                                && sys_cfg.auto_verify_edits
+                                && !applied_badges.is_empty()
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                                let lsp_errs = crud::read_ide_error_diagnostics_for_files(
+                                    &meta.workspace_root,
+                                    &applied_badges,
+                                );
+                                if !lsp_errs.is_empty() {
+                                    verify_failure_report = Some((
+                                        format!("VS Code LSP {} error(s)", lsp_errs.len()),
+                                        lsp_errs.join("\n"),
+                                    ));
+                                }
+                            }
+
+                            if let Some((fail_label, fail_output)) = verify_failure_report {
+                                if meta.verify_attempts < sys_cfg.max_verify_retries {
                                     let next_attempt = meta.verify_attempts + 1;
                                     let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                                     let next_nonce =
                                         format!("bbx_{}", hex::encode(next_nonce_bytes));
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: job_id.to_string(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "tool_activity".into(),
+                                        detail: serde_json::json!({
+                                            "role": meta.role_badge,
+                                            "is_subworker": !meta.is_orchestrator && meta.session_key.is_none(),
+                                            "turn": meta.tool_turns + 1,
+                                            "items": [{
+                                                "kind": "verify",
+                                                "label": format!("Self-healing {fail_label} (attempt {next_attempt}/{})", sys_cfg.max_verify_retries)
+                                            }],
+                                        })
+                                        .to_string(),
+                                    });
                                     let fix_prompt = format!(
-                                        "[VERIFY COMMAND FAILED — `{vcmd}` exit {}]\n```\n{}\n```\n[AUTO-FIX ATTEMPT {next_attempt}/{}]\nSửa lỗi trên bằng <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> và <blindbox_summary nonce=\"{next_nonce}\">.",
-                                        vres.exit_code,
-                                        vres.output_excerpt,
+                                        "[AUTO-VERIFY FAILED — {fail_label}]\n```\n{fail_output}\n```\n[SELF-HEAL {next_attempt}/{}]\nInspect the exact error above and fix it now with <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{next_nonce}\"> (or <blindbox_request> if you need to read another file first).",
                                         sys_cfg.max_verify_retries
                                     );
                                     {
@@ -3235,9 +3426,8 @@ impl Broker {
                                     return Ok(());
                                 } else {
                                     verify_status = Some(format!(
-                                        "FAIL (exit {}): {}",
-                                        vres.exit_code,
-                                        vres.output_excerpt.lines().next().unwrap_or("")
+                                        "FAIL ({fail_label}): {}",
+                                        fail_output.lines().next().unwrap_or("")
                                     ));
                                 }
                             } else {
@@ -3798,11 +3988,25 @@ impl Broker {
         text_preview: &str,
         thinking_chars: usize,
         total_chars: usize,
+        thinking_text: Option<&str>,
+        thinking_sec: Option<u32>,
     ) {
         let (session_id, is_primary) = {
-            let guard = self.state.lock().await;
-            match guard.job_meta.get(job_id) {
-                Some(m) => (m.session_id.clone(), m.is_orchestrator || m.session_key.is_some()),
+            let mut guard = self.state.lock().await;
+            match guard.job_meta.get_mut(job_id) {
+                Some(m) => {
+                    if let Some(sec) = thinking_sec {
+                        if sec > m.last_thought_sec {
+                            m.last_thought_sec = sec;
+                        }
+                    }
+                    if let Some(tt) = thinking_text {
+                        if tt.len() > m.last_thought_text.len() {
+                            m.last_thought_text = tt.chars().take(1000).collect();
+                        }
+                    }
+                    (m.session_id.clone(), m.is_orchestrator || m.session_key.is_some())
+                }
                 None => (None, false),
             }
         };
@@ -3812,6 +4016,8 @@ impl Broker {
                 "text": text_preview,
                 "thinking_chars": thinking_chars,
                 "total_chars": total_chars,
+                "thinking_text": thinking_text.unwrap_or(""),
+                "thinking_sec": thinking_sec.unwrap_or(0),
             });
             let _ = self.events_tx.send(BrokerEvent::JobProgress {
                 job_id: job_id.to_string(),
@@ -3826,6 +4032,7 @@ impl Broker {
                 "job_id": job_id,
                 "thinking_chars": thinking_chars,
                 "total_chars": total_chars,
+                "thinking_sec": thinking_sec.unwrap_or(0),
             });
             let _ = self.events_tx.send(BrokerEvent::JobProgress {
                 job_id: job_id.to_string(),

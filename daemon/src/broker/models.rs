@@ -262,6 +262,12 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub quota_auto_reset_tracker: bool,
     #[serde(default)]
+    pub auto_verify_edits: bool,
+    #[serde(default)]
+    pub safe_cmd_gate: bool,
+    #[serde(default)]
+    pub bg_processes: Vec<serde_json::Value>,
+    #[serde(default)]
     pub load_balancing_mode: LoadBalancingMode,
     #[serde(default)]
     pub worker_write_mode: WorkerWriteMode,

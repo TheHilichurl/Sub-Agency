@@ -123,6 +123,16 @@ pub enum WorkerContextRequest {
         id: String,
     },
     GetDiagnostics,
+    LspDefinition {
+        path: String,
+        line: usize,
+        col: usize,
+    },
+    LspReferences {
+        path: String,
+        line: usize,
+        col: usize,
+    },
     UpdatePlan {
         steps_raw: String,
     },
@@ -337,6 +347,8 @@ fn unescape_crud_tags(raw: &str) -> String {
             "bg_logs",
             "bg_stop",
             "get_diagnostics",
+            "lsp_definition",
+            "lsp_references",
             "update_plan",
             "ask_user",
             "pool_status",
@@ -523,6 +535,8 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<bg_logs",
         "<bg_stop",
         "<get_diagnostics",
+        "<lsp_definition",
+        "<lsp_references",
         "<update_plan",
         "<ask_user",
         "<save_memory",
@@ -829,6 +843,38 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
             }
             "<get_diagnostics" => {
                 requests.push(WorkerContextRequest::GetDiagnostics);
+            }
+            "<lsp_definition" => {
+                if let Some(path) = attrs.get("path").cloned().filter(|s| !s.trim().is_empty()) {
+                    let line = attrs
+                        .get("line")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let col = attrs
+                        .get("col")
+                        .or_else(|| attrs.get("column"))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    requests.push(WorkerContextRequest::LspDefinition { path, line, col });
+                }
+            }
+            "<lsp_references" => {
+                if let Some(path) = attrs.get("path").cloned().filter(|s| !s.trim().is_empty()) {
+                    let line = attrs
+                        .get("line")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let col = attrs
+                        .get("col")
+                        .or_else(|| attrs.get("column"))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    requests.push(WorkerContextRequest::LspReferences { path, line, col });
+                }
             }
             "<update_plan" => {
                 let mut steps_raw = attrs.get("steps").cloned().unwrap_or_default();
@@ -2443,6 +2489,8 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
             | WorkerContextRequest::BgStop { .. }
+            | WorkerContextRequest::LspDefinition { .. }
+            | WorkerContextRequest::LspReferences { .. }
             | WorkerContextRequest::UpdatePlan { .. }
             | WorkerContextRequest::AskUser { .. }
             | WorkerContextRequest::RollbackLast
@@ -3539,9 +3587,16 @@ pub async fn fulfill_worker_requests_async(
     let mut mcp_calls: Vec<(String, String, String)> = Vec::new();
     let mut mcp_resources: Vec<(String, String)> = Vec::new();
     let mut bg_ops: Vec<WorkerContextRequest> = Vec::new();
+    let mut lsp_ops: Vec<(&'static str, String, usize, usize)> = Vec::new();
 
     for r in requests {
         match r {
+            WorkerContextRequest::LspDefinition { path, line, col } => {
+                lsp_ops.push(("definition", path.clone(), *line, *col));
+            }
+            WorkerContextRequest::LspReferences { path, line, col } => {
+                lsp_ops.push(("references", path.clone(), *line, *col));
+            }
             WorkerContextRequest::RunCmd { cmd, cwd, timeout_sec } => {
                 cmds.push((cmd.clone(), cwd.clone(), *timeout_sec))
             }
@@ -3586,6 +3641,10 @@ pub async fn fulfill_worker_requests_async(
     let mut out = sync_res.text;
     let media_attachments = sync_res.media_attachments;
 
+    for (kind, path, line, col) in lsp_ops {
+        let res = query_vscode_lsp_bridge(workspace_root, kind, &path, line, col).await;
+        out.push_str(&res);
+    }
     if want_git_status {
         let res = run_verify_command(workspace_root, "git status -sb", 15).await;
         out.push_str(&format!("\n--- GIT_STATUS (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
@@ -4124,6 +4183,648 @@ pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u
     }
 }
 
+/// Queries VS Code's live Language Server (`vscode.executeDefinitionProvider` /
+/// `vscode.executeReferenceProvider`) via `agent-workspace/lsp_bridge/`.
+/// Falls back cleanly to a targeted grep around the symbol at `(line, col)` if VS Code is not attached.
+async fn query_vscode_lsp_bridge(
+    workspace_root: &Path,
+    kind: &str,
+    rel_raw: &str,
+    line: usize,
+    col: usize,
+) -> String {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let rel = match normalize_rel_path(rel_raw, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- LSP_{} '{rel_raw}' ERROR: {e} ---\n", kind.to_uppercase()),
+    };
+    if is_sensitive_or_reserved_path(&rel) {
+        return format!("\n--- LSP_{} '{rel}' BLOCKED ---\n", kind.to_uppercase());
+    }
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(&canon_ws);
+    let bridge_dir = canon_ws.join("agent-workspace").join("lsp_bridge");
+    let _ = std::fs::create_dir_all(&bridge_dir);
+    let req_id = ulid::Ulid::new().to_string();
+    let req_path = bridge_dir.join(format!("req_{req_id}.json"));
+    let res_path = bridge_dir.join(format!("res_{req_id}.json"));
+    let payload = serde_json::json!({
+        "id": req_id,
+        "kind": kind,
+        "path": rel,
+        "line": line,
+        "col": col,
+        "created_at": chrono::Utc::now().to_rfc3339(),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = std::fs::write(&req_path, bytes);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2400);
+    while std::time::Instant::now() < deadline {
+        if res_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&res_path) {
+                let _ = std::fs::remove_file(&req_path);
+                let _ = std::fs::remove_file(&res_path);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(items) = val.get("locations").and_then(|v| v.as_array()) {
+                        if items.is_empty() {
+                            return format!(
+                                "\n--- LSP_{} '{rel}:{line}:{col}': 0 results ---\n",
+                                kind.to_uppercase()
+                            );
+                        }
+                        let mut lines = Vec::new();
+                        for loc in items.iter().take(40) {
+                            let lp = loc.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+                            let ll = loc.get("line").and_then(|v| v.as_u64()).unwrap_or(1);
+                            let lc = loc.get("col").and_then(|v| v.as_u64()).unwrap_or(1);
+                            let prev = loc.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+                            if prev.is_empty() {
+                                lines.push(format!("{lp}:{ll}:{lc}"));
+                            } else {
+                                lines.push(format!("{lp}:{ll}:{lc}: {prev}"));
+                            }
+                        }
+                        return format!(
+                            "\n--- LSP_{} '{rel}:{line}:{col}' ({} hit(s)) ---\n{}\n",
+                            kind.to_uppercase(),
+                            items.len(),
+                            lines.join("\n")
+                        );
+                    }
+                    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                        return format!(
+                            "\n--- LSP_{} '{rel}:{line}:{col}' ERROR: {err} ---\n",
+                            kind.to_uppercase()
+                        );
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+    }
+    let _ = std::fs::remove_file(&req_path);
+
+    // Graceful offline fallback: extract identifier at (line, col) and run fast workspace grep!
+    let abs = canon_ws.join(&rel);
+    if let Ok(content) = std::fs::read_to_string(&abs) {
+        if let Some(src_line) = content.lines().nth(line.saturating_sub(1)) {
+            let chars: Vec<char> = src_line.chars().collect();
+            let idx = col.saturating_sub(1).min(chars.len().saturating_sub(1));
+            let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            if !chars.is_empty() {
+                let mut start = idx;
+                while start > 0 && is_ident(chars[start - 1]) {
+                    start -= 1;
+                }
+                let mut end = idx;
+                while end < chars.len() && is_ident(chars[end]) {
+                    end += 1;
+                }
+                let sym: String = chars[start..end].iter().collect();
+                if sym.len() >= 2 {
+                    let fallback = grep_workspace_files(&canon_ws, &sym, None, true, 30);
+                    return format!(
+                        "\n--- LSP_{} '{rel}:{line}:{col}' (VS Code LSP offline; grep fallback for `{sym}`) ---\n{fallback}",
+                        kind.to_uppercase()
+                    );
+                }
+            }
+        }
+    }
+    format!(
+        "\n--- LSP_{} '{rel}:{line}:{col}': VS Code LSP bridge unavailable ---\n",
+        kind.to_uppercase()
+    )
+}
+
+/// P2 Zero-Turn Context Bundle: pre-injects cached `file_info` + `file_outline` for any large text
+/// file (> 8 KB) in `read_files` right into Turn 1 so Lead/Sub-Workers skip Turn 1 completely!
+pub fn build_zero_turn_file_bundle(
+    workspace_root: &Path,
+    read_files: &[String],
+    max_chars: usize,
+) -> String {
+    if read_files.is_empty() || max_chars < 400 {
+        return String::new();
+    }
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut sections = Vec::new();
+    let mut used = 0usize;
+    let mut seen = std::collections::HashSet::new();
+
+    for raw in read_files.iter().take(6) {
+        if is_gemini_attachable_media(raw) {
+            continue;
+        }
+        let Ok(rel) = normalize_rel_path(raw, false) else {
+            continue;
+        };
+        if rel.is_empty() || is_sensitive_or_reserved_path(&rel) || !seen.insert(rel.clone()) {
+            continue;
+        }
+        let abs = canon_ws.join(&rel);
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() < 8 * 1024 || meta.len() > 32 * 1024 * 1024 {
+            continue;
+        }
+        let outline = extract_file_outline(&canon_ws, &rel);
+        if outline.contains("SKIPPED:") || outline.contains("ERROR:") {
+            continue;
+        }
+        let block = outline.trim().to_string();
+        if used + block.len() > max_chars {
+            let take_n = max_chars.saturating_sub(used);
+            if take_n > 300 {
+                let trunc: String = block.chars().take(take_n).collect();
+                sections.push(format!("{trunc}\n...(outline truncated)"));
+            }
+            break;
+        }
+        used += block.len();
+        sections.push(block);
+    }
+
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "[PRE-LOADED FILE OUTLINES — skip <file_outline> and read targeted 500-800 line slices directly]\n{}\n\n",
+            sections.join("\n\n")
+        )
+    }
+}
+
+/// X2 Semantic Repo Map: builds a compact symbol index across the top workspace code files
+/// using our mtime-cached `agent-workspace/index.json` so the Lead knows where symbols live on Turn 0!
+pub fn build_semantic_repo_map(
+    workspace_root: &Path,
+    max_files: usize,
+    max_chars: usize,
+) -> String {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut code_files: Vec<(u64, String)> = Vec::new();
+
+    fn collect_code_files(ws: &Path, dir: &Path, depth: usize, out: &mut Vec<(u64, String)>) {
+        if depth > 4 || out.len() >= 120 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if out.len() >= 120 {
+                break;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if p.is_dir() {
+                if !should_skip_scan_dir(name) && !name.starts_with('.') {
+                    collect_code_files(ws, &p, depth + 1, out);
+                }
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_code = matches!(
+                ext.as_str(),
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "lua" | "py" | "go" | "cs" | "java" | "cpp" | "c" | "h"
+            );
+            if !is_code {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let len = meta.len();
+                if len >= 200 && len <= 2 * 1024 * 1024 {
+                    if let Ok(rel) = p.strip_prefix(ws) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if !is_sensitive_or_reserved_path(&rel_s) {
+                            out.push((len, rel_s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    collect_code_files(&canon_ws, &canon_ws, 0, &mut code_files);
+    if code_files.is_empty() {
+        return String::new();
+    }
+    // Prefer core/larger source files first (skip minified 1-line bundles)
+    code_files.retain(|(_, p)| !p.ends_with(".min.js") && !p.ends_with(".min.lua"));
+    code_files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut lines = Vec::new();
+    let mut used = 0usize;
+    for (_, rel) in code_files.into_iter().take(max_files) {
+        let outline = extract_file_outline(&canon_ws, &rel);
+        let syms: Vec<String> = outline
+            .lines()
+            .filter(|l| l.starts_with('L') && l.contains(": "))
+            .take(8)
+            .map(|l| {
+                // Keep "L42: fn foo" compact
+                l.chars().take(48).collect::<String>()
+            })
+            .collect();
+        if syms.is_empty() {
+            continue;
+        }
+        let row = format!("- {rel}: {}", syms.join(" | "));
+        if used + row.len() + 1 > max_chars {
+            break;
+        }
+        used += row.len() + 1;
+        lines.push(row);
+    }
+
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("[REPO SYMBOL MAP]\n{}\n\n", lines.join("\n"))
+    }
+}
+
+/// X1 Auto-Verify: reads live VS Code Problems Panel diagnostics snapshot (`ide_diagnostics.json`)
+/// and returns Error-severity diagnostics relevant to the recently edited files (if snapshot is fresh <= 90s).
+pub fn read_ide_error_diagnostics_for_files(
+    workspace_root: &Path,
+    touched_files: &[String],
+) -> Vec<String> {
+    let diag_path = workspace_root
+        .join("agent-workspace")
+        .join("ide_diagnostics.json");
+    let Ok(meta) = std::fs::metadata(&diag_path) else {
+        return Vec::new();
+    };
+    if let Ok(modified) = meta.modified() {
+        if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+            if age.as_secs() > 90 {
+                return Vec::new();
+            }
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&diag_path) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return Vec::new();
+    };
+    let clean_touched: Vec<String> = touched_files
+        .iter()
+        .map(|b| {
+            b.trim_start_matches(|c: char| matches!(c, '+' | '~' | 'P' | 'R' | '-' | ' '))
+                .trim()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut errors = Vec::new();
+    for item in items {
+        let sev = item
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if sev != "error" {
+            continue;
+        }
+        let file = item
+            .get("file")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace('\\', "/");
+        let file_low = file.to_ascii_lowercase();
+        if !clean_touched.is_empty()
+            && !clean_touched
+                .iter()
+                .any(|t| file_low == *t || file_low.ends_with(&format!("/{t}")))
+        {
+            continue;
+        }
+        let line = item.get("line").and_then(|v| v.as_u64()).unwrap_or(1);
+        let msg = item.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        if !msg.is_empty() {
+            errors.push(format!("{file}:{line} [Error] {msg}"));
+        }
+        if errors.len() >= 12 {
+            break;
+        }
+    }
+    errors
+}
+
+/// X1 Auto-Verify: detects a fast, safe syntax/compile verifier for recently edited files
+/// when the user did not supply an explicit `verify_cmd`.
+pub fn auto_detect_quick_verify_cmd(
+    workspace_root: &Path,
+    touched_files: &[String],
+) -> Option<String> {
+    let clean: Vec<String> = touched_files
+        .iter()
+        .map(|b| {
+            b.trim_start_matches(|c: char| matches!(c, '+' | '~' | 'P' | 'R' | '-' | ' '))
+                .trim()
+                .replace('\\', "/")
+        })
+        .filter(|s| !s.is_empty() && workspace_root.join(s).is_file())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+
+    // 1. JS / MJS syntax check (sub-second!)
+    let js_files: Vec<String> = clean
+        .iter()
+        .filter(|f| f.ends_with(".js") || f.ends_with(".mjs") || f.ends_with(".cjs"))
+        .cloned()
+        .collect();
+    if !js_files.is_empty() && js_files.len() <= 4 {
+        let checks = js_files
+            .iter()
+            .map(|f| format!("node --check \"{}\"", f.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join("; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ");
+        return Some(checks);
+    }
+
+    // 2. Python syntax check (sub-second!)
+    let py_files: Vec<String> = clean
+        .iter()
+        .filter(|f| f.ends_with(".py"))
+        .cloned()
+        .collect();
+    if !py_files.is_empty() && py_files.len() <= 4 {
+        let args = py_files
+            .iter()
+            .map(|f| format!("\"{}\"", f.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(format!("python -m py_compile {args}"));
+    }
+
+    // 3. JSON parse validation (sub-second!)
+    let json_files: Vec<String> = clean
+        .iter()
+        .filter(|f| f.ends_with(".json"))
+        .cloned()
+        .collect();
+    if !json_files.is_empty() && json_files.len() == clean.len() && json_files.len() <= 3 {
+        let checks = json_files
+            .iter()
+            .map(|f| format!("Get-Content -Raw -LiteralPath \"{}\" | ConvertFrom-Json | Out-Null", f.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Some(checks);
+    }
+
+    // 4. Rust cargo check (if Cargo.toml exists at root or daemon/)
+    if clean.iter().any(|f| f.ends_with(".rs")) {
+        if workspace_root.join("Cargo.toml").is_file() {
+            return Some("cargo check --quiet".to_string());
+        }
+        if workspace_root.join("daemon").join("Cargo.toml").is_file() {
+            return Some("cargo check --manifest-path daemon/Cargo.toml --quiet".to_string());
+        }
+    }
+
+    // 5. TypeScript check (if tsconfig.json exists at root or extension/)
+    if clean.iter().any(|f| f.ends_with(".ts") || f.ends_with(".tsx")) {
+        if workspace_root.join("tsconfig.json").is_file() {
+            return Some("npx --no-install tsc --noEmit".to_string());
+        }
+        if workspace_root.join("extension").join("tsconfig.json").is_file() {
+            return Some("npx --no-install tsc --noEmit -p extension/tsconfig.json".to_string());
+        }
+    }
+
+    None
+}
+
+/// F3 Command Safety Gate: flags destructive commands for optional interactive confirmation in VS Code.
+pub fn is_risky_shell_command_for_gate(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.to_ascii_lowercase();
+    let risky: &[(&str, &str)] = &[
+        ("rm -rf", "recursive deletion (`rm -rf`)"),
+        ("remove-item -recurse", "recursive PowerShell deletion"),
+        ("remove-item -r ", "recursive PowerShell deletion"),
+        ("del /f", "forced file deletion (`del /f`)"),
+        ("del /s", "recursive file deletion (`del /s`)"),
+        ("rd /s", "recursive directory removal (`rd /s`)"),
+        ("rmdir /s", "recursive directory removal (`rmdir /s`)"),
+        ("git reset --hard", "hard Git reset (discards uncommitted work)"),
+        ("git push --force", "forced Git push"),
+        ("git push -f", "forced Git push"),
+        ("git clean -fd", "Git clean (deletes untracked files)"),
+        ("drop table", "SQL DROP TABLE"),
+        ("truncate table", "SQL TRUNCATE TABLE"),
+    ];
+    for (pat, reason) in risky {
+        if lower.contains(pat) {
+            return Some(*reason);
+        }
+    }
+    None
+}
+
+/// X7 Background Process Pill: lists currently tracked background processes & live status.
+pub fn list_active_bg_processes() -> Vec<serde_json::Value> {
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for (id, entry) in guard.iter_mut() {
+        let running = matches!(entry.child.try_wait(), Ok(None));
+        out.push(serde_json::json!({
+            "id": id,
+            "pid": entry.pid,
+            "cmd": entry.cmd,
+            "running": running,
+        }));
+    }
+    out
+}
+
+pub fn stop_bg_process_by_id(id: &str) -> bool {
+    if id.eq_ignore_ascii_case("all") {
+        return stop_all_bg_processes() > 0;
+    }
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut entry) = guard.remove(&safe_id) {
+        kill_pid_tree(entry.pid, &mut entry.child);
+        true
+    } else {
+        false
+    }
+}
+
+/// X5 Auto-Learned Project Memory: appends a deduplicated concise operational lesson to `agent-workspace/memory.md`.
+pub fn auto_record_learned_memory(workspace_root: &Path, note: &str) {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let _ = append_project_memory(&canon_ws, note);
+}
+
+/// F1 Granular Per-Tool Activity metadata for Antigravity-style compact activity tree.
+pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::Value> {
+    match req {
+        WorkerContextRequest::ReadFile { path, start_line, end_line, symbol, tail_lines, .. } => {
+            let range = if let Some(sym) = symbol {
+                format!(" ({sym})")
+            } else if let Some(tl) = tail_lines {
+                format!(" (tail {tl}L)")
+            } else if let (Some(s), Some(e)) = (start_line, end_line) {
+                format!(" (L{s}–{e})")
+            } else if let Some(s) = start_line {
+                format!(" (L{s}+)")
+            } else {
+                String::new()
+            };
+            Some(serde_json::json!({
+                "kind": "read",
+                "label": format!("Read {path}{range}"),
+                "file": path,
+                "line": start_line.unwrap_or(1),
+            }))
+        }
+        WorkerContextRequest::FileOutline { path } => Some(serde_json::json!({
+            "kind": "read",
+            "label": format!("Outlined {path}"),
+            "file": path,
+            "line": 1,
+        })),
+        WorkerContextRequest::FileInfo { path } => Some(serde_json::json!({
+            "kind": "read",
+            "label": format!("Inspected {path}"),
+            "file": path,
+            "line": 1,
+        })),
+        WorkerContextRequest::ListDir { path } => Some(serde_json::json!({
+            "kind": "search",
+            "label": format!("Listed {path}"),
+        })),
+        WorkerContextRequest::FindFiles { glob } => Some(serde_json::json!({
+            "kind": "search",
+            "label": format!("Found files {glob}"),
+        })),
+        WorkerContextRequest::GrepSearch { query, path, .. } => {
+            let q: String = query.chars().take(40).collect();
+            let scope = path.as_deref().unwrap_or(".");
+            Some(serde_json::json!({
+                "kind": "search",
+                "label": format!("Searched \"{q}\" in {scope}"),
+                "file": if scope != "." { Some(scope) } else { None::<&str> },
+            }))
+        }
+        WorkerContextRequest::LspDefinition { path, line, .. } => Some(serde_json::json!({
+            "kind": "lsp",
+            "label": format!("Go to definition {path}:{line}"),
+            "file": path,
+            "line": line,
+        })),
+        WorkerContextRequest::LspReferences { path, line, .. } => Some(serde_json::json!({
+            "kind": "lsp",
+            "label": format!("Found references {path}:{line}"),
+            "file": path,
+            "line": line,
+        })),
+        WorkerContextRequest::GetDiagnostics => Some(serde_json::json!({
+            "kind": "verify",
+            "label": "Checked IDE diagnostics",
+        })),
+        WorkerContextRequest::RunCmd { cmd, .. } => {
+            let short: String = cmd.chars().take(68).collect();
+            Some(serde_json::json!({
+                "kind": "cmd",
+                "label": format!("Ran {short}"),
+            }))
+        }
+        WorkerContextRequest::GitStatus => Some(serde_json::json!({
+            "kind": "git",
+            "label": "Ran git status",
+        })),
+        WorkerContextRequest::GitDiff { path } => Some(serde_json::json!({
+            "kind": "git",
+            "label": format!("Checked git diff {}", path.as_deref().unwrap_or("")).trim().to_string(),
+        })),
+        WorkerContextRequest::GitLog { count, .. } => Some(serde_json::json!({
+            "kind": "git",
+            "label": format!("Checked git log (-{count})"),
+        })),
+        WorkerContextRequest::GitBlame { path, start_line, .. } => Some(serde_json::json!({
+            "kind": "git",
+            "label": format!("Ran git blame {path}"),
+            "file": path,
+            "line": start_line.unwrap_or(1),
+        })),
+        WorkerContextRequest::WebSearch { query } => {
+            let q: String = query.chars().take(48).collect();
+            Some(serde_json::json!({
+                "kind": "web",
+                "label": format!("Web search \"{q}\""),
+            }))
+        }
+        WorkerContextRequest::WebFetch { url } => {
+            let u: String = url.chars().take(52).collect();
+            Some(serde_json::json!({
+                "kind": "web",
+                "label": format!("Fetched {u}"),
+            }))
+        }
+        WorkerContextRequest::McpCall { server, tool, .. } => Some(serde_json::json!({
+            "kind": "mcp",
+            "label": format!("{tool} · {server}"),
+        })),
+        WorkerContextRequest::McpList { .. } => Some(serde_json::json!({
+            "kind": "mcp",
+            "label": "Listed MCP tools",
+        })),
+        WorkerContextRequest::BgStart { id, cmd, .. } => {
+            let short: String = cmd.chars().take(48).collect();
+            Some(serde_json::json!({
+                "kind": "cmd",
+                "label": format!("Started bg '{id}': {short}"),
+            }))
+        }
+        WorkerContextRequest::BgLogs { id, .. } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Read bg logs '{id}'"),
+        })),
+        WorkerContextRequest::BgStop { id } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Stopped bg '{id}'"),
+        })),
+        WorkerContextRequest::SaveMemory { .. } => Some(serde_json::json!({
+            "kind": "memory",
+            "label": "Saved project memory note",
+        })),
+        WorkerContextRequest::Mkdir { path } => Some(serde_json::json!({
+            "kind": "edit",
+            "label": format!("Created directory {path}"),
+        })),
+        WorkerContextRequest::CopyFile { from, to } => Some(serde_json::json!({
+            "kind": "edit",
+            "label": format!("Copied {from} → {to}"),
+            "file": to,
+        })),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4588,5 +5289,62 @@ pub fn extra() {}
         // C1: Multi-turn LIFO checkpoint chain rollback restores app.rs all the way back to v1!
         rollback_backup_chain(ws, &["job_turn_1".into(), "job_turn_2".into()]).unwrap();
         assert_eq!(std::fs::read_to_string(ws.join("app.rs")).unwrap(), "pub fn v1() {}\n");
+    }
+
+    #[test]
+    fn test_v090_lsp_repo_map_zero_turn_verify_gate_and_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        // Create a >8KB Lua source file so P2 Zero-Turn bundle & X2 Semantic Repo Map activate
+        let mut big_lua = String::from("local function initCore()\n  return true\nend\n");
+        for i in 0..320 {
+            big_lua.push_str(&format!("local x_{i} = \"padding line for zero turn test\"\n"));
+        }
+        big_lua.push_str("local function renderVfx()\n  return initCore()\nend\n");
+        std::fs::write(ws.join("big.lua"), &big_lua).unwrap();
+        std::fs::write(ws.join("script.js"), "function greet() { return 42; }\n").unwrap();
+
+        // 1. Parse <lsp_definition> and <lsp_references>
+        let xml = r#"<lsp_definition path="big.lua" line="325" col="10" /><lsp_references path="big.lua" line="1" col="16" />"#;
+        let reqs = parse_blindbox_requests(xml).unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(matches!(reqs[0], WorkerContextRequest::LspDefinition { line: 325, col: 10, .. }));
+        assert!(matches!(reqs[1], WorkerContextRequest::LspReferences { line: 1, col: 16, .. }));
+
+        // 2. F1 describe_tool_activity
+        let act0 = describe_tool_activity(&reqs[0]).unwrap();
+        assert_eq!(act0["kind"], "lsp");
+        assert!(act0["label"].as_str().unwrap().contains("big.lua:325"));
+
+        // 3. P2 Zero-Turn Outline Pre-Injection
+        let bundle = build_zero_turn_file_bundle(ws, &["big.lua".to_string()], 6000);
+        assert!(bundle.contains("[PRE-LOADED FILE OUTLINES"));
+        assert!(bundle.contains("initCore"));
+        assert!(bundle.contains("renderVfx"));
+
+        // 4. X2 Semantic Repo Map
+        let rmap = build_semantic_repo_map(ws, 10, 3000);
+        assert!(rmap.contains("[REPO SYMBOL MAP]"));
+        assert!(rmap.contains("big.lua"));
+        assert!(rmap.contains("initCore"));
+
+        // 5. X1 Auto-Verify detection & live LSP diagnostics filter
+        let vcmd = auto_detect_quick_verify_cmd(ws, &["+ script.js".to_string()]).unwrap();
+        assert!(vcmd.contains("node --check"));
+        std::fs::create_dir_all(ws.join("agent-workspace")).unwrap();
+        std::fs::write(
+            ws.join("agent-workspace").join("ide_diagnostics.json"),
+            r#"[{"file":"script.js","line":1,"severity":"error","message":"Unexpected token"},{"file":"other.js","line":2,"severity":"error","message":"Ignored"}]"#,
+        )
+        .unwrap();
+        let errs = read_ide_error_diagnostics_for_files(ws, &["~ script.js".to_string()]);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("Unexpected token"));
+
+        // 6. F3 Command Safety Gate
+        assert!(is_risky_shell_command_for_gate("git reset --hard HEAD~1").is_some());
+        assert!(is_risky_shell_command_for_gate("Remove-Item -Recurse ./build").is_some());
+        assert!(is_risky_shell_command_for_gate("cargo test --quiet").is_none());
     }
 }

@@ -920,6 +920,47 @@ class OrbitChatSession {
     vscode.window.setStatusBarMessage(note, 3500);
   }
 
+  async handleForkFromPoint(msgId) {
+    if (!msgId) return;
+    const idx = this._messages.findIndex((m) => m.kind === "user" && m.msgId === msgId);
+    if (idx < 0) return;
+    const targetMsg = this._messages[idx];
+    const forkedHistory = JSON.parse(JSON.stringify(this._messages.slice(0, idx)));
+    const newSession = await this._manager.spawnChatWindow();
+    if (!newSession) return;
+    newSession._messages = forkedHistory;
+    newSession._turnCount = forkedHistory.filter((m) => m.kind === "assistant").length;
+    newSession._conversationTitle = (this._conversationTitle || "Forked Chat").slice(0, 28) + " (Fork)";
+    if (newSession._panel) newSession._panel.title = newSession._conversationTitle.slice(0, 26);
+    newSession._post({
+      type: "hydrateConversation",
+      title: newSession._conversationTitle,
+      messages: forkedHistory,
+      prefillPrompt: targetMsg.text || "",
+    });
+    await newSession._saveCurrentConversation();
+    vscode.window.setStatusBarMessage("Forked chat into new window", 2600);
+  }
+
+  async handleQuickGitCommit(rawMsg) {
+    const ws = getWorkspaceRoot();
+    const msg = String(rawMsg || "").trim() || "OrbitAgents updates";
+    try {
+      cp.execFileSync("git", ["add", "-A"], { cwd: ws, stdio: "pipe", windowsHide: true });
+      cp.execFileSync("git", ["commit", "-m", msg], { cwd: ws, stdio: "pipe", windowsHide: true });
+      this._post({ type: "gitCommitResult", ok: true, message: msg });
+      vscode.window.setStatusBarMessage(`Committed: ${msg.slice(0, 48)}`, 3500);
+    } catch (err) {
+      const detail =
+        (err && err.stderr && String(err.stderr).trim()) ||
+        (err && err.stdout && String(err.stdout).trim()) ||
+        (err && err.message) ||
+        String(err);
+      this._post({ type: "gitCommitResult", ok: false, error: detail.slice(0, 240) });
+      vscode.window.showWarningMessage(`Git commit failed: ${detail.slice(0, 140)}`);
+    }
+  }
+
   async handleRevertSingleFile(backupId, relPath) {
     if (!backupId || !relPath) return;
     try {
@@ -1053,6 +1094,9 @@ class OrbitChatSession {
     this._post({ type: "userMessage", ...userMsg });
     this._post({ type: "busyStart", label: "Connecting..." });
     const capturedSteps = [];
+    const capturedActivity = [];
+    let latestThinkingSec = 0;
+    let latestThinkingText = "";
 
     try {
       const boot = await ensureOrbitBackgroundRunning((label) => {
@@ -1234,7 +1278,24 @@ class OrbitChatSession {
           onProgress: (ev) => {
             if (!this._cancelledRun && ev && ev.detail) {
               const st = ev.stage || "step";
-              if (st !== "stream_delta" && st !== "subworker_live" && capturedSteps.length < 30) {
+              if (st === "stream_delta") {
+                try {
+                  const p = JSON.parse(String(ev.detail));
+                  if (Number(p.thinking_sec || 0) > latestThinkingSec) {
+                    latestThinkingSec = Number(p.thinking_sec || 0);
+                  }
+                  if (p.thinking_text && String(p.thinking_text).length > latestThinkingText.length) {
+                    latestThinkingText = String(p.thinking_text).slice(0, 800);
+                  }
+                } catch {}
+              } else if (st === "tool_activity") {
+                try {
+                  const act = JSON.parse(String(ev.detail));
+                  if (capturedActivity.length < 40) {
+                    capturedActivity.push(act);
+                  }
+                } catch {}
+              } else if (st !== "subworker_live" && capturedSteps.length < 30) {
                 capturedSteps.push({ stage: st, detail: String(ev.detail).slice(0, 220) });
               }
               this._post({
@@ -1301,6 +1362,9 @@ class OrbitChatSession {
         backupIds,
         fileDiffs,
         stepLog: capturedSteps,
+        activityLog: capturedActivity,
+        finalThoughtSec: latestThinkingSec,
+        finalThoughtPreview: latestThinkingText,
         stagedPendingJobs,
         sessionContext: runRes.session_context || null,
       };
@@ -1402,6 +1466,12 @@ class OrbitChatSession {
         await this.handleRollback(msg.jobId);
       } else if (msg.type === "undoToPoint") {
         await this.handleUndoToPoint(msg.msgId);
+      } else if (msg.type === "forkFromPoint") {
+        await this.handleForkFromPoint(msg.msgId);
+      } else if (msg.type === "quickGitCommit") {
+        await this.handleQuickGitCommit(msg.message);
+      } else if (msg.type === "stopBgProcess") {
+        await this._manager.applyDirectModelConfig({ stop_bg_process: msg.id || "all" });
       } else if (msg.type === "openNativeDiff") {
         await this.handleOpenNativeDiff(msg.diff);
       } else if (msg.type === "revertSingleFile") {
@@ -1413,7 +1483,7 @@ class OrbitChatSession {
       } else if (msg.type === "saveUiPrefs") {
         await this._manager.saveUiPrefs(msg.prefs || {});
       } else if (msg.type === "openFile") {
-        await this._manager.openWorkspaceFile(msg.path || "");
+        await this._manager.openWorkspaceFile(msg.path || "", msg.line || 0);
       } else if (msg.type === "reviewFiles") {
         await this._manager.openReviewDiff(msg.files || []);
       } else if (msg.type === "copyText") {
@@ -1622,6 +1692,15 @@ class OrbitChatManager {
             typeof payload.quota_auto_reset_tracker === "boolean"
               ? payload.quota_auto_reset_tracker
               : undefined,
+          auto_verify_edits:
+            typeof payload.auto_verify_edits === "boolean"
+              ? payload.auto_verify_edits
+              : undefined,
+          safe_cmd_gate:
+            typeof payload.safe_cmd_gate === "boolean"
+              ? payload.safe_cmd_gate
+              : undefined,
+          stop_bg_process: payload.stop_bg_process || undefined,
         },
         8000
       );
@@ -1643,6 +1722,7 @@ class OrbitChatManager {
     const wsRoot = getWorkspaceRoot();
     const hasAgentsMd = fs.existsSync(path.join(wsRoot, "AGENTS.md"));
     const hasOrbitRules = fs.existsSync(path.join(wsRoot, ".orbitrules"));
+    const customCommands = discoverCustomSlashCommands(wsRoot);
     let payload;
     try {
       const caps = await callOrbitPipe("list_capabilities", {}, 6000);
@@ -1653,6 +1733,7 @@ class OrbitChatManager {
         workspace: path.basename(wsRoot),
         hasAgentsMd,
         hasOrbitRules,
+        customCommands,
         openWindows: this.allSessions().length,
       };
     } catch (err) {
@@ -1663,6 +1744,7 @@ class OrbitChatManager {
         workspace: path.basename(wsRoot),
         hasAgentsMd,
         hasOrbitRules,
+        customCommands,
         openWindows: this.allSessions().length,
       };
     }
@@ -1850,7 +1932,7 @@ class OrbitChatManager {
     await this.pushStatusAll();
   }
 
-  async openWorkspaceFile(rawPath) {
+  async openWorkspaceFile(rawPath, targetLine = 0) {
     const ws = getWorkspaceRoot();
     const clean = String(rawPath || "")
       .replace(/^file:\/+/i, "")
@@ -1872,7 +1954,13 @@ class OrbitChatManager {
 
     if (hit) {
       const doc = await vscode.workspace.openTextDocument(hit);
-      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+      const editor = await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+      const ln = Math.max(0, Number(targetLine || 0) - 1);
+      if (targetLine > 0 && ln < doc.lineCount) {
+        const pos = new vscode.Position(ln, 0);
+        editor.selection = new vscode.Selection(pos, pos);
+        editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+      }
     } else {
       vscode.window.showWarningMessage(`File not found: ${clean}`);
     }
@@ -2468,8 +2556,127 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     padding: 1px 6px;
   }
 
-  /* Live Activity Timeline */
+  /* Live Activity Timeline — Antigravity-Style Compact Collapsible Accordion */
   .live-timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12.2px;
+    color: var(--muted);
+    padding: 2px 0;
+  }
+  .live-acc-hdr {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--text-soft);
+    font-size: 12.2px;
+    padding: 3px 2px;
+    width: fit-content;
+    transition: color 0.14s;
+  }
+  .live-acc-hdr:hover { color: #fff; }
+  .live-acc-body {
+    display: none;
+    flex-direction: column;
+    gap: 3px;
+    padding: 3px 0 4px 14px;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    margin-left: 5px;
+  }
+  .live-acc-body.open { display: flex; }
+  .act-group-hdr {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--text-soft);
+    font-size: 12.2px;
+    padding: 2px 0;
+    width: fit-content;
+  }
+  .act-group-hdr:hover { color: #fff; }
+  .act-group-list {
+    display: none;
+    flex-direction: column;
+    gap: 4px;
+    padding: 3px 0 3px 12px;
+  }
+  .act-group-list.open { display: flex; }
+  .act-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .act-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--muted);
+    font-size: 12px;
+    cursor: default;
+    width: fit-content;
+    transition: color 0.12s;
+  }
+  .act-line.clickable { cursor: pointer; }
+  .act-line.clickable:hover { color: var(--text); }
+  .act-line.thought { color: #9c95b8; }
+  .act-chev { font-size: 10px; opacity: 0.65; }
+  .thought-body {
+    display: none;
+    font-size: 11.4px;
+    line-height: 1.48;
+    color: #9e97b8;
+    background: rgba(255, 255, 255, 0.025);
+    border-left: 2px solid rgba(167, 139, 250, 0.35);
+    padding: 5px 9px;
+    margin: 2px 0 4px 4px;
+    border-radius: 0 6px 6px 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 160px;
+    overflow-y: auto;
+  }
+  .thought-body.open { display: block; }
+  .bg-pill {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.6px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid rgba(16, 185, 129, 0.38);
+    background: rgba(16, 185, 129, 0.12);
+    color: #6ee7b7;
+    cursor: pointer;
+  }
+  .bg-pill.show { display: inline-flex; }
+  .bg-pill:hover { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+  .commit-row {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border-top: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.16);
+  }
+  .commit-row.show { display: flex; }
+  .commit-in {
+    flex: 1;
+    min-width: 0;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 3px 7px;
+    font-size: 11.5px;
+    outline: none;
+  }
+  .commit-in:focus { border-color: var(--accent); }
+  .live-timeline-legacy {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 11px;
@@ -3187,7 +3394,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.8.0${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.9.0${winBadge}</span>
+      <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -3222,7 +3430,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.8.0</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.9.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3314,6 +3522,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <div class="cfg-row">
           <span>Quota Auto-Reset Tracker (Optional)</span>
           <button id="cfgQuotaResetBtn" class="toggle-pill">OFF</button>
+        </div>
+        <div class="cfg-row">
+          <span>Auto-Verify &amp; Self-Heal After Edits</span>
+          <button id="cfgAutoVerifyBtn" class="toggle-pill on">ON</button>
+        </div>
+        <div class="cfg-row">
+          <span>Command Safety Gate (Ask Destructive)</span>
+          <button id="cfgSafeGateBtn" class="toggle-pill">OFF</button>
         </div>
       </div>
 
@@ -3633,6 +3849,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const popFallbackPill = document.getElementById("popFallbackPill");
   const reviewChangesBar = document.getElementById("reviewChangesBar");
   const cfgQuotaResetBtn = document.getElementById("cfgQuotaResetBtn");
+  const cfgAutoVerifyBtn = document.getElementById("cfgAutoVerifyBtn");
+  const cfgSafeGateBtn = document.getElementById("cfgSafeGateBtn");
+  const bgPill = document.getElementById("bgPill");
   const cfgTheme = document.getElementById("cfgTheme");
   const cfgAccentSwatches = document.getElementById("cfgAccentSwatches");
   const cfgDensity = document.getElementById("cfgDensity");
@@ -3645,6 +3864,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   let quotaAutoResetEnabled = false;
   let draftQuotaReset = false;
+  let autoVerifyEnabled = true;
+  let draftAutoVerify = true;
+  let safeCmdGateEnabled = false;
+  let draftSafeCmdGate = false;
+  let customSlashCommands = [];
   let uiPrefs = {
     theme: "purple-onyx",
     accent: "#8b5cf6",
@@ -3695,6 +3919,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       '<span class="diff-add">+' + totalAdd + "</span>" +
       '<span class="diff-del">-' + totalDel + "</span>" +
       '<span class="chev">▸</span>';
+    const hdrRight = document.createElement("div");
+    hdrRight.style.display = "inline-flex";
+    hdrRight.style.gap = "5px";
+    const commitToggleB = document.createElement("button");
+    commitToggleB.className = "rf-btn";
+    commitToggleB.textContent = "Commit";
+    commitToggleB.title = "Quick Git Commit all current changes";
     const clearB = document.createElement("button");
     clearB.className = "rf-btn";
     clearB.textContent = "Hide";
@@ -3703,8 +3934,38 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       sessionDiffsMap.clear();
       renderReviewChangesBar();
     };
+    hdrRight.appendChild(commitToggleB);
+    hdrRight.appendChild(clearB);
     hdr.appendChild(left);
-    hdr.appendChild(clearB);
+    hdr.appendChild(hdrRight);
+
+    const commitRow = document.createElement("div");
+    commitRow.className = "commit-row";
+    const commitIn = document.createElement("input");
+    commitIn.className = "commit-in";
+    commitIn.placeholder = "Commit message…";
+    commitIn.value = "Update " + diffs.slice(0, 3).map((d) => d.path.split("/").pop()).join(", ");
+    const commitGo = document.createElement("button");
+    commitGo.className = "rf-btn";
+    commitGo.textContent = "Commit ✓";
+    commitGo.onclick = () => {
+      commitGo.disabled = true;
+      commitGo.textContent = "…";
+      vscode.postMessage({ type: "quickGitCommit", message: commitIn.value });
+    };
+    commitIn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        commitGo.click();
+      }
+    });
+    commitRow.appendChild(commitIn);
+    commitRow.appendChild(commitGo);
+    commitToggleB.onclick = (e) => {
+      e.stopPropagation();
+      const on = commitRow.classList.toggle("show");
+      if (on) commitIn.focus();
+    };
 
     const list = document.createElement("div");
     list.className = "review-bar-list";
@@ -3743,6 +4004,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     });
 
     reviewChangesBar.appendChild(hdr);
+    reviewChangesBar.appendChild(commitRow);
     reviewChangesBar.appendChild(list);
   }
 
@@ -4060,6 +4322,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     draftManualMode = manualSlotModels;
     draftFallback = smartQuotaEnabled;
     draftQuotaReset = quotaAutoResetEnabled;
+    draftAutoVerify = autoVerifyEnabled;
+    draftSafeCmdGate = safeCmdGateEnabled;
     cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
     cfgManualToggle.classList.toggle("on", draftManualMode);
     cfgFallbackBtn.textContent = draftFallback ? "ON" : "OFF";
@@ -4067,6 +4331,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgQuotaResetBtn) {
       cfgQuotaResetBtn.textContent = draftQuotaReset ? "ON" : "OFF";
       cfgQuotaResetBtn.classList.toggle("on", draftQuotaReset);
+    }
+    if (cfgAutoVerifyBtn) {
+      cfgAutoVerifyBtn.textContent = draftAutoVerify ? "ON" : "OFF";
+      cfgAutoVerifyBtn.classList.toggle("on", draftAutoVerify);
+    }
+    if (cfgSafeGateBtn) {
+      cfgSafeGateBtn.textContent = draftSafeCmdGate ? "ON" : "OFF";
+      cfgSafeGateBtn.classList.toggle("on", draftSafeCmdGate);
     }
     if (cfgTheme) cfgTheme.value = uiPrefs.theme || "purple-onyx";
     if (cfgDensity) cfgDensity.value = uiPrefs.density || "comfortable";
@@ -4091,6 +4363,26 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       draftQuotaReset = !draftQuotaReset;
       cfgQuotaResetBtn.textContent = draftQuotaReset ? "ON" : "OFF";
       cfgQuotaResetBtn.classList.toggle("on", draftQuotaReset);
+    };
+  }
+  if (cfgAutoVerifyBtn) {
+    cfgAutoVerifyBtn.onclick = () => {
+      draftAutoVerify = !draftAutoVerify;
+      cfgAutoVerifyBtn.textContent = draftAutoVerify ? "ON" : "OFF";
+      cfgAutoVerifyBtn.classList.toggle("on", draftAutoVerify);
+    };
+  }
+  if (cfgSafeGateBtn) {
+    cfgSafeGateBtn.onclick = () => {
+      draftSafeCmdGate = !draftSafeCmdGate;
+      cfgSafeGateBtn.textContent = draftSafeCmdGate ? "ON" : "OFF";
+      cfgSafeGateBtn.classList.toggle("on", draftSafeCmdGate);
+    };
+  }
+  if (bgPill) {
+    bgPill.onclick = () => {
+      vscode.postMessage({ type: "stopBgProcess", id: "all" });
+      bgPill.classList.remove("show");
     };
   }
   if (cfgAccentSwatches) {
@@ -4135,6 +4427,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     manualSlotModels = draftManualMode;
     smartQuotaEnabled = draftFallback;
     quotaAutoResetEnabled = draftQuotaReset;
+    autoVerifyEnabled = draftAutoVerify;
+    safeCmdGateEnabled = draftSafeCmdGate;
     const nextPrefs = {
       theme: cfgTheme ? cfgTheme.value : uiPrefs.theme,
       accent: draftAccent || uiPrefs.accent,
@@ -4184,6 +4478,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       slot_models: nextSlots,
       smart_quota_routing: smartQuotaEnabled,
       quota_auto_reset_tracker: quotaAutoResetEnabled,
+      auto_verify_edits: autoVerifyEnabled,
+      safe_cmd_gate: safeCmdGateEnabled,
     });
     orchModal.classList.remove("show");
   };
@@ -4519,7 +4815,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       const q = prefix.toLowerCase();
       cmdTriggerKind = "/";
       cmdTriggerStart = 0;
-      cmdItems = SLASH_COMMANDS.filter((c) => c.key.startsWith(q));
+      cmdItems = SLASH_COMMANDS.concat(customSlashCommands).filter((c) => c.key.startsWith(q));
       cmdActiveIdx = 0;
       renderCmdPop();
       return;
@@ -4753,8 +5049,122 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     subworkerCharMap = {};
   }
 
+  let liveStartedAt = 0;
+  let liveTickTimer = null;
+  let liveAccExpanded = false;
+  let liveAccLatestLabel = "Working…";
+  let liveAccBodyEl = null;
+  let liveAccHdrLabelEl = null;
+
+  function formatDurationShort(secs) {
+    const s = Math.max(1, Math.round(Number(secs || 1)));
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? m + "m " + rem + "s" : m + "m";
+  }
+
+  function sanitizeStreamForUi(raw) {
+    let s = String(raw || "");
+    if (!s) return "";
+    // Unwrap <blindbox_out ...> if present
+    const outM = s.match(/<blindbox_out\\b[^>]*>/i);
+    if (outM && typeof outM.index === "number") {
+      s = s.slice(outM.index + outM[0].length);
+      const closeIdx = s.search(/<\\/blindbox_out\\b/i);
+      if (closeIdx !== -1) s = s.slice(0, closeIdx);
+    }
+    // Truncate strictly before ANY internal XML protocol/tool tag (even unclosed or after prose!)
+    const tagRe = /<\\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|read_file|grep_search|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker)\\b/i;
+    const hit = s.search(tagRe);
+    if (hit !== -1) s = s.slice(0, hit);
+    // Strip partial opening tag currently streaming at the tail (e.g. "<blindbox_" or "<file_")
+    s = s.replace(/<\\/?(?:blindbox|update_plan|file|read_file|grep_search|list_dir|find_files|run_cmd|spawn_worker|lsp|git|get_diagnostics|write_artifact|ask_user|mcp|bg|web|http|pool|save_memory|rollback)[a-z0-9_]*$/i, "");
+    return s.replace(/<\\/?blindbox_out\\b[^>]*>?/gi, "").trim();
+  }
+
+  function buildActRowEl(item) {
+    const wrap = document.createElement("div");
+    wrap.className = "act-row";
+    const line = document.createElement("div");
+    const isThought = item.kind === "thought";
+    const hasFile = Boolean(item.file);
+    const hasThoughtBody = isThought && Boolean(item.detail && String(item.detail).trim());
+    line.className = "act-line" + (isThought ? " thought" : "") + (hasFile || hasThoughtBody ? " clickable" : "");
+    line.innerHTML =
+      "<span>" + escHtml(item.label || "") + "</span>" +
+      (hasFile || hasThoughtBody ? '<span class="act-chev">›</span>' : "");
+    wrap.appendChild(line);
+    if (hasThoughtBody) {
+      const tb = document.createElement("div");
+      tb.className = "thought-body";
+      tb.textContent = String(item.detail).trim();
+      line.onclick = () => {
+        const open = tb.classList.toggle("open");
+        const ch = line.querySelector(".act-chev");
+        if (ch) ch.textContent = open ? "⌄" : "›";
+      };
+      wrap.appendChild(tb);
+    } else if (hasFile) {
+      line.onclick = () => {
+        vscode.postMessage({ type: "openFile", path: item.file, line: Number(item.line || 0) });
+      };
+    }
+    return wrap;
+  }
+
+  function ensureLiveAccordion(initialLabel) {
+    hideWelcome();
+    if (!liveTimelineEl) {
+      liveStartedAt = Date.now();
+      liveAccExpanded = false;
+      liveAccLatestLabel = initialLabel || "Working…";
+      liveTimelineEl = document.createElement("div");
+      liveTimelineEl.className = "live-timeline";
+      const hdr = document.createElement("div");
+      hdr.className = "live-acc-hdr";
+      hdr.innerHTML =
+        '<span class="spinner"></span>' +
+        '<span class="live-acc-lbl">' + escHtml(liveAccLatestLabel) + "</span>" +
+        '<span class="act-chev">›</span>';
+      liveAccHdrLabelEl = hdr.querySelector(".live-acc-lbl");
+      liveAccBodyEl = document.createElement("div");
+      liveAccBodyEl.className = "live-acc-body";
+      hdr.onclick = () => {
+        liveAccExpanded = !liveAccExpanded;
+        liveAccBodyEl.classList.toggle("open", liveAccExpanded);
+        const ch = hdr.querySelector(".act-chev");
+        if (ch) ch.textContent = liveAccExpanded ? "⌄" : "›";
+      };
+      liveTimelineEl.appendChild(hdr);
+      liveTimelineEl.appendChild(liveAccBodyEl);
+      messagesEl.appendChild(liveTimelineEl);
+
+      if (liveTickTimer) clearInterval(liveTickTimer);
+      liveTickTimer = setInterval(() => {
+        if (!liveAccHdrLabelEl || !liveStartedAt) return;
+        const sec = Math.max(1, Math.round((Date.now() - liveStartedAt) / 1000));
+        liveAccHdrLabelEl.textContent = "Working " + formatDurationShort(sec) + " · " + liveAccLatestLabel;
+      }, 1000);
+    }
+  }
+
+  function setLiveAccordionStatus(label) {
+    ensureLiveAccordion(label);
+    liveAccLatestLabel = String(label || "Working…").slice(0, 72);
+    if (liveAccHdrLabelEl && liveStartedAt) {
+      const sec = Math.max(0, Math.round((Date.now() - liveStartedAt) / 1000));
+      liveAccHdrLabelEl.textContent =
+        sec > 0 ? "Working " + formatDurationShort(sec) + " · " + liveAccLatestLabel : liveAccLatestLabel;
+    }
+  }
+
   function clearLiveTimeline(finalizePlan) {
     stopLiveStreamAnim();
+    if (liveTickTimer) { clearInterval(liveTickTimer); liveTickTimer = null; }
+    liveStartedAt = 0;
+    liveAccBodyEl = null;
+    liveAccHdrLabelEl = null;
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
     if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; }
     if (livePlanEl) {
@@ -4795,10 +5205,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         streamRafId = requestAnimationFrame(paintLiveStreamFrame);
       }
     } else if (streamThinkingChars > 0) {
-      const k = streamThinkingChars >= 1000 ? (streamThinkingChars / 1000).toFixed(1) + "k" : String(streamThinkingChars);
-      liveStreamEl.innerHTML =
-        '<div class="live-thinking-bar"><span class="spinner"></span><span>Thinking… (' + escHtml(k) + " chars)</span></div>";
-      scrollBottom(false);
+      // Keep thinking compact inside the live accordion header instead of an extra bulky card!
+      liveStreamEl.innerHTML = "";
     }
   }
 
@@ -4807,22 +5215,26 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     let payload = null;
     try { payload = JSON.parse(detailJsonStr); } catch { return; }
     if (!payload) return;
-    const text = String(payload.text || "");
+    const text = sanitizeStreamForUi(String(payload.text || ""));
     const thinkingChars = Number(payload.thinking_chars || 0);
-    if (!text && thinkingChars <= 0) return;
+    const thinkingSec = Number(payload.thinking_sec || 0);
+    if (thinkingSec > 0 && !text) {
+      setLiveAccordionStatus("Thought for " + formatDurationShort(thinkingSec) + "…");
+    } else if (thinkingChars > 0 && !text) {
+      const k = thinkingChars >= 1000 ? (thinkingChars / 1000).toFixed(1) + "k" : String(thinkingChars);
+      setLiveAccordionStatus("Thinking (" + k + " chars)…");
+    }
+    if (!text) return;
 
     if (!liveStreamEl) {
       liveStreamEl = document.createElement("div");
       liveStreamEl.className = "live-stream-card";
       messagesEl.appendChild(liveStreamEl);
     }
-    if (text) {
-      // If a brand-new turn started with shorter/different text, reset cursor cleanly
-      if (!text.startsWith(streamTargetText.slice(0, Math.min(24, streamTargetText.length)))) {
-        streamShownLen = 0;
-      }
-      streamTargetText = text;
+    if (!text.startsWith(streamTargetText.slice(0, Math.min(24, streamTargetText.length)))) {
+      streamShownLen = 0;
     }
+    streamTargetText = text;
     if (thinkingChars > streamThinkingChars) {
       streamThinkingChars = thinkingChars;
     }
@@ -4842,22 +5254,28 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const total = Object.values(subworkerCharMap).reduce((a, b) => a + b, 0);
     const count = Object.keys(subworkerCharMap).length;
     const k = total >= 1000 ? (total / 1000).toFixed(1) + "k" : String(total);
-    if (!liveTimelineEl) {
-      addLiveStep("Sub-workers analyzing…");
+    setLiveAccordionStatus(count + " sub-worker(s) streaming (" + k + " chars)…");
+  }
+
+  function addLiveToolActivity(detailJsonStr) {
+    let act = null;
+    try { act = JSON.parse(detailJsonStr); } catch { return; }
+    if (!act) return;
+    ensureLiveAccordion("Running tools…");
+    if (Number(act.thought_sec || 0) > 0 && liveAccBodyEl) {
+      liveAccBodyEl.appendChild(
+        buildActRowEl({
+          kind: "thought",
+          label: "Thought for " + formatDurationShort(act.thought_sec),
+          detail: act.thought_preview || "",
+        })
+      );
     }
-    let row = liveTimelineEl.querySelector("[data-sub-live]");
-    if (!row) {
-      row = document.createElement("div");
-      row.className = "live-step active";
-      row.setAttribute("data-sub-live", "1");
-      liveTimelineEl.appendChild(row);
-    }
-    row.innerHTML =
-      '<span class="spinner"></span><span>' +
-      count +
-      " sub-worker(s) streaming (" +
-      escHtml(k) +
-      " chars)…</span>";
+    const items = Array.isArray(act.items) ? act.items : [];
+    items.forEach((it) => {
+      if (liveAccBodyEl) liveAccBodyEl.appendChild(buildActRowEl(it));
+      if (it && it.label) setLiveAccordionStatus(it.label);
+    });
     scrollBottom(false);
   }
 
@@ -4921,23 +5339,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function addLiveStep(detail) {
-    hideWelcome();
-    if (!liveTimelineEl) {
-      liveTimelineEl = document.createElement("div");
-      liveTimelineEl.className = "live-timeline";
-      messagesEl.appendChild(liveTimelineEl);
+    setLiveAccordionStatus(detail);
+    if (liveAccBodyEl && detail) {
+      liveAccBodyEl.appendChild(buildActRowEl({ kind: "step", label: String(detail) }));
     }
-    liveTimelineEl.querySelectorAll(".live-step.active").forEach((el) => {
-      el.classList.remove("active");
-      el.classList.add("done");
-      const sp = el.querySelector(".spinner");
-      if (sp) sp.outerHTML = "<span>✓</span>";
-    });
-    const row = document.createElement("div");
-    row.className = "live-step active";
-    row.innerHTML = '<span class="spinner"></span><span>' + escHtml(detail) + "</span>";
-    liveTimelineEl.appendChild(row);
-    scrollBottom();
+    scrollBottom(false);
   }
 
   function updateActionBtnState() {
@@ -5016,6 +5422,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         box.appendChild(no);
         acts.appendChild(box);
       };
+      const forkBtn = document.createElement("button");
+      forkBtn.className = "undo-pt-btn";
+      forkBtn.textContent = "⑂ Fork";
+      forkBtn.title = "Fork conversation from here into a new chat window";
+      forkBtn.onclick = () => {
+        if (isBusy) return;
+        vscode.postMessage({ type: "forkFromPoint", msgId: msg.msgId });
+      };
+      acts.appendChild(forkBtn);
       acts.appendChild(undoBtn);
       row.appendChild(acts);
     }
@@ -5044,27 +5459,90 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const completed = msg.completed || [];
     const failed = msg.failed || [];
     const secs = msg.elapsedSec || 1;
-    const turnsUsed = completed.reduce((acc, j) => acc + (j.tool_turns || 0), 0);
     const stepLog = Array.isArray(msg.stepLog) ? msg.stepLog : [];
-    const stepCount = Math.max(turnsUsed, stepLog.length);
-    const stepTxt = stepCount > 0 ? " · " + stepCount + " steps" : "";
+    const activityLog = Array.isArray(msg.activityLog) ? msg.activityLog : [];
     const roleChips = extractRoleChipsFromSteps(stepLog, Boolean(msg.isOrchestrator));
     const chipsHtml = roleChips.length > 0
       ? '<span class="role-chips">' + roleChips.map((r) => '<span class="role-chip ' + escHtml(r) + '">' + escHtml(r) + "</span>").join("") + "</span>"
       : "";
 
+    // Flatten structured activity rows (Thoughts + per-tool actions) for Antigravity-style nested tree
+    const flatActItems = [];
+    let readCount = 0;
+    let cmdCount = 0;
+    let editCount = 0;
+    activityLog.forEach((entry) => {
+      if (Number(entry.thought_sec || 0) > 0) {
+        flatActItems.push({
+          kind: "thought",
+          label: "Thought for " + formatDurationShort(entry.thought_sec),
+          detail: entry.thought_preview || "",
+        });
+      }
+      (entry.items || []).forEach((it) => {
+        flatActItems.push(it);
+        if (it.kind === "read" || it.kind === "search" || it.kind === "lsp") readCount++;
+        else if (it.kind === "cmd" || it.kind === "verify" || it.kind === "git") cmdCount++;
+        else if (it.kind === "edit") editCount++;
+      });
+    });
+    if (Number(msg.finalThoughtSec || 0) > 0) {
+      flatActItems.push({
+        kind: "thought",
+        label: "Thought for " + formatDurationShort(msg.finalThoughtSec),
+        detail: msg.finalThoughtPreview || "",
+      });
+    }
+
+    const summaryParts = [];
+    if (readCount > 0) summaryParts.push("Explored " + readCount + (readCount === 1 ? " file" : " files"));
+    if (editCount > 0) summaryParts.push("edited " + editCount + (editCount === 1 ? " file" : " files"));
+    if (cmdCount > 0) summaryParts.push("ran " + cmdCount + (cmdCount === 1 ? " command" : " commands"));
+    const groupSummaryTitle =
+      summaryParts.length > 0
+        ? summaryParts.join(", ").replace(/^./, (c) => c.toUpperCase())
+        : stepLog.length > 0
+          ? "Completed " + stepLog.length + " step(s)"
+          : "Execution details";
+
     const toggle = document.createElement("div");
     toggle.className = "worked-toggle";
-    toggle.innerHTML = '<span>Worked ' + secs + "s" + escHtml(stepTxt) + "</span>" + chipsHtml + ' <span class="wt-chev">▸</span>';
+    toggle.innerHTML =
+      "<span>Worked for " + escHtml(formatDurationShort(secs)) + "</span>" +
+      chipsHtml +
+      ' <span class="wt-chev">›</span>';
 
     const details = document.createElement("div");
     details.className = "worked-details";
     toggle.onclick = () => {
       const open = details.classList.toggle("open");
       const c = toggle.querySelector(".wt-chev");
-      if (c) c.textContent = open ? "▾" : "▸";
+      if (c) c.textContent = open ? "⌄" : "›";
     };
 
+    // Nested Antigravity-style group ("Explored N files, ran M commands ⌄")
+    if (flatActItems.length > 0) {
+      const grpHdr = document.createElement("div");
+      grpHdr.className = "act-group-hdr";
+      grpHdr.innerHTML = "<span>" + escHtml(groupSummaryTitle) + '</span><span class="act-chev">⌄</span>';
+      const grpList = document.createElement("div");
+      grpList.className = "act-group-list open";
+      grpHdr.onclick = () => {
+        const open = grpList.classList.toggle("open");
+        const ch = grpHdr.querySelector(".act-chev");
+        if (ch) ch.textContent = open ? "⌄" : "›";
+      };
+      flatActItems.forEach((it) => grpList.appendChild(buildActRowEl(it)));
+      details.appendChild(grpHdr);
+      details.appendChild(grpList);
+    } else if (stepLog.length > 0) {
+      stepLog.forEach((st) => {
+        const sl = document.createElement("div");
+        sl.className = "step-log-line";
+        sl.textContent = "✓ " + st.detail;
+        details.appendChild(sl);
+      });
+    }
     completed.forEach((job) => {
       const wRow = document.createElement("div");
       wRow.className = "worker-row";
@@ -5073,14 +5551,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       wRow.innerHTML = '<span><span class="badge ok">DONE</span> ' + escHtml((job.task_name || "Agent") + slot + vStatus) + "</span>";
       details.appendChild(wRow);
     });
-    if (stepLog.length > 0) {
-      stepLog.forEach((st) => {
-        const sl = document.createElement("div");
-        sl.className = "step-log-line";
-        sl.textContent = "✓ " + st.detail;
-        details.appendChild(sl);
-      });
-    }
     failed.forEach((job) => {
       const wRow = document.createElement("div");
       wRow.className = "worker-row";
@@ -5132,6 +5602,60 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       }
     }
 
+    const cmdGateMatch = fullMd.match(/^<!--ORBIT_CMD_APPROVAL:([\\s\\S]*?)-->/);
+    if (cmdGateMatch) {
+      let gateObj = null;
+      try { gateObj = JSON.parse(cmdGateMatch[1]); } catch {}
+      if (gateObj && gateObj.command) {
+        const gateCard = document.createElement("div");
+        gateCard.className = "ask-card";
+        const qEl = document.createElement("div");
+        qEl.className = "ask-q";
+        qEl.textContent = "⚠ Command Safety Gate — " + (gateObj.reason || "Confirm command");
+        gateCard.appendChild(qEl);
+        const pre = document.createElement("pre");
+        pre.style.margin = "0";
+        pre.style.fontSize = "11.5px";
+        pre.textContent = gateObj.command;
+        gateCard.appendChild(pre);
+        const optsDiv = document.createElement("div");
+        optsDiv.className = "ask-opts";
+        const allowB = document.createElement("button");
+        allowB.className = "ask-opt-btn";
+        allowB.textContent = "Allow Once";
+        allowB.onclick = () => {
+          allowB.disabled = true;
+          denyB.disabled = true;
+          vscode.postMessage({ type: "runCodeInTerminal", code: gateObj.command });
+          vscode.postMessage({
+            type: "sendPrompt",
+            text: "User approved and ran the command in terminal: " + gateObj.command + ". Proceed to verify and continue.",
+            mode: agentMode,
+            verifyCmd: verifyEl.value,
+            safetyMode,
+          });
+        };
+        const denyB = document.createElement("button");
+        denyB.className = "ask-opt-btn";
+        denyB.textContent = "Deny";
+        denyB.onclick = () => {
+          allowB.disabled = true;
+          denyB.disabled = true;
+          vscode.postMessage({
+            type: "sendPrompt",
+            text: "User denied running " + gateObj.command + ". Choose a safer alternative.",
+            mode: agentMode,
+            verifyCmd: verifyEl.value,
+            safetyMode,
+          });
+        };
+        optsDiv.appendChild(allowB);
+        optsDiv.appendChild(denyB);
+        gateCard.appendChild(optsDiv);
+        turn.appendChild(gateCard);
+      }
+    }
+
     const planAppMatch = fullMd.match(/^<!--ORBIT_PLAN_APPROVAL:([\\s\\S]*?)-->/);
     let planApprovalObj = null;
     if (planAppMatch) {
@@ -5140,9 +5664,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
     const displayMd = askMatch
       ? fullMd.replace(/^<!--ORBIT_ASK_USER:[\\s\\S]*?-->\\s*/, "").replace(/^\\*\\*[^*]+\\*\\*\\s*/, "")
-      : planAppMatch
-        ? fullMd.replace(/^<!--ORBIT_PLAN_APPROVAL:[\\s\\S]*?-->\\s*/, "")
-        : fullMd;
+      : cmdGateMatch
+        ? ""
+        : planAppMatch
+          ? fullMd.replace(/^<!--ORBIT_PLAN_APPROVAL:[\\s\\S]*?-->\\s*/, "")
+          : fullMd;
     const mdContainer = document.createElement("div");
     mdContainer.className = "md-body";
     if (displayMd.trim()) {
@@ -5482,6 +6008,21 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           if (typeof msg.caps.quota_auto_reset_tracker === "boolean") {
             quotaAutoResetEnabled = msg.caps.quota_auto_reset_tracker;
           }
+          if (typeof msg.caps.auto_verify_edits === "boolean") {
+            autoVerifyEnabled = msg.caps.auto_verify_edits;
+          }
+          if (typeof msg.caps.safe_cmd_gate === "boolean") {
+            safeCmdGateEnabled = msg.caps.safe_cmd_gate;
+          }
+          if (bgPill) {
+            const runningBg = (msg.caps.bg_processes || []).filter((p) => p && p.running);
+            if (runningBg.length > 0) {
+              bgPill.textContent = "⚙ " + runningBg.length + " bg ×";
+              bgPill.classList.add("show");
+            } else {
+              bgPill.classList.remove("show");
+            }
+          }
           syncControlLabels();
           syncOrchSummaryBadges();
         }
@@ -5494,6 +6035,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         lastCaps = null;
         dotEl.classList.remove("on");
         renderModelQuota(null);
+      }
+      if (Array.isArray(msg.customCommands)) {
+        customSlashCommands = msg.customCommands;
       }
       if (cfgAgentsMdPill && cfgOpenAgentsMdBtn) {
         const activeAgents = Boolean(msg.hasAgentsMd);
@@ -5605,6 +6149,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         renderArtifactCard(msg.detail || "{}");
       } else if (msg.stage === "stream_delta") {
         renderLiveStream(msg.detail || "{}");
+      } else if (msg.stage === "tool_activity") {
+        addLiveToolActivity(msg.detail || "{}");
       } else if (msg.stage === "subworker_live") {
         updateSubworkerLiveStatus(msg.detail || "{}");
       } else {
@@ -5653,6 +6199,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       box.textContent = msg.ok ? (msg.action === "applied" ? "✓ " : "✕ ") + msg.summary : "Error: " + msg.error;
       messagesEl.appendChild(box);
       scrollBottom();
+    } else if (msg.type === "gitCommitResult") {
+      if (msg.ok) {
+        sessionDiffsMap.clear();
+        renderReviewChangesBar();
+      }
+      const box = document.createElement("div");
+      box.className = msg.ok ? "worked-details open" : "error-box";
+      box.textContent = msg.ok ? "✓ Committed: " + msg.message : "Commit failed: " + msg.error;
+      messagesEl.appendChild(box);
+      scrollBottom();
     } else if (msg.type === "rollbackResult") {
       const box = document.createElement("div");
       box.className = msg.ok ? "worked-details open" : "error-box";
@@ -5668,10 +6224,157 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 </html>`;
 }
 
+function writeWorkspaceDiagnosticsSnapshot() {
+  try {
+    const ws = getWorkspaceRoot();
+    if (!ws || !fs.existsSync(ws)) return;
+    const diags = [];
+    for (const [uri, list] of vscode.languages.getDiagnostics()) {
+      if (!uri || uri.scheme !== "file") continue;
+      const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
+      if (rel.startsWith("..")) continue;
+      for (const d of list) {
+        if (d.severity > vscode.DiagnosticSeverity.Warning) continue;
+        diags.push({
+          file: rel,
+          line: d.range.start.line + 1,
+          col: d.range.start.character + 1,
+          severity: d.severity === vscode.DiagnosticSeverity.Error ? "error" : "warning",
+          source: d.source || "",
+          message: d.message,
+        });
+        if (diags.length >= 60) break;
+      }
+      if (diags.length >= 60) break;
+    }
+    const awDir = path.join(ws, "agent-workspace");
+    fs.mkdirSync(awDir, { recursive: true });
+    fs.writeFileSync(path.join(awDir, "ide_diagnostics.json"), JSON.stringify(diags, null, 2), "utf8");
+  } catch {}
+}
+
+function discoverCustomSlashCommands(wsRoot) {
+  const out = [];
+  const seen = new Set();
+  for (const relDir of [".agent/workflows", ".orbit/commands", ".agents/workflows"]) {
+    const absDir = path.join(wsRoot, relDir);
+    if (!fs.existsSync(absDir)) continue;
+    let files = [];
+    try { files = fs.readdirSync(absDir); } catch { continue; }
+    for (const f of files) {
+      if (!f.endsWith(".md")) continue;
+      const slug = f.slice(0, -3).trim().toLowerCase();
+      if (!slug || seen.has(slug)) continue;
+      seen.add(slug);
+      let desc = `Workflow (${relDir}/${f})`;
+      try {
+        const head = fs.readFileSync(path.join(absDir, f), "utf8").slice(0, 400);
+        const dm = head.match(/description:\s*(.+)/i) || head.match(/^#\s+(.+)/m);
+        if (dm && dm[1]) desc = dm[1].trim().replace(/^["']|["']$/g, "").slice(0, 72);
+      } catch {}
+      out.push({
+        key: "/" + slug,
+        label: "/" + slug,
+        desc,
+        template: `Follow workflow in ${relDir}/${f}: `,
+      });
+      if (out.length >= 16) return out;
+    }
+  }
+  return out;
+}
+
+async function processPendingLspBridgeRequests() {
+  const ws = getWorkspaceRoot();
+  if (!ws) return;
+  const bridgeDir = path.join(ws, "agent-workspace", "lsp_bridge");
+  if (!fs.existsSync(bridgeDir)) return;
+  let files = [];
+  try {
+    files = fs.readdirSync(bridgeDir).filter((f) => f.startsWith("req_") && f.endsWith(".json"));
+  } catch {
+    return;
+  }
+  for (const fname of files.slice(0, 6)) {
+    const reqPath = path.join(bridgeDir, fname);
+    const resPath = path.join(bridgeDir, fname.replace(/^req_/, "res_"));
+    if (fs.existsSync(resPath)) continue;
+    let req = null;
+    try {
+      req = JSON.parse(fs.readFileSync(reqPath, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!req || !req.path) continue;
+    try {
+      const abs = path.isAbsolute(req.path) ? req.path : path.join(ws, req.path);
+      const uri = vscode.Uri.file(abs);
+      const pos = new vscode.Position(Math.max(0, Number(req.line || 1) - 1), Math.max(0, Number(req.col || 1) - 1));
+      const cmd =
+        req.kind === "references"
+          ? "vscode.executeReferenceProvider"
+          : "vscode.executeDefinitionProvider";
+      const rawLocs = (await vscode.commands.executeCommand(cmd, uri, pos)) || [];
+      const arr = Array.isArray(rawLocs) ? rawLocs : [rawLocs];
+      const locations = [];
+      for (const loc of arr.slice(0, 40)) {
+        const targetUri = loc && (loc.uri || loc.targetUri);
+        const range = loc && (loc.range || loc.targetSelectionRange || loc.targetRange);
+        if (!targetUri || !range) continue;
+        const rel = path.relative(ws, targetUri.fsPath).replace(/\\/g, "/");
+        let preview = "";
+        try {
+          const doc = await vscode.workspace.openTextDocument(targetUri);
+          preview = doc.lineAt(range.start.line).text.trim().slice(0, 140);
+        } catch {}
+        locations.push({
+          path: rel,
+          line: range.start.line + 1,
+          col: range.start.character + 1,
+          preview,
+        });
+      }
+      fs.writeFileSync(resPath, JSON.stringify({ id: req.id, locations }), "utf8");
+    } catch (err) {
+      try {
+        fs.writeFileSync(resPath, JSON.stringify({ id: req.id, error: err.message || String(err) }), "utf8");
+      } catch {}
+    }
+  }
+}
+
 function activate(context) {
   const manager = new OrbitChatManager(context);
   activeManagerRef = manager;
   context.subscriptions.push({ dispose: () => manager.dispose() });
+
+  // F2 + X1: Live VS Code Problems Panel sync (debounced 650ms) so Auto-Verify & <get_diagnostics /> always see fresh LSP errors!
+  let diagTimer = null;
+  const scheduleDiagSync = () => {
+    if (diagTimer) clearTimeout(diagTimer);
+    diagTimer = setTimeout(() => {
+      diagTimer = null;
+      writeWorkspaceDiagnosticsSnapshot();
+    }, 650);
+  };
+  scheduleDiagSync();
+  context.subscriptions.push(vscode.languages.onDidChangeDiagnostics(scheduleDiagSync));
+
+  // X3: Fast 90ms VS Code LSP Bridge poller for <lsp_definition> & <lsp_references>
+  let lspBusy = false;
+  const lspPoller = setInterval(() => {
+    if (lspBusy) return;
+    lspBusy = true;
+    void processPendingLspBridgeRequests().finally(() => {
+      lspBusy = false;
+    });
+  }, 90);
+  context.subscriptions.push({
+    dispose: () => {
+      clearInterval(lspPoller);
+      if (diagTimer) clearTimeout(diagTimer);
+    },
+  });
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -5707,6 +6410,8 @@ function deactivate() {
     activeManagerRef.dispose();
     activeManagerRef = null;
   }
+  // X7: Clean up any running background processes started during this VS Code session
+  void callOrbitPipe("set_runtime_config", { stop_bg_process: "all" }, 1500).catch(() => {});
   shutdownOrbitIfUnusedByAntigravity(keys);
 }
 

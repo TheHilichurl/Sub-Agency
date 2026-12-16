@@ -119,7 +119,9 @@ export class NativeClient {
     jobId: string,
     textPreview: string,
     thinkingChars: number,
-    totalChars: number
+    totalChars: number,
+    thinkingText?: string,
+    thinkingSec?: number
   ): boolean {
     if (!this.slotId) return false;
     return this.send({
@@ -129,6 +131,8 @@ export class NativeClient {
       text_preview: textPreview,
       thinking_chars: thinkingChars,
       total_chars: totalChars,
+      thinking_text: thinkingText || undefined,
+      thinking_sec: typeof thinkingSec === "number" && thinkingSec > 0 ? thinkingSec : undefined,
     });
   }
 

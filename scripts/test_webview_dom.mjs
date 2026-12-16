@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const root = process.cwd();
+const extPath = path.join(root, "vscode-extension", "extension.js");
+const { JSDOM } = require(path.join(root, "extension", "node_modules", "jsdom"));
+
+const src = fs.readFileSync(extPath, "utf8");
+
+// 1. Verify full extension.js syntax (Node side)
+new vm.Script(src, { filename: "extension.js" });
+
+// 2. Extract buildChatWebviewHtml(...) template and instantiate it cleanly
+const startIdx = src.indexOf("function buildChatWebviewHtml(");
+assert.ok(startIdx >= 0, "Could not locate buildChatWebviewHtml() in extension.js");
+const endIdx = src.indexOf("function writeWorkspaceDiagnosticsSnapshot(", startIdx);
+assert.ok(endIdx > startIdx, "Could not locate end of buildChatWebviewHtml()");
+
+const fnSource = src.slice(startIdx, endIdx);
+const sandbox = { module: {}, exports: {} };
+vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
+const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
+assert.ok(html.includes("v0.9.0"), "Expected v0.9.0 badge in rendered Webview HTML");
+
+const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+assert.ok(scriptMatch && scriptMatch[1], "Could not extract inline <script> from Webview HTML");
+const inlineScript = scriptMatch[1];
+
+// Verify inline script syntax strictly
+new vm.Script(inlineScript, { filename: "webview-inline.js" });
+
+// 3. Boot full JSDOM Webview & exercise all v0.9.0 interactive flows!
+const dom = new JSDOM(html.replace(/<script>[\s\S]*?<\/script>/, ""), {
+  url: "https://orbitagents.local/",
+  pretendToBeVisual: true,
+  runScripts: "dangerously",
+});
+const { window } = dom;
+const postedMessages = [];
+window.acquireVsCodeApi = () => ({
+  postMessage: (m) => postedMessages.push(m),
+  getState: () => ({}),
+  setState: () => {},
+});
+let fakeRafTs = 1000;
+const uncaughtErrors = [];
+window.addEventListener("error", (ev) => uncaughtErrors.push(ev.error || ev.message));
+window.requestAnimationFrame = (cb) => {
+  fakeRafTs += 60;
+  cb(fakeRafTs);
+  return 1;
+};
+window.cancelAnimationFrame = () => {};
+window.HTMLElement.prototype.scrollTo = () => {};
+
+// Execute webview script inside JSDOM window context
+const scriptEl = window.document.createElement("script");
+scriptEl.textContent = inlineScript;
+window.document.body.appendChild(scriptEl);
+
+const sendMsg = (data) => {
+  window.dispatchEvent(new window.MessageEvent("message", { data }));
+};
+
+// Test A: Status update with v0.9.0 fields (auto_verify_edits, safe_cmd_gate, bg_processes, customCommands)
+sendMsg({
+  type: "status",
+  online: true,
+  hasAgentsMd: true,
+  customCommands: [{ key: "/deploy", label: "/deploy", desc: "Deploy build", template: "Run deploy " }],
+  caps: {
+    app_version: "0.9.0",
+    selected_model: "4 Neon (High)",
+    orchestrator_model: "4 Neon",
+    orchestrator_effort: "High",
+    worker_model: "4 Hydrogen",
+    worker_effort: "High",
+    auto_verify_edits: true,
+    safe_cmd_gate: false,
+    bg_processes: [{ id: "dev", pid: 1234, cmd: "npm run dev", running: true }],
+    total_slots: 3,
+    slots: [],
+  },
+});
+const bgPill = window.document.getElementById("bgPill");
+assert.ok(bgPill.classList.contains("show"), "Expected bgPill visible when bg_processes running");
+assert.ok(bgPill.textContent.includes("1 bg"), `Unexpected bgPill text: ${bgPill.textContent}`);
+
+// Test B: User message renders BOTH ⑂ Fork and ↩ Undo to this point
+sendMsg({
+  type: "userMessage",
+  msgId: "u_test_1",
+  text: "Analyze modskin.lua",
+  files: ["modskin.lua"],
+  timestamp: Date.now(),
+});
+const userRowText = window.document.querySelector(".user-row").textContent;
+assert.ok(userRowText.includes("Fork"), "Missing Fork button on user message");
+assert.ok(userRowText.includes("Undo to this point"), "Missing Undo button on user message");
+
+// Test C: Stream Sanitizer — Vietnamese preamble + unclosed <blindbox_request> NEVER leaks XML!
+sendMsg({ type: "busyStart", label: "Connecting..." });
+sendMsg({
+  type: "busyProgress",
+  stage: "plan_update",
+  detail: JSON.stringify([
+    { title: "Analyze modskin.lua", status: "in_progress" },
+    { title: "Write report", status: "pending" },
+  ]),
+});
+sendMsg({
+  type: "busyProgress",
+  stage: "stream_delta",
+  detail: JSON.stringify({
+    text:
+      'Kế hoạch thực hiện ngắn:\n1. Phân tích modskin.lua\n\n<blindbox_request job_id="job_123" nonce="bbx_1">\n<update_plan steps="a:in_progress" />\n<file_info path="modskin.lua" />',
+    thinking_chars: 240,
+    thinking_sec: 7,
+    total_chars: 180,
+  }),
+});
+const liveHtml = window.document.getElementById("messages").innerHTML;
+assert.ok(!liveHtml.includes("blindbox_request"), "Leaked blindbox_request into Webview DOM!");
+assert.ok(!liveHtml.includes("update_plan"), "Leaked update_plan into Webview DOM!");
+assert.ok(!liveHtml.includes("file_info"), "Leaked file_info into Webview DOM!");
+
+// Test D: Compact Live Activity Accordion + Thought + Per-Tool Clickable Row
+sendMsg({
+  type: "busyProgress",
+  stage: "tool_activity",
+  detail: JSON.stringify({
+    role: "Lead",
+    turn: 1,
+    thought_sec: 12,
+    thought_preview: "Inspecting modskin.lua outline and checking VRAM caches.",
+    items: [
+      { kind: "read", label: "Read modskin.lua (L1–600)", file: "modskin.lua", line: 1 },
+      { kind: "cmd", label: "Ran cargo check --quiet" },
+    ],
+  }),
+});
+const accHdr = window.document.querySelector(".live-acc-hdr");
+assert.ok(accHdr, "Expected compact .live-acc-hdr during live execution");
+assert.ok(accHdr.textContent.includes("Ran cargo check"), `Unexpected live header: ${accHdr.textContent}`);
+
+// Test E: Final Assistant Turn renders Antigravity nested `Worked for ...` + Thought + Clickable File + Completed TASK PLAN
+sendMsg({
+  type: "assistantResult",
+  elapsedSec: 42,
+  isOrchestrator: true,
+  markdown: "## Done\nEverything verified cleanly.",
+  stepLog: [{ stage: "subworkers_dispatched", detail: "Delegated 2: w1 [researcher · 4 Hydrogen], w2 [reviewer · 4 Hydrogen]" }],
+  activityLog: [
+    {
+      role: "Lead",
+      thought_sec: 12,
+      thought_preview: "Inspecting modskin.lua outline and checking VRAM caches.",
+      items: [
+        { kind: "read", label: "Read modskin.lua (L1–600)", file: "modskin.lua", line: 1 },
+        { kind: "cmd", label: "Ran cargo check --quiet" },
+      ],
+    },
+  ],
+  completed: [{ job_id: "j1", task_name: "Lead Orchestrator", assigned_slot_id: "slot_1", verify_status: "PASS" }],
+  failed: [],
+  fileDiffs: [{ path: "demo.js", backup_id: "b1", added_lines: 5, removed_lines: 1 }],
+});
+const workedToggle = window.document.querySelector(".worked-toggle");
+assert.ok(workedToggle.textContent.includes("Worked for 42s"), `Unexpected workedToggle: ${workedToggle.textContent}`);
+const grpHdr = window.document.querySelector(".act-group-hdr");
+assert.ok(grpHdr && grpHdr.textContent.includes("Explored 1 file, ran 1 command"), `Unexpected group summary: ${grpHdr?.textContent}`);
+const thoughtRow = window.document.querySelector(".act-line.thought");
+assert.ok(thoughtRow && thoughtRow.textContent.includes("Thought for 12s"), "Missing Thought for 12s row");
+const thoughtBody = window.document.querySelector(".thought-body");
+assert.ok(thoughtBody && thoughtBody.textContent.includes("VRAM caches"), "Missing expandable thought body");
+const planSteps = Array.from(window.document.querySelectorAll(".plan-step"));
+assert.ok(planSteps.length === 2 && planSteps.every((el) => el.classList.contains("done")), "Expected all TASK PLAN steps finalized as done");
+// X6 Quick Commit button in Review Changes bar
+const reviewBarText = window.document.getElementById("reviewChangesBar").textContent;
+assert.ok(reviewBarText.includes("Commit"), "Missing Quick Commit button in Review Changes bar");
+
+// Test F: F3 Command Safety Gate interactive card
+sendMsg({
+  type: "assistantResult",
+  elapsedSec: 3,
+  isOrchestrator: false,
+  markdown: '<!--ORBIT_CMD_APPROVAL:{"command":"git reset --hard HEAD~1","reason":"hard Git reset"}-->\nConfirm?',
+  completed: [{ job_id: "j2", task_name: "Single Agent 1" }],
+  failed: [],
+});
+const allAskBtns = Array.from(window.document.querySelectorAll(".ask-opt-btn")).map((b) => b.textContent);
+assert.ok(allAskBtns.includes("Allow Once") && allAskBtns.includes("Deny"), "Missing Command Safety Gate Allow/Deny buttons");
+
+assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 6/6 assertions OK, 0 runtime errors)`);
+process.exit(0);
