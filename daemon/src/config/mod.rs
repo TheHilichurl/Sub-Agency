@@ -116,6 +116,11 @@ pub struct SystemConfig {
     pub gemini_session_mode: GeminiSessionMode,
     pub selected_model: String,
     pub thinking_level: String,
+    pub orchestrator_model: String,
+    pub orchestrator_effort: String,
+    pub worker_model: String,
+    pub worker_effort: String,
+    pub manual_slot_models: bool,
     pub smart_quota_routing: bool,
     pub auto_mcp_delegation: bool,
     pub slot_models: BTreeMap<String, String>,
@@ -165,7 +170,12 @@ impl Default for SystemConfig {
             max_verify_retries: 2,
             gemini_session_mode: GeminiSessionMode::Chat,
             selected_model: "4 Neon".to_string(),
-            thinking_level: "High".to_string(),
+            thinking_level: "Medium".to_string(),
+            orchestrator_model: "4 Neon".to_string(),
+            orchestrator_effort: "High".to_string(),
+            worker_model: "4 Hydrogen".to_string(),
+            worker_effort: "Medium".to_string(),
+            manual_slot_models: false,
             smart_quota_routing: true,
             auto_mcp_delegation: true,
             slot_models: BTreeMap::new(),
@@ -202,45 +212,86 @@ impl Default for SystemConfig {
 }
 
 impl SystemConfig {
-    pub fn effective_global_model(&self) -> String {
-        let base = self.selected_model.trim();
-        if self.gemini_session_mode == GeminiSessionMode::Task {
-            if base.eq_ignore_ascii_case("4 hydrogen") || base.eq_ignore_ascii_case("hydrogen") {
+    pub fn format_model_with_effort(
+        base_raw: &str,
+        effort_raw: &str,
+        mode: GeminiSessionMode,
+    ) -> String {
+        let base = base_raw.trim();
+        let lvl = effort_raw.trim();
+        if mode == GeminiSessionMode::Task {
+            if base.to_ascii_lowercase().contains("hydrogen") {
                 return "4 Hydrogen".to_string();
             }
             return "4 Neon".to_string();
         }
+        // If caller already passed a full string like "4 Neon (High)", preserve it cleanly
+        if base.contains('(') && base.contains(')') {
+            return base.to_string();
+        }
         if base.eq_ignore_ascii_case("4 neon") || base.eq_ignore_ascii_case("neon") {
-            let lvl = self.thinking_level.trim();
-            if !lvl.is_empty() {
-                return format!("4 Neon ({lvl})");
-            }
-            return "4 Neon".to_string();
+            return if !lvl.is_empty() {
+                format!("4 Neon ({lvl})")
+            } else {
+                "4 Neon".to_string()
+            };
         }
         if base.eq_ignore_ascii_case("4 hydrogen") || base.eq_ignore_ascii_case("hydrogen") {
-            let lvl = self.thinking_level.trim();
-            if !lvl.is_empty() {
-                return format!("4 Hydrogen ({lvl})");
-            }
-            return "4 Hydrogen".to_string();
+            return if !lvl.is_empty() {
+                format!("4 Hydrogen ({lvl})")
+            } else {
+                "4 Hydrogen".to_string()
+            };
         }
         if base.eq_ignore_ascii_case("4 carbon") || base.eq_ignore_ascii_case("carbon") {
             return "4 Carbon".to_string();
         }
         if base.is_empty() || base.eq_ignore_ascii_case("auto") {
-            let lvl = self.thinking_level.trim();
-            if !lvl.is_empty() {
-                return format!("4 Neon ({lvl})");
-            }
-            "4 Neon".to_string()
-        } else {
-            base.to_string()
+            return if !lvl.is_empty() {
+                format!("4 Neon ({lvl})")
+            } else {
+                "4 Neon".to_string()
+            };
         }
+        base.to_string()
+    }
+
+    pub fn effective_global_model(&self) -> String {
+        Self::format_model_with_effort(
+            &self.selected_model,
+            &self.thinking_level,
+            self.gemini_session_mode,
+        )
+    }
+
+    pub fn effective_orchestrator_model(&self) -> String {
+        Self::format_model_with_effort(
+            &self.orchestrator_model,
+            &self.orchestrator_effort,
+            self.gemini_session_mode,
+        )
+    }
+
+    pub fn effective_worker_model(&self) -> String {
+        Self::format_model_with_effort(
+            &self.worker_model,
+            &self.worker_effort,
+            self.gemini_session_mode,
+        )
     }
 
     pub fn effective_model_for_slot(&self, slot_id: &str) -> String {
-        if let Some(ov) = self.slot_models.get(slot_id) {
-            return ov.clone();
+        if self.manual_slot_models {
+            if let Some(ov) = self.slot_models.get(slot_id) {
+                let clean = ov.trim();
+                if !clean.is_empty() && !clean.eq_ignore_ascii_case("auto") {
+                    return Self::format_model_with_effort(
+                        clean,
+                        &self.thinking_level,
+                        self.gemini_session_mode,
+                    );
+                }
+            }
         }
         self.effective_global_model()
     }

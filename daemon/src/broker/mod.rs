@@ -670,6 +670,19 @@ impl Broker {
             })
         });
 
+        let slots_info: Vec<crate::broker::models::SlotModelSummary> = guard
+            .slots
+            .values()
+            .filter(|s| s.enabled)
+            .map(|s| crate::broker::models::SlotModelSummary {
+                slot_id: s.slot_id.clone(),
+                profile_directory: s.profile_directory.clone(),
+                state: s.state,
+                remaining_percent: s.quota.as_ref().and_then(|q| q.remaining_percent),
+                manual_model: sys.slot_models.get(&s.slot_id).cloned(),
+            })
+            .collect();
+
         CapabilitiesReport {
             app_version: crate::APP_VERSION.to_string(),
             app_active: true,
@@ -681,7 +694,15 @@ impl Broker {
             hide_chrome_windows: sys.hide_chrome_windows,
             supports_crud: true,
             supports_auto_verify: true,
+            gemini_mode: sys.gemini_session_mode.as_str().to_string(),
             selected_model,
+            orchestrator_model: sys.orchestrator_model.clone(),
+            orchestrator_effort: sys.orchestrator_effort.clone(),
+            worker_model: sys.worker_model.clone(),
+            worker_effort: sys.worker_effort.clone(),
+            manual_slot_models: sys.manual_slot_models,
+            slot_models: sys.slot_models.clone(),
+            slots_info,
             active_model_quota,
             quota_by_model,
             total_slots,
@@ -1398,38 +1419,75 @@ impl Broker {
         gemini_mode: Option<String>,
         hide_chrome_windows: Option<bool>,
         smart_quota_routing: Option<bool>,
+        orchestrator_model: Option<String>,
+        orchestrator_effort: Option<String>,
+        worker_model: Option<String>,
+        worker_effort: Option<String>,
+        manual_slot_models: Option<bool>,
+        slot_models: Option<BTreeMap<String, String>>,
     ) -> Result<serde_json::Value, String> {
         let mut updated_model = false;
         let mut updated_hide: Option<(bool, i32, i32)> = None;
-        let snapshot = self
-            .config
-            .update_system(|sys| {
-                if let Some(m) = selected_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    sys.selected_model = m.to_string();
-                    updated_model = true;
+        let mut sys = self.config.get().system;
+
+        if let Some(m) = selected_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sys.selected_model = m.to_string();
+            updated_model = true;
+        }
+        if let Some(t) = thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sys.thinking_level = t.to_string();
+            updated_model = true;
+        }
+        if let Some(gm) = gemini_mode.as_deref().map(str::trim) {
+            if gm.eq_ignore_ascii_case("task") {
+                sys.gemini_session_mode = crate::config::GeminiSessionMode::Task;
+                updated_model = true;
+            } else if gm.eq_ignore_ascii_case("chat") {
+                sys.gemini_session_mode = crate::config::GeminiSessionMode::Chat;
+                updated_model = true;
+            }
+        }
+        if let Some(om) = orchestrator_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sys.orchestrator_model = om.to_string();
+            updated_model = true;
+        }
+        if let Some(oe) = orchestrator_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sys.orchestrator_effort = oe.to_string();
+            updated_model = true;
+        }
+        if let Some(wm) = worker_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sys.worker_model = wm.to_string();
+            updated_model = true;
+        }
+        if let Some(we) = worker_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sys.worker_effort = we.to_string();
+            updated_model = true;
+        }
+        if let Some(manual) = manual_slot_models {
+            sys.manual_slot_models = manual;
+            updated_model = true;
+        }
+        if let Some(overrides) = slot_models {
+            for (sid, val) in overrides {
+                let clean = val.trim();
+                if clean.is_empty() || clean.eq_ignore_ascii_case("auto") {
+                    sys.slot_models.remove(&sid);
+                } else {
+                    sys.slot_models.insert(sid, clean.to_string());
                 }
-                if let Some(t) = thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    sys.thinking_level = t.to_string();
-                    updated_model = true;
-                }
-                if let Some(gm) = gemini_mode.as_deref().map(str::trim) {
-                    if gm.eq_ignore_ascii_case("task") {
-                        sys.gemini_session_mode = crate::config::GeminiSessionMode::Task;
-                        updated_model = true;
-                    } else if gm.eq_ignore_ascii_case("chat") {
-                        sys.gemini_session_mode = crate::config::GeminiSessionMode::Chat;
-                        updated_model = true;
-                    }
-                }
-                if let Some(h) = hide_chrome_windows {
-                    sys.hide_chrome_windows = h;
-                    updated_hide = Some((h, sys.window_width, sys.window_height));
-                }
-                if let Some(sqr) = smart_quota_routing {
-                    sys.smart_quota_routing = sqr;
-                }
-            })
-            .map_err(|e| e.to_string())?;
+            }
+            updated_model = true;
+        }
+        if let Some(h) = hide_chrome_windows {
+            sys.hide_chrome_windows = h;
+            updated_hide = Some((h, sys.window_width, sys.window_height));
+        }
+        if let Some(sqr) = smart_quota_routing {
+            sys.smart_quota_routing = sqr;
+        }
+
+        // Persist atomically to system.toml so file hot-reload NEVER reverts VS Code / MCP model changes!
+        let snapshot = self.config.save_system(sys).map_err(|e| e.to_string())?;
 
         if let Some((h, w, ht)) = updated_hide {
             crate::desktop::virtual_desktop::VirtualDesktopManager::set_all_gemini_windows_hidden(
@@ -1443,6 +1501,10 @@ impl Broker {
         Ok(serde_json::json!({
             "selected_model": snapshot.system.effective_global_model(),
             "gemini_mode": snapshot.system.gemini_session_mode.as_str(),
+            "orchestrator_model": snapshot.system.effective_orchestrator_model(),
+            "worker_model": snapshot.system.effective_worker_model(),
+            "manual_slot_models": snapshot.system.manual_slot_models,
+            "slot_models": snapshot.system.slot_models,
             "hide_chrome_windows": snapshot.system.hide_chrome_windows,
             "smart_quota_routing": snapshot.system.smart_quota_routing,
         }))
@@ -1674,23 +1736,44 @@ impl Broker {
 
                 match chosen_state {
                     SlotState::Idle => {
-                        let mut eff_model = cfg.system.effective_model_for_slot(&chosen_id);
-                        if cfg.system.smart_quota_routing {
+                        // Deterministic, Conflict-Free Model Resolution:
+                        // 1) Manual Per-Profile Override (when manual_slot_models == true & slot has explicit model)
+                        // 2) Orchestrator Job -> effective_orchestrator_model()
+                        // 3) Sub-Worker Job (spawned by Orchestrator, no session_key) -> effective_worker_model()
+                        // 4) Single Chat Job -> effective_global_model()
+                        // 5) Optional 0%-Quota Exhaustion Auto-Fallback (only if smart_quota_routing ON & not manual)
+                        let manual_override = if cfg.system.manual_slot_models {
+                            cfg.system
+                                .slot_models
+                                .get(&chosen_id)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                                .map(|s| {
+                                    crate::config::SystemConfig::format_model_with_effort(
+                                        s,
+                                        &cfg.system.thinking_level,
+                                        cfg.system.gemini_session_mode,
+                                    )
+                                })
+                        } else {
+                            None
+                        };
+
+                        let mut eff_model = if let Some(m) = manual_override.clone() {
+                            m
+                        } else if meta.is_orchestrator {
+                            cfg.system.effective_orchestrator_model()
+                        } else if meta.session_key.is_none() {
+                            cfg.system.effective_worker_model()
+                        } else {
+                            cfg.system.effective_global_model()
+                        };
+
+                        if manual_override.is_none() && cfg.system.smart_quota_routing {
                             let lower_m = eff_model.to_ascii_lowercase();
                             let is_premium = lower_m.contains("neon") || lower_m.contains("carbon");
-                            // Rule A: Tiered Quota Routing — read-only parallel sub-workers spawned by Lead
-                            // use 4 Hydrogen (Medium) to stretch Neon/Carbon quota 3-5x with zero planning loss!
-                            let is_readonly_subworker = !meta.is_orchestrator
-                                && meta.session_key.is_none()
-                                && meta.write_patterns.is_empty();
-                            if is_readonly_subworker
-                                && is_premium
-                                && cfg.system.gemini_session_mode
-                                    == crate::config::GeminiSessionMode::Chat
-                            {
-                                eff_model = "4 Hydrogen (Medium)".to_string();
-                            } else if is_premium {
-                                // Rule B: Automatic Model Quota Fallback — if ALL enabled slots reporting
+                            if is_premium {
+                                // Automatic Model Quota Fallback — ONLY if ALL enabled slots reporting
                                 // this premium model family are at 0% / Exhausted, seamlessly fall back to 4 Hydrogen!
                                 let target_fam = normalize_model_family(&eff_model);
                                 let mut family_reported = 0usize;
@@ -3359,9 +3442,16 @@ impl Broker {
             }
         }
         if closed > 0 {
-            tokio::time::sleep(tokio::time::Duration::from_millis(450)).await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
         }
-        closed
+        // Fallback: also post WM_CLOSE to any remaining Chrome Gemini worker windows (STRICTLY chrome.exe only!)
+        let win_closed =
+            crate::desktop::virtual_desktop::VirtualDesktopManager::close_all_gemini_chrome_windows(
+            );
+        if win_closed > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+        }
+        closed.max(win_closed)
     }
 
     pub async fn broadcast_selected_model(&self, model: &str) -> usize {

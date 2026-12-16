@@ -147,6 +147,19 @@ impl VirtualDesktopManager {
         }
     }
 
+    /// Cleanly posts WM_CLOSE to all Google Chrome Gemini worker windows (STRICTLY chrome.exe only;
+    /// NEVER touches Microsoft Edge or non-Gemini personal Chrome windows).
+    pub fn close_all_gemini_chrome_windows() -> usize {
+        #[cfg(windows)]
+        {
+            win32::close_all_gemini_chrome_windows_win32()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
     pub fn parse_virtual_desktop_guids(raw: &[u8]) -> Vec<Guid> {
         let mut out = Vec::new();
         for chunk in raw.chunks_exact(16) {
@@ -489,6 +502,24 @@ mod win32 {
             }
         }
         adjusted
+    }
+
+    pub fn close_all_gemini_chrome_windows_win32() -> usize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        let mut hwnds: Vec<HWND> = Vec::new();
+        unsafe {
+            EnumWindows(
+                Some(enum_gemini_windows_cb),
+                &mut hwnds as *mut Vec<HWND> as LPARAM,
+            );
+        }
+        let count = hwnds.len();
+        for hwnd in hwnds {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        count
     }
 
     fn read_virtual_desktop_ids_from_registry() -> Vec<Guid> {

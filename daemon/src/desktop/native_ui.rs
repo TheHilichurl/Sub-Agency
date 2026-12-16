@@ -379,9 +379,13 @@ impl BridgeUiService {
             effort.trim().to_string()
         };
         let mut sys = self.config.get().system;
-        sys.selected_model = clean;
-        sys.thinking_level = clean_effort;
-        sys.slot_models.clear();
+        sys.selected_model = clean.clone();
+        sys.thinking_level = clean_effort.clone();
+        sys.orchestrator_model = clean;
+        sys.orchestrator_effort = clean_effort;
+        if !sys.manual_slot_models {
+            sys.slot_models.clear();
+        }
         let effective = sys.effective_global_model();
         self.config.save_system(sys).map_err(|e| e.to_string())?;
         self.runtime.block_on(async {
@@ -2928,6 +2932,15 @@ impl RunningState {
     }
 }
 
+fn orbitagents_window_icon() -> Arc<egui::IconData> {
+    const ICON_RGBA: &[u8] = include_bytes!("../../assets/icon_64.rgba");
+    Arc::new(egui::IconData {
+        rgba: ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    })
+}
+
 pub fn run_native_ui_with_setup(
     initial: InitialUiMode,
     control: NativeUiControl,
@@ -2940,6 +2953,7 @@ pub fn run_native_ui_with_setup(
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([960.0, 620.0])
             .with_visible(!start_hidden)
+            .with_icon(orbitagents_window_icon())
             .with_title(crate::APP_WINDOW_TITLE),
         ..Default::default()
     };

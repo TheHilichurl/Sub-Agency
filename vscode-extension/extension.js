@@ -890,6 +890,7 @@ class OrbitChatSession {
       if (boot.started) {
         await this._manager.pushStatusAll();
       }
+      await this._manager.flushPendingConfig();
       const caps = await callOrbitPipe("list_capabilities", {}, 8000);
       const totalSlots = caps.total_slots || 0;
       if (!caps.master_switch || totalSlots === 0) {
@@ -1089,6 +1090,7 @@ class OrbitChatManager {
     this.windowSessions = new Set();
     this.activeSession = null;
     this.lastStatusPayload = null;
+    this._pendingConfigPromise = null;
     this._windowCounter = 0;
     this._pollTimer = setInterval(() => {
       if (this.sidebarSession || this.windowSessions.size > 0) {
@@ -1223,14 +1225,34 @@ class OrbitChatManager {
     if (target) await target.resetConversation();
   }
 
+  async flushPendingConfig() {
+    if (this._pendingConfigPromise) {
+      try {
+        await this._pendingConfigPromise;
+      } catch {}
+    }
+  }
+
   async applyDirectModelConfig(payload) {
-    try {
+    const req = (async () => {
       await callOrbitPipe(
         "set_runtime_config",
         {
           selected_model: payload.selected_model || undefined,
           thinking_level: payload.thinking_level || undefined,
           gemini_mode: payload.gemini_mode || undefined,
+          orchestrator_model: payload.orchestrator_model || undefined,
+          orchestrator_effort: payload.orchestrator_effort || undefined,
+          worker_model: payload.worker_model || undefined,
+          worker_effort: payload.worker_effort || undefined,
+          manual_slot_models:
+            typeof payload.manual_slot_models === "boolean"
+              ? payload.manual_slot_models
+              : undefined,
+          slot_models:
+            payload.slot_models && typeof payload.slot_models === "object"
+              ? payload.slot_models
+              : undefined,
           smart_quota_routing:
             typeof payload.smart_quota_routing === "boolean"
               ? payload.smart_quota_routing
@@ -1239,8 +1261,16 @@ class OrbitChatManager {
         8000
       );
       await this.pushStatusAll();
+    })();
+    this._pendingConfigPromise = req;
+    try {
+      await req;
     } catch (err) {
       vscode.window.showErrorMessage(`Config update failed: ${err.message}`);
+    } finally {
+      if (this._pendingConfigPromise === req) {
+        this._pendingConfigPromise = null;
+      }
     }
   }
 
@@ -1634,17 +1664,46 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   .search-bar input:focus { border-color: var(--accent); }
 
+  /* Floating History Popup (never pushes chat content down!) */
   .history-drawer {
     display: none;
-    max-height: 220px;
+    position: absolute;
+    top: 40px;
+    right: 10px;
+    width: min(290px, calc(100vw - 20px));
+    max-height: 290px;
     overflow-y: auto;
-    background: #151320;
-    border-bottom: 1px solid var(--border-soft);
-    padding: 6px 8px;
+    background: #1a1726;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 6px;
+    z-index: 65;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
     flex-direction: column;
     gap: 2px;
   }
-  .history-drawer.show { display: flex; }
+  .history-drawer.show { display: flex; animation: popIn 0.12s ease-out; }
+  .hist-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px 6px;
+    font-size: 11.2px;
+    font-weight: 600;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border-soft);
+    margin-bottom: 3px;
+  }
+  .hist-clear {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .hist-clear:hover { background: var(--surface-2); color: #fff; }
   .hist-item {
     display: flex;
     align-items: center;
@@ -1659,6 +1718,120 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .hist-item:hover { background: var(--surface-2); color: #fff; }
   .hist-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
   .hist-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+
+  /* Orchestrator & Per-Profile Model Settings Popup Modal */
+  .modal-backdrop {
+    display: none;
+    position: absolute;
+    inset: 0;
+    background: rgba(9, 8, 14, 0.72);
+    backdrop-filter: blur(3px);
+    z-index: 90;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+  }
+  .modal-backdrop.show { display: flex; animation: popIn 0.12s ease-out; }
+  .modal-card {
+    width: min(370px, 100%);
+    max-height: calc(100vh - 28px);
+    overflow-y: auto;
+    background: #171523;
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    padding: 12px 13px;
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.72);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .modal-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .modal-title { font-size: 13.5px; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 6px; }
+  .modal-sec {
+    background: #12101b;
+    border: 1px solid var(--border-soft);
+    border-radius: 10px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .modal-sec-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.4px;
+    font-weight: 600;
+    color: var(--accent-soft);
+  }
+  .cfg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-soft);
+  }
+  .cfg-controls { display: flex; align-items: center; gap: 5px; }
+  .cfg-sel {
+    background: #1e1a2e;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 4px 7px;
+    font-size: 11.6px;
+    outline: none;
+    cursor: pointer;
+  }
+  .cfg-sel:focus { border-color: var(--accent); }
+  .cfg-sel option { background: #171523; color: #eeecf7; }
+  .cfg-note { font-size: 10.8px; color: var(--muted); line-height: 1.4; }
+  .manual-slot-list { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+  .manual-slot-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11.5px;
+    padding: 4px 6px;
+    background: rgba(255, 255, 255, 0.025);
+    border-radius: 7px;
+  }
+  .slot-lbl { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slot-pct { font-size: 10px; color: var(--accent-soft); background: rgba(139, 92, 246, 0.16); padding: 1px 5px; border-radius: 99px; }
+  .toggle-pill {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-soft);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 10.8px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .toggle-pill.on {
+    background: rgba(52, 211, 153, 0.18);
+    border-color: rgba(52, 211, 153, 0.45);
+    color: var(--ok);
+  }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
+  .btn-ghost {
+    background: transparent; border: 1px solid var(--border); color: var(--text-soft);
+    border-radius: 8px; padding: 5px 11px; font-size: 12px; cursor: pointer;
+  }
+  .btn-ghost:hover { background: var(--surface-2); color: #fff; }
+  .btn-primary {
+    background: var(--accent); border: none; color: #fff;
+    border-radius: 8px; padding: 5px 13px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn-primary:hover { background: var(--accent-hover); }
 
   .drop-overlay {
     display: none;
@@ -2239,7 +2412,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.3.15${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.3.16${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2259,8 +2432,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   </div>
 
   <div id="moreMenu" class="more-menu">
+    <button id="menuOrchCfg"><span>Orchestrator &amp; Models</span><span id="menuPolicyBadge" class="menu-pill">Auto</span></button>
     <button id="menuCompact"><span>Compact Context</span><span id="menuCtxPct" class="menu-pill">0%</span></button>
-    <button id="menuSmartQuota"><span>Smart Quota</span><span id="menuSmartQuotaPill" class="menu-pill">ON</span></button>
+    <button id="menuSmartQuota"><span>Quota Fallback</span><span id="menuSmartQuotaPill" class="menu-pill">ON</span></button>
     <button id="menuSafety"><span>Write Mode</span><span id="menuSafetyPill" class="menu-pill">Turbo</span></button>
     <button id="menuVerify"><span>Verify Command</span></button>
     <div class="more-sep"></div>
@@ -2270,7 +2444,74 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.15</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.16</span></div>
+  </div>
+
+  <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
+  <div id="orchModal" class="modal-backdrop">
+    <div class="modal-card" id="orchModalCard">
+      <div class="modal-hdr">
+        <span class="modal-title">
+          <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+          Orchestrator &amp; Model Settings
+        </span>
+        <button class="icon-btn" id="orchCloseBtn" title="Close">×</button>
+      </div>
+
+      <div class="modal-sec">
+        <div class="modal-sec-hdr">
+          <span>Auto Orchestrator Policy</span>
+        </div>
+        <div class="cfg-row">
+          <span>Orchestrator</span>
+          <div class="cfg-controls">
+            <select id="cfgOrchModel" class="cfg-sel">
+              <option value="4 Neon">4 Neon</option>
+              <option value="4 Hydrogen">4 Hydrogen</option>
+              <option value="4 Carbon">4 Carbon</option>
+            </select>
+            <select id="cfgOrchEffort" class="cfg-sel">
+              <option value="Low">Low</option>
+              <option value="Medium">Med</option>
+              <option value="High">High</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>Sub-Workers</span>
+          <div class="cfg-controls">
+            <select id="cfgWorkerModel" class="cfg-sel">
+              <option value="4 Hydrogen">4 Hydrogen</option>
+              <option value="4 Neon">4 Neon</option>
+              <option value="4 Carbon">4 Carbon</option>
+            </select>
+            <select id="cfgWorkerEffort" class="cfg-sel">
+              <option value="Low">Low</option>
+              <option value="Medium">Med</option>
+              <option value="High">High</option>
+            </select>
+          </div>
+        </div>
+        <div class="cfg-row">
+          <span>Auto-Fallback at 0% Quota</span>
+          <button id="cfgFallbackBtn" class="toggle-pill on">ON</button>
+        </div>
+      </div>
+
+      <div class="modal-sec">
+        <div class="modal-sec-hdr">
+          <span>Manual Per-Profile Models</span>
+          <button id="cfgManualToggle" class="toggle-pill">OFF</button>
+        </div>
+        <div class="cfg-note">When ON, each assigned Chrome profile uses its own locked model without conflict. Leave "Auto" to follow the policy above.</div>
+        <div id="manualSlotList" class="manual-slot-list" style="display:none;"></div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="orchCancelBtn" class="btn-ghost">Cancel</button>
+        <button id="orchSaveBtn" class="btn-primary">Save &amp; Sync</button>
+      </div>
+    </div>
   </div>
 
   <div id="searchBar" class="search-bar">
@@ -2328,8 +2569,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
                 <div class="pop-item-stack"><span>Single</span><span class="pop-item-sub">1 Chrome account</span></div>
                 <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
               </button>
+              <div class="more-sep"></div>
+              <button class="pop-item" id="popOpenOrchSettings">
+                <div class="pop-item-stack"><span>Orchestrator Settings…</span><span id="popOrchHint" class="pop-item-sub">Lead: 4 Neon · Worker: 4 Hydrogen</span></div>
+              </button>
             </div>
           </div>
+
+          <button id="orchQuickBtn" class="tool-btn" title="Orchestrator &amp; Per-Profile Model Settings">
+            <svg viewBox="0 0 24 24" style="width:13.5px;height:13.5px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
 
           <!-- Session Mode: Chat / Task (placed right next to Agent Mode) -->
           <div class="pop-anchor">
@@ -2448,7 +2697,18 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const menuSafetyPill = document.getElementById("menuSafetyPill");
   const menuCtxPct = document.getElementById("menuCtxPct");
   const menuSmartQuotaPill = document.getElementById("menuSmartQuotaPill");
+  const menuPolicyBadge = document.getElementById("menuPolicyBadge");
   const menuVerNote = document.getElementById("menuVerNote");
+  const popOrchHint = document.getElementById("popOrchHint");
+  const orchQuickBtn = document.getElementById("orchQuickBtn");
+  const orchModal = document.getElementById("orchModal");
+  const cfgOrchModel = document.getElementById("cfgOrchModel");
+  const cfgOrchEffort = document.getElementById("cfgOrchEffort");
+  const cfgWorkerModel = document.getElementById("cfgWorkerModel");
+  const cfgWorkerEffort = document.getElementById("cfgWorkerEffort");
+  const cfgFallbackBtn = document.getElementById("cfgFallbackBtn");
+  const cfgManualToggle = document.getElementById("cfgManualToggle");
+  const manualSlotList = document.getElementById("manualSlotList");
   const quotaPill = document.getElementById("quotaPill");
   const qpFill = document.getElementById("qpFill");
   const qpText = document.getElementById("qpText");
@@ -2461,6 +2721,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let selectedEffort = "Medium";  // "Low" | "Medium" | "High"
   let safetyMode = "turbo";       // "turbo" | "safe"
   let smartQuotaEnabled = true;
+  let orchModel = "4 Neon";
+  let orchEffort = "High";
+  let workerModel = "4 Hydrogen";
+  let workerEffort = "Medium";
+  let manualSlotModels = false;
+  let slotModelOverrides = {};
+  let draftManualMode = false;
+  let draftFallback = true;
+  let modelSyncLockUntil = 0;
   let contextPct = 0;
   let lastCaps = null;
   let isBusy = false;
@@ -2490,6 +2759,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function closeAllPopovers(exceptPop = null) {
     moreMenu.classList.remove("show");
+    if (exceptPop !== historyDrawer) {
+      historyDrawer.classList.remove("show");
+      historyBtn.classList.remove("active");
+    }
     ALL_POPS.forEach(([btn, pop]) => {
       if (pop !== exceptPop) {
         pop.classList.remove("show");
@@ -2524,7 +2797,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   document.addEventListener("click", () => closeAllPopovers());
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeAllPopovers();
+    if (e.key === "Escape") {
+      closeAllPopovers();
+      orchModal.classList.remove("show");
+    }
   });
 
   function syncControlLabels() {
@@ -2556,21 +2832,163 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function pushModelConfig() {
+    modelSyncLockUntil = Date.now() + 2800;
     syncControlLabels();
     if (lastCaps) renderModelQuota(lastCaps);
-    vscode.postMessage({
+    const payload = {
       type: "setModelDirect",
       gemini_mode: sessionMode,
       selected_model: selectedModel,
       thinking_level: selectedEffort,
+    };
+    // When user changes model/effort from the composer in Orchestrator mode, keep Orchestrator Lead synced too!
+    if (agentMode === "orchestrator") {
+      orchModel = selectedModel;
+      orchEffort = selectedEffort;
+      payload.orchestrator_model = selectedModel;
+      payload.orchestrator_effort = selectedEffort;
+      syncOrchSummaryBadges();
+    }
+    vscode.postMessage(payload);
+  }
+
+  function syncOrchSummaryBadges() {
+    const oTxt = orchModel === "4 Carbon" ? "4 Carbon" : orchModel + " " + (orchEffort === "Medium" ? "Med" : orchEffort);
+    const wTxt = workerModel === "4 Carbon" ? "4 Carbon" : workerModel + " " + (workerEffort === "Medium" ? "Med" : workerEffort);
+    popOrchHint.textContent = manualSlotModels ? "Manual per-profile active" : "Lead: " + oTxt + " · Worker: " + wTxt;
+    menuPolicyBadge.textContent = manualSlotModels ? "Manual" : "Auto";
+    menuPolicyBadge.classList.toggle("safe", manualSlotModels);
+    orchQuickBtn.style.display = agentMode === "orchestrator" || manualSlotModels ? "inline-flex" : "none";
+  }
+
+  function renderManualSlotEditor() {
+    manualSlotList.style.display = draftManualMode ? "flex" : "none";
+    manualSlotList.innerHTML = "";
+    if (!draftManualMode) return;
+    const slots = (lastCaps && Array.isArray(lastCaps.slots_info)) ? lastCaps.slots_info : [];
+    if (slots.length === 0) {
+      manualSlotList.innerHTML = '<div class="cfg-note">No enabled Chrome profiles detected yet.</div>';
+      return;
+    }
+    const opts = [
+      { v: "auto", l: "Auto (Follow Policy)" },
+      { v: "4 Neon (High)", l: "4 Neon (High)" },
+      { v: "4 Neon (Medium)", l: "4 Neon (Medium)" },
+      { v: "4 Neon (Low)", l: "4 Neon (Low)" },
+      { v: "4 Hydrogen (High)", l: "4 Hydrogen (High)" },
+      { v: "4 Hydrogen (Medium)", l: "4 Hydrogen (Medium)" },
+      { v: "4 Hydrogen (Low)", l: "4 Hydrogen (Low)" },
+      { v: "4 Carbon", l: "4 Carbon" },
+    ];
+    slots.forEach((s) => {
+      const row = document.createElement("div");
+      row.className = "manual-slot-row";
+      const pct = typeof s.remaining_percent === "number" ? Math.round(s.remaining_percent) + "%" : "--%";
+      const curVal = slotModelOverrides[s.slot_id] || s.manual_model || "auto";
+      const sel = document.createElement("select");
+      sel.className = "cfg-sel";
+      sel.setAttribute("data-slot-id", s.slot_id);
+      opts.forEach((o) => {
+        const op = document.createElement("option");
+        op.value = o.v;
+        op.textContent = o.l;
+        if (o.v.toLowerCase() === String(curVal).toLowerCase()) op.selected = true;
+        sel.appendChild(op);
+      });
+      const lbl = document.createElement("span");
+      lbl.className = "slot-lbl";
+      lbl.innerHTML = '<span>' + escHtml(s.profile_directory || s.slot_id) + '</span><span class="slot-pct">' + escHtml(pct) + "</span>";
+      row.appendChild(lbl);
+      row.appendChild(sel);
+      manualSlotList.appendChild(row);
     });
   }
+
+  function openOrchModal() {
+    closeAllPopovers();
+    cfgOrchModel.value = orchModel;
+    cfgOrchEffort.value = orchEffort;
+    cfgWorkerModel.value = workerModel;
+    cfgWorkerEffort.value = workerEffort;
+    cfgOrchEffort.style.display = cfgOrchModel.value === "4 Carbon" ? "none" : "inline-block";
+    cfgWorkerEffort.style.display = cfgWorkerModel.value === "4 Carbon" ? "none" : "inline-block";
+    draftManualMode = manualSlotModels;
+    draftFallback = smartQuotaEnabled;
+    cfgManualToggle.textContent = draftManualMode ? "ON" : "OFF";
+    cfgManualToggle.classList.toggle("on", draftManualMode);
+    cfgFallbackBtn.textContent = draftFallback ? "ON" : "OFF";
+    cfgFallbackBtn.classList.toggle("on", draftFallback);
+    renderManualSlotEditor();
+    orchModal.classList.add("show");
+  }
+
+  cfgOrchModel.onchange = () => { cfgOrchEffort.style.display = cfgOrchModel.value === "4 Carbon" ? "none" : "inline-block"; };
+  cfgWorkerModel.onchange = () => { cfgWorkerEffort.style.display = cfgWorkerModel.value === "4 Carbon" ? "none" : "inline-block"; };
+  cfgManualToggle.onclick = () => {
+    draftManualMode = !draftManualMode;
+    cfgManualToggle.textContent = draftManualMode ? "ON" : "OFF";
+    cfgManualToggle.classList.toggle("on", draftManualMode);
+    renderManualSlotEditor();
+  };
+  cfgFallbackBtn.onclick = () => {
+    draftFallback = !draftFallback;
+    cfgFallbackBtn.textContent = draftFallback ? "ON" : "OFF";
+    cfgFallbackBtn.classList.toggle("on", draftFallback);
+  };
+  document.getElementById("orchCloseBtn").onclick = () => orchModal.classList.remove("show");
+  document.getElementById("orchCancelBtn").onclick = () => orchModal.classList.remove("show");
+  orchModal.onclick = (e) => { if (e.target === orchModal) orchModal.classList.remove("show"); };
+  document.getElementById("orchSaveBtn").onclick = () => {
+    modelSyncLockUntil = Date.now() + 3000;
+    orchModel = cfgOrchModel.value;
+    orchEffort = cfgOrchEffort.value;
+    workerModel = cfgWorkerModel.value;
+    workerEffort = cfgWorkerEffort.value;
+    manualSlotModels = draftManualMode;
+    smartQuotaEnabled = draftFallback;
+    const nextSlots = {};
+    manualSlotList.querySelectorAll("select[data-slot-id]").forEach((sel) => {
+      const sid = sel.getAttribute("data-slot-id");
+      if (sid) nextSlots[sid] = sel.value || "auto";
+    });
+    slotModelOverrides = { ...slotModelOverrides, ...nextSlots };
+    if (agentMode === "orchestrator") {
+      selectedModel = orchModel;
+      selectedEffort = orchEffort;
+    }
+    syncControlLabels();
+    syncSmartQuotaUi(smartQuotaEnabled);
+    syncOrchSummaryBadges();
+    if (lastCaps) renderModelQuota(lastCaps);
+    vscode.postMessage({
+      type: "setModelDirect",
+      selected_model: selectedModel,
+      thinking_level: selectedEffort,
+      orchestrator_model: orchModel,
+      orchestrator_effort: orchEffort,
+      worker_model: workerModel,
+      worker_effort: workerEffort,
+      manual_slot_models: manualSlotModels,
+      slot_models: nextSlots,
+      smart_quota_routing: smartQuotaEnabled,
+    });
+    orchModal.classList.remove("show");
+  };
+  orchQuickBtn.onclick = (e) => { e.stopPropagation(); openOrchModal(); };
+  document.getElementById("popOpenOrchSettings").onclick = (e) => { e.stopPropagation(); openOrchModal(); };
+  document.getElementById("menuOrchCfg").onclick = () => openOrchModal();
 
   agentModePop.querySelectorAll("[data-agent-mode]").forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       agentMode = btn.getAttribute("data-agent-mode") || "orchestrator";
+      if (agentMode === "orchestrator") {
+        selectedModel = orchModel;
+        selectedEffort = orchEffort;
+      }
       syncControlLabels();
+      syncOrchSummaryBadges();
+      if (lastCaps) renderModelQuota(lastCaps);
       closeAllPopovers();
     };
   });
@@ -2686,10 +3104,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   document.getElementById("spawnWinBtn").onclick = () => vscode.postMessage({ type: "spawnWindow" });
   attachBtn.onclick = () => vscode.postMessage({ type: "pickFiles" });
 
-  historyBtn.onclick = () => {
-    const on = historyDrawer.classList.toggle("show");
-    historyBtn.classList.toggle("active", on);
+  historyBtn.onclick = (e) => {
+    e.stopPropagation();
+    const willOpen = !historyDrawer.classList.contains("show");
+    closeAllPopovers(willOpen ? historyDrawer : null);
+    historyDrawer.classList.toggle("show", willOpen);
+    historyBtn.classList.toggle("active", willOpen);
   };
+  historyDrawer.onclick = (e) => e.stopPropagation();
   moreBtn.onclick = (e) => {
     e.stopPropagation();
     const willOpen = !moreMenu.classList.contains("show");
@@ -2804,6 +3226,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   wireQuickChips();
   syncControlLabels();
   syncSafetyUi();
+  syncOrchSummaryBadges();
 
   function applySearchFilter(query) {
     const q = String(query || "").trim().toLowerCase();
@@ -3239,21 +3662,41 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       if (msg.online && msg.caps) {
         lastCaps = msg.caps;
         dotEl.classList.add("on");
-        const rawModel = String(msg.caps.selected_model || msg.caps.active_model || "");
-        if (rawModel.toLowerCase().includes("hydrogen")) selectedModel = "4 Hydrogen";
-        else if (rawModel.toLowerCase().includes("carbon")) selectedModel = "4 Carbon";
-        else if (rawModel.toLowerCase().includes("neon")) selectedModel = "4 Neon";
-        if (/\\(low\\)/i.test(rawModel)) selectedEffort = "Low";
-        else if (/\\(medium\\)/i.test(rawModel)) selectedEffort = "Medium";
-        else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
+        if (Date.now() >= modelSyncLockUntil) {
+          if (msg.caps.gemini_mode === "task" || msg.caps.gemini_mode === "chat") {
+            sessionMode = msg.caps.gemini_mode;
+          }
+          if (msg.caps.orchestrator_model) orchModel = msg.caps.orchestrator_model;
+          if (msg.caps.orchestrator_effort) orchEffort = msg.caps.orchestrator_effort;
+          if (msg.caps.worker_model) workerModel = msg.caps.worker_model;
+          if (msg.caps.worker_effort) workerEffort = msg.caps.worker_effort;
+          if (typeof msg.caps.manual_slot_models === "boolean") {
+            manualSlotModels = msg.caps.manual_slot_models;
+          }
+          if (msg.caps.slot_models && typeof msg.caps.slot_models === "object") {
+            slotModelOverrides = { ...msg.caps.slot_models };
+          }
+          const rawModel = String(
+            agentMode === "orchestrator" && msg.caps.orchestrator_model
+              ? msg.caps.orchestrator_model + (msg.caps.orchestrator_effort ? " (" + msg.caps.orchestrator_effort + ")" : "")
+              : (msg.caps.selected_model || msg.caps.active_model || "")
+          );
+          if (rawModel.toLowerCase().includes("hydrogen")) selectedModel = "4 Hydrogen";
+          else if (rawModel.toLowerCase().includes("carbon")) selectedModel = "4 Carbon";
+          else if (rawModel.toLowerCase().includes("neon")) selectedModel = "4 Neon";
+          if (/\\(low\\)/i.test(rawModel)) selectedEffort = "Low";
+          else if (/\\(medium\\)/i.test(rawModel)) selectedEffort = "Medium";
+          else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
+          if (typeof msg.caps.smart_quota_routing === "boolean") {
+            syncSmartQuotaUi(msg.caps.smart_quota_routing);
+          }
+          syncControlLabels();
+          syncOrchSummaryBadges();
+        }
         if (msg.caps.app_version) {
           verTag.textContent = "v" + msg.caps.app_version + "${winBadge}";
           menuVerNote.textContent = "OrbitAgents v" + msg.caps.app_version;
         }
-        if (typeof msg.caps.smart_quota_routing === "boolean") {
-          syncSmartQuotaUi(msg.caps.smart_quota_routing);
-        }
-        syncControlLabels();
         renderModelQuota(msg.caps);
       } else {
         lastCaps = null;
@@ -3265,9 +3708,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       promptEl.focus();
     } else if (msg.type === "historyList") {
       const items = msg.items || [];
-      historyDrawer.innerHTML = "";
+      historyDrawer.innerHTML =
+        '<div class="hist-hdr"><span>History</span><button class="hist-clear" id="histClearBtn">Clear</button></div>';
+      const clr = document.getElementById("histClearBtn");
+      if (clr) clr.onclick = () => { historyDrawer.classList.remove("show"); historyBtn.classList.remove("active"); vscode.postMessage({ type: "clearHistory" }); };
       if (items.length === 0) {
-        historyDrawer.innerHTML = '<div class="hist-meta" style="padding:6px 8px;">No history yet.</div>';
+        historyDrawer.innerHTML += '<div class="hist-meta" style="padding:8px 8px;">No history yet.</div>';
       } else {
         items.forEach((it) => {
           const row = document.createElement("div");

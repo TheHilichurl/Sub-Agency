@@ -262,13 +262,29 @@ mod win32_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        GetWindowLongPtrW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
         SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage,
-        CW_USEDEFAULT, GWLP_USERDATA, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-        MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE,
-        WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
+
+    unsafe fn load_orbit_icon(hinstance: *mut core::ffi::c_void, size: i32) -> HICON {
+        let custom = LoadImageW(
+            hinstance,
+            1usize as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+        if !custom.is_null() {
+            custom
+        } else {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        }
+    }
 
     const WM_TRAYICON: u32 = WM_USER + 1;
     const WM_TRAY_NOTIFY_BALLOON: u32 = WM_USER + 2;
@@ -348,7 +364,7 @@ mod win32_tray {
                     cbClsExtra: 0,
                     cbWndExtra: 0,
                     hInstance: hinstance,
-                    hIcon: unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) },
+                    hIcon: unsafe { load_orbit_icon(hinstance, 32) },
                     hCursor: std::ptr::null_mut(),
                     hbrBackground: std::ptr::null_mut(),
                     lpszMenuName: std::ptr::null(),
@@ -385,7 +401,7 @@ mod win32_tray {
                 nid.uID = 1;
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAYICON;
-                nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+                nid.hIcon = unsafe { load_orbit_icon(hinstance, 32) };
                 copy_wide(&mut nid.szTip, crate::APP_WINDOW_TITLE);
 
                 let state = Box::new(TrayState {
@@ -510,6 +526,11 @@ mod win32_tray {
                             let _ = st.controller.toggle_storage_mode();
                         }
                         CMD_QUIT => {
+                            let app_dir = crate::bootstrap::resolve_app_data_dir();
+                            let _ = std::fs::write(app_dir.join("manual_quit.flag"), "tray_quit");
+                            let _ = st.runtime.block_on(async {
+                                st.controller.broker().close_all_worker_windows().await
+                            });
                             let _ = st.shutdown_tx.send(true);
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }

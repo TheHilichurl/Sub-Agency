@@ -227,6 +227,17 @@ pub struct SessionContextStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotModelSummary {
+    pub slot_id: String,
+    pub profile_directory: String,
+    pub state: SlotState,
+    #[serde(default)]
+    pub remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub manual_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesReport {
     #[serde(default)]
     pub app_version: String,
@@ -249,7 +260,23 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub supports_auto_verify: bool,
     #[serde(default)]
+    pub gemini_mode: String,
+    #[serde(default)]
     pub selected_model: String,
+    #[serde(default)]
+    pub orchestrator_model: String,
+    #[serde(default)]
+    pub orchestrator_effort: String,
+    #[serde(default)]
+    pub worker_model: String,
+    #[serde(default)]
+    pub worker_effort: String,
+    #[serde(default)]
+    pub manual_slot_models: bool,
+    #[serde(default)]
+    pub slot_models: BTreeMap<String, String>,
+    #[serde(default)]
+    pub slots_info: Vec<SlotModelSummary>,
     #[serde(default)]
     pub active_model_quota: Option<ModelQuotaStats>,
     #[serde(default)]

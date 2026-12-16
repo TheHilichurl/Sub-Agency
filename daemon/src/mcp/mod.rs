@@ -132,6 +132,18 @@ struct SetRuntimeConfigArgs {
     hide_chrome_windows: Option<bool>,
     #[serde(default)]
     smart_quota_routing: Option<bool>,
+    #[serde(default)]
+    orchestrator_model: Option<String>,
+    #[serde(default)]
+    orchestrator_effort: Option<String>,
+    #[serde(default)]
+    worker_model: Option<String>,
+    #[serde(default)]
+    worker_effort: Option<String>,
+    #[serde(default)]
+    manual_slot_models: Option<bool>,
+    #[serde(default)]
+    slot_models: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,7 +389,13 @@ pub fn mcp_tool_definitions() -> Value {
                     "thinking_level": { "type": "string" },
                     "gemini_mode": { "type": "string", "enum": ["chat", "task"] },
                     "hide_chrome_windows": { "type": "boolean" },
-                    "smart_quota_routing": { "type": "boolean" }
+                    "smart_quota_routing": { "type": "boolean" },
+                    "orchestrator_model": { "type": "string" },
+                    "orchestrator_effort": { "type": "string" },
+                    "worker_model": { "type": "string" },
+                    "worker_effort": { "type": "string" },
+                    "manual_slot_models": { "type": "boolean" },
+                    "slot_models": { "type": "object", "additionalProperties": { "type": "string" } }
                 }
             }
         }
@@ -935,6 +953,12 @@ async fn dispatch_tool_call(
                     args.gemini_mode,
                     args.hide_chrome_windows,
                     args.smart_quota_routing,
+                    args.orchestrator_model,
+                    args.orchestrator_effort,
+                    args.worker_model,
+                    args.worker_effort,
+                    args.manual_slot_models,
+                    args.slot_models,
                 )
                 .await
                 .map_err(|e| (-32000, e))?;
