@@ -1147,33 +1147,61 @@ pub fn fulfill_worker_requests(
                         continue;
                     }
                 };
-                match std::fs::read(&canon_file) {
-                    Ok(bytes) => {
-                        if bytes.iter().take(1024).any(|b| *b == 0) {
+                match std::fs::File::open(&canon_file) {
+                    Ok(mut file) => {
+                        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+                        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                        let mut probe = [0u8; 1024];
+                        let n = file.read(&mut probe).unwrap_or(0);
+                        if probe[..n].contains(&0) {
                             out.push_str(&format!(
                                 "\n--- READ_FILE {rel}: [binary file, {} bytes skipped] ---\n",
-                                bytes.len()
+                                file_len
                             ));
                             continue;
                         }
-                        let text = String::from_utf8_lossy(&bytes);
-                        let lines: Vec<&str> = text.lines().collect();
+                        let _ = file.seek(SeekFrom::Start(0));
+                        let reader = BufReader::new(file);
                         let s = start_line.unwrap_or(1).max(1);
-                        let e = end_line.unwrap_or(lines.len()).min(lines.len());
+                        let max_e = end_line.unwrap_or(s.saturating_add(400));
                         let mut snippet = String::new();
-                        if s <= e && !lines.is_empty() {
-                            for (idx, line) in lines[s - 1..e].iter().enumerate() {
-                                snippet.push_str(&format!("{}: {}\n", s + idx, line));
-                                if snippet.len() + used_bytes >= max_total_bytes {
-                                    snippet.push_str("...[truncated]...\n");
-                                    break;
-                                }
+                        let mut cur_line: usize = 0;
+                        let mut last_read: usize = 0;
+                        let mut truncated = false;
+                        for line_res in reader.lines() {
+                            cur_line += 1;
+                            if cur_line < s {
+                                continue;
+                            }
+                            if cur_line > max_e {
+                                truncated = true;
+                                break;
+                            }
+                            let Ok(line) = line_res else {
+                                break;
+                            };
+                            let capped: String = if line.len() > 2000 {
+                                let prefix: String = line.chars().take(2000).collect();
+                                format!("{prefix}...[line truncated, {} chars]", line.len())
+                            } else {
+                                line
+                            };
+                            snippet.push_str(&format!("{cur_line}: {capped}\n"));
+                            last_read = cur_line;
+                            if snippet.len() + used_bytes >= max_total_bytes {
+                                snippet.push_str("...[truncated]...\n");
+                                truncated = true;
+                                break;
                             }
                         }
                         used_bytes += snippet.len();
+                        let size_note = if truncated {
+                            format!("{:.2} MB, use start_line/end_line to read more", file_len as f64 / (1024.0 * 1024.0))
+                        } else {
+                            format!("{cur_line} lines")
+                        };
                         out.push_str(&format!(
-                            "\n--- FILE: {rel} (lines {s}..{e} of {}) ---\n{snippet}",
-                            lines.len()
+                            "\n--- FILE: {rel} (lines {s}..{last_read}; {size_note}) ---\n{snippet}"
                         ));
                     }
                     Err(err) => {

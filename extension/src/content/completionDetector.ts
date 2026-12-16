@@ -143,6 +143,7 @@ export async function waitForCompletion(
         wasStreaming = true;
         hasEverStreamed = true;
         streamEndedAt = 0;
+        const hadDomMutation = dirty;
         if (dirty || now - lastExtractAt >= 800) {
           dirty = false;
           lastExtractAt = now;
@@ -150,6 +151,10 @@ export async function waitForCompletion(
           const isOldTurn = opts.ignoreText !== undefined && streamingText === opts.ignoreText;
           if (!isOldTurn && streamingText !== lastObservedText) {
             lastObservedText = streamingText;
+            lastMutationAt = now;
+            resetInactivityTimeout();
+          } else if (hadDomMutation && !isOldTurn && lastObservedText.length > 0) {
+            // Live DOM mutations occurring inside response container while streaming: keep alive!
             lastMutationAt = now;
             resetInactivityTimeout();
           }

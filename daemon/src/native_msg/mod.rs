@@ -547,8 +547,35 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         Box::pin(async move {
             let instruction_text = std::fs::read_to_string(&payload.instruction_path).ok();
             let mut context_payloads = Vec::with_capacity(payload.context_files.len());
+            const MAX_TEXT_INLINE_BYTES: u64 = 128 * 1024; // 128 KB per text file over Native Messaging
+            const MAX_BINARY_ATTACH_BYTES: u64 = 15 * 1024 * 1024; // 15 MB binary attachment cap
             for rel in &payload.context_files {
                 let full_path = payload.context_dir.join(rel);
+                let Ok(meta) = std::fs::metadata(&full_path) else {
+                    continue;
+                };
+                let file_len = meta.len();
+                let is_media = is_binary_media_path(rel);
+                if !is_media && file_len > MAX_TEXT_INLINE_BYTES {
+                    if let Ok(preview) = read_bounded_text_preview(&full_path, rel, file_len, 24 * 1024, 8 * 1024) {
+                        context_payloads.push(ContextFilePayload {
+                            path: rel.clone(),
+                            content_base64: encode_base64(preview.as_bytes()),
+                        });
+                    }
+                    continue;
+                }
+                if is_media && file_len > MAX_BINARY_ATTACH_BYTES {
+                    let note = format!(
+                        "[Binary file '{rel}' is {:.2} MB, exceeding the 15 MB browser attachment limit.]",
+                        file_len as f64 / (1024.0 * 1024.0)
+                    );
+                    context_payloads.push(ContextFilePayload {
+                        path: rel.clone(),
+                        content_base64: encode_base64(note.as_bytes()),
+                    });
+                    continue;
+                }
                 if let Ok(bytes) = std::fs::read(&full_path) {
                     context_payloads.push(ContextFilePayload {
                         path: rel.clone(),
@@ -915,4 +942,54 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn is_binary_media_path(rel: &str) -> bool {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "pdf" | "doc" | "docx"
+            | "xls" | "xlsx" | "ppt" | "pptx" | "mp3" | "wav" | "ogg" | "m4a" | "mp4"
+            | "webm" | "mov" | "zip" | "7z" | "rar" | "tar" | "gz" | "exe" | "dll"
+            | "wasm" | "bin"
+    )
+}
+
+fn read_bounded_text_preview(
+    path: &Path,
+    rel: &str,
+    file_len: u64,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut head_buf = vec![0u8; head_bytes.min(file_len as usize)];
+    let hn = f.read(&mut head_buf)?;
+    head_buf.truncate(hn);
+    if head_buf.iter().take(1024).any(|b| *b == 0) {
+        return Ok(format!(
+            "[Binary file '{rel}' ({:.2} MB) omitted]",
+            file_len as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let head_str = String::from_utf8_lossy(&head_buf);
+    let tail_str = if file_len as usize > head_bytes + tail_bytes {
+        let mut tail_buf = vec![0u8; tail_bytes];
+        let _ = f.seek(SeekFrom::End(-(tail_bytes as i64)));
+        let tn = f.read(&mut tail_buf)?;
+        tail_buf.truncate(tn);
+        String::from_utf8_lossy(&tail_buf).into_owned()
+    } else {
+        String::new()
+    };
+    let kb = file_len as f64 / 1024.0;
+    Ok(format!(
+        "/* [SMART PREVIEW: '{rel}' is {kb:.1} KB ({file_len} bytes). Showing head ({} KB) + tail ({} KB). Use <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search query=\"...\" path=\"{rel}\" /> if you need deeper sections.] */\n\
+        {head_str}\n\n\
+        /* ... [OMITTED MIDDLE OF {rel}] ... */\n\n\
+        {tail_str}\n",
+        head_bytes / 1024,
+        tail_bytes / 1024
+    ))
 }

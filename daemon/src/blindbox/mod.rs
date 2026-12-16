@@ -184,7 +184,17 @@ impl BlindboxPackager {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::copy(&src, &dst)?;
+            const MAX_FULL_SNAPSHOT_TEXT_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
+            let file_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            if file_len > MAX_FULL_SNAPSHOT_TEXT_BYTES && !is_binary_media_ext(&rel) {
+                if let Ok(preview) = read_smart_text_preview(&src, &rel, file_len, 32 * 1024, 8 * 1024) {
+                    std::fs::write(&dst, preview.as_bytes())?;
+                } else {
+                    std::fs::copy(&src, &dst)?;
+                }
+            } else {
+                std::fs::copy(&src, &dst)?;
+            }
         }
 
         Ok(job_dir.to_path_buf())
@@ -335,4 +345,54 @@ pub fn compute_sha256_bytes(data: &[u8]) -> String {
 pub fn compute_sha256_file(path: &Path) -> Result<String, BlindboxError> {
     let bytes = std::fs::read(path)?;
     Ok(compute_sha256_bytes(&bytes))
+}
+
+fn is_binary_media_ext(rel: &str) -> bool {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "pdf" | "doc" | "docx"
+            | "xls" | "xlsx" | "ppt" | "pptx" | "mp3" | "wav" | "ogg" | "m4a" | "mp4"
+            | "webm" | "mov" | "zip" | "7z" | "rar" | "tar" | "gz" | "exe" | "dll"
+            | "wasm" | "bin"
+    )
+}
+
+fn read_smart_text_preview(
+    path: &Path,
+    rel: &str,
+    file_len: u64,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut head_buf = vec![0u8; head_bytes.min(file_len as usize)];
+    let hn = f.read(&mut head_buf)?;
+    head_buf.truncate(hn);
+    if head_buf.iter().take(1024).any(|b| *b == 0) {
+        return Ok(format!(
+            "[Binary file '{rel}' ({:.2} MB) skipped from text snapshot]",
+            file_len as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let head_str = String::from_utf8_lossy(&head_buf);
+    let tail_str = if file_len as usize > head_bytes + tail_bytes {
+        let mut tail_buf = vec![0u8; tail_bytes];
+        let _ = f.seek(SeekFrom::End(-(tail_bytes as i64)));
+        let tn = f.read(&mut tail_buf)?;
+        tail_buf.truncate(tn);
+        String::from_utf8_lossy(&tail_buf).into_owned()
+    } else {
+        String::new()
+    };
+    let mb = file_len as f64 / (1024.0 * 1024.0);
+    Ok(format!(
+        "/* [SMART PREVIEW: '{rel}' is {mb:.2} MB ({file_len} bytes). Showing first {} KB + last {} KB to avoid OOM. Use <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search query=\"...\" path=\"{rel}\" /> in <blindbox_request> to inspect specific sections.] */\n\
+        {head_str}\n\n\
+        /* ... [OMITTED MIDDLE OF {rel} ({mb:.2} MB)] ... */\n\n\
+        {tail_str}\n",
+        head_bytes / 1024,
+        tail_bytes / 1024
+    ))
 }

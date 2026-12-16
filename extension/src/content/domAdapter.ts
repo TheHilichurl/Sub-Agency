@@ -421,7 +421,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|upload|add file|tải tệp|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|tải tệp|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép)/i.test(
         meta
       );
     };
@@ -616,7 +616,22 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
-    const chosen = bestTier3 ?? bestTier2 ?? bestTier1;
+    let chosen = bestTier3 ?? bestTier2 ?? bestTier1;
+    // While streaming (Tier 1 only — closing tag hasn't arrived yet), climb up from the opening <p>
+    // to the full assistant turn container so sibling <pre><code> blocks streaming underneath are counted!
+    if (!bestTier3 && !bestTier2 && chosen) {
+      let turnRoot = chosen;
+      let parent = turnRoot.parentElement;
+      while (parent && parent !== root && parent.tagName !== "BODY" && parent.tagName !== "MAIN") {
+        const pTxt = parent.textContent ?? "";
+        if (pTxt.length > 600_000 || isPromptBubbleOrEditor(parent, pTxt)) {
+          break;
+        }
+        turnRoot = parent;
+        parent = turnRoot.parentElement;
+      }
+      return extractResponsePreservingCode(turnRoot);
+    }
     if (chosen) {
       return extractResponsePreservingCode(chosen);
     }
