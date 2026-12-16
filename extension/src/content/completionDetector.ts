@@ -113,9 +113,34 @@ export async function waitForCompletion(
   let netText = "";
   let netThinkingChars = 0;
   let netBytes = 0;
+  let netEndpoint = "";
   let netLastEventAt = 0;
   let lastStreamEmitAt = 0;
   let lastStreamEmitSig = "";
+  let lastRenderNudgeAt = startedAt;
+
+  // Anti-Throttle Render-Nudge for hidden Chrome windows (WS_EX_LAYERED alpha=0):
+  // Chromium throttles rAF & virtualized infinite-scroller on hidden tabs, leaving finished
+  // responses unrendered in the chat box. Scrolling + layout-read nudges Angular/React to flush DOM!
+  const nudgeHiddenTabRender = () => {
+    try {
+      const box = adapter.getResponseContainer();
+      if (!box) return;
+      const sh = box.scrollHeight;
+      if (sh > 0 && box.scrollTop + box.clientHeight < sh - 8) {
+        box.scrollTop = sh;
+      }
+      box.getBoundingClientRect?.();
+      const doc = box.ownerDocument;
+      const scroller = doc?.querySelector?.("infinite-scroller.chat-history, chat-window") as HTMLElement | null;
+      if (scroller && scroller !== box && scroller.scrollHeight > 0) {
+        scroller.scrollTop = scroller.scrollHeight;
+        scroller.getBoundingClientRect?.();
+      }
+    } catch {
+      // ignore synthetic layout read errors
+    }
+  };
 
   const emitLiveStreamPreview = (rawCandidate: string, thinkingChars: number) => {
     if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
@@ -245,6 +270,9 @@ export async function waitForCompletion(
       }
       if (typeof data.bytes === "number" && data.bytes > netBytes) {
         netBytes = data.bytes;
+      }
+      if (typeof data.endpoint === "string" && data.endpoint.length > 0) {
+        netEndpoint = data.endpoint;
       }
       if (typeof data.text === "string" && data.text.length > 0) {
         if (data.text !== netText) {
@@ -484,15 +512,17 @@ export async function waitForCompletion(
         return;
       }
 
-      // Stream just transitioned true -> false: read DOM immediately & resolve in 0ms if strict tags are closed!
+      // Stream just transitioned true -> false: nudge hidden DOM to flush, read immediately & resolve in 0ms!
       if (wasStreaming) {
         wasStreaming = false;
         streamEndedAt = now;
         dirty = false;
         lastExtractAt = now;
+        nudgeHiddenTabRender();
         const endText = adapter.getLatestResponseText(opts.delimiterNonce);
         if (opts.ignoreText === undefined || endText !== opts.ignoreText) {
-          if (endText !== lastObservedText) {
+          // Monotonic watermark: never regress non-empty text back to "" when virtualizer swaps nodes!
+          if (endText.trim().length > 0 && endText !== lastObservedText) {
             lastObservedText = endText;
             lastMutationAt = now;
             resetInactivityTimeout();
@@ -510,8 +540,14 @@ export async function waitForCompletion(
         }
       }
 
+      // Periodic Render-Nudge every 2.2s if post-stream text is still empty/unrendered on a hidden Chrome tab
+      if (now - lastRenderNudgeAt >= 2_200 && (hasEverStreamed || netDone || lastObservedText.trim().length === 0)) {
+        lastRenderNudgeAt = now;
+        nudgeHiddenTabRender();
+      }
+
       // Not streaming: read DOM when dirty or periodically until settled
-      if (dirty || now - lastExtractAt >= 300) {
+      if (dirty || now - lastExtractAt >= 220) {
         dirty = false;
         lastExtractAt = now;
         const currentText = adapter.getLatestResponseText(opts.delimiterNonce);
@@ -527,7 +563,8 @@ export async function waitForCompletion(
           }
           return;
         }
-        if (currentText !== lastObservedText) {
+        // Monotonic watermark: accept non-empty updates; never erase captured text with a transient ""!
+        if (currentText.trim().length > 0 && currentText !== lastObservedText) {
           lastObservedText = currentText;
           lastMutationAt = now;
           resetInactivityTimeout();
@@ -710,6 +747,29 @@ export async function waitForCompletion(
             detail: `Stream completed but extracted response text remained empty after 15s; ${opts.getDiag?.() ?? ""}`,
           },
         });
+        return;
+      }
+
+      // Dead-Submit Fast-Fail (35s): if a Chrome tab never started streaming, thinking, or receiving
+      // any network bytes after 35s, fail fast so C3 Auto-Failover re-routes to a healthy profile in 35s instead of 600s!
+      if (
+        !hasEverStreamed &&
+        !wasStreaming &&
+        !netActive &&
+        !netDone &&
+        netBytes === 0 &&
+        netThinkingChars === 0 &&
+        lastObservedText.trim().length === 0 &&
+        !adapter.isStreaming() &&
+        now - startedAt >= 35_000
+      ) {
+        finish({
+          kind: "alert",
+          alert: {
+            reason: "DOM_ERROR",
+            detail: `Dead submit — no stream or network activity after 35s (fast failover); ${opts.getDiag?.() ?? ""}`,
+          },
+        });
       }
     };
 
@@ -722,10 +782,11 @@ export async function waitForCompletion(
           const inLen = inp
             ? ((inp as HTMLTextAreaElement).value ?? inp.textContent ?? "").trim().length
             : -1;
+          const epTag = netEndpoint ? `${netEndpoint}:` : "";
           const netTag = netDone
-            ? `net=${netText.length}c/${netThinkingChars}th/DONE`
+            ? `net=${epTag}${netText.length}c/${netThinkingChars}th/DONE`
             : netActive
-              ? `net=${netText.length}c/${netThinkingChars}th/${netBytes}B/LIVE`
+              ? `net=${epTag}${netText.length}c/${netThinkingChars}th/${netBytes}B/LIVE`
               : "net=idle";
           const diag = `job_wait(${opts.jobId.slice(-6)}):el=${Math.round((Date.now() - startedAt) / 1000)}s;stream=${adapter.isStreaming()};wasStr=${wasStreaming};inLen=${inLen};respLen=${lastObservedText.length};${netTag};${opts.getDiag?.() ?? ""}`;
           void chrome.runtime.sendMessage({

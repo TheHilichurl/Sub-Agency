@@ -384,10 +384,10 @@ export async function injectAndSubmitPrompt(
     input.dispatchEvent(new win.KeyboardEvent("keyup", { bubbles: true, key: " " }));
   }
 
-  // CRITICAL: Give Quill v2's async MutationObserver + Angular FormControl at least 160ms
+  // CRITICAL: Give Quill v2's async MutationObserver + Angular FormControl ~120ms
   // to ingest our DOM text BEFORE clicking Send! Without this settle pause, when a file
   // attachment already enabled the Send button, clicking at 0ms submits { file, text: "" }!
-  await new Promise((r) => setTimeout(r, 160));
+  await new Promise((r) => setTimeout(r, 120));
 
   // Wait up to 8000ms for Angular/React change detection to mount & enable the Send button (weak-network safe)
   const deadline = Date.now() + 8000;
@@ -426,10 +426,10 @@ export async function injectAndSubmitPrompt(
   if (submitBtn && !isButtonDisabled(submitBtn)) {
     // Attempt 1: realistic pointer/mouse + click sequence
     triggerRealisticClick(submitBtn);
-    const verify1 = Date.now() + 400;
+    const verify1 = Date.now() + 360;
     while (Date.now() < verify1) {
       if (promptSubmitted()) return;
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 15));
     }
 
     // Attempt 2: dismiss any late consent dialog, re-sync Angular form state & click refreshed submit button
@@ -443,10 +443,10 @@ export async function injectAndSubmitPrompt(
         retryBtn.focus?.();
         triggerRealisticClick(retryBtn);
       }
-      const verify2 = Date.now() + 400;
+      const verify2 = Date.now() + 360;
       while (Date.now() < verify2) {
         if (promptSubmitted()) return;
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 15));
       }
     }
 

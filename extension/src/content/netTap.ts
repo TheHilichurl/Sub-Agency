@@ -18,6 +18,7 @@ export interface NetTapEvent {
   text: string;
   thinkingChars: number;
   bytes: number;
+  endpoint?: string;
   detail?: string;
 }
 
@@ -133,32 +134,83 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
   state.buffer = lines.pop() ?? "";
 
   for (const rawLine of lines) {
-    const line = rawLine.trim();
+    let line = rawLine.trim();
     if (!line || /^\d+$/.test(line)) continue;
-    if (!line.startsWith("[")) continue;
+    // Support SSE `data: ...` framing in addition to Google length-prefixed `wrb.fr` frames
+    if (line.startsWith("data:")) {
+      line = line.slice(5).trim();
+      if (!line || line === "[DONE]") continue;
+    }
+    if (!line.startsWith("[") && !line.startsWith("{")) continue;
     try {
       const outer = JSON.parse(line);
-      if (!Array.isArray(outer)) continue;
-      for (const entry of outer) {
-        if (!Array.isArray(entry) || entry[0] !== "wrb.fr") continue;
-        const innerRaw = entry[2];
-        if (typeof innerRaw !== "string" || innerRaw.length < 2) continue;
-        let inner: unknown;
-        try {
-          inner = JSON.parse(innerRaw);
-        } catch {
-          continue;
+      if (Array.isArray(outer)) {
+        let matchedWrb = false;
+        for (const entry of outer) {
+          if (!Array.isArray(entry) || entry[0] !== "wrb.fr") continue;
+          matchedWrb = true;
+          const innerRaw = entry[2];
+          if (typeof innerRaw !== "string" || innerRaw.length < 2) continue;
+          let inner: unknown;
+          try {
+            inner = JSON.parse(innerRaw);
+          } catch {
+            continue;
+          }
+          state.framesParsed++;
+          const extracted = extractGeminiCandidateFromPayload(inner);
+          if (extracted.thinkingChars > state.thinkingChars) {
+            state.thinkingChars = extracted.thinkingChars;
+            changed = true;
+          }
+          if (extracted.text.length > 0 && extracted.text !== state.bestText) {
+            // Prefer longer or updated candidate[0] text (Gemini sends cumulative snapshots)
+            if (extracted.text.length >= state.bestText.length || state.framesParsed > 1) {
+              state.bestText = extracted.text;
+              changed = true;
+            }
+          }
         }
-        state.framesParsed++;
-        const extracted = extractGeminiCandidateFromPayload(inner);
-        if (extracted.thinkingChars > state.thinkingChars) {
-          state.thinkingChars = extracted.thinkingChars;
-          changed = true;
+        if (!matchedWrb) {
+          // Newer Gemini 4 RPC array frame without wrb.fr wrapper
+          const direct = extractGeminiCandidateFromPayload(outer);
+          if (direct.thinkingChars > state.thinkingChars) {
+            state.thinkingChars = direct.thinkingChars;
+            changed = true;
+          }
+          if (direct.text.length > state.bestText.length) {
+            state.bestText = direct.text;
+            state.framesParsed++;
+            changed = true;
+          }
         }
-        if (extracted.text.length > 0 && extracted.text !== state.bestText) {
-          // Prefer longer or updated candidate[0] text (Gemini sends cumulative snapshots)
-          if (extracted.text.length >= state.bestText.length || state.framesParsed > 1) {
-            state.bestText = extracted.text;
+      } else if (outer && typeof outer === "object") {
+        // SSE / JSON object frame (e.g. { candidates: [{ content: { parts: [{ text, thought }] } }] })
+        const obj = outer as Record<string, unknown>;
+        const cands = Array.isArray(obj.candidates) ? obj.candidates : null;
+        if (cands && cands.length > 0 && cands[0] && typeof cands[0] === "object") {
+          const c0 = cands[0] as Record<string, unknown>;
+          const content = c0.content as Record<string, unknown> | undefined;
+          const parts = Array.isArray(content?.parts) ? content!.parts : [];
+          let chunkTxt = "";
+          let chunkThought = 0;
+          for (const p of parts) {
+            if (!p || typeof p !== "object") continue;
+            const po = p as Record<string, unknown>;
+            if (typeof po.text === "string") {
+              if (po.thought === true) chunkThought += po.text.length;
+              else chunkTxt += po.text;
+            }
+          }
+          if (chunkThought > 0) {
+            state.thinkingChars += chunkThought;
+            changed = true;
+          }
+          if (chunkTxt) {
+            state.bestText = chunkTxt.startsWith(state.bestText)
+              ? chunkTxt
+              : state.bestText + chunkTxt;
+            state.framesParsed++;
             changed = true;
           }
         }
@@ -177,13 +229,52 @@ export function flushWrbStream(state: WrbParseState): boolean {
   return feedWrbStreamChunk(state, "\n");
 }
 
-function isGeminiStreamUrl(url: string): boolean {
-  return (
+function isGeminiStreamUrl(url: string, method?: string): boolean {
+  if (!url) return false;
+  const low = url.toLowerCase();
+  // Always skip telemetry, logging, beacons, and static assets
+  if (
+    low.includes("play.google.com/log") ||
+    low.includes("cspreport") ||
+    low.includes("generate_204") ||
+    low.includes("analytics") ||
+    low.includes("metrics") ||
+    low.includes("/log?") ||
+    low.includes("favicon")
+  ) {
+    return false;
+  }
+  if (
     url.includes("StreamGenerate") ||
     url.includes("BardFrontendService/") ||
     url.includes("GenerateContent") ||
-    url.includes("assistant.lamda")
-  );
+    url.includes("assistant.lamda") ||
+    url.includes("batchexecute") ||
+    url.includes("BardChatUi/data/")
+  ) {
+    return true;
+  }
+  // Catch newer Gemini 4 streaming RPC paths on POST requests without breaking GET assets
+  const isPost = (method ?? "").toUpperCase() === "POST";
+  if (
+    isPost &&
+    (low.includes("gemini.google.com/_/") ||
+      low.includes("clients6.google.com/") ||
+      low.includes("generativelanguage."))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function shortEndpointTag(url: string): string {
+  try {
+    const clean = url.split("?")[0];
+    const parts = clean.split("/").filter(Boolean);
+    return (parts[parts.length - 1] ?? "rpc").slice(0, 22);
+  } catch {
+    return "rpc";
+  }
 }
 
 function installMainWorldNetTap(): void {
@@ -212,13 +303,16 @@ function installMainWorldNetTap(): void {
           : input instanceof URL
             ? input.href
             : (input as Request)?.url ?? "";
+      const method =
+        init?.method ?? (input && typeof input === "object" && "method" in input ? String((input as Request).method) : "GET");
       const promise = origFetch(input, init);
-      if (!isGeminiStreamUrl(url)) {
+      if (!isGeminiStreamUrl(url, method)) {
         return promise;
       }
 
       const reqId = nextReqId++;
       const startedAt = Date.now();
+      const endpoint = shortEndpointTag(url);
       post({
         __orbitNetTap: true,
         kind: "start",
@@ -227,6 +321,7 @@ function installMainWorldNetTap(): void {
         text: "",
         thinkingChars: 0,
         bytes: 0,
+        endpoint,
       });
 
       promise
@@ -273,6 +368,7 @@ function installMainWorldNetTap(): void {
                     text: st.bestText,
                     thinkingChars: st.thinkingChars,
                     bytes: totalBytes,
+                    endpoint,
                   });
                 }
               }
@@ -288,6 +384,7 @@ function installMainWorldNetTap(): void {
               text: st.bestText,
               thinkingChars: st.thinkingChars,
               bytes: totalBytes,
+              endpoint,
             });
           } catch (err) {
             post({
@@ -321,7 +418,7 @@ function installMainWorldNetTap(): void {
       ...rest: unknown[]
     ): void {
       const urlStr = typeof url === "string" ? url : url.href;
-      (this as unknown as { __orbitStreamUrl?: string }).__orbitStreamUrl = isGeminiStreamUrl(urlStr)
+      (this as unknown as { __orbitStreamUrl?: string }).__orbitStreamUrl = isGeminiStreamUrl(urlStr, method)
         ? urlStr
         : undefined;
       return (origOpen as (...args: unknown[]) => void).apply(this, [method, url, ...rest]);
@@ -332,6 +429,7 @@ function installMainWorldNetTap(): void {
       if (tracked) {
         const reqId = nextReqId++;
         const startedAt = Date.now();
+        const endpoint = shortEndpointTag(tracked);
         const st = createWrbParseState();
         let consumed = 0;
         let lastEmitAt = 0;
@@ -344,6 +442,7 @@ function installMainWorldNetTap(): void {
           text: "",
           thinkingChars: 0,
           bytes: 0,
+          endpoint,
         });
 
         const ingest = (isFinal: boolean) => {
@@ -366,11 +465,12 @@ function installMainWorldNetTap(): void {
                   text: st.bestText,
                   thinkingChars: st.thinkingChars,
                   bytes: consumed,
+                  endpoint,
                 });
               }
             } else {
               const now = Date.now();
-              if ((st.bestText.length > 0 || st.thinkingChars > 0) && now - lastEmitAt >= 450) {
+              if ((st.bestText.length > 0 || st.thinkingChars > 0) && now - lastEmitAt >= 320) {
                 lastEmitAt = now;
                 post({
                   __orbitNetTap: true,
@@ -380,6 +480,7 @@ function installMainWorldNetTap(): void {
                   text: st.bestText,
                   thinkingChars: st.thinkingChars,
                   bytes: consumed,
+                  endpoint,
                 });
               }
             }

@@ -72,10 +72,26 @@ export class TabLifecycleController {
     return this.anchorTabId;
   }
 
+  private async ensureMainWorldNetTap(tabId: number): Promise<void> {
+    try {
+      const scripting = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.scripting;
+      if (scripting?.executeScript) {
+        await scripting.executeScript({
+          target: { tabId },
+          files: ["dist/netTap.js"],
+          world: "MAIN" as chrome.scripting.ExecutionWorld,
+        });
+      }
+    } catch {
+      // ignore on non-Gemini / chrome:// URLs or mock test environment
+    }
+  }
+
   public adoptOpenTab(tabId: number): void {
     if (this.workerTabId === null) {
       this.workerTabId = tabId;
       void this.closeDuplicateWorkerTabs(tabId, "https://gemini.google.com");
+      void this.ensureMainWorldNetTap(tabId);
       if (this.client.getState() === "HIBERNATED" || this.client.getState() === "OFFLINE") {
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
@@ -462,6 +478,9 @@ export class TabLifecycleController {
       });
       return;
     }
+
+    // Guarantee MAIN-world Zero-Render NetTap is installed even on pre-existing Chrome tabs
+    void this.ensureMainWorldNetTap(this.workerTabId);
 
     try {
       let res:

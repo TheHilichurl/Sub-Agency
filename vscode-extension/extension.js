@@ -3187,7 +3187,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.7.0${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.8.0${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -3222,7 +3222,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.7.0</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.8.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -4760,11 +4760,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (livePlanEl) {
       if (finalizePlan) {
         // Keep the completed Task Plan checklist visible above the final answer (like Antigravity!)
-        livePlanEl.querySelectorAll(".plan-step.in_progress").forEach((row) => {
-          row.classList.remove("in_progress");
+        livePlanEl.querySelectorAll(".plan-step.in_progress, .plan-step.pending").forEach((row) => {
+          row.classList.remove("in_progress", "pending");
           row.classList.add("done");
-          const sp = row.querySelector(".spinner");
-          if (sp) sp.outerHTML = "<span>✓</span>";
+          const firstIcon = row.firstElementChild;
+          if (firstIcon) firstIcon.outerHTML = "<span>✓</span>";
         });
       } else {
         livePlanEl.remove();

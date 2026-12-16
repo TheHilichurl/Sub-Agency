@@ -434,9 +434,7 @@ async function bootstrap(): Promise<void> {
       }
     },
     getQuota: async () => {
-      if (activeSelectedModel) {
-        void ensureGeminiTabSynced(false);
-      }
+      // Read-only passive quota probe: NEVER open the model menu or clobber standby Worker models during heartbeat!
       const q = await queryTabQuota(lifecycle?.getWorkerTabId() ?? null);
       if (q) {
         if (!q.raw_label) {
@@ -483,7 +481,9 @@ async function bootstrap(): Promise<void> {
     if (
       changeInfo.status === "complete" &&
       (tab.url ?? candidateUrl ?? "").includes("gemini.google.com") &&
-      activeSelectedModel
+      activeSelectedModel &&
+      !syncedTabModel.has(tabId) &&
+      client?.getState() !== "BUSY"
     ) {
       void ensureGeminiTabSynced(false);
     }

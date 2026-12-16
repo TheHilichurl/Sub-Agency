@@ -2745,7 +2745,7 @@ impl Broker {
                                 &meta.workspace_root,
                                 &reqs,
                                 sys_cfg.allow_worker_shell,
-                                96 * 1024,
+                                128 * 1024,
                                 &mut dedup_cache,
                                 meta.tool_turns + 1,
                             )
