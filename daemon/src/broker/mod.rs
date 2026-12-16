@@ -1446,22 +1446,38 @@ impl Broker {
                 return ready;
             }
             let mut need = max_count.saturating_sub(ready);
-            for slot in guard.slots.values_mut() {
+            // Sort candidates: HIBERNATED (already-running Chrome) before OFFLINE, highest remaining quota first!
+            let mut candidate_ids: Vec<(String, u8, i32)> = guard
+                .slots
+                .values()
+                .filter(|s| s.enabled && matches!(s.state, SlotState::Hibernated | SlotState::Offline))
+                .map(|s| {
+                    let tier = if s.state == SlotState::Hibernated { 0u8 } else { 1u8 };
+                    let pct = s
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.remaining_percent)
+                        .unwrap_or(50.0)
+                        .round() as i32;
+                    (s.slot_id.clone(), tier, pct)
+                })
+                .collect();
+            candidate_ids.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+            for (sid, _, _) in candidate_ids {
                 if need == 0 {
                     break;
                 }
-                if !slot.enabled {
-                    continue;
-                }
-                if slot.state == SlotState::Hibernated {
-                    slot.state = SlotState::Waking;
-                    wakes.push((slot.slot_id.clone(), slot.target_url.clone()));
-                    need -= 1;
-                } else if slot.state == SlotState::Offline && allow_auto {
-                    slot.state = SlotState::Waking;
-                    slot.last_heartbeat = Some(Utc::now());
-                    launches.push(slot.clone());
-                    need -= 1;
+                if let Some(slot) = guard.slots.get_mut(&sid) {
+                    if slot.state == SlotState::Hibernated {
+                        slot.state = SlotState::Waking;
+                        wakes.push((slot.slot_id.clone(), slot.target_url.clone()));
+                        need -= 1;
+                    } else if slot.state == SlotState::Offline && allow_auto {
+                        slot.state = SlotState::Waking;
+                        slot.last_heartbeat = Some(Utc::now());
+                        launches.push(slot.clone());
+                        need -= 1;
+                    }
                 }
             }
         }
@@ -2356,6 +2372,49 @@ impl Broker {
                                 short_circuited_to_complete = true;
                             }
 
+                            // 1b-2. If AI wrote a Plan Artifact with request_approval="true", save it and pause
+                            //       cleanly so the user can click [Proceed] / [Revise] in VS Code (like Antigravity)!
+                            if !short_circuited_to_complete {
+                                if let Some(crud::WorkerContextRequest::WriteArtifact {
+                                    name,
+                                    title,
+                                    content,
+                                    request_approval: true,
+                                }) = reqs.iter().find(|r| {
+                                    matches!(
+                                        r,
+                                        crud::WorkerContextRequest::WriteArtifact {
+                                            request_approval: true,
+                                            ..
+                                        }
+                                    )
+                                }) {
+                                    if let Ok(rel_path) =
+                                        crud::write_workspace_artifact(&meta.workspace_root, name, content)
+                                    {
+                                        let payload = serde_json::json!({
+                                            "name": name,
+                                            "title": title,
+                                            "path": rel_path,
+                                        });
+                                        let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                            job_id: job_id.to_string(),
+                                            session_id: meta.session_id.clone(),
+                                            stage: "artifact_created".into(),
+                                            detail: payload.to_string(),
+                                        });
+                                        let preview: String = content.chars().take(1800).collect();
+                                        let plan_md = format!(
+                                            "<!--ORBIT_PLAN_APPROVAL:{payload}-->\n{preview}\n"
+                                        );
+                                        override_artifact = Some(plan_md.into_bytes());
+                                        override_summary =
+                                            Some(format!("- Plan ready for approval: {title} ({rel_path})"));
+                                        short_circuited_to_complete = true;
+                                    }
+                                }
+                            }
+
                             if !short_circuited_to_complete {
                             // 1c. Combined <blindbox_ops> + <blindbox_request> in a SINGLE turn!
                             //     If the AI emitted file edits alongside tool/sub-worker requests, apply
@@ -2476,7 +2535,12 @@ impl Broker {
                             }
                             for r in &reqs {
                                 match r {
-                                    crud::WorkerContextRequest::WriteArtifact { name, title, content } => {
+                                    crud::WorkerContextRequest::WriteArtifact {
+                                        name,
+                                        title,
+                                        content,
+                                        ..
+                                    } => {
                                         match crud::write_workspace_artifact(&meta.workspace_root, name, content) {
                                             Ok(rel_path) => {
                                                 let art_payload = serde_json::json!({
@@ -3311,6 +3375,34 @@ impl Broker {
             });
             self.schedule_ready_jobs().await;
         }
+    }
+
+    pub async fn handle_stream_progress(
+        &self,
+        _slot_id: &str,
+        job_id: &str,
+        text_preview: &str,
+        thinking_chars: usize,
+        total_chars: usize,
+    ) {
+        let session_id = {
+            let guard = self.state.lock().await;
+            guard
+                .job_meta
+                .get(job_id)
+                .and_then(|m| m.session_id.clone())
+        };
+        let detail = serde_json::json!({
+            "text": text_preview,
+            "thinking_chars": thinking_chars,
+            "total_chars": total_chars,
+        });
+        let _ = self.events_tx.send(BrokerEvent::JobProgress {
+            job_id: job_id.to_string(),
+            session_id,
+            stage: "stream_delta".into(),
+            detail: detail.to_string(),
+        });
     }
 
     pub async fn handle_slot_alert(

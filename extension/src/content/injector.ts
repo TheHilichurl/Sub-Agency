@@ -287,7 +287,7 @@ export async function injectAndSubmitPrompt(
   if (input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) {
     input.value = promptText;
   } else {
-    // 1. Primary path for normal prompts (<= 16KB): select inside Quill & execCommand("insertText")
+    // 1. Primary path for normal prompts (<= 24KB): clear existing text & execCommand("insertText")
     let inserted = false;
     const selectAllInInput = () => {
       try {
@@ -304,11 +304,12 @@ export async function injectAndSubmitPrompt(
       }
     };
 
-    if (promptText.length <= 16_384 && typeof win.document?.execCommand === "function") {
+    if (promptText.length <= 24_000 && typeof win.document?.execCommand === "function") {
       try {
         selectAllInInput();
         inserted = win.document.execCommand("insertText", false, promptText);
-        if ((input.textContent ?? "").trim().length < Math.min(promptText.trim().length, 16)) {
+        const curLen = (input.textContent ?? "").trim().length;
+        if (curLen < Math.min(promptText.trim().length, 16) || curLen > promptText.length + 128) {
           inserted = false;
         }
       } catch {
@@ -316,44 +317,7 @@ export async function injectAndSubmitPrompt(
       }
     }
 
-    // 2. Native Quill v2 paste + beforeinput(dataTransfer) path — works even in unfocused/hidden Chrome windows!
-    //    NEVER wipe input.innerHTML = "" before pasting (destroys Quill's <p> blot root).
-    if (!inserted && typeof win.DataTransfer === "function") {
-      try {
-        selectAllInInput();
-        const dt = new win.DataTransfer();
-        dt.setData("text/plain", promptText);
-        if (typeof win.InputEvent === "function") {
-          input.dispatchEvent(
-            new win.InputEvent("beforeinput", {
-              bubbles: true,
-              cancelable: true,
-              inputType: "insertFromPaste",
-              data: promptText.length <= 16_384 ? promptText : null,
-              dataTransfer: dt,
-            })
-          );
-        }
-        if ((input.textContent ?? "").trim().length < Math.min(promptText.trim().length, 16)) {
-          if (typeof win.ClipboardEvent === "function") {
-            input.dispatchEvent(
-              new win.ClipboardEvent("paste", {
-                bubbles: true,
-                cancelable: true,
-                clipboardData: dt,
-              })
-            );
-          }
-        }
-        if ((input.textContent ?? "").trim().length >= Math.min(promptText.trim().length, 16)) {
-          inserted = true;
-        }
-      } catch {
-        inserted = false;
-      }
-    }
-
-    // 3. Direct .ql-editor <p> TextNode fallback (zero layout freeze on very large prompts) + Quill sync nudge
+    // 2. Direct .ql-editor <p> TextNode replacement (NEVER double-pastes beforeinput+paste which duplicated 40KB prompts!)
     if (!inserted || !(input.textContent ?? "").trim()) {
       if (input.classList.contains("ql-editor") && win.document?.createElement) {
         const existingP = input.querySelector("p");
@@ -373,7 +337,7 @@ export async function injectAndSubmitPrompt(
       } else {
         input.textContent = promptText;
       }
-      // Sync Quill's internal Delta / Angular FormControl via beforeinput + execCommand space nudge
+      // Sync Quill's internal Delta / Angular FormControl via single lightweight beforeinput space nudge
       try {
         input.focus();
         const sel = win.getSelection?.();

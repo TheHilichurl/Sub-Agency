@@ -114,6 +114,43 @@ export async function waitForCompletion(
   let netThinkingChars = 0;
   let netBytes = 0;
   let netLastEventAt = 0;
+  let lastStreamEmitAt = 0;
+  let lastStreamEmitSig = "";
+
+  const emitLiveStreamPreview = (rawCandidate: string, thinkingChars: number) => {
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+    const now = Date.now();
+    if (now - lastStreamEmitAt < 450) return;
+
+    const trimmed = rawCandidate.trim();
+    // Don't stream raw internal tool/CRUD XML tags into the user's chat bubble — show clean Markdown only!
+    let preview = "";
+    const isInternalXml = /^\s*<(?:blindbox_request|blindbox_ops|file_write|file_patch|read_file|spawn_worker)\b/i.test(
+      trimmed
+    );
+    if (!isInternalXml && trimmed.length > 0) {
+      preview = trimmed
+        .replace(/^[\s\S]*?<blindbox_out\b[^>]*>/i, "")
+        .replace(/<\/blindbox_out>[\s\S]*$/i, "")
+        .replace(/<blindbox_summary\b[\s\S]*$/i, "")
+        .trim();
+    }
+    const sig = `${preview.length}:${thinkingChars}`;
+    if (sig === lastStreamEmitSig || (preview.length === 0 && thinkingChars === 0)) return;
+    lastStreamEmitAt = now;
+    lastStreamEmitSig = sig;
+    try {
+      void chrome.runtime.sendMessage({
+        type: "STREAM_PROGRESS",
+        job_id: opts.jobId,
+        text_preview: preview.slice(0, 4000),
+        thinking_chars: thinkingChars,
+        total_chars: preview.length,
+      });
+    } catch {
+      // ignore if runtime unavailable
+    }
+  };
 
   return await new Promise<CompletionOutcome>((resolve) => {
     let settled = false;
@@ -219,7 +256,9 @@ export async function waitForCompletion(
       if (data.kind === "start" || data.kind === "chunk") {
         netActive = true;
         hasEverStreamed = true;
-        tryResolveFromNetTap(false);
+        if (!tryResolveFromNetTap(false)) {
+          emitLiveStreamPreview(netText, netThinkingChars);
+        }
       } else if (data.kind === "done") {
         netActive = false;
         netDone = true;
@@ -307,14 +346,9 @@ export async function waitForCompletion(
       const streaming = adapter.isStreaming();
       const now = Date.now();
 
-      // Self-healing guard: if after 12s we never saw streaming and response is still empty while
-      // prompt text is still stuck inside the composer input, retry submit automatically once!
-      const noResponseYet =
-        !streaming &&
-        !wasStreaming &&
-        (lastObservedText.trim().length === 0 ||
-          (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText));
-      if (noResponseYet && now - startedAt >= 12_000) {
+      // Self-healing guard: if after 8s we never saw streaming and prompt text is still stuck inside
+      // the composer input (even if an old response exists on the page), retry submit once at 8s & fail fast at 22s!
+      if (!streaming && !hasEverStreamed && now - startedAt >= 8_000) {
         const inputEl = adapter.getInputElement();
         const stuckLen = inputEl
           ? (
@@ -330,7 +364,7 @@ export async function waitForCompletion(
           } catch {
             // ignore
           }
-        } else if (stuckLen > 20 && now - startedAt >= 30_000) {
+        } else if (stuckLen > 20 && now - startedAt >= 22_000) {
           finish({
             kind: "alert",
             alert: {
@@ -359,6 +393,7 @@ export async function waitForCompletion(
             lastObservedText = streamingText;
             lastMutationAt = now;
             resetInactivityTimeout();
+            emitLiveStreamPreview(lastObservedText, netThinkingChars);
           } else if (hadDomMutation && !isOldTurn && lastObservedText.length > 0) {
             // Live DOM mutations occurring inside response container while streaming: keep alive!
             lastMutationAt = now;

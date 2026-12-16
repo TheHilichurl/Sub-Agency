@@ -1125,6 +1125,30 @@ class OrbitChatSession {
         await this._manager.openMcpConfigFile();
       } else if (msg.type === "openAgentsMd") {
         await this._manager.openOrCreateAgentsMd();
+      } else if (msg.type === "prewarmLead") {
+        // Focus Pre-Warming: silently wake 1 highest-quota Chrome Lead slot while the user is typing!
+        void callOrbitPipe("prewarm_workers", { max_count: 1 }, 6000).catch(() => {});
+      } else if (msg.type === "listWorkspaceFiles") {
+        try {
+          const ws = getWorkspaceRoot();
+          const uris = await vscode.workspace.findFiles(
+            "**/*",
+            "**/{.git,node_modules,target,dist,agent-workspace,.blindbox}/**",
+            300
+          );
+          const rels = uris
+            .map((u) => path.relative(ws, u.fsPath).replace(/\\/g, "/"))
+            .filter((r) => r && !r.startsWith(".."))
+            .sort((a, b) => a.length - b.length || a.localeCompare(b));
+          this._post({ type: "workspaceFiles", files: rels });
+        } catch {
+          this._post({ type: "workspaceFiles", files: [] });
+        }
+      } else if (msg.type === "attachPath") {
+        const rel = String(msg.path || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+        if (rel && !rel.startsWith("..")) {
+          this._addAttachedItem({ label: rel, readPath: rel, isExternal: false });
+        }
       } else if (msg.type === "pickFiles") {
         await this.pickFilesToAttach();
       } else if (msg.type === "removeFile") {
@@ -2642,6 +2666,87 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .artifact-title { color: var(--text); font-weight: 600; font-size: 12.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .artifact-path { color: var(--muted); font-size: 10.6px; font-family: "Cascadia Code", Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+  /* Live Streaming Markdown & Thinking Pulse */
+  .live-stream-card {
+    background: rgba(23, 21, 33, 0.68);
+    border: 1px solid rgba(139, 92, 246, 0.22);
+    border-radius: 11px;
+    padding: 10px 12px;
+    font-size: 13px;
+    line-height: 1.58;
+    color: var(--text);
+  }
+  .live-thinking-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.8px;
+    color: var(--accent-soft);
+    padding: 2px 0;
+  }
+  .stream-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 13px;
+    margin-left: 3px;
+    vertical-align: -2px;
+    border-radius: 2px;
+    background: var(--accent);
+    animation: orbitBlink 0.9s steps(2, start) infinite;
+  }
+  @keyframes orbitBlink { to { opacity: 0.15; } }
+
+  /* Plan Approval Gate Card */
+  .plan-approval-card {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.11), rgba(139, 92, 246, 0.12));
+    border: 1px solid rgba(52, 211, 153, 0.36);
+    border-radius: 11px;
+    padding: 9px 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  /* Floating @file / Slash Command Picker above Composer */
+  .cmd-pop {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 11px;
+    right: 11px;
+    max-height: 210px;
+    overflow-y: auto;
+    background: #1a1826;
+    border: 1px solid rgba(167, 139, 250, 0.32);
+    border-radius: 11px;
+    padding: 4px;
+    z-index: 80;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.68);
+    flex-direction: column;
+    gap: 1px;
+  }
+  .cmd-pop.show { display: flex; }
+  .cmd-item {
+    background: transparent;
+    border: none;
+    color: var(--text-soft);
+    text-align: left;
+    padding: 6px 9px;
+    border-radius: 7px;
+    font-size: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .cmd-item:hover, .cmd-item.active { background: rgba(139, 92, 246, 0.22); color: #fff; }
+  .cmd-item-main { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cmd-item-sub { font-size: 10.6px; color: var(--muted); flex-shrink: 0; max-width: 52%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
   /* Responsive Narrow-Sidebar Safeguards (zero overlap/clipping down to 165px!) */
   @media (max-width: 315px) {
     .topbar { padding: 6px 6px; gap: 4px; }
@@ -2691,7 +2796,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.5.1${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.6.0${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2726,7 +2831,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.5.1</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2849,16 +2954,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
       </div>
       <div class="welcome-title">OrbitAgents</div>
-      <div class="welcome-note">Auto-loads <code>AGENTS.md</code> · <code>.orbitrules</code> · External MCP</div>
+      <div class="welcome-note">Auto-loads <code>AGENTS.md</code> · <code>.agent/skills</code> · External MCP · Type <code>@</code> or <code>/</code></div>
     </div>
   </div>
 
   <div class="composer-wrap">
+    <div id="cmdPop" class="cmd-pop"></div>
     <div id="queueTray" class="queue-tray"></div>
     <div class="composer-box">
       <div id="attachedRow" class="attached-row"></div>
       <div id="activeFlags" class="active-flags"></div>
-      <textarea id="prompt" rows="1" placeholder="Ask anything..."></textarea>
+      <textarea id="prompt" rows="1" placeholder="Ask anything... (@file, /plan, /fix)"></textarea>
       <div id="verifyRow" class="verify-row">
         <input id="verifyCmd" class="verify-in" placeholder="Verify command (e.g. npm test, cargo check)" />
       </div>
@@ -3612,10 +3718,147 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
   });
 
+  // Focus Pre-Warming (42s -> ~8s cold-start elimination) + @file & /slash Autocomplete
+  let lastPrewarmAt = 0;
+  function maybePrewarmLead() {
+    const now = Date.now();
+    if (now - lastPrewarmAt < 45000) return;
+    lastPrewarmAt = now;
+    vscode.postMessage({ type: "prewarmLead" });
+  }
+  promptEl.addEventListener("focus", maybePrewarmLead);
+
+  const cmdPop = document.getElementById("cmdPop");
+  let wsFilesCache = [];
+  let wsFilesFetchedAt = 0;
+  let cmdItems = [];
+  let cmdActiveIdx = 0;
+  let cmdTriggerKind = ""; // "@" or "/"
+  let cmdTriggerStart = -1;
+
+  const SLASH_COMMANDS = [
+    { key: "/plan", label: "/plan", desc: "Create implementation plan (Proceed/Revise)", template: "/plan " },
+    { key: "/fix", label: "/fix", desc: "Inspect VS Code Problems & fix errors", template: "/fix " },
+    { key: "/review", label: "/review", desc: "Review current git diff for bugs & perf", template: "/review " },
+    { key: "/test", label: "/test", desc: "Run tests/build and fix any failures", template: "/test " },
+    { key: "/agents", label: "/agents", desc: "Open or create AGENTS.md project rules", action: "openAgentsMd" },
+  ];
+
+  function hideCmdPop() {
+    cmdPop.classList.remove("show");
+    cmdItems = [];
+    cmdTriggerKind = "";
+    cmdTriggerStart = -1;
+  }
+
+  function renderCmdPop() {
+    if (cmdItems.length === 0) {
+      hideCmdPop();
+      return;
+    }
+    cmdActiveIdx = Math.max(0, Math.min(cmdActiveIdx, cmdItems.length - 1));
+    cmdPop.innerHTML = "";
+    cmdItems.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.className = "cmd-item" + (idx === cmdActiveIdx ? " active" : "");
+      btn.innerHTML =
+        '<span class="cmd-item-main">' + escHtml(item.label) + "</span>" +
+        '<span class="cmd-item-sub">' + escHtml(item.desc || "") + "</span>";
+      btn.onmousedown = (e) => {
+        e.preventDefault();
+        applyCmdSelection(idx);
+      };
+      cmdPop.appendChild(btn);
+    });
+    cmdPop.classList.add("show");
+  }
+
+  function applyCmdSelection(idx) {
+    const it = cmdItems[idx];
+    if (!it) return;
+    if (it.action === "openAgentsMd") {
+      promptEl.value = "";
+      hideCmdPop();
+      vscode.postMessage({ type: "openAgentsMd" });
+      return;
+    }
+    const val = promptEl.value;
+    const caret = promptEl.selectionStart || val.length;
+    if (cmdTriggerKind === "/") {
+      promptEl.value = it.template || "";
+      promptEl.focus();
+      hideCmdPop();
+      updateActionBtnState();
+      return;
+    }
+    if (cmdTriggerKind === "@" && cmdTriggerStart >= 0) {
+      const before = val.slice(0, cmdTriggerStart);
+      const after = val.slice(caret);
+      if (it.special) {
+        promptEl.value = before + it.insertText + " " + after;
+      } else {
+        vscode.postMessage({ type: "attachPath", path: it.path });
+        promptEl.value = before + "@" + it.path + " " + after;
+      }
+      promptEl.focus();
+      hideCmdPop();
+      updateActionBtnState();
+    }
+  }
+
+  function refreshCmdSuggestions() {
+    const val = promptEl.value;
+    const caret = promptEl.selectionStart || val.length;
+    const prefix = val.slice(0, caret);
+
+    // 1. Slash command at start of prompt
+    if (prefix.startsWith("/") && !prefix.includes(" ")) {
+      const q = prefix.toLowerCase();
+      cmdTriggerKind = "/";
+      cmdTriggerStart = 0;
+      cmdItems = SLASH_COMMANDS.filter((c) => c.key.startsWith(q));
+      cmdActiveIdx = 0;
+      renderCmdPop();
+      return;
+    }
+
+    // 2. @mention anywhere after start or whitespace
+    const m = prefix.match(/(?:^|\s)@([^\s@]*)$/);
+    if (m) {
+      const q = (m[1] || "").toLowerCase();
+      cmdTriggerKind = "@";
+      cmdTriggerStart = prefix.lastIndexOf("@");
+      if (Date.now() - wsFilesFetchedAt > 15000) {
+        wsFilesFetchedAt = Date.now();
+        vscode.postMessage({ type: "listWorkspaceFiles" });
+      }
+      const specials = [
+        { label: "@problems", desc: "Live VS Code Errors & Warnings", special: true, insertText: "Inspect <get_diagnostics /> and fix current workspace errors" },
+        { label: "@git", desc: "Current git status & diff", special: true, insertText: "Inspect <git_status /> and <git_diff /> for current changes" },
+      ].filter((s) => s.label.toLowerCase().includes(q));
+      const matchedFiles = wsFilesCache
+        .filter((f) => !q || f.toLowerCase().includes(q))
+        .slice(0, 12)
+        .map((f) => {
+          const leaf = f.split("/").pop() || f;
+          const dir = f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "workspace";
+          return { label: "@" + leaf, desc: dir, path: f };
+        });
+      cmdItems = specials.concat(matchedFiles).slice(0, 12);
+      cmdActiveIdx = 0;
+      renderCmdPop();
+      return;
+    }
+
+    hideCmdPop();
+  }
+
   promptEl.addEventListener("input", () => {
+    maybePrewarmLead();
     promptEl.style.height = "auto";
     promptEl.style.height = Math.min(promptEl.scrollHeight, 160) + "px";
     updateActionBtnState();
+    refreshCmdSuggestions();
   });
 
   syncControlLabels();
@@ -3776,8 +4019,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
   let livePlanEl = null;
+  let liveStreamEl = null;
   function clearLiveTimeline(finalizePlan) {
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
+    if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; }
     if (livePlanEl) {
       if (finalizePlan) {
         // Keep the completed Task Plan checklist visible above the final answer (like Antigravity!)
@@ -3792,6 +4037,31 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       }
       livePlanEl = null;
     }
+  }
+
+  function renderLiveStream(detailJsonStr) {
+    hideWelcome();
+    let payload = null;
+    try { payload = JSON.parse(detailJsonStr); } catch { return; }
+    if (!payload) return;
+    const text = String(payload.text || "");
+    const thinkingChars = Number(payload.thinking_chars || 0);
+    if (!text && thinkingChars <= 0) return;
+
+    if (!liveStreamEl) {
+      liveStreamEl = document.createElement("div");
+      liveStreamEl.className = "live-stream-card";
+      messagesEl.appendChild(liveStreamEl);
+    }
+    if (text) {
+      liveStreamEl.innerHTML =
+        '<div class="md-body">' + renderMarkdown(text) + '<span class="stream-cursor"></span></div>';
+    } else {
+      const k = thinkingChars >= 1000 ? (thinkingChars / 1000).toFixed(1) + "k" : String(thinkingChars);
+      liveStreamEl.innerHTML =
+        '<div class="live-thinking-bar"><span class="spinner"></span><span>Thinking… (' + escHtml(k) + " chars)</span></div>";
+    }
+    scrollBottom();
   }
 
   function renderArtifactCard(detailJsonStr) {
@@ -4003,7 +4273,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       }
     }
 
-    const displayMd = askMatch ? fullMd.replace(/^<!--ORBIT_ASK_USER:[\\s\\S]*?-->\\s*/, "").replace(/^\\*\\*[^*]+\\*\\*\\s*/, "") : fullMd;
+    const planAppMatch = fullMd.match(/^<!--ORBIT_PLAN_APPROVAL:([\\s\\S]*?)-->/);
+    let planApprovalObj = null;
+    if (planAppMatch) {
+      try { planApprovalObj = JSON.parse(planAppMatch[1]); } catch {}
+    }
+
+    const displayMd = askMatch
+      ? fullMd.replace(/^<!--ORBIT_ASK_USER:[\\s\\S]*?-->\\s*/, "").replace(/^\\*\\*[^*]+\\*\\*\\s*/, "")
+      : planAppMatch
+        ? fullMd.replace(/^<!--ORBIT_PLAN_APPROVAL:[\\s\\S]*?-->\\s*/, "")
+        : fullMd;
     const mdContainer = document.createElement("div");
     mdContainer.className = "md-body";
     if (displayMd.trim()) {
@@ -4029,6 +4309,53 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       lnk.onclick = () => vscode.postMessage({ type: "openFile", path: lnk.getAttribute("data-open-file") });
     });
     turn.appendChild(mdContainer);
+
+    if (planApprovalObj) {
+      const paCard = document.createElement("div");
+      paCard.className = "plan-approval-card";
+      const metaDiv = document.createElement("div");
+      metaDiv.className = "artifact-meta";
+      metaDiv.innerHTML =
+        '<div class="artifact-title">📋 ' + escHtml(planApprovalObj.title || "Implementation Plan") + "</div>" +
+        '<div class="artifact-path">' + escHtml(planApprovalObj.path || "") + "</div>";
+      const btns = document.createElement("div");
+      btns.className = "approval-btns";
+      if (planApprovalObj.path) {
+        const openB = document.createElement("button");
+        openB.className = "review-btn";
+        openB.textContent = "Open";
+        openB.onclick = () => vscode.postMessage({ type: "openFile", path: planApprovalObj.path });
+        btns.appendChild(openB);
+      }
+      const goBtn = document.createElement("button");
+      goBtn.className = "btn-approve";
+      goBtn.textContent = "Proceed ✓";
+      goBtn.onclick = () => {
+        if (isBusy) return;
+        goBtn.disabled = true;
+        revBtn.disabled = true;
+        vscode.postMessage({
+          type: "sendPrompt",
+          text: "Approved — please proceed to execute the plan step-by-step.",
+          mode: agentMode,
+          verifyCmd: verifyEl.value,
+          safetyMode,
+        });
+      };
+      const revBtn = document.createElement("button");
+      revBtn.className = "btn-discard";
+      revBtn.textContent = "Revise";
+      revBtn.onclick = () => {
+        promptEl.value = "Revise the plan: ";
+        promptEl.focus();
+        updateActionBtnState();
+      };
+      btns.appendChild(goBtn);
+      btns.appendChild(revBtn);
+      paCard.appendChild(metaDiv);
+      paCard.appendChild(btns);
+      turn.appendChild(paCard);
+    }
 
     (msg.stagedPendingJobs || []).forEach((jid) => {
       const appCard = document.createElement("div");
@@ -4148,8 +4475,41 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     messagesEl.appendChild(turn);
   }
 
+  function expandSlashCommand(raw) {
+    const t = raw.trim();
+    if (/^\/plan(?:\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\/plan\s*/i, "").trim();
+      return (
+        "Before editing any files, inspect the relevant code and create a clear step-by-step plan using " +
+        '<write_artifact name="implementation_plan.md" title="Implementation Plan" request_approval="true">...</write_artifact> ' +
+        "and pause for my Proceed/Revise approval. Goal: " + (rest || "Analyze the current task and propose an implementation plan.")
+      );
+    }
+    if (/^\/fix(?:\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\/fix\s*/i, "").trim();
+      return "Inspect live IDE errors via <get_diagnostics /> and fix them step-by-step, verifying after edits. " + rest;
+    }
+    if (/^\/review(?:\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\/review\s*/i, "").trim();
+      return "Run <git_status /> and <git_diff /> to review current workspace changes for bugs, edge cases, and performance issues. " + rest;
+    }
+    if (/^\/test(?:\s+|$)/i.test(t)) {
+      const rest = t.replace(/^\/test\s*/i, "").trim();
+      return "Run the project's test/build suite via <run_cmd>, inspect any failures, and fix them cleanly. " + rest;
+    }
+    return t;
+  }
+
   function sendCurrent() {
-    const text = promptEl.value.trim();
+    hideCmdPop();
+    const rawText = promptEl.value.trim();
+    if (/^\/agents\s*$/i.test(rawText)) {
+      promptEl.value = "";
+      vscode.postMessage({ type: "openAgentsMd" });
+      updateActionBtnState();
+      return;
+    }
+    const text = expandSlashCommand(rawText);
     if (isBusy) {
       if (!text) {
         vscode.postMessage({ type: "stopRun" });
@@ -4176,6 +4536,30 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   actionBtn.onclick = sendCurrent;
   promptEl.addEventListener("keydown", (e) => {
+    if (cmdPop.classList.contains("show") && cmdItems.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        cmdActiveIdx = (cmdActiveIdx + 1) % cmdItems.length;
+        renderCmdPop();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        cmdActiveIdx = (cmdActiveIdx - 1 + cmdItems.length) % cmdItems.length;
+        renderCmdPop();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        applyCmdSelection(cmdActiveIdx);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        hideCmdPop();
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendCurrent();
@@ -4301,13 +4685,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         '<div id="welcome" class="welcome">' +
           '<div class="welcome-logo"><svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg></div>' +
           '<div class="welcome-title">OrbitAgents</div>' +
-          '<div class="welcome-note">Auto-loads <code>AGENTS.md</code> · <code>.orbitrules</code> · External MCP</div>' +
+          '<div class="welcome-note">Auto-loads <code>AGENTS.md</code> · <code>.agent/skills</code> · External MCP · Type <code>@</code> or <code>/</code></div>' +
         "</div>";
       setBusy(false);
       syncContextUi(0);
     } else if (msg.type === "userMessage") {
       renderUserMessage(msg);
       scrollBottom();
+    } else if (msg.type === "workspaceFiles") {
+      wsFilesCache = Array.isArray(msg.files) ? msg.files : [];
+      if (cmdTriggerKind === "@") refreshCmdSuggestions();
     } else if (msg.type === "busyStart") {
       setBusy(true);
       addLiveStep(msg.label || "Working...");
@@ -4316,6 +4703,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         renderLivePlan(msg.detail || "[]");
       } else if (msg.stage === "artifact_created") {
         renderArtifactCard(msg.detail || "{}");
+      } else if (msg.stage === "stream_delta") {
+        renderLiveStream(msg.detail || "{}");
       } else {
         addLiveStep(msg.detail || "Working...");
       }

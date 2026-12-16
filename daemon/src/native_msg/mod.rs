@@ -483,6 +483,18 @@ impl NativeMessagingMultiplexer {
                     .map_err(|e| e.to_string())?;
                 Ok(())
             }
+            ExtToDaemonMessage::StreamProgress {
+                slot_id,
+                job_id,
+                text_preview,
+                thinking_chars,
+                total_chars,
+            } => {
+                broker
+                    .handle_stream_progress(&slot_id, &job_id, &text_preview, thinking_chars, total_chars)
+                    .await;
+                Ok(())
+            }
         }
     }
 

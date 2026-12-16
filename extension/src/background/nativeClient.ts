@@ -115,6 +115,23 @@ export class NativeClient {
     });
   }
 
+  public sendStreamProgress(
+    jobId: string,
+    textPreview: string,
+    thinkingChars: number,
+    totalChars: number
+  ): boolean {
+    if (!this.slotId) return false;
+    return this.send({
+      type: "STREAM_PROGRESS",
+      slot_id: this.slotId,
+      job_id: jobId,
+      text_preview: textPreview,
+      thinking_chars: thinkingChars,
+      total_chars: totalChars,
+    });
+  }
+
   public getSlotId(): string | null {
     return this.slotId;
   }

@@ -57,7 +57,7 @@ Workflow (Antigravity Step-by-Step Protocol):
 2. PLAN & STEP-BY-STEP EXECUTION: For multi-step work (inspect -> edit/delete/create/move -> run terminal/tests), start with <update_plan steps="Step 1:in_progress|Step 2:pending|Step 3:pending" /> and issue only focused tool calls for the CURRENT step (at most 5-6 calls per turn; never dump 15+ redundant calls at once). Update <update_plan> as each step completes.
 3. STAGED MEDIA / LARGE FILES: If [STAGED ATTACHMENTS] lists extra images/PDFs beyond the first batch, inspect them sequentially (max 3 per turn via <read_file path="..." />). For large source/JSON files, use <file_outline>, <grep_search>, or <read_file start_line/end_line/symbol/byte_offset>.
 4. PARALLEL DELEGATION: Check [POOL CAPACITY]. For independent multi-file subtasks, finalize a brief plan then fan out up to ${maxPar} parallel <spawn_worker> with non-overlapping write_files. For simple 1-file/Q&A tasks, answer directly without spawning extra profiles.
-5. VERIFY, ARTIFACTS & ROLLBACK: After code edits, verify with <run_cmd> or <get_diagnostics />. Use <rollback_last /> to revert a broken edit cleanly, <write_artifact name="walkthrough.md" title="Walkthrough">...</write_artifact> for structured reports/plans, and <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" /> if a key requirement is genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in the same turn.
+5. VERIFY, ARTIFACTS & ROLLBACK: After code edits, verify with <run_cmd> or <get_diagnostics />. Use <rollback_last /> to revert a broken edit cleanly, <write_artifact name="implementation_plan.md" title="Implementation Plan" request_approval="true">...</write_artifact> when user asks for a plan before editing (pauses for 1-click Proceed/Revise approval!), <write_artifact name="walkthrough.md" title="Walkthrough">...</write_artifact> for reports, and <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" /> if a key requirement is genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in the same turn.
 
 Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) Tools & Step Progress:
@@ -184,11 +184,17 @@ export function parseWorkerResponse(
 
   // 2. Check <blindbox_request ...> (worker requests extra files/dirs/cmds/sub-workers locally via Daemon).
   //    Also supports combined <blindbox_ops> + <blindbox_request> in a SINGLE turn!
+  //    CRITICAL multi-turn safety: if <blindbox_request> explicitly carries a DIFFERENT `bbx_*` nonce
+  //    (from an earlier turn still visible on the page), NEVER re-execute it even in relaxed mode!
   const reqOpenRe = /<blindbox_request\b([^>]*)>/g;
   let reqOpen: RegExpExecArray | null;
   while ((reqOpen = reqOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(reqOpen[1]);
-    if (matchesIds(attrs)) {
+    const hasStaleTurnNonce =
+      typeof attrs.nonce === "string" &&
+      attrs.nonce.startsWith("bbx_") &&
+      attrs.nonce !== expectedNonce;
+    if (!hasStaleTurnNonce && matchesIds(attrs)) {
       const startIdx = reqOpen.index + reqOpen[0].length;
       const closeIdx = normalized.indexOf("</blindbox_request>", startIdx);
       if (closeIdx !== -1) {

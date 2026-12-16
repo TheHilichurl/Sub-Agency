@@ -71,6 +71,17 @@ pub enum ExtToDaemonMessage {
         reason: String,
         detail: String,
     },
+    #[serde(rename = "STREAM_PROGRESS")]
+    StreamProgress {
+        slot_id: String,
+        job_id: String,
+        #[serde(default)]
+        text_preview: String,
+        #[serde(default)]
+        thinking_chars: usize,
+        #[serde(default)]
+        total_chars: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

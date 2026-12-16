@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "0.5.1";
+export const EXTENSION_VERSION = "0.6.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -130,13 +130,23 @@ export interface SlotAlertMessage {
   detail: string;
 }
 
+export interface StreamProgressMessage {
+  type: "STREAM_PROGRESS";
+  slot_id: string;
+  job_id: string;
+  text_preview: string;
+  thinking_chars: number;
+  total_chars: number;
+}
+
 export type ExtToDaemonMessage =
   | RegisterSlotMessage
   | HeartbeatMessage
   | QuotaUpdateMessage
   | JobResultMessage
   | JobResultChunkMessage
-  | SlotAlertMessage;
+  | SlotAlertMessage
+  | StreamProgressMessage;
 
 export interface RegisterAckCommand {
   type: "REGISTER_ACK";

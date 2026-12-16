@@ -462,16 +462,32 @@ async function bootstrap(): Promise<void> {
   });
 
   if (chrome.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener((msg: { type?: string; diag?: string }) => {
-      if (msg?.type === "CONTENT_KEEPALIVE") {
-        if (typeof msg.diag === "string" && msg.diag.trim()) {
-          lastSyncDiag = msg.diag.slice(0, 380);
+    chrome.runtime.onMessage.addListener(
+      (msg: {
+        type?: string;
+        diag?: string;
+        job_id?: string;
+        text_preview?: string;
+        thinking_chars?: number;
+        total_chars?: number;
+      }) => {
+        if (msg?.type === "CONTENT_KEEPALIVE") {
+          if (typeof msg.diag === "string" && msg.diag.trim()) {
+            lastSyncDiag = msg.diag.slice(0, 380);
+          }
+          client?.ensureConnected();
+          void client?.emitHeartbeat();
+        } else if (msg?.type === "STREAM_PROGRESS" && typeof msg.job_id === "string") {
+          client?.sendStreamProgress(
+            msg.job_id,
+            typeof msg.text_preview === "string" ? msg.text_preview.slice(0, 4000) : "",
+            typeof msg.thinking_chars === "number" ? msg.thinking_chars : 0,
+            typeof msg.total_chars === "number" ? msg.total_chars : 0
+          );
         }
-        client?.ensureConnected();
-        void client?.emitHeartbeat();
+        return false;
       }
-      return false;
-    });
+    );
   }
 
   if (chrome.alarms) {

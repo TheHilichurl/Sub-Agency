@@ -440,6 +440,16 @@ export class TabLifecycleController {
       await this.wakeTab(cmd.target_url, cmd.job_id);
     } else {
       await this.closeDuplicateWorkerTabs(this.workerTabId, expectedOriginOf(cmd.target_url));
+      // Ensure a brand-new DISPATCH_JOB always starts on a fresh /app chat (never appends into an old conversation!)
+      try {
+        const curTab = await this.tabs.get(this.workerTabId);
+        if (curTab?.url && /\/app\/[a-zA-Z0-9_-]{4,}/.test(curTab.url)) {
+          await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      } catch {
+        // ignore transient tabs.get errors
+      }
     }
     if (this.workerTabId === null) {
       this.client.setState("HIBERNATED", null);

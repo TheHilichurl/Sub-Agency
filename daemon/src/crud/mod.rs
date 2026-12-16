@@ -138,6 +138,7 @@ pub enum WorkerContextRequest {
         name: String,
         title: String,
         content: String,
+        request_approval: bool,
     },
     PoolStatus,
     SpawnWorker {
@@ -895,19 +896,34 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     .cloned()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| name.clone());
+                let request_approval = attrs
+                    .get("request_approval")
+                    .or_else(|| attrs.get("approval"))
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                    .unwrap_or(false);
                 let mut content = attrs.get("content").cloned().unwrap_or_default();
                 if !is_self_closing {
                     if let Some(close_rel) = text[gt_idx + 1..].find("</write_artifact>") {
                         content = text[gt_idx + 1..gt_idx + 1 + close_rel].trim().to_string();
                         cursor = gt_idx + 1 + close_rel + "</write_artifact>".len();
                         if !content.is_empty() {
-                            requests.push(WorkerContextRequest::WriteArtifact { name, title, content });
+                            requests.push(WorkerContextRequest::WriteArtifact {
+                                name,
+                                title,
+                                content,
+                                request_approval,
+                            });
                         }
                         continue;
                     }
                 }
                 if !content.is_empty() {
-                    requests.push(WorkerContextRequest::WriteArtifact { name, title, content });
+                    requests.push(WorkerContextRequest::WriteArtifact {
+                        name,
+                        title,
+                        content,
+                        request_approval,
+                    });
                 }
             }
             "<pool_status" => {
@@ -2783,6 +2799,67 @@ pub fn load_project_memory_context(workspace_root: &Path) -> String {
             }
         }
     }
+
+    // Auto-discover Antigravity / Orbit workspace skills (.agent/skills/*/SKILL.md, .agents/skills/*/SKILL.md, .orbit/skills/*/SKILL.md)
+    let mut skill_lines = Vec::new();
+    let mut seen_skills = std::collections::HashSet::new();
+    for root_rel in [".agent/skills", ".agents/skills", ".orbit/skills"] {
+        let dir = workspace_root.join(root_rel);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let skill_file = p.join("SKILL.md");
+            if !skill_file.is_file() {
+                continue;
+            }
+            let folder = entry.file_name().to_string_lossy().to_string();
+            let key = folder.to_ascii_lowercase();
+            if !seen_skills.insert(key) {
+                continue;
+            }
+            let mut s_name = folder.clone();
+            let mut s_desc = String::new();
+            if let Ok(raw) = std::fs::read_to_string(&skill_file) {
+                for ln in raw.lines().take(24) {
+                    let t = ln.trim();
+                    if let Some(rest) = t.strip_prefix("name:") {
+                        let v = rest.trim().trim_matches('"').trim_matches('\'');
+                        if !v.is_empty() {
+                            s_name = v.to_string();
+                        }
+                    } else if let Some(rest) = t.strip_prefix("description:") {
+                        let v = rest.trim().trim_matches('"').trim_matches('\'');
+                        if !v.is_empty() {
+                            s_desc = v.chars().take(160).collect();
+                        }
+                    } else if s_desc.is_empty() && t.starts_with("# ") {
+                        s_desc = t.trim_start_matches("# ").chars().take(120).collect();
+                    }
+                }
+            }
+            let rel_path = format!("{root_rel}/{folder}/SKILL.md");
+            if s_desc.is_empty() {
+                skill_lines.push(format!("- {s_name} ({rel_path})"));
+            } else {
+                skill_lines.push(format!("- {s_name} ({rel_path}): {s_desc}"));
+            }
+            if skill_lines.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if !skill_lines.is_empty() {
+        sections.push(format!(
+            "[WORKSPACE SKILLS — call <read_file path=\"...\" /> when relevant]\n{}",
+            skill_lines.join("\n")
+        ));
+    }
+
     if sections.is_empty() {
         String::new()
     } else {
@@ -4149,7 +4226,7 @@ const a = 2;
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path();
         let xml = r#"
-<write_artifact name="implementation_plan.md" title="Refactor Plan">
+<write_artifact name="implementation_plan.md" title="Refactor Plan" request_approval="true">
 # Plan
 - Step 1
 </write_artifact>
@@ -4158,9 +4235,10 @@ const a = 2;
         let reqs = parse_blindbox_requests(xml).unwrap();
         assert_eq!(reqs.len(), 2);
         match &reqs[0] {
-            WorkerContextRequest::WriteArtifact { name, title, content } => {
+            WorkerContextRequest::WriteArtifact { name, title, content, request_approval } => {
                 assert_eq!(name, "implementation_plan.md");
                 assert_eq!(title, "Refactor Plan");
+                assert!(*request_approval);
                 assert!(content.contains("- Step 1"));
                 let rel = write_workspace_artifact(ws, name, content).unwrap();
                 assert_eq!(rel, "agent-workspace/artifacts/implementation_plan.md");
@@ -4169,5 +4247,18 @@ const a = 2;
             other => panic!("expected WriteArtifact, got {other:?}"),
         }
         assert!(matches!(reqs[1], WorkerContextRequest::RollbackLast));
+
+        // Auto-skill discovery (.agent/skills/<name>/SKILL.md)
+        let skill_dir = ws.join(".agent").join("skills").join("perf-auditor");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: perf-auditor\ndescription: Audits hot loops and allocations\n---\n# Perf\n",
+        )
+        .unwrap();
+        let mem = load_project_memory_context(ws);
+        assert!(mem.contains("[WORKSPACE SKILLS"));
+        assert!(mem.contains("perf-auditor"));
+        assert!(mem.contains(".agent/skills/perf-auditor/SKILL.md"));
     }
 }
