@@ -188,6 +188,21 @@ test("DefaultDomAdapter extracts Gemini 4 React/StyleX responses without model-r
     "",
     "Must not shadow Turn 3 with older completed Turn 2 tags"
   );
+
+  // Regression guard: DefaultDomAdapter MUST ignore our own Orchestrator/Worker/Read-Only user prompt bubble!
+  const orchPrompt = buildWorkerPrompt("job_self", "bbx_self99", "Inspect workspace", {
+    isOrchestrator: true,
+    writeFiles: ["*"],
+    availableSubWorkers: 4,
+  });
+  const domSelf = new JSDOM(`<!DOCTYPE html><html><body><main><div class="x1n2onr6 user-query-bubble"></div></main></body></html>`);
+  domSelf.window.document.querySelector(".user-query-bubble").textContent = orchPrompt;
+  const adapterSelf = new DefaultDomAdapter(domSelf.window.document);
+  assert.equal(
+    adapterSelf.getLatestResponseText("bbx_self99"),
+    "",
+    "Must NEVER extract our own injected Orchestrator prompt bubble as Gemini's response"
+  );
 });
 
 test("DefaultDomAdapter auto-accepts Hand off tasks & Connected Apps consent modals while skipping No thanks", async () => {

@@ -677,15 +677,19 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
       // Exclude any container that wraps our own injected system/user/followup prompt text
       if (
+        txt.includes("OrbitAgents IDE Assistant (") ||
+        txt.includes("[ORBITAGENTS") ||
         txt.includes("[SYSTEM EXECUTION CONTRACT") ||
-        txt.includes("[ORBITAGENTS —") ||
         txt.includes("[TASK INSTRUCTION]") ||
         txt.includes("[USER REQUEST]") ||
         txt.includes("[LOCAL TOOL RESULTS") ||
         txt.includes("[FOLLOW-UP TURN") ||
+        txt.includes("[TURN ") ||
         txt.includes("[NEW USER MESSAGE") ||
         txt.includes("[CRUD APPLY ERROR]") ||
         txt.includes("[AUTO-FIX ATTEMPT") ||
+        txt.includes("Output format (job_id=") ||
+        txt.includes('question="..." options="Opt A|Opt B"') ||
         txt.includes("MANDATORY OUTPUT TAGS for this turn:") ||
         txt.includes("Tiếp tục hoàn thành tác vụ với job_id=")
       ) {

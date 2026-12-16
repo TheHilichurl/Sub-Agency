@@ -2294,8 +2294,16 @@ impl Broker {
                             // 1b. If AI wants to ask the user a clarifying question, complete turn cleanly
                             //     keeping the pinned Gemini session alive so the user's answer continues right here.
                             if let Some(crud::WorkerContextRequest::AskUser { question, options }) =
-                                reqs.iter().find(|r| {
-                                    matches!(r, crud::WorkerContextRequest::AskUser { .. })
+                                reqs.iter().find(|r| match r {
+                                    crud::WorkerContextRequest::AskUser { question, options } => {
+                                        let q = question.trim();
+                                        !q.is_empty()
+                                            && q != "..."
+                                            && !(options.len() == 2
+                                                && options[0] == "Opt A"
+                                                && options[1] == "Opt B")
+                                    }
+                                    _ => false,
                                 })
                             {
                                 let payload = serde_json::json!({
