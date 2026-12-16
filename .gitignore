@@ -1,5 +1,6 @@
 # Runtime & build artifacts
 .blindbox/
+agent-workspace/
 daemon/target/
 extension/node_modules/
 extension/dist/

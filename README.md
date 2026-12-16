@@ -1,24 +1,76 @@
-# Sub-Agents_Bridge (`blindbox-broker`)
+# OrbitAgents
 
-Actor-based Local Broker & Native Desktop Control Plane for **Google Chrome** + **Antigravity IDE**, packaged as **a single self-configuring Windows executable (`dist/Sub-Agents_Bridge.exe`)**.
+**Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
-## Tính năng chính
-- **Giao diện Frameless Purple Onyx (`eframe`/`egui`, không thanh viền ngoài):** Tích hợp nút `—` / `□` / `×` ngay bên trong góc phải, cỡ chữ lớn dễ đọc, hiển thị tên & email tài khoản Google kèm trạng thái `[Đã xong]` / `[Chưa xong]`.
-- **Bố cục chuẩn Ngang 3/7 × Dọc 6/4:**
-  - **Cột trái (30%):** Điều khiển (Master Switch, **Model Gemini 4 (`Auto`, `4 Hydrogen`, `4 Neon`) + Thinking level (`Low`, `Medium`, `High`)**, chu kỳ tự đo Quota mặc định **10s**, Auto Chrome, Asset Diet, IDE/Web-led, Auto MCP) ở 60% trên; Thiết lập cầu nối Chrome & Antigravity MCP ở 40% dưới.
-  - **Cột phải (70%):** Danh sách **Tài khoản Google Chrome & Thanh đo Quota** kèm nút **"+ Thêm Profile"** ở 60% trên; Giám sát chia tải & Nhật ký hoạt động ở 40% dưới.
-- **Chia đều tự động (Round-Robin ưu tiên Usage cao nhất):** Luôn chia đều lượt chạy cho mọi tài khoản, ưu tiên giao việc trước cho tài khoản còn nhiều hạn mức nhất.
-- **Tự động chạy ngầm & Auto-Setup thông minh:** Antigravity gọi MCP tự động khởi chạy `--background` ngay cả khi chưa mở giao diện (bật app chỉ để cấu hình hoặc theo dõi). Khi thêm/setup profile, Chrome chỉ mở đúng 1 cửa sổ Gemini và **tự động đóng** sau khi nạp Extension + đăng nhập Google xong.
-- **Kho lưu trữ ẩn `agent-workspace/`:** Dữ liệu trung gian & blindbox job được cất trong thư mục ẩn `<workspace>/agent-workspace/`, giữ workspace sạch sẽ chỉ chứa kết quả bàn giao cuối cùng.
-- **Chrome-Only & Zero-CDP:** Không dùng Edge, không Playwright/Puppeteer/CDP.
+- **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/OrbitAgents/
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v0.3.18.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v0.3.18.exe)
 
-## Cách dùng nhanh
-1. Mở [dist/Sub-Agents_Bridge.exe](dist/Sub-Agents_Bridge.exe). Lần đầu chạy, chọn thư mục trên ổ `C:\` (mặc định `C:\SubAgentsBridge`) rồi bấm **"Cấp quyền thư mục & Tự động Setup Extension"**.
-2. Bấm **"+ Thêm Profile Chrome"** để thêm từng tài khoản Chrome; đường dẫn `<InstallRoot>\extension` được copy sẵn để nạp unpacked extension 1 lần và đăng nhập Gemini rồi có thể đóng Chrome.
-3. Khi mở ứng dụng, Antigravity tự động ủy thác và spawn sub-agent qua MCP sang cụm Chrome Worker theo cơ chế chia đều Round-Robin.
+![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
-## Build & Verify
+---
+
+## Highlights (`v0.3.18`)
+
+- **Single Portable `.exe` (`7.21 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension.
+- **Zero-CDP Native Chrome Architecture:** Strictly genuine Google Chrome profiles via Chrome Native Messaging (no Playwright/Puppeteer/Selenium/WebDriver), running cleanly in hidden background windows.
+- **Multi-Account Quota Pooling & Auto-Fallback:** Balances work across multiple Chrome accounts (Fair Round-Robin, highest remaining quota first) with automatic fallback to `4 Hydrogen` when primary quota reaches `0%`.
+- **31 Autonomous Local Tools + External MCP Client Hub:**
+  - **Smart `<read_file>`:** Streaming line ranges, `byte_offset` paging for minified/huge JSON files, instant `symbol` jump, `O(1)` `tail_lines`, UTF-8/UTF-16 resilience, fair multi-file budget sharing, interval-aware dedup, and **native auto-attachment of workspace PNG/JPG/PDF/DOCX/XLSX/Audio/Video** directly to Gemini.
+  - **Scoped CRUD + Auto-Backup + 1-Click Undo:** `<file_write>`, fuzzy self-healing `<file_patch>`, `<file_rename>`, `<file_delete>`, `<mkdir>`, `<copy_file>` with atomic locks and `.env`/`.git` protection.
+  - **Parallel Shell & Background Daemons:** `<run_cmd>` (ANSI-stripped, Head+Tail compressed), `<bg_start>`, `<bg_logs>`, `<bg_stop>` (auto-terminated on exit).
+  - **Git, IDE Diagnostics & Network:** `<git_status>`, `<git_diff>`, `<git_log>`, `<git_blame>`, `<get_diagnostics />` (live VS Code Problems), `<web_search>`, `<web_fetch>`, `<http_request>`.
+  - **External MCP Client Hub:** `<mcp_list />`, `<mcp_call>`, `<mcp_read_resource>` supporting standard `mcpServers` JSON in `C:\OrbitAgents\config\mcp_servers.json` or `<workspace>\.orbitmcp.json`.
+  - **Orchestration & UX:** `<spawn_worker>` (parallel sub-agents across Chrome profiles), `<update_plan>` (live checklist), `<ask_user>` (interactive option buttons), `<save_memory>`.
+- **Works Seamlessly in Both VS Code & Antigravity IDE:**
+  - **VS Code:** Unlimited parallel isolated chat windows, drag-drop/paste up to 10 files, Orchestrator/Single modes, per-role & per-profile model policies, 2-column Diff Review & Undo.
+  - **Antigravity IDE:** Zero-touch `blindbox-broker` MCP server auto-registration + thin-orchestrator delegation rules.
+
+![OrbitAgents in VS Code](docs/assets/vscode-chat.png)
+
+---
+
+## Quick Start (End Users)
+
+1. Download **[OrbitAgents_v0.3.18.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v0.3.18.exe)** on Windows 10/11 (x64) with Google Chrome installed.
+2. Double-click to run → pick your data folder (default `C:\OrbitAgents`). OrbitAgents automatically installs the MV3 extension, Chrome Native Messaging registry entry, VS Code extension, and Antigravity MCP config.
+3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
+
+Full illustrated guide: **https://thehilichurl.github.io/OrbitAgents/**
+
+---
+
+## Build From Source (Fresh Machine Portability)
+
+### Prerequisites
+- **Windows 10/11 (x64)** with **PowerShell 5.1+**
+- **Rust toolchain** (`rustup` / `cargo`, GNU `windres` or MSVC)
+- **Node.js 20+**
+
+### Clone, Test & Build Single `.exe`
+
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_single_exe.ps1
-Set-Location daemon; cargo test
+git clone https://github.com/TheHilichurl/OrbitAgents.git
+cd OrbitAgents
+
+# 1. Run Rust unit tests
+Push-Location daemon; cargo test --lib; Pop-Location
+
+# 2. Build & test Extension MV3 + compile single portable dist\OrbitAgents_v*.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
+```
+
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`31` tests), compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v0.3.18.exe`.
+
+---
+
+## Project Structure
+
+```text
+OrbitAgents/
+├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
+├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Service Worker)
+├── vscode-extension/     # VS Code Sidebar & Multi-Window Chat Panel Extension
+├── config/               # Generic template configs (system.toml, slots.toml, selectors.json)
+├── scripts/              # Single-exe build & packaging scripts
+└── docs/                 # GitHub Pages showcase & visual user guide (docs/index.html)
 ```

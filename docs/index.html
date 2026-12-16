@@ -1,0 +1,1147 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OrbitAgents — Multi-Account Autonomous AI Agent &amp; Quota Pool for VS Code &amp; Antigravity</title>
+  <meta name="description" content="OrbitAgents: Single portable Windows executable pooling multiple Chrome Gemini accounts into autonomous sub-agents with 31 built-in tools and External MCP Client Hub for VS Code & Antigravity IDE." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23141220'/%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2360a5fa'/%3E%3Cstop offset='50%25' stop-color='%23a855f7'/%3E%3Cstop offset='100%25' stop-color='%2334d399'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='22' fill='none' stroke='%238b5cf6' stroke-opacity='0.45' stroke-width='2.5'/%3E%3Cpath fill='url(%23g)' d='M32 10c1.6 11.4 10.6 20.4 22 22-11.4 1.6-20.4 10.6-22 22-1.6-11.4-10.6-20.4-22-22 11.4-1.6 20.4-10.6 22-22z'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0b0a11;
+      --bg-alt: #110f1b;
+      --surface: #171524;
+      --surface-2: #201d32;
+      --surface-3: #2a2542;
+      --border: rgba(139, 92, 246, 0.22);
+      --border-strong: rgba(167, 139, 250, 0.45);
+      --border-soft: rgba(255, 255, 255, 0.07);
+      --accent: #8b5cf6;
+      --accent-hover: #7c3aed;
+      --accent-soft: #c4b5fd;
+      --cyan: #60a5fa;
+      --ok: #34d399;
+      --amber: #f59e0b;
+      --text: #f2f0fa;
+      --text-soft: #b8b2cf;
+      --muted: #7c7696;
+      --radius: 16px;
+      --shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, sans-serif;
+      line-height: 1.65;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Ambient Purple Onyx Nebula */
+    .nebula {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: -1;
+      background:
+        radial-gradient(60% 45% at 50% -8%, rgba(139, 92, 246, 0.26), transparent 65%),
+        radial-gradient(38% 34% at 88% 22%, rgba(96, 165, 250, 0.11), transparent 70%),
+        radial-gradient(40% 36% at 10% 72%, rgba(52, 211, 153, 0.08), transparent 70%);
+    }
+
+    .container {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Sticky Navbar */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: rgba(11, 10, 17, 0.8);
+      backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--border-soft);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 66px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 17px;
+      letter-spacing: -0.02em;
+    }
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: radial-gradient(circle at 30% 30%, rgba(167, 139, 250, 0.35), rgba(124, 58, 237, 0.12));
+      border: 1px solid rgba(167, 139, 250, 0.4);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 0 18px rgba(139, 92, 246, 0.3);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+    .nav-links a {
+      color: var(--text-soft);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 500;
+      transition: color 0.16s;
+    }
+    .nav-links a:hover { color: #fff; }
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .lang-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-soft);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .lang-btn:hover { border-color: var(--accent-soft); color: #fff; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      border-radius: 11px;
+      padding: 11px 20px;
+      font-size: 14.5px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: transform 0.14s, background 0.16s, border-color 0.16s, box-shadow 0.16s;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, #7c3aed, #9333ea);
+      color: #fff;
+      box-shadow: 0 8px 28px rgba(139, 92, 246, 0.38);
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #6d28d9, #7c3aed);
+      box-shadow: 0 10px 34px rgba(139, 92, 246, 0.52);
+    }
+    .btn-ghost {
+      background: var(--surface);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .btn-ghost:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+    }
+    .btn-sm { padding: 7px 14px; font-size: 13px; border-radius: 9px; }
+
+    /* Hero */
+    .hero {
+      padding: 76px 0 56px;
+      text-align: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(139, 92, 246, 0.14);
+      border: 1px solid rgba(167, 139, 250, 0.36);
+      color: var(--accent-soft);
+      border-radius: 999px;
+      padding: 5px 14px;
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 22px;
+    }
+    .pill-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+    h1 {
+      font-size: clamp(34px, 5.4vw, 58px);
+      font-weight: 800;
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      max-width: 900px;
+      margin: 0 auto 20px;
+    }
+    .grad-text {
+      background: linear-gradient(95deg, #ffffff 10%, #c4b5fd 52%, #60a5fa 95%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero-sub {
+      font-size: clamp(16px, 2vw, 19px);
+      color: var(--text-soft);
+      max-width: 740px;
+      margin: 0 auto 30px;
+    }
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .download-meta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: center;
+      gap: 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 42px;
+    }
+    .sha-chip {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      color: var(--text-soft);
+      padding: 3px 10px;
+      border-radius: 7px;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .sha-chip:hover { border-color: var(--border-strong); color: #fff; }
+
+    /* Stats Strip */
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-bottom: 56px;
+    }
+    .stat-card {
+      background: rgba(23, 21, 36, 0.72);
+      border: 1px solid var(--border-soft);
+      border-radius: 14px;
+      padding: 18px 16px;
+      text-align: center;
+    }
+    .stat-val {
+      font-size: 26px;
+      font-weight: 800;
+      color: #fff;
+      letter-spacing: -0.02em;
+    }
+    .stat-val span { color: var(--accent-soft); }
+    .stat-lbl { font-size: 12.8px; color: var(--muted); margin-top: 3px; }
+
+    /* Section Headings */
+    section { padding: 64px 0; }
+    .sec-head {
+      text-align: center;
+      max-width: 720px;
+      margin: 0 auto 40px;
+    }
+    .sec-tag {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--accent-soft);
+      margin-bottom: 8px;
+    }
+    .sec-head h2 {
+      font-size: clamp(26px, 3.6vw, 38px);
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      margin-bottom: 10px;
+    }
+    .sec-head p { color: var(--text-soft); font-size: 15.5px; }
+
+    /* Screenshot Showcase */
+    .shots-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 22px;
+      align-items: start;
+    }
+    .shot-frame {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+      transition: transform 0.2s, border-color 0.2s;
+    }
+    .shot-frame:hover {
+      transform: translateY(-3px);
+      border-color: var(--border-strong);
+    }
+    .shot-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      background: #13111f;
+      border-bottom: 1px solid var(--border-soft);
+      font-size: 12.5px;
+      color: var(--text-soft);
+    }
+    .shot-dots { display: flex; gap: 6px; }
+    .shot-dots span { width: 10px; height: 10px; border-radius: 50%; background: rgba(255,255,255,0.14); }
+    .shot-dots span:nth-child(1) { background: #ef4444; opacity: 0.8; }
+    .shot-dots span:nth-child(2) { background: #f59e0b; opacity: 0.8; }
+    .shot-dots span:nth-child(3) { background: #10b981; opacity: 0.8; }
+    .shot-img-wrap {
+      position: relative;
+      cursor: zoom-in;
+      background: #0d0c14;
+      overflow: hidden;
+    }
+    .shot-img-wrap img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .shot-cap {
+      padding: 14px 16px;
+      font-size: 13.4px;
+      color: var(--text-soft);
+      border-top: 1px solid var(--border-soft);
+    }
+    .shot-cap strong { color: #fff; }
+
+    /* Feature Cards */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+    .feat-card {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 24px;
+      transition: border-color 0.18s, transform 0.18s;
+    }
+    .feat-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+    .feat-ico {
+      width: 42px;
+      height: 42px;
+      border-radius: 11px;
+      background: rgba(139, 92, 246, 0.15);
+      border: 1px solid rgba(167, 139, 250, 0.32);
+      color: var(--accent-soft);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+      font-size: 20px;
+    }
+    .feat-card h3 { font-size: 17px; font-weight: 700; margin-bottom: 8px; color: #fff; }
+    .feat-card p { font-size: 13.8px; color: var(--text-soft); }
+
+    /* Interactive Guide Tabs */
+    .tabs-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 24px;
+    }
+    .tab-btn {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      color: var(--text-soft);
+      border-radius: 999px;
+      padding: 9px 18px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .tab-btn:hover { border-color: var(--border-strong); color: #fff; }
+    .tab-btn.active {
+      background: linear-gradient(135deg, rgba(124, 58, 237, 0.34), rgba(147, 51, 234, 0.25));
+      border-color: var(--accent);
+      color: #fff;
+      box-shadow: 0 4px 18px rgba(139, 92, 246, 0.24);
+    }
+    .tab-panel {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px 30px;
+      box-shadow: var(--shadow);
+    }
+    .tab-panel.active { display: block; animation: fadeIn 0.2s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    .step-list { display: flex; flex-direction: column; gap: 18px; }
+    .step-item {
+      display: grid;
+      grid-template-columns: 36px 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+    .step-num {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: rgba(139, 92, 246, 0.2);
+      border: 1px solid var(--border-strong);
+      color: var(--accent-soft);
+      font-weight: 800;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .step-body h4 { font-size: 15.8px; color: #fff; margin-bottom: 5px; }
+    .step-body p, .step-body li { font-size: 14px; color: var(--text-soft); }
+    .step-body ul { margin-top: 6px; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+    .step-body code {
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 12.4px;
+      background: #0e0c18;
+      border: 1px solid var(--border-soft);
+      color: #e6be73;
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+
+    /* Code Block with Copy */
+    .code-box {
+      margin-top: 10px;
+      background: #0c0b13;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      overflow: hidden;
+    }
+    .code-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: #151322;
+      border-bottom: 1px solid var(--border-soft);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .copy-code {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-soft);
+      border-radius: 6px;
+      padding: 2px 9px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .copy-code:hover { background: var(--surface-2); color: #fff; }
+    .code-box pre {
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 12.6px;
+      line-height: 1.55;
+      color: #e4e0f7;
+    }
+
+    /* Tool Arsenal Grid */
+    .tools-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    .tool-cat {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: 14px;
+      padding: 20px;
+    }
+    .tool-cat h4 {
+      font-size: 14.5px;
+      color: var(--accent-soft);
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .tool-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-bottom: 10px;
+    }
+    .tchip {
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 11.6px;
+      background: #110f1d;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+    .tool-cat p { font-size: 12.8px; color: var(--muted); }
+
+    /* Callout Banner */
+    .callout {
+      margin-top: 26px;
+      background: linear-gradient(135deg, rgba(124, 58, 237, 0.16), rgba(52, 211, 153, 0.08));
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      padding: 24px 28px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+    .callout h3 { font-size: 19px; margin-bottom: 4px; }
+    .callout p { color: var(--text-soft); font-size: 14px; }
+
+    /* Lightbox Modal */
+    .lightbox {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 5, 11, 0.9);
+      backdrop-filter: blur(8px);
+      z-index: 999;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: 94vw;
+      max-height: 90vh;
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.8);
+    }
+
+    footer {
+      border-top: 1px solid var(--border-soft);
+      padding: 34px 0;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+    .foot-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .foot-links { display: flex; gap: 18px; }
+    .foot-links a { color: var(--text-soft); text-decoration: none; }
+    .foot-links a:hover { color: #fff; }
+
+    @media (max-width: 960px) {
+      .shots-grid, .features-grid, .tools-grid { grid-template-columns: 1fr; }
+      .stats { grid-template-columns: repeat(2, 1fr); }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="nebula"></div>
+
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24">
+            <defs>
+              <linearGradient id="logoGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#60a5fa"/>
+                <stop offset="50%" stop-color="#a855f7"/>
+                <stop offset="100%" stop-color="#34d399"/>
+              </linearGradient>
+            </defs>
+            <path fill="url(#logoGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/>
+          </svg>
+        </span>
+        <span>OrbitAgents</span>
+      </a>
+
+      <nav class="nav-links">
+        <a href="#preview" data-vi="Giao diện" data-en="Screenshots">Giao diện</a>
+        <a href="#features" data-vi="Tính năng" data-en="Features">Tính năng</a>
+        <a href="#guide" data-vi="Hướng dẫn cài đặt" data-en="Setup Guide">Hướng dẫn cài đặt</a>
+        <a href="#tools" data-vi="31 Công cụ &amp; MCP" data-en="31 Tools &amp; MCP">31 Công cụ &amp; MCP</a>
+      </nav>
+
+      <div class="nav-right">
+        <button id="langToggle" class="lang-btn" title="Switch Language">EN</button>
+        <a class="btn btn-primary btn-sm" href="https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v0.3.18.exe">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span data-vi="Tải v0.3.18" data-en="Download v0.3.18">Tải v0.3.18</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container">
+        <div class="pill">
+          <span class="pill-dot"></span>
+          <span data-vi="Phiên bản v0.3.18 · Độc lập 1 file .exe · Zero-CDP · Chrome-Only" data-en="Release v0.3.18 · Single Portable .exe · Zero-CDP · Chrome-Only">Phiên bản v0.3.18 · Độc lập 1 file .exe · Zero-CDP · Chrome-Only</span>
+        </div>
+
+        <h1>
+          <span class="grad-text" data-vi="Mở rộng bể Quota &amp; biến cụm Chrome thành Đội ngũ AI Agent Tự Trị" data-en="Pool Quota &amp; Turn Multiple Chrome Profiles into Autonomous AI Agents">Mở rộng bể Quota &amp; biến cụm Chrome thành Đội ngũ AI Agent Tự Trị</span>
+        </h1>
+
+        <p class="hero-sub" data-vi="OrbitAgents điều phối nhiều tài khoản Google Chrome chạy song song trong nền, trang bị sẵn 31 công cụ tự trị + External MCP Client Hub cho cả VS Code và Antigravity IDE — cắm là chạy chỉ với 1 file .exe duy nhất." data-en="OrbitAgents orchestrates multiple Google Chrome accounts in hidden background windows with 31 autonomous local tools and an External MCP Client Hub for both VS Code and Antigravity IDE — true plug-and-play in a single portable .exe.">
+          OrbitAgents điều phối nhiều tài khoản Google Chrome chạy song song trong nền, trang bị sẵn 31 công cụ tự trị + External MCP Client Hub cho cả VS Code và Antigravity IDE — cắm là chạy chỉ với 1 file .exe duy nhất.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v0.3.18.exe">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span data-vi="Tải OrbitAgents_v0.3.18.exe (7.21 MB)" data-en="Download OrbitAgents_v0.3.18.exe (7.21 MB)">Tải OrbitAgents_v0.3.18.exe (7.21 MB)</span>
+          </a>
+          <a class="btn btn-ghost" href="#guide">
+            <span data-vi="Xem Hướng dẫn Cài đặt" data-en="Read Setup Guide">Xem Hướng dẫn Cài đặt</span>
+          </a>
+          <a class="btn btn-ghost" href="https://github.com/TheHilichurl/OrbitAgents" target="_blank" rel="noopener">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.95c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.69 5.4-5.26 5.68.41.36.78 1.07.78 2.15v3.19c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+            <span>GitHub Repo</span>
+          </a>
+        </div>
+
+        <div class="download-meta">
+          <span>Windows 10/11 (x64)</span>
+          <span>•</span>
+          <span data-vi="Không cần Python / Node để chạy" data-en="Zero runtime dependencies">Không cần Python / Node để chạy</span>
+          <span>•</span>
+          <button id="shaCopy" class="sha-chip" title="Click to copy SHA-256">SHA-256: 7F1A90ED...966801388</button>
+        </div>
+
+        <div class="stats">
+          <div class="stat-card">
+            <div class="stat-val">31<span>+</span></div>
+            <div class="stat-lbl" data-vi="Công cụ AI cục bộ + MCP mở rộng" data-en="Built-in AI Tools + Unlimited MCP">Công cụ AI cục bộ + MCP mở rộng</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val"><span>0</span> CDP</div>
+            <div class="stat-lbl" data-vi="Chrome thương mại gốc (MV3 Native)" data-en="Native Google Chrome (MV3 Extension)">Chrome thương mại gốc (MV3 Native)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">7.2 <span>MB</span></div>
+            <div class="stat-lbl" data-vi="Đóng gói gọn 1 file .exe tự bung" data-en="Single Self-Contained Portable .exe">Đóng gói gọn 1 file .exe tự bung</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">2<span>-in-</span>1</div>
+            <div class="stat-lbl" data-vi="Hỗ trợ cả VS Code &amp; Antigravity IDE" data-en="Works in VS Code &amp; Antigravity IDE">Hỗ trợ cả VS Code &amp; Antigravity IDE</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- REAL APP SCREENSHOTS -->
+    <section id="preview">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-vi="GIAO DIỆN THỰC TẾ" data-en="LIVE SCREENSHOTS">GIAO DIỆN THỰC TẾ</div>
+          <h2 data-vi="Tối giản, Đẳng cấp &amp; Đồng bộ Purple Onyx" data-en="Sleek Purple Onyx Desktop &amp; VS Code Experience">Tối giản, Đẳng cấp &amp; Đồng bộ Purple Onyx</h2>
+          <p data-vi="Nhấp vào ảnh để phóng to. Mọi cấu hình từ Desktop App được đồng bộ tức thì sang VS Code và Antigravity IDE." data-en="Click any screenshot to zoom. Every setting syncs instantly between the Desktop control plane, VS Code, and Antigravity IDE.">Nhấp vào ảnh để phóng to. Mọi cấu hình từ Desktop App được đồng bộ tức thì sang VS Code và Antigravity IDE.</p>
+        </div>
+
+        <div class="shots-grid">
+          <div class="shot-frame">
+            <div class="shot-bar">
+              <div class="shot-dots"><span></span><span></span><span></span></div>
+              <span>OrbitAgents v0.3.18 — Desktop Control Plane</span>
+              <span>Rust / egui</span>
+            </div>
+            <div class="shot-img-wrap" data-zoom="assets/desktop-app.png">
+              <img src="assets/desktop-app.png" alt="OrbitAgents Desktop App Screenshot" loading="lazy" />
+            </div>
+            <div class="shot-cap" data-vi="<strong>Bảng điều khiển Desktop:</strong> Quản lý nhiều profile Chrome, theo dõi thanh % quota từng tài khoản, chọn chế độ Chat/Task, Model (Hydrogen / Neon / Carbon) &amp; Effort, chia tải đều ưu tiên tài khoản còn nhiều quota nhất." data-en="<strong>Desktop Control Plane:</strong> Manage multiple Chrome profiles, monitor per-account quota bars, switch Chat/Task modes, pick Model &amp; Thinking Effort, and distribute jobs evenly (highest remaining quota first).">
+              <strong>Bảng điều khiển Desktop:</strong> Quản lý nhiều profile Chrome, theo dõi thanh % quota từng tài khoản, chọn chế độ Chat/Task, Model (Hydrogen / Neon / Carbon) &amp; Effort, chia tải đều ưu tiên tài khoản còn nhiều quota nhất.
+            </div>
+          </div>
+
+          <div class="shot-frame">
+            <div class="shot-bar">
+              <div class="shot-dots"><span></span><span></span><span></span></div>
+              <span>VS Code — orbit-demo-app + OrbitAgents Panel</span>
+              <span>Ctrl+Alt+O</span>
+            </div>
+            <div class="shot-img-wrap" data-zoom="assets/vscode-chat.png">
+              <img src="assets/vscode-chat.png" alt="OrbitAgents VS Code Extension Screenshot" loading="lazy" />
+            </div>
+            <div class="shot-cap" data-vi="<strong>Khung chat tích hợp VS Code:</strong> Chạy nhiều cửa sổ chat song song độc lập, kéo thả/dán tối đa 10 file (Code, Ảnh, PDF, Office), chọn Orchestrator/Single, duyệt Diff 2 cột &amp; Undo 1 click — không cần Copilot." data-en="<strong>Native VS Code Sidebar &amp; Panel:</strong> Unlimited parallel chat windows, drag-drop/paste up to 10 files (Code, Images, PDF, Office), Orchestrator/Single switcher, 2-column Diff Review &amp; 1-click Undo — zero Copilot required.">
+              <strong>Khung chat tích hợp VS Code:</strong> Chạy nhiều cửa sổ chat song song độc lập, kéo thả/dán tối đa 10 file (Code, Ảnh, PDF, Office), chọn Orchestrator/Single, duyệt Diff 2 cột &amp; Undo 1 click — không cần Copilot.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FEATURES -->
+    <section id="features">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-vi="TÍNH NĂNG NỔI BẬT" data-en="KEY CAPABILITIES">TÍNH NĂNG NỔI BẬT</div>
+          <h2 data-vi="Mọi thứ một AI Agent hiện đại cần có" data-en="Everything a Production AI Agent Needs">Mọi thứ một AI Agent hiện đại cần có</h2>
+          <p data-vi="Thiết kế theo kiến trúc Pass-by-Reference (Blindbox) cục bộ, an toàn, tiết kiệm token tối đa và dễ mở rộng." data-en="Built on a local-first Pass-by-Reference (Blindbox) architecture for maximum speed, safety, and token efficiency.">Thiết kế theo kiến trúc Pass-by-Reference (Blindbox) cục bộ, an toàn, tiết kiệm token tối đa và dễ mở rộng.</p>
+        </div>
+
+        <div class="features-grid">
+          <div class="feat-card">
+            <div class="feat-ico">⚡</div>
+            <h3 data-vi="Gộp Quota &amp; Tự hạ tầng thông minh" data-en="Smart Quota Pool &amp; Auto-Fallback">Gộp Quota &amp; Tự hạ tầng thông minh</h3>
+            <p data-vi="Chia việc theo Round-Robin kết hợp ưu tiên tài khoản còn nhiều % quota nhất. Khi model chính chạm 0%, hệ thống tự chuyển dự phòng sang 4 Hydrogen mà không làm đứt luồng." data-en="Balances load across all Chrome accounts (highest remaining quota first). Automatically falls back to 4 Hydrogen when primary quota hits 0% so long tasks never stall.">Chia việc theo Round-Robin kết hợp ưu tiên tài khoản còn nhiều % quota nhất. Khi model chính chạm 0%, hệ thống tự chuyển dự phòng sang 4 Hydrogen mà không làm đứt luồng.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-ico">🔌</div>
+            <h3 data-vi="External MCP Client Hub" data-en="External MCP Client Hub">External MCP Client Hub</h3>
+            <p data-vi="Hỗ trợ chuẩn mcpServers JSON (như Claude/Cursor/Antigravity). Cắm ngay Playwright, GitHub, Postgres, Supabase, Figma, SQLite... để AI gọi tool ngoài với độ trễ dưới 50ms." data-en="Standard mcpServers JSON support. Plug in Playwright, GitHub, Postgres, Supabase, Figma, or custom stdio MCP servers with persistent process pooling and sub-50ms calls.">Hỗ trợ chuẩn mcpServers JSON (như Claude/Cursor/Antigravity). Cắm ngay Playwright, GitHub, Postgres, Supabase, Figma, SQLite... để AI gọi tool ngoài với độ trễ dưới 50ms.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-ico">👁️</div>
+            <h3 data-vi="Đọc file siêu lớn &amp; Đa phương tiện gốc" data-en="Smart Huge-File &amp; Multimodal Reader">Đọc file siêu lớn &amp; Đa phương tiện gốc</h3>
+            <p data-vi="Streaming grep tới 256 MB, đọc file minified 1 dòng bằng byte_offset, nhảy thẳng theo tên hàm (symbol), đọc cuối log (tail_lines), và tự đính kèm ảnh PNG/PDF/DOCX lên Gemini để nhìn trực tiếp." data-en="Streaming grep up to 256 MB, byte_offset paging for minified bundles, instant symbol jump, O(1) tail_lines, and native auto-upload of workspace PNG/PDF/DOCX files directly to Gemini.">Streaming grep tới 256 MB, đọc file minified 1 dòng bằng byte_offset, nhảy thẳng theo tên hàm (symbol), đọc cuối log (tail_lines), và tự đính kèm ảnh PNG/PDF/DOCX lên Gemini để nhìn trực tiếp.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-ico">🛡️</div>
+            <h3 data-vi="CRUD An toàn, Auto-Backup &amp; Undo" data-en="Scoped CRUD, Auto-Backup &amp; 1-Click Undo">CRUD An toàn, Auto-Backup &amp; Undo</h3>
+            <p data-vi="Mọi thao tác sửa/tạo/xóa file đều đi qua Local Daemon có khóa nguyên tử, chặn tuyệt đối .env/.git, tự sao lưu vào agent-workspace/backups/ để Rollback tức thì hoặc duyệt trước ở Safe Mode." data-en="Every file edit passes through the Local Daemon with atomic file locks, .env/.git protection, automatic backups in hidden agent-workspace/backups/, 1-click Rollback, and optional Safe Mode.">Mọi thao tác sửa/tạo/xóa file đều đi qua Local Daemon có khóa nguyên tử, chặn tuyệt đối .env/.git, tự sao lưu vào agent-workspace/backups/ để Rollback tức thì hoặc duyệt trước ở Safe Mode.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-ico">🧠</div>
+            <h3 data-vi="Auto-Compact &amp; Chống đọc trùng" data-en="Auto-Compact &amp; Interval Deduplication">Auto-Compact &amp; Chống đọc trùng</h3>
+            <p data-vi="Khi hội thoại dài, tự nén tóm tắt và mở phiên mới (tốn 0 quota phụ) giữ nguyên trí nhớ. Bộ nhớ đệm SHA-256 theo khoảng dòng tránh gửi lại code chưa đổi." data-en="Automatically compacts long sessions into a fresh Chrome tab (0 extra quota) with preserved context, plus interval-aware SHA-256 read deduplication.">Khi hội thoại dài, tự nén tóm tắt và mở phiên mới (tốn 0 quota phụ) giữ nguyên trí nhớ. Bộ nhớ đệm SHA-256 theo khoảng dòng tránh gửi lại code chưa đổi.</p>
+          </div>
+
+          <div class="feat-card">
+            <div class="feat-ico">👻</div>
+            <h3 data-vi="Chạy ẩn Zero-CDP (Không chiếm chuột)" data-en="Hidden Zero-CDP Execution">Chạy ẩn Zero-CDP (Không chiếm chuột)</h3>
+            <p data-vi="Không dùng Playwright/Selenium/CDP. Chạy trực tiếp Google Chrome gốc với cửa sổ worker ẩn hoàn toàn ở chế độ nền — bạn làm việc bình thường trên máy trong lúc AI tự chạy." data-en="Strictly zero Playwright/Puppeteer/CDP. Runs genuine Google Chrome profiles in hidden background windows so you keep full control of your mouse and keyboard.">Không dùng Playwright/Selenium/CDP. Chạy trực tiếp Google Chrome gốc với cửa sổ worker ẩn hoàn toàn ở chế độ nền — bạn làm việc bình thường trên máy trong lúc AI tự chạy.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- COMPLETE SETUP & USER GUIDE -->
+    <section id="guide">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-vi="HƯỚNG DẪN SỬ DỤNG ĐẦY ĐỦ" data-en="COMPLETE SETUP &amp; USER GUIDE">HƯỚNG DẪN SỬ DỤNG ĐẦY ĐỦ</div>
+          <h2 data-vi="Từ Máy mới hoàn toàn đến Sẵn sàng trong 2 phút" data-en="Zero-to-Ready on a Brand-New Windows PC in 2 Minutes">Từ Máy mới hoàn toàn đến Sẵn sàng trong 2 phút</h2>
+          <p data-vi="Chọn từng mục bên dưới để xem hướng dẫn chi tiết cho máy mới, VS Code, Antigravity IDE, cắm MCP Server và tự build từ mã nguồn." data-en="Switch tabs below for step-by-step instructions covering First-Run setup, VS Code, Antigravity IDE, External MCP Servers, and Building from Source.">Chọn từng mục bên dưới để xem hướng dẫn chi tiết cho máy mới, VS Code, Antigravity IDE, cắm MCP Server và tự build từ mã nguồn.</p>
+        </div>
+
+        <div class="tabs-bar">
+          <button class="tab-btn active" data-tab="tab-first" data-vi="1. Cài trên máy mới" data-en="1. First-Run Setup">1. Cài trên máy mới</button>
+          <button class="tab-btn" data-tab="tab-vscode" data-vi="2. Dùng với VS Code" data-en="2. VS Code Guide">2. Dùng với VS Code</button>
+          <button class="tab-btn" data-tab="tab-anti" data-vi="3. Dùng với Antigravity" data-en="3. Antigravity IDE">3. Dùng với Antigravity</button>
+          <button class="tab-btn" data-tab="tab-mcp" data-vi="4. Cắm External MCP" data-en="4. External MCP">4. Cắm External MCP</button>
+          <button class="tab-btn" data-tab="tab-dev" data-vi="5. Pull &amp; Tự Build" data-en="5. Clone &amp; Build">5. Pull &amp; Tự Build</button>
+        </div>
+
+        <!-- TAB 1: FIRST RUN -->
+        <div id="tab-first" class="tab-panel active">
+          <div class="step-list">
+            <div class="step-item">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4 data-vi="Tải file OrbitAgents_v0.3.18.exe &amp; chạy lần đầu" data-en="Download &amp; launch OrbitAgents_v0.3.18.exe">Tải file OrbitAgents_v0.3.18.exe &amp; chạy lần đầu</h4>
+                <p data-vi="Đảm bảo máy đã cài sẵn Google Chrome. Nhấp đúp chạy file .exe, chọn thư mục dữ liệu trên ổ C:\ (mặc định C:\OrbitAgents). App sẽ tự động thực hiện toàn bộ hạ tầng mà bạn không cần gõ dòng lệnh nào:" data-en="Ensure Google Chrome is installed. Double-click the .exe and pick a C:\ data directory (default C:\OrbitAgents). OrbitAgents automatically bootstraps everything:">Đảm bảo máy đã cài sẵn Google Chrome. Nhấp đúp chạy file .exe, chọn thư mục dữ liệu trên ổ <code>C:\</code> (mặc định <code>C:\OrbitAgents</code>). App sẽ tự động thực hiện toàn bộ hạ tầng mà bạn không cần gõ dòng lệnh nào:</p>
+                <ul>
+                  <li data-vi="Tự bung Chrome Extension MV3 &amp; đăng ký Native Messaging vào Windows Registry." data-en="Extracts the MV3 Chrome Extension and registers Chrome Native Messaging in HKCU Registry.">Tự bung Chrome Extension MV3 &amp; đăng ký Native Messaging vào Windows Registry.</li>
+                  <li data-vi="Tự cài VS Code Chat Extension vào ~/.vscode/extensions/ và đăng ký extensions.json." data-en="Installs the VS Code Sidebar Extension into ~/.vscode/extensions/ and registers extensions.json.">Tự cài VS Code Chat Extension vào <code>~/.vscode/extensions/</code> và đăng ký <code>extensions.json</code>.</li>
+                  <li data-vi="Tự vá cấu hình MCP blindbox-broker &amp; luật ~/.gemini/GEMINI.md cho Antigravity IDE." data-en="Patches Antigravity IDE mcp_config.json and global ~/.gemini/GEMINI.md delegation rules.">Tự vá cấu hình MCP <code>blindbox-broker</code> &amp; luật <code>~/.gemini/GEMINI.md</code> cho Antigravity IDE.</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4 data-vi="Kết nối 1 hoặc nhiều tài khoản Google Chrome" data-en="Connect 1 or more Google Chrome profiles">Kết nối 1 hoặc nhiều tài khoản Google Chrome</h4>
+                <p data-vi="Trong cột CHROME ACCOUNTS, bấm + Add Profile (hoặc bấm Setup ở profile sẵn có) → đăng nhập tài khoản Google vào gemini.google.com và nạp extension 1 lần duy nhất. Khi trạng thái chuyển xanh [Ready] là tài khoản đã sẵn sàng." data-en="In the CHROME ACCOUNTS column, click + Add Profile (or Setup on an existing profile) → sign in to gemini.google.com and load the extension once. Once the badge turns [Ready], the account is pooled.">Trong cột <strong>CHROME ACCOUNTS</strong>, bấm <code>+ Add Profile</code> (hoặc bấm <code>Setup</code> ở profile sẵn có) → đăng nhập tài khoản Google vào <code>gemini.google.com</code> và nạp extension 1 lần duy nhất. Khi trạng thái chuyển xanh <code>[Ready]</code> là tài khoản đã sẵn sàng.</p>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <h4 data-vi="Chọn chế độ, Model &amp; để app chạy ngầm ở System Tray" data-en="Pick Mode, Model &amp; let it run silently in System Tray">Chọn chế độ, Model &amp; để app chạy ngầm ở System Tray</h4>
+                <p data-vi="Bật Master Switch: ON, chọn Hide Chrome: ON để cửa sổ worker chạy ẩn không che màn hình, bật Worker Shell: ON nếu muốn AI tự chạy lệnh terminal/build/test. Đóng cửa sổ GUI — app vẫn chạy ngầm ở khay hệ thống (chuột phải biểu tượng OrbitAgents → Quit sẽ đóng sạch toàn bộ Chrome worker + background server)." data-en="Enable Master Switch: ON, Hide Chrome: ON for silent background execution, and Worker Shell: ON for terminal/build/test automation. Closing the GUI hides it cleanly to the System Tray (Tray → Quit cleanly closes all Chrome workers &amp; background servers).">Bật <code>Master Switch: ON</code>, chọn <code>Hide Chrome: ON</code> để cửa sổ worker chạy ẩn không che màn hình, bật <code>Worker Shell: ON</code> nếu muốn AI tự chạy lệnh terminal/build/test. Đóng cửa sổ GUI — app vẫn chạy ngầm ở khay hệ thống (chuột phải biểu tượng OrbitAgents → <code>Quit</code> sẽ đóng sạch toàn bộ Chrome worker + background server).</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: VS CODE -->
+        <div id="tab-vscode" class="tab-panel">
+          <div class="step-list">
+            <div class="step-item">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4 data-vi="Mở bảng chat OrbitAgents trong VS Code" data-en="Open the OrbitAgents panel in VS Code">Mở bảng chat OrbitAgents trong VS Code</h4>
+                <p data-vi="Mở VS Code (nếu đang mở sẵn, chạy Ctrl+Shift+P → Developer: Reload Window). Bấm biểu tượng OrbitAgents ở thanh bên trái, hoặc bấm nút ✨ OrbitAgents góc dưới bên phải / nhấn Ctrl+Alt+O." data-en="Launch VS Code (or run Ctrl+Shift+P → Developer: Reload Window). Click OrbitAgents in the Activity Bar, or press Ctrl+Alt+O / click ✨ OrbitAgents in the bottom status bar.">Mở VS Code (nếu đang mở sẵn, chạy <code>Ctrl+Shift+P</code> → <code>Developer: Reload Window</code>). Bấm biểu tượng <strong>OrbitAgents</strong> ở thanh bên trái, hoặc bấm nút <code>✨ OrbitAgents</code> góc dưới bên phải / nhấn <code>Ctrl+Alt+O</code>.</p>
+                <p style="margin-top:6px;" data-vi="Mẹo: Chuột phải biểu tượng OrbitAgents → Move to Secondary Side Bar để ghim khung chat bên phải y hệt Antigravity IDE." data-en="Tip: Right-click the OrbitAgents icon → Move to Secondary Side Bar to dock it permanently on the right side."><em>Mẹo:</em> Chuột phải biểu tượng OrbitAgents → <code>Move to Secondary Side Bar</code> để ghim khung chat bên phải y hệt Antigravity IDE.</p>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4 data-vi="Chọn chế độ Orchestrator / Single &amp; Model riêng cho từng vai trò" data-en="Configure Orchestrator / Single &amp; Per-Role Models">Chọn chế độ Orchestrator / Single &amp; Model riêng cho từng vai trò</h4>
+                <ul>
+                  <li><code>Orchestrator</code>: 1 tài khoản Lead lập kế hoạch và chia việc song song sang nhiều Chrome Sub-Worker khác.</li>
+                  <li><code>Single</code>: Chạy gọn trên 1 tài khoản Chrome cho câu hỏi nhanh hoặc tác vụ 1 file.</li>
+                  <li data-vi="Bấm biểu tượng bánh răng ⚙ ngay dưới khung chat để chỉnh riêng Model cho Orchestrator (vd: 4 Neon High), Sub-Workers (vd: 4 Hydrogen Med), hoặc bật Manual Per-Profile." data-en="Click the ⚙ gear icon in the composer bar to set separate models for Orchestrator (e.g., 4 Neon High), Sub-Workers (e.g., 4 Hydrogen Med), or Manual Per-Profile overrides.">Bấm biểu tượng bánh răng <code>⚙</code> ngay dưới khung chat để chỉnh riêng Model cho <strong>Orchestrator</strong> (vd: <code>4 Neon High</code>), <strong>Sub-Workers</strong> (vd: <code>4 Hydrogen Med</code>), hoặc bật <strong>Manual Per-Profile</strong>.</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <h4 data-vi="Tương tác đầy đủ như IDE AI chuyên nghiệp" data-en="Full AI IDE Workflow">Tương tác đầy đủ như IDE AI chuyên nghiệp</h4>
+                <ul>
+                  <li data-vi="Kéo thả hoặc Ctrl+V dán tối đa 10 file (Code, Ảnh, PDF, Word, Excel, Audio, Video) trực tiếp vào khung chat." data-en="Drag &amp; drop or Ctrl+V paste up to 10 files (Code, Images, PDF, Office, Audio, Video).">Kéo thả hoặc <code>Ctrl+V</code> dán tối đa <strong>10 file</strong> (Code, Ảnh, PDF, Word, Excel, Audio, Video) trực tiếp vào khung chat.</li>
+                  <li data-vi="Bấm biểu tượng tách cửa sổ trên thanh trên để mở nhiều cửa sổ chat chạy song song cùng lúc không lẫn phiên." data-en="Click the split-window button in the top bar to spawn unlimited isolated parallel chat windows.">Bấm biểu tượng tách cửa sổ trên thanh trên để mở <strong>nhiều cửa sổ chat chạy song song</strong> cùng lúc không lẫn phiên.</li>
+                  <li data-vi="Khi AI sửa code xong, bấm Review để mở Diff 2 cột hoặc bấm ↩ để hoàn tác (Rollback) tức thì. Đóng VS Code sẽ tự động tắt tiến trình nền nếu Antigravity không dùng." data-en="Click Review on any file-change card for side-by-side diffs, or ↩ for instant Rollback. Closing VS Code automatically shuts down the background daemon if unused by Antigravity.">Khi AI sửa code xong, bấm <code>Review</code> để mở Diff 2 cột hoặc bấm <code>↩</code> để hoàn tác (Rollback) tức thì. Đóng VS Code sẽ tự động tắt tiến trình nền nếu Antigravity không dùng.</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: ANTIGRAVITY -->
+        <div id="tab-anti" class="tab-panel">
+          <div class="step-list">
+            <div class="step-item">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4 data-vi="Kết nối MCP tự động (Zero-Touch)" data-en="Zero-Touch MCP Auto-Registration">Kết nối MCP tự động (Zero-Touch)</h4>
+                <p data-vi="Ngay lần chạy đầu của OrbitAgents.exe, app đã tự cấu hình server MCP blindbox-broker trong cấu hình Antigravity (trỏ về OrbitAgents.exe --mcp-shim) và ghi luật điều phối mỏng vào ~/.gemini/GEMINI.md." data-en="On first run, OrbitAgents.exe automatically registers the blindbox-broker MCP server in Antigravity and writes the thin-orchestrator rule into ~/.gemini/GEMINI.md.">Ngay lần chạy đầu của <code>OrbitAgents.exe</code>, app đã tự cấu hình server MCP <code>blindbox-broker</code> trong cấu hình Antigravity (trỏ về <code>OrbitAgents.exe --mcp-shim</code>) và ghi luật điều phối mỏng vào <code>~/.gemini/GEMINI.md</code>.</p>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4 data-vi="Khởi động lại Antigravity IDE &amp; kiểm tra" data-en="Restart Antigravity IDE &amp; Verify">Khởi động lại Antigravity IDE &amp; kiểm tra</h4>
+                <p data-vi="Mở lại Antigravity IDE (hoặc Refresh MCP). Khi thấy server blindbox-broker hiển thị sẵn các tool list_capabilities, scan_workspace, spawn_agents, dispatch_blindbox, rollback_blindbox là hoàn tất." data-en="Restart Antigravity IDE (or refresh MCP servers). Verify blindbox-broker appears with list_capabilities, scan_workspace, spawn_agents, dispatch_blindbox, and rollback_blindbox.">Mở lại Antigravity IDE (hoặc Refresh MCP). Khi thấy server <code>blindbox-broker</code> hiển thị sẵn các tool <code>list_capabilities</code>, <code>scan_workspace</code>, <code>spawn_agents</code>, <code>dispatch_blindbox</code>, <code>rollback_blindbox</code> là hoàn tất.</p>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">3</div>
+              <div class="step-body">
+                <h4 data-vi="Cơ chế tiết kiệm Quota tối đa cho Antigravity" data-en="Ultra-Thin Orchestrator Quota Savings">Cơ chế tiết kiệm Quota tối đa cho Antigravity</h4>
+                <p data-vi="Ở bất kỳ workspace mới nào, Antigravity chỉ làm nhạc trưởng mỏng (chia việc theo đường dẫn Pass-by-Reference + đính kèm verify_cmd), còn toàn bộ việc đọc file lớn, viết code CRUD, chạy test và tự sửa lỗi do cụm Chrome Worker đảm nhiệm và chỉ trả biên nhận tóm tắt gọn nhẹ về cho Antigravity." data-en="In any new workspace, Antigravity acts as a thin orchestrator (passing canonical paths + verify_cmd), offloading heavy file reads, scoped CRUD edits, and test-fix loops to your Chrome Worker Pool and receiving only compact receipts.">Ở bất kỳ workspace mới nào, Antigravity chỉ làm nhạc trưởng mỏng (chia việc theo đường dẫn Pass-by-Reference + đính kèm <code>verify_cmd</code>), còn toàn bộ việc đọc file lớn, viết code CRUD, chạy test và tự sửa lỗi do cụm Chrome Worker đảm nhiệm và chỉ trả biên nhận tóm tắt gọn nhẹ về cho Antigravity.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: EXTERNAL MCP -->
+        <div id="tab-mcp" class="tab-panel">
+          <div class="step-list">
+            <div class="step-item">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4 data-vi="Mở file cấu hình External MCP Servers chỉ với 1 click" data-en="Open External MCP Config in 1 Click">Mở file cấu hình External MCP Servers chỉ với 1 click</h4>
+                <p data-vi="Trong khung chat VS Code, bấm menu ⋯ → External MCP Servers… để chọn chỉnh sửa cấu hình toàn cục (C:\OrbitAgents\config\mcp_servers.json) hoặc riêng từng dự án (<workspace>\.orbitmcp.json)." data-en="In VS Code chat, click ⋯ → External MCP Servers… to open either the global config (C:\OrbitAgents\config\mcp_servers.json) or per-workspace config (<workspace>\.orbitmcp.json).">Trong khung chat VS Code, bấm menu <code>⋯</code> → <strong>External MCP Servers…</strong> để chọn chỉnh sửa cấu hình toàn cục (<code>C:\OrbitAgents\config\mcp_servers.json</code>) hoặc riêng từng dự án (<code>&lt;workspace&gt;\.orbitmcp.json</code>).</p>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4 data-vi="Dán bất kỳ MCP Server chuẩn mcpServers JSON nào" data-en="Paste any standard mcpServers JSON snippet">Dán bất kỳ MCP Server chuẩn <code>mcpServers</code> JSON nào</h4>
+                <div class="code-box">
+                  <div class="code-top">
+                    <span>mcp_servers.json / .orbitmcp.json</span>
+                    <button class="copy-code" data-copy-target="mcpJsonCode">Copy</button>
+                  </div>
+                  <pre id="mcpJsonCode">{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_your_token_here" }
+    },
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest"]
+    },
+    "sqlite": {
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "data/app.db"]
+    }
+  }
+}</pre>
+                </div>
+                <p style="margin-top:10px;" data-vi="Lưu file lại là AI tự nhận ngay ở lượt chat kế tiếp (gọi qua <mcp_list /> và <mcp_call>), không cần khởi động lại OrbitAgents." data-en="Save the file and AI workers automatically discover and call your MCP tools on the very next turn via <mcp_list /> and <mcp_call> — no restart required.">Lưu file lại là AI tự nhận ngay ở lượt chat kế tiếp (gọi qua <code>&lt;mcp_list /&gt;</code> và <code>&lt;mcp_call&gt;</code>), không cần khởi động lại OrbitAgents.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 5: CLONE & BUILD -->
+        <div id="tab-dev" class="tab-panel">
+          <div class="step-list">
+            <div class="step-item">
+              <div class="step-num">1</div>
+              <div class="step-body">
+                <h4 data-vi="Yêu cầu môi trường (chỉ cần khi muốn sửa code &amp; tự build)" data-en="Prerequisites (only needed to edit &amp; build from source)">Yêu cầu môi trường (chỉ cần khi muốn sửa code &amp; tự build)</h4>
+                <ul>
+                  <li><strong>Rust toolchain</strong> (<code>rustup</code> + <code>cargo</code>, hỗ trợ cả GNU <code>windres</code> lẫn MSVC)</li>
+                  <li><strong>Node.js 20+</strong> (để typecheck &amp; bundle Chrome Extension MV3)</li>
+                  <li><strong>Git &amp; PowerShell 5.1+</strong> (có sẵn trên Windows 10/11)</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="step-item">
+              <div class="step-num">2</div>
+              <div class="step-body">
+                <h4 data-vi="Clone repo, chạy test và build trọn gói 1 file .exe bằng 1 lệnh" data-en="Clone, test &amp; build the single portable .exe in one command">Clone repo, chạy test và build trọn gói 1 file .exe bằng 1 lệnh</h4>
+                <div class="code-box">
+                  <div class="code-top">
+                    <span>PowerShell</span>
+                    <button class="copy-code" data-copy-target="buildCmdCode">Copy</button>
+                  </div>
+                  <pre id="buildCmdCode">git clone https://github.com/TheHilichurl/OrbitAgents.git
+cd OrbitAgents
+
+# Chạy toàn bộ unit tests Rust (15 tests)
+Push-Location daemon; cargo test --lib; Pop-Location
+
+# Tự cài npm deps (nếu thiếu), test Extension (31 tests), build &amp; đóng gói dist\OrbitAgents_v*.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1</pre>
+                </div>
+                <p style="margin-top:10px;" data-vi="File thực thi hoàn chỉnh sẽ được xuất ra tại dist\OrbitAgents_v0.3.18.exe (tự nhúng icon, Chrome Extension MV3 và VS Code Extension), đồng thời tự đồng bộ nếu bạn đang cài sẵn OrbitAgents trên máy." data-en="Outputs the complete self-contained binary at dist\OrbitAgents_v0.3.18.exe (embedding icon, MV3 extension, and VS Code extension) and auto-syncs to your local installation.">File thực thi hoàn chỉnh sẽ được xuất ra tại <code>dist\OrbitAgents_v0.3.18.exe</code> (tự nhúng icon, Chrome Extension MV3 và VS Code Extension), đồng thời tự đồng bộ nếu bạn đang cài sẵn OrbitAgents trên máy.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 31 BUILT-IN TOOLS -->
+    <section id="tools">
+      <div class="container">
+        <div class="sec-head">
+          <div class="sec-tag" data-vi="HỆ SINH THÁI CÔNG CỤ" data-en="31 BUILT-IN AI TOOLS + MCP">HỆ SINH THÁI CÔNG CỤ</div>
+          <h2 data-vi="31 Công cụ Tự trị được Tối ưu I/O Chuyên sâu" data-en="31 Deeply Optimized Autonomous Tools">31 Công cụ Tự trị được Tối ưu I/O Chuyên sâu</h2>
+          <p data-vi="Tất cả đều thực thi an toàn trong sandbox cục bộ của Daemon với tốc độ native Rust." data-en="All tools execute natively in Rust through the Local Daemon sandbox.">Tất cả đều thực thi an toàn trong sandbox cục bộ của Daemon với tốc độ native Rust.</p>
+        </div>
+
+        <div class="tools-grid">
+          <div class="tool-cat">
+            <h4><span data-vi="Đọc &amp; Tìm kiếm File" data-en="Read &amp; Search">Đọc &amp; Tìm kiếm File</span><span>8</span></h4>
+            <div class="tool-chips">
+              <span class="tchip">read_file</span>
+              <span class="tchip">file_outline</span>
+              <span class="tchip">file_info</span>
+              <span class="tchip">list_dir</span>
+              <span class="tchip">find_files</span>
+              <span class="tchip">grep_search</span>
+              <span class="tchip">mkdir</span>
+              <span class="tchip">copy_file</span>
+            </div>
+            <p data-vi="Streaming grep tới 256MB, byte_offset cho file minified, nhảy hàm bằng symbol, tail_lines, tự gửi ảnh/PDF/Office native." data-en="256MB streaming grep, byte_offset paging, symbol jump, O(1) tail_lines, native image/PDF/Office auto-attachment.">Streaming grep tới 256MB, byte_offset cho file minified, nhảy hàm bằng symbol, tail_lines, tự gửi ảnh/PDF/Office native.</p>
+          </div>
+
+          <div class="tool-cat">
+            <h4><span data-vi="Sửa Code CRUD (Auto-Backup)" data-en="Scoped CRUD &amp; Undo">Sửa Code CRUD (Auto-Backup)</span><span>4</span></h4>
+            <div class="tool-chips">
+              <span class="tchip">file_write</span>
+              <span class="tchip">file_patch</span>
+              <span class="tchip">file_rename</span>
+              <span class="tchip">file_delete</span>
+            </div>
+            <p data-vi="Fuzzy patch tự chịu lệch CRLF/whitespace + gợi ý top 8 dòng gần nhất khi mismatch, sao lưu nguyên trạng trước khi ghi." data-en="Fuzzy CRLF/whitespace patch recovery + top-8 closest-line mismatch hints + automatic pre-write backups.">Fuzzy patch tự chịu lệch CRLF/whitespace + gợi ý top 8 dòng gần nhất khi mismatch, sao lưu nguyên trạng trước khi ghi.</p>
+          </div>
+
+          <div class="tool-cat">
+            <h4><span data-vi="Terminal &amp; Tiến trình nền" data-en="Shell &amp; Background Daemons">Terminal &amp; Tiến trình nền</span><span>4</span></h4>
+            <div class="tool-chips">
+              <span class="tchip">run_cmd</span>
+              <span class="tchip">bg_start</span>
+              <span class="tchip">bg_logs</span>
+              <span class="tchip">bg_stop</span>
+            </div>
+            <p data-vi="Chạy song song nhiều lệnh, lọc ANSI, nén Head+Tail giữ trọn lỗi cuối log, tự diệt cây tiến trình khi thoát app." data-en="Parallel batch execution, ANSI stripping, Head+Tail error preservation, automatic process-tree cleanup on quit.">Chạy song song nhiều lệnh, lọc ANSI, nén Head+Tail giữ trọn lỗi cuối log, tự diệt cây tiến trình khi thoát app.</p>
+          </div>
+
+          <div class="tool-cat">
+            <h4><span data-vi="Git &amp; Chẩn đoán IDE" data-en="Git &amp; Live IDE Diagnostics">Git &amp; Chẩn đoán IDE</span><span>5</span></h4>
+            <div class="tool-chips">
+              <span class="tchip">git_status</span>
+              <span class="tchip">git_diff</span>
+              <span class="tchip">git_log</span>
+              <span class="tchip">git_blame</span>
+              <span class="tchip">get_diagnostics</span>
+            </div>
+            <p data-vi="Đọc trực tiếp danh sách lỗi đỏ/vàng từ tab Problems của VS Code cùng toàn bộ lịch sử &amp; blame Git." data-en="Reads live Errors &amp; Warnings directly from VS Code Problems plus full Git status/diff/log/blame.">Đọc trực tiếp danh sách lỗi đỏ/vàng từ tab Problems của VS Code cùng toàn bộ lịch sử &amp; blame Git.</p>
+          </div>
+
+          <div class="tool-cat">
+            <h4><span data-vi="Mạng &amp; External MCP Hub" data-en="Network &amp; External MCP">Mạng &amp; External MCP Hub</span><span>6</span></h4>
+            <div class="tool-chips">
+              <span class="tchip">web_search</span>
+              <span class="tchip">web_fetch</span>
+              <span class="tchip">http_request</span>
+              <span class="tchip">mcp_list</span>
+              <span class="tchip">mcp_call</span>
+              <span class="tchip">mcp_read_resource</span>
+            </div>
+            <p data-vi="Tra cứu web, test REST API đầy đủ method/header/body và gọi bất kỳ External MCP Server nào song song." data-en="Web search, full HTTP/REST testing, and parallel calls to any external stdio MCP server.">Tra cứu web, test REST API đầy đủ method/header/body và gọi bất kỳ External MCP Server nào song song.</p>
+          </div>
+
+          <div class="tool-cat">
+            <h4><span data-vi="Điều phối &amp; Tương tác UX" data-en="Orchestration &amp; UX">Điều phối &amp; Tương tác UX</span><span>4</span></h4>
+            <div class="tool-chips">
+              <span class="tchip">spawn_worker</span>
+              <span class="tchip">update_plan</span>
+              <span class="tchip">ask_user</span>
+              <span class="tchip">save_memory</span>
+            </div>
+            <p data-vi="Chia việc song song cho Chrome worker khác, hiện checklist tiến độ trực tiếp, hỏi lựa chọn tương tác và lưu trí nhớ dự án." data-en="Fan out parallel Chrome sub-workers, stream live task checklists, render interactive user polls, and persist project memory.">Chia việc song song cho Chrome worker khác, hiện checklist tiến độ trực tiếp, hỏi lựa chọn tương tác và lưu trí nhớ dự án.</p>
+          </div>
+        </div>
+
+        <div class="callout">
+          <div>
+            <h3 data-vi="Sẵn sàng tăng tốc quy trình làm việc của bạn?" data-en="Ready to supercharge your workflow?">Sẵn sàng tăng tốc quy trình làm việc của bạn?</h3>
+            <p data-vi="Tải ngay bản portable v0.3.18 hoặc clone mã nguồn mở về tùy biến theo ý bạn." data-en="Download the portable v0.3.18 executable now or clone the open-source repository to customize.">Tải ngay bản portable v0.3.18 hoặc clone mã nguồn mở về tùy biến theo ý bạn.</p>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <a class="btn btn-primary" href="https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v0.3.18.exe" data-vi="Tải OrbitAgents_v0.3.18.exe" data-en="Download OrbitAgents_v0.3.18.exe">Tải OrbitAgents_v0.3.18.exe</a>
+            <a class="btn btn-ghost" href="https://github.com/TheHilichurl/OrbitAgents/releases" target="_blank" rel="noopener" data-vi="Tất cả bản phát hành" data-en="All Releases">Tất cả bản phát hành</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot-row">
+      <div>OrbitAgents v0.3.18 · Local-First Multi-Agent Orchestrator · Built with Rust &amp; TypeScript</div>
+      <div class="foot-links">
+        <a href="https://github.com/TheHilichurl/OrbitAgents" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/TheHilichurl/OrbitAgents/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/TheHilichurl/OrbitAgents/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div id="lightbox" class="lightbox">
+    <img id="lightboxImg" src="" alt="Preview" />
+  </div>
+
+  <script>
+    // 1. Tabs switcher
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-tab");
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const panel = document.getElementById(target);
+        if (panel) panel.classList.add("active");
+      });
+    });
+
+    // 2. Copy code buttons & SHA-256 copy
+    document.querySelectorAll(".copy-code").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-copy-target");
+        const el = document.getElementById(id);
+        if (!el) return;
+        try {
+          await navigator.clipboard.writeText(el.textContent || "");
+          btn.textContent = "Copied!";
+          setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+        } catch {}
+      });
+    });
+
+    const shaBtn = document.getElementById("shaCopy");
+    if (shaBtn) {
+      shaBtn.addEventListener("click", async () => {
+        const fullSha = "7F1A90ED641F2846BB4BEA8123507FE17142354D122C4E326941FAE966801388";
+        try {
+          await navigator.clipboard.writeText(fullSha);
+          const old = shaBtn.textContent;
+          shaBtn.textContent = "Copied full SHA-256!";
+          setTimeout(() => { shaBtn.textContent = old; }, 1600);
+        } catch {}
+      });
+    }
+
+    // 3. Lightbox zoom
+    const lb = document.getElementById("lightbox");
+    const lbImg = document.getElementById("lightboxImg");
+    document.querySelectorAll("[data-zoom]").forEach((wrap) => {
+      wrap.addEventListener("click", () => {
+        lbImg.src = wrap.getAttribute("data-zoom");
+        lb.classList.add("open");
+      });
+    });
+    lb.addEventListener("click", () => lb.classList.remove("open"));
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") lb.classList.remove("open"); });
+
+    // 4. Instant VI / EN switcher
+    let lang = "vi";
+    const langBtn = document.getElementById("langToggle");
+    langBtn.addEventListener("click", () => {
+      lang = lang === "vi" ? "en" : "vi";
+      document.documentElement.lang = lang;
+      langBtn.textContent = lang === "vi" ? "EN" : "VI";
+      document.querySelectorAll("[data-vi][data-en]").forEach((el) => {
+        const val = el.getAttribute("data-" + lang);
+        if (val !== null) el.innerHTML = val;
+      });
+    });
+  </script>
+</body>
+</html>

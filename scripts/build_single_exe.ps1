@@ -25,6 +25,11 @@ $OutExe = Join-Path $DistDir $OutName
 Write-Output "[1/4] Typechecking, building, and testing Extension MV3 (v$AppVersion)..."
 Push-Location $ExtDir
 try {
+    if (-not (Test-Path (Join-Path $ExtDir "node_modules"))) {
+        Write-Output "  Installing extension dependencies (npm ci)..."
+        npm ci
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+    }
     npm run typecheck
     if ($LASTEXITCODE -ne 0) { throw "npm run typecheck failed" }
     npm run build
@@ -67,9 +72,15 @@ foreach ($item in (Get-ChildItem -Path $DistDir -Force)) {
 $BuiltExe = Join-Path $DaemonDir "target\release\OrbitAgents.exe"
 Copy-Item $BuiltExe $OutExe -Force
 
-# Also sync to C:\SubAgentsBridge\OrbitAgents.exe (stable HKCU/MCP path) + version.txt if installed there!
-$InstalledRoot = "C:\SubAgentsBridge"
-if (Test-Path $InstalledRoot) {
+# Also sync to saved InstallRoot (HKCU\Software\SubAgentsBridge\InstallRoot), C:\OrbitAgents, or C:\SubAgentsBridge if installed!
+$CandidateRoots = @()
+try {
+    $regRoot = (Get-ItemProperty -Path "HKCU:\Software\SubAgentsBridge" -Name "InstallRoot" -ErrorAction Stop).InstallRoot
+    if (-not [string]::IsNullOrWhiteSpace($regRoot)) { $CandidateRoots += $regRoot }
+} catch {}
+$CandidateRoots += @("C:\OrbitAgents", "C:\SubAgentsBridge")
+$InstalledRoot = $CandidateRoots | Select-Object -Unique | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($InstalledRoot) {
     $InstalledExe = Join-Path $InstalledRoot "OrbitAgents.exe"
     try {
         if (Test-Path $InstalledExe) {
