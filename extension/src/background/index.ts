@@ -462,8 +462,11 @@ async function bootstrap(): Promise<void> {
   });
 
   if (chrome.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener((msg: { type?: string }) => {
+    chrome.runtime.onMessage.addListener((msg: { type?: string; diag?: string }) => {
       if (msg?.type === "CONTENT_KEEPALIVE") {
+        if (typeof msg.diag === "string" && msg.diag.trim()) {
+          lastSyncDiag = msg.diag.slice(0, 380);
+        }
         client?.ensureConnected();
         void client?.emitHeartbeat();
       }

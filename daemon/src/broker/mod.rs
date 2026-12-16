@@ -2740,13 +2740,24 @@ impl Broker {
                 let merged = merge_quota_report(slot.quota.as_ref(), q, default_limit);
                 slot.quota = Some(merged);
             }
+            let normalized_state = if slot.active_job_id.is_none()
+                && matches!(reported_state, SlotState::Busy | SlotState::Quarantined)
+            {
+                if tab_id.is_some() {
+                    SlotState::Idle
+                } else {
+                    SlotState::Hibernated
+                }
+            } else {
+                reported_state
+            };
             let became_idle = if slot.state == SlotState::Offline
                 || ((slot.state == SlotState::Waking || slot.state == SlotState::Hibernated)
-                    && reported_state == SlotState::Idle
+                    && normalized_state == SlotState::Idle
                     && (slot.state != SlotState::Hibernated || tab_id.is_some()))
             {
-                slot.state = reported_state;
-                if reported_state == SlotState::Idle {
+                slot.state = normalized_state;
+                if normalized_state == SlotState::Idle {
                     slot.idle_since = Some(Utc::now());
                     true
                 } else {

@@ -51,10 +51,10 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
   ],
   streamingSelectors: [
     "button.send-button.stop",
-    'button[aria-label*="Stop response"]',
-    'button[aria-label*="Dừng phản hồi"]',
-    'button[aria-label*="Dừng"]',
-    'button[aria-label*="Stop"]',
+    'button[aria-label*="Stop response" i]',
+    'button[aria-label*="Stop generating" i]',
+    'button[aria-label*="Dừng phản hồi" i]',
+    'button[aria-label*="Ngừng tạo" i]',
     'mat-icon[fonticon="stop"]',
     '[data-blindbox-streaming="true"]',
     'button[data-testid="stop-button"]',
@@ -389,6 +389,25 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   public getSubmitButton(): HTMLButtonElement | null {
     const isDisabled = (btn: HTMLButtonElement): boolean =>
       Boolean(btn.disabled) || btn.getAttribute("aria-disabled") === "true";
+    const hasLayout = (() => {
+      try {
+        const inp = this.getInputElement();
+        if (!inp) return false;
+        const r = inp.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      } catch {
+        return false;
+      }
+    })();
+    const isVisible = (el: HTMLElement): boolean => {
+      if (!hasLayout) return true;
+      try {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      } catch {
+        return true;
+      }
+    };
     const isExcludedAction = (btn: HTMLButtonElement): boolean => {
       if (btn.closest("header, nav, mat-sidenav, bard-sidenav, .cdk-overlay-container")) {
         return true;
@@ -398,46 +417,83 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.getAttribute("mattooltip") ?? "") +
         " " +
+        (btn.getAttribute("data-test-id") ?? "") +
+        " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|upload|add file|tải tệp|switch model|đổi mô hình|expand|collapse|mở rộng|new chat|stop|dừng)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|upload|add file|tải tệp|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b)/i.test(
         meta
       );
     };
 
-    // 1. Try configured submit selectors, preferring visible & enabled buttons inside the composer
-    for (const rawSel of this.profile.submitSelector.split(",")) {
-      const sel = rawSel.trim();
-      if (!sel) continue;
-      let list: NodeListOf<HTMLButtonElement>;
-      try {
-        list = this.doc.querySelectorAll<HTMLButtonElement>(sel);
-      } catch {
-        continue;
-      }
-      for (const btn of Array.from(list)) {
-        if (isExcludedAction(btn)) continue;
-        if (!isDisabled(btn)) return btn;
-      }
-    }
-
-    // 2. Smart Positional Fallback: locate the rightmost enabled action button inside the prompt box
-    //    (reliably finds Gemini 4's round blue ↑ button regardless of icon/aria-label changes!)
     const input = this.getInputElement();
     const composerRoot =
       input?.closest<HTMLElement>(
         ".input-area-container, input-container, .text-input-field, .input-area, fieldset, form"
       ) ?? null;
+
+    // 1. Prefer configured submit selectors INSIDE the composer container first (never click sidebar/footer buttons!)
+    const searchRoots: Array<Document | HTMLElement> = composerRoot
+      ? [composerRoot, this.doc]
+      : [this.doc];
+    for (const root of searchRoots) {
+      for (const rawSel of this.profile.submitSelector.split(",")) {
+        const sel = rawSel.trim();
+        if (!sel) continue;
+        let list: NodeListOf<HTMLButtonElement>;
+        try {
+          list = root.querySelectorAll<HTMLButtonElement>(sel);
+        } catch {
+          continue;
+        }
+        for (const btn of Array.from(list)) {
+          if (isExcludedAction(btn) || !isVisible(btn)) continue;
+          if (!isDisabled(btn)) return btn;
+        }
+      }
+    }
+
+    // 2. Smart Positional Fallback: locate the rightmost visible enabled action button inside/near the prompt box
+    //    (reliably finds Gemini 4's round blue ↑ button regardless of icon/aria-label changes!)
     if (composerRoot) {
       const btns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>("button")).filter(
-        (b) => !isExcludedAction(b) && !isDisabled(b)
+        (b) => !isExcludedAction(b) && isVisible(b) && !isDisabled(b)
       );
       if (btns.length > 0) {
+        if (hasLayout) {
+          btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+          return btns[0];
+        }
         return btns[btns.length - 1];
       }
     }
 
-    // 3. Final fallback: any matching button even if currently disabled (so injector can wait for Angular to enable it)
+    // 3. Coordinate Proximity Fallback (real browser only): find rightmost visible enabled button near input bottom-right
+    if (hasLayout && input) {
+      const ir = input.getBoundingClientRect();
+      const nearby = Array.from(this.doc.querySelectorAll<HTMLButtonElement>("button")).filter(
+        (b) => {
+          if (isExcludedAction(b) || isDisabled(b) || !isVisible(b)) return false;
+          const r = b.getBoundingClientRect();
+          return (
+            r.width >= 24 &&
+            r.width <= 72 &&
+            r.height >= 24 &&
+            r.height <= 72 &&
+            r.left >= ir.left &&
+            r.right <= ir.right + 160 &&
+            r.top >= ir.top - 40 &&
+            r.bottom <= ir.bottom + 140
+          );
+        }
+      );
+      if (nearby.length > 0) {
+        nearby.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+        return nearby[0];
+      }
+    }
+
+    // 4. Final fallback: any matching button even if currently disabled (so injector can wait for Angular to enable it)
     return this.queryFirst<HTMLButtonElement>(this.profile.submitSelector);
   }
 
@@ -457,16 +513,115 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   }
 
   public isStreaming(): boolean {
-    return this.queryFirst(this.profile.streamingIndicatorSelector) !== null;
+    const hasLayout = (() => {
+      try {
+        const inp = this.getInputElement();
+        if (!inp) return false;
+        const r = inp.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      } catch {
+        return false;
+      }
+    })();
+    for (const rawSel of this.profile.streamingIndicatorSelector.split(",")) {
+      const sel = rawSel.trim();
+      if (!sel) continue;
+      try {
+        const nodes = this.doc.querySelectorAll<HTMLElement>(sel);
+        for (const el of Array.from(nodes)) {
+          if (el.closest("header, nav, mat-sidenav, bard-sidenav")) continue;
+          if (!hasLayout) return true;
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return false;
   }
 
   public getLatestResponseText(): string {
     const items = this.doc.querySelectorAll<HTMLElement>(this.profile.responseItemSelector);
-    if (items.length === 0) {
-      return "";
+    if (items.length > 0) {
+      const last = items[items.length - 1];
+      const text = extractResponsePreservingCode(last);
+      if (text.trim().length > 0) {
+        return text;
+      }
     }
-    const last = items[items.length - 1];
-    return extractResponsePreservingCode(last);
+
+    // Universal Gemini 4 (React/StyleX) & future-UI fallback:
+    // Locate the assistant's latest turn container inside <main> that holds <blindbox_*> output
+    // WITHOUT matching our own prompt bubble or composer input.
+    const root =
+      this.doc.querySelector<HTMLElement>("main") ??
+      this.doc.body;
+    if (!root) return "";
+
+    const isPromptBubbleOrEditor = (el: HTMLElement, txt: string): boolean => {
+      if (
+        el.closest(
+          'rich-textarea, .ql-editor, [contenteditable="true"], textarea, user-query, [data-message-author-role="user"], [data-turn-role="user"], header, nav, mat-sidenav, bard-sidenav'
+        )
+      ) {
+        return true;
+      }
+      // Exclude any container that wraps our own injected system/user prompt text
+      if (
+        txt.includes("[SYSTEM EXECUTION CONTRACT") ||
+        txt.includes("[ORBITAGENTS —") ||
+        txt.includes("[TASK INSTRUCTION]") ||
+        txt.includes("[USER REQUEST]") ||
+        txt.includes("[LOCAL TOOL RESULTS") ||
+        txt.includes("[FOLLOW-UP TURN")
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const candidates = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        'article, section, [role="article"], [data-message-id], [data-turn-role="model"], [class*="markdown"], [class*="response"], div'
+      )
+    );
+
+    // Pass 1 (highest accuracy): reverse pre-order guarantees the VERY FIRST element containing
+    // BOTH the opening tag and the full closing tag (e.g. </blindbox_summary> or </blindbox_request>)
+    // is the tightest Lowest Common Ancestor of the LAST assistant turn!
+    let bestTier3: HTMLElement | null = null;
+    let bestTier2: HTMLElement | null = null;
+    let bestTier1: HTMLElement | null = null;
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const el = candidates[i];
+      if (el === root || el.tagName === "BODY" || el.tagName === "MAIN") continue;
+      const rawTxt = el.textContent ?? "";
+      if (rawTxt.length < 20 || rawTxt.length > 600_000) continue;
+      if (!/<blindbox_(?:out|ops|request|error)\b/i.test(rawTxt)) continue;
+      if (isPromptBubbleOrEditor(el, rawTxt)) continue;
+
+      const hasFullTurn =
+        /<\/blindbox_summary>/i.test(rawTxt) ||
+        /<\/blindbox_request>/i.test(rawTxt) ||
+        /<\/blindbox_error>/i.test(rawTxt);
+      if (hasFullTurn) {
+        bestTier3 = el;
+        break;
+      }
+      if (!bestTier2 && /<\/blindbox_(?:out|ops)>/i.test(rawTxt)) {
+        bestTier2 = el;
+      } else if (!bestTier1) {
+        bestTier1 = el;
+      }
+    }
+
+    const chosen = bestTier3 ?? bestTier2 ?? bestTier1;
+    if (chosen) {
+      return extractResponsePreservingCode(chosen);
+    }
+
+    return "";
   }
 
   public clickNewChat(): boolean {

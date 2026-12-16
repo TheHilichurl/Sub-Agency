@@ -46,6 +46,77 @@ export interface ExecuteJobOptions {
 
 let activeSelectorConfig: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS;
 let lastVerifiedEffort: { baseKind: string; effort: string } | null = null;
+let activeJobAbort: { aborted: boolean } | null = null;
+
+function describeSubmitBtn(adapter: WorkerDomAdapter): string {
+  const b = adapter.getSubmitButton();
+  if (!b) return "btn=null";
+  const lbl = (b.getAttribute("aria-label") ?? "").slice(0, 28);
+  const cls = (b.className ?? "").toString().slice(0, 28);
+  const dis = Boolean(b.disabled) || b.getAttribute("aria-disabled") === "true";
+  return `btn=[${lbl}|${cls}|dis=${dis}]`;
+}
+
+function retrySubmitClick(adapter: WorkerDomAdapter, win: Window & typeof globalThis): void {
+  const inp = adapter.getInputElement();
+  if (inp) {
+    inp.focus();
+    const stuckText = (
+      (inp as HTMLTextAreaElement).value ??
+      inp.textContent ??
+      ""
+    ).trim();
+    // Re-sync Quill / Angular FormControl state by nudging with a trailing space + paste/input events
+    if (stuckText.length > 0 && !(inp instanceof win.HTMLTextAreaElement || inp instanceof win.HTMLInputElement)) {
+      try {
+        const sel = win.getSelection?.();
+        if (sel && win.document?.createRange) {
+          const range = win.document.createRange();
+          range.selectNodeContents(inp);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        if (typeof win.DataTransfer === "function" && typeof win.ClipboardEvent === "function") {
+          const dt = new win.DataTransfer();
+          dt.setData("text/plain", " ");
+          inp.dispatchEvent(new win.ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        }
+        if (typeof win.InputEvent === "function") {
+          inp.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "insertText", data: " " }));
+        }
+      } catch {
+        // ignore
+      }
+    } else {
+      inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+    }
+  }
+  const btn = adapter.getSubmitButton();
+  if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+    const MouseEv = win.MouseEvent ?? win.Event;
+    for (const evName of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      try {
+        btn.dispatchEvent(new MouseEv(evName, { bubbles: true, cancelable: true }));
+      } catch {
+        // ignore
+      }
+    }
+    btn.click();
+  }
+  if (inp && typeof win.KeyboardEvent === "function") {
+    const enterInit: KeyboardEventInit = {
+      key: "Enter",
+      code: "Enter",
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    inp.dispatchEvent(new win.KeyboardEvent("keydown", enterInit));
+    inp.dispatchEvent(new win.KeyboardEvent("keyup", enterInit));
+  }
+}
 
 async function loadPackagedSelectorsIfAvailable(): Promise<void> {
   if (typeof chrome === "undefined" || !chrome.runtime?.getURL) return;
@@ -115,6 +186,13 @@ export async function executeWorkerJob(
     };
   }
 
+  // Cancel any orphaned prior waitForCompletion on this tab so duplicate timers never pile up
+  if (activeJobAbort) {
+    activeJobAbort.aborted = true;
+  }
+  const abortSignal = { aborted: false };
+  activeJobAbort = abortSignal;
+
   const outcome = await waitForCompletion(adapter, {
     jobId: cmd.job_id,
     delimiterNonce: cmd.delimiter_nonce,
@@ -123,6 +201,9 @@ export async function executeWorkerJob(
     timeoutMs: opts.timeoutMs,
     pollIntervalMs: opts.pollIntervalMs,
     autoApproveTask: cmd.gemini_mode === "task",
+    onRetryUnsent: () => retrySubmitClick(adapter, win),
+    getDiag: () => describeSubmitBtn(adapter),
+    abortSignal,
     MutationObserverCtor: win.MutationObserver,
   });
 
@@ -210,6 +291,13 @@ export async function executeFollowupTurn(
     };
   }
 
+  // Wait briefly if previous turn's streaming/stop-button teardown is still finishing in Gemini's UI
+  const settleDeadline = Date.now() + 5_000;
+  while (adapter.isStreaming() && Date.now() < settleDeadline) {
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  await new Promise((r) => setTimeout(r, 250));
+
   const previousText = adapter.getLatestResponseText();
   try {
     await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);
@@ -222,6 +310,12 @@ export async function executeFollowupTurn(
     };
   }
 
+  if (activeJobAbort) {
+    activeJobAbort.aborted = true;
+  }
+  const abortSignal = { aborted: false };
+  activeJobAbort = abortSignal;
+
   const outcome = await waitForCompletion(adapter, {
     jobId: cmd.job_id,
     delimiterNonce: cmd.delimiter_nonce,
@@ -230,6 +324,9 @@ export async function executeFollowupTurn(
     timeoutMs: opts.timeoutMs,
     pollIntervalMs: opts.pollIntervalMs,
     ignoreText: previousText,
+    onRetryUnsent: () => retrySubmitClick(adapter, win),
+    getDiag: () => describeSubmitBtn(adapter),
+    abortSignal,
     MutationObserverCtor: win.MutationObserver,
   });
 

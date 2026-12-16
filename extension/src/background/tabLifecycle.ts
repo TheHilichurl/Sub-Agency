@@ -99,25 +99,56 @@ export class TabLifecycleController {
     }
 
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const startedAt = Date.now();
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(poller);
         this.tabs.onUpdated.removeListener(listener);
-        reject(new Error(`Timed out waiting for tab ${tabId} load`));
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const timer = setTimeout(() => {
+        finish(new Error(`Timed out waiting for tab ${tabId} load`));
       }, timeoutMs);
+
+      // Polling safety net: if status="complete" event was missed or a slow third-party tracker keeps
+      // Chrome spinning while Gemini's SPA DOM is already hydrated, detect readiness cleanly!
+      const poller = setInterval(() => {
+        void (async () => {
+          try {
+            const t = await this.tabs.get(tabId);
+            if (t.status === "complete" && matchesUrl(t.url)) {
+              finish();
+              return;
+            }
+            if (Date.now() - startedAt >= 8_000 && matchesUrl(t.url)) {
+              const health = (await this.tabs
+                .sendMessage(tabId, { type: "CHECK_DOM_HEALTH" })
+                .catch(() => undefined)) as DomHealthReport | undefined;
+              if (health?.ok) {
+                finish();
+              }
+            }
+          } catch {
+            // ignore transient tabs.get errors while navigating
+          }
+        })();
+      }, 2_000);
 
       const listener = (updatedId: number, info: { status?: string; url?: string }) => {
         if (updatedId !== tabId || info.status !== "complete") return;
         if (expectedOrigin) {
           void this.tabs.get(tabId).then((t) => {
             if (matchesUrl(t.url) || matchesUrl(info.url)) {
-              clearTimeout(timer);
-              this.tabs.onUpdated.removeListener(listener);
-              resolve();
+              finish();
             }
           });
         } else {
-          clearTimeout(timer);
-          this.tabs.onUpdated.removeListener(listener);
-          resolve();
+          finish();
         }
       };
       this.tabs.onUpdated.addListener(listener);
@@ -273,7 +304,7 @@ export class TabLifecycleController {
       }
     } catch (err) {
       const slotId = this.client.getSlotId();
-      this.client.setState("QUARANTINED", null);
+      this.client.setState("HIBERNATED", null);
       if (slotId) {
         this.client.send({
           type: "SLOT_ALERT",
@@ -430,7 +461,7 @@ export class TabLifecycleController {
       await this.wakeTab(cmd.target_url, cmd.job_id);
     }
     if (this.workerTabId === null) {
-      this.client.setState("QUARANTINED", null);
+      this.client.setState("HIBERNATED", null);
       this.client.send({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
@@ -487,6 +518,7 @@ export class TabLifecycleController {
           res.checksum_sha256,
           res.result_kind ?? "artifact"
         );
+        this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
       } else if (res.alert_reason) {
         const isHardQuarantine =
@@ -510,6 +542,8 @@ export class TabLifecycleController {
           checksum_sha256: null,
           error_code: res.error_code,
         });
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
       }
     } catch (err) {
       this.client.setState("HIBERNATED", null);
@@ -526,7 +560,7 @@ export class TabLifecycleController {
   public async sendFollowupPrompt(cmd: FollowupPromptCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
     if (this.workerTabId === null) {
-      this.client.setState("QUARANTINED", null);
+      this.client.setState("HIBERNATED", null);
       this.client.send({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
@@ -565,6 +599,7 @@ export class TabLifecycleController {
           res.checksum_sha256,
           res.result_kind ?? "artifact"
         );
+        this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
       } else if (res.alert_reason) {
         const isHardQuarantine =
@@ -588,6 +623,8 @@ export class TabLifecycleController {
           checksum_sha256: null,
           error_code: res.error_code,
         });
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
       }
     } catch (err) {
       this.client.setState("HIBERNATED", null);

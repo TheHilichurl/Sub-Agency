@@ -235,20 +235,64 @@ export async function injectAndSubmitPrompt(
   if (input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) {
     input.value = promptText;
   } else {
-    // 1. Ultra-fast native Quill ClipboardEvent("paste") path:
-    //    Processes 50KB+ in <10ms and triggers Angular's real form-control state immediately!
+    // 1. Primary path for normal prompts (<= 16KB): select inside Quill & execCommand("insertText")
     let inserted = false;
-    if (typeof win.DataTransfer === "function" && typeof win.ClipboardEvent === "function") {
+    const selectAllInInput = () => {
       try {
-        input.innerHTML = "";
+        input.focus();
+        const sel = win.getSelection?.();
+        if (sel && win.document?.createRange) {
+          const range = win.document.createRange();
+          range.selectNodeContents(input);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    if (promptText.length <= 16_384 && typeof win.document?.execCommand === "function") {
+      try {
+        selectAllInInput();
+        inserted = win.document.execCommand("insertText", false, promptText);
+        if ((input.textContent ?? "").trim().length < Math.min(promptText.trim().length, 16)) {
+          inserted = false;
+        }
+      } catch {
+        inserted = false;
+      }
+    }
+
+    // 2. Native Quill v2 paste + beforeinput(dataTransfer) path — works even in unfocused/hidden Chrome windows!
+    //    NEVER wipe input.innerHTML = "" before pasting (destroys Quill's <p> blot root).
+    if (!inserted && typeof win.DataTransfer === "function") {
+      try {
+        selectAllInInput();
         const dt = new win.DataTransfer();
         dt.setData("text/plain", promptText);
-        const pasteEvt = new win.ClipboardEvent("paste", {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dt,
-        });
-        input.dispatchEvent(pasteEvt);
+        if (typeof win.InputEvent === "function") {
+          input.dispatchEvent(
+            new win.InputEvent("beforeinput", {
+              bubbles: true,
+              cancelable: true,
+              inputType: "insertFromPaste",
+              data: promptText.length <= 16_384 ? promptText : null,
+              dataTransfer: dt,
+            })
+          );
+        }
+        if ((input.textContent ?? "").trim().length < Math.min(promptText.trim().length, 16)) {
+          if (typeof win.ClipboardEvent === "function") {
+            input.dispatchEvent(
+              new win.ClipboardEvent("paste", {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+              })
+            );
+          }
+        }
         if ((input.textContent ?? "").trim().length >= Math.min(promptText.trim().length, 16)) {
           inserted = true;
         }
@@ -257,31 +301,52 @@ export async function injectAndSubmitPrompt(
       }
     }
 
-    // 2. Fallback for small prompts: execCommand("insertText")
-    if (!inserted && promptText.length <= 4096 && typeof win.document?.execCommand === "function") {
+    // 3. Direct .ql-editor <p> TextNode fallback (zero layout freeze on very large prompts) + Quill sync nudge
+    if (!inserted || !(input.textContent ?? "").trim()) {
+      if (input.classList.contains("ql-editor") && win.document?.createElement) {
+        const existingP = input.querySelector("p");
+        if (existingP) {
+          existingP.textContent = promptText;
+          // Remove any extra sibling paragraphs
+          for (const child of Array.from(input.children)) {
+            if (child !== existingP) child.remove();
+          }
+        } else {
+          input.innerHTML = "";
+          const p = win.document.createElement("p");
+          p.textContent = promptText;
+          input.appendChild(p);
+        }
+        input.classList.remove("ql-blank");
+      } else {
+        input.textContent = promptText;
+      }
+      // Sync Quill's internal Delta / Angular FormControl via beforeinput + execCommand space nudge
       try {
+        input.focus();
         const sel = win.getSelection?.();
-        if (sel) {
+        if (sel && win.document?.createRange) {
           const range = win.document.createRange();
           range.selectNodeContents(input);
+          range.collapse(false);
           sel.removeAllRanges();
           sel.addRange(range);
         }
-        inserted = win.document.execCommand("insertText", false, promptText);
+        if (typeof win.InputEvent === "function") {
+          input.dispatchEvent(
+            new win.InputEvent("beforeinput", {
+              bubbles: true,
+              cancelable: true,
+              inputType: "insertText",
+              data: " ",
+            })
+          );
+        }
+        if (typeof win.document?.execCommand === "function") {
+          win.document.execCommand("insertText", false, " ");
+        }
       } catch {
-        inserted = false;
-      }
-    }
-
-    // 3. Direct .ql-editor <p> TextNode fallback (zero layout freeze on large prompts)
-    if (!inserted || !(input.textContent ?? "").trim()) {
-      if (input.classList.contains("ql-editor") && win.document?.createElement) {
-        input.innerHTML = "";
-        const p = win.document.createElement("p");
-        p.textContent = promptText;
-        input.appendChild(p);
-      } else {
-        input.textContent = promptText;
+        // ignore
       }
     }
   }

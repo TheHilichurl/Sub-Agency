@@ -30,10 +30,10 @@
   ],
   "streamingSelectors": [
     "button.send-button.stop",
-    "button[aria-label*=\"Stop response\"]",
-    "button[aria-label*=\"Dừng phản hồi\"]",
-    "button[aria-label*=\"Dừng\"]",
-    "button[aria-label*=\"Stop\"]",
+    "button[aria-label*=\"Stop response\" i]",
+    "button[aria-label*=\"Stop generating\" i]",
+    "button[aria-label*=\"Dừng phản hồi\" i]",
+    "button[aria-label*=\"Ngừng tạo\" i]",
     "mat-icon[fonticon=\"stop\"]",
     "[data-blindbox-streaming=\"true\"]",
     "button[data-testid=\"stop-button\"]"

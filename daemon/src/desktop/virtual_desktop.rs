@@ -171,12 +171,15 @@ mod win32 {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, TRUE};
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
@@ -309,13 +312,43 @@ mod win32 {
         String::from_utf16_lossy(&buf[..len as usize])
     }
 
+    fn is_chrome_exe_window(hwnd: HWND) -> bool {
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut len: u32 = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let path_lower = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        path_lower.ends_with("\\chrome.exe") || path_lower == "chrome.exe"
+    }
+
     fn is_gemini_worker_window(hwnd: HWND) -> bool {
         let title = window_title_lower(hwnd);
-        if title.is_empty() || title.contains("orbitagents") || title.contains("sub-agents_bridge") {
+        if title.is_empty()
+            || title.contains("orbitagents")
+            || title.contains("sub-agents_bridge")
+            || title.contains("microsoft edge")
+            || title.contains("microsoft\u{200b} edge")
+        {
             return false;
         }
         let is_chrome_class = window_class_name(hwnd).eq_ignore_ascii_case("Chrome_WidgetWin_1");
-        if !is_chrome_class {
+        if !is_chrome_class || !is_chrome_exe_window(hwnd) {
             return false;
         }
         title.contains("gemini")

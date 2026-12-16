@@ -10,6 +10,9 @@ export interface CompletionDetectorOptions {
   pollIntervalMs?: number;
   ignoreText?: string;
   autoApproveTask?: boolean;
+  onRetryUnsent?: () => void;
+  getDiag?: () => string;
+  abortSignal?: { aborted: boolean };
   MutationObserverCtor?: typeof MutationObserver;
 }
 
@@ -30,11 +33,15 @@ export async function waitForCompletion(
   const pollIntervalMs = opts.pollIntervalMs ?? 150;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
-  let lastMutationAt = Date.now();
+  const startedAt = Date.now();
+  let lastMutationAt = startedAt;
   let lastObservedText = adapter.getLatestResponseText();
   let dirty = true;
   let lastExtractAt = 0;
   let wasStreaming = false;
+  let hasEverStreamed = false;
+  let streamEndedAt = 0;
+  let retriedUnsent = false;
   let tickCount = 0;
 
   return await new Promise<CompletionOutcome>((resolve) => {
@@ -74,6 +81,10 @@ export async function waitForCompletion(
 
     const evaluate = () => {
       if (settled) return;
+      if (opts.abortSignal?.aborted) {
+        finish({ kind: "timeout" });
+        return;
+      }
       tickCount++;
 
       // Check alert banners on first tick and every 4th tick (~600ms) to avoid DOM thrashing
@@ -92,18 +103,91 @@ export async function waitForCompletion(
       const streaming = adapter.isStreaming();
       const now = Date.now();
 
+      // Self-healing guard: if after 12s we never saw streaming and response is still empty while
+      // prompt text is still stuck inside the composer input, retry submit automatically once!
+      const noResponseYet =
+        !streaming &&
+        !wasStreaming &&
+        (lastObservedText.trim().length === 0 ||
+          (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText));
+      if (noResponseYet && now - startedAt >= 12_000) {
+        const inputEl = adapter.getInputElement();
+        const stuckLen = inputEl
+          ? (
+              (inputEl as HTMLTextAreaElement).value ??
+              inputEl.textContent ??
+              ""
+            ).trim().length
+          : 0;
+        if (stuckLen > 20 && !retriedUnsent && opts.onRetryUnsent) {
+          retriedUnsent = true;
+          try {
+            opts.onRetryUnsent();
+          } catch {
+            // ignore
+          }
+        } else if (stuckLen > 20 && now - startedAt >= 30_000) {
+          finish({
+            kind: "alert",
+            alert: {
+              reason: "DOM_ERROR",
+              detail: `Prompt remained unsent in composer (${stuckLen} chars) after retry; ${opts.getDiag?.() ?? ""}`,
+            },
+          });
+          return;
+        }
+      }
+
       // While Gemini is actively streaming, throttle full DOM reads to once per 800ms
       if (streaming) {
         wasStreaming = true;
-        if (dirty && now - lastExtractAt >= 800) {
+        hasEverStreamed = true;
+        streamEndedAt = 0;
+        if (dirty || now - lastExtractAt >= 800) {
           dirty = false;
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText();
-          if (streamingText !== lastObservedText) {
+          const isOldTurn = opts.ignoreText !== undefined && streamingText === opts.ignoreText;
+          if (!isOldTurn && streamingText !== lastObservedText) {
             lastObservedText = streamingText;
             lastMutationAt = now;
             resetInactivityTimeout();
           }
+          // Fast-path: if exact strict closing tags matching job_id & nonce are already fully rendered
+          // and quiet for 1s, resolve cleanly even if Gemini's Stop button hasn't unmounted yet!
+          if (!isOldTurn && now - lastMutationAt >= 1_000) {
+            const strictDone = parseWorkerResponse(
+              lastObservedText,
+              opts.jobId,
+              opts.delimiterNonce,
+              false
+            );
+            if (strictDone.kind !== "incomplete") {
+              finish({ kind: "parsed", result: strictDone });
+              return;
+            }
+          }
+        }
+        // Anti-hang guard: if streaming indicator stays stuck with 0 bytes or frozen text for > 90s,
+        // fail cleanly so the Broker retries immediately on another healthy Chrome profile!
+        if (now - lastMutationAt >= 90_000) {
+          const relaxedDone = parseWorkerResponse(
+            lastObservedText,
+            opts.jobId,
+            opts.delimiterNonce,
+            true
+          );
+          if (relaxedDone.kind !== "incomplete") {
+            finish({ kind: "parsed", result: relaxedDone });
+            return;
+          }
+          finish({
+            kind: "alert",
+            alert: {
+              reason: "DOM_ERROR",
+              detail: `Stream stalled for 90s (respLen=${lastObservedText.length}); ${opts.getDiag?.() ?? ""}`,
+            },
+          });
         }
         return;
       }
@@ -111,6 +195,7 @@ export async function waitForCompletion(
       // Stream just transitioned true -> false: force immediate DOM read (0ms dead wait!)
       if (wasStreaming) {
         wasStreaming = false;
+        streamEndedAt = now;
         dirty = true;
       }
 
@@ -185,15 +270,41 @@ export async function waitForCompletion(
           detail:
             "Worker finished streaming without valid blindbox_out/blindbox_ops/blindbox_request delimiter tags",
         });
+        return;
+      }
+
+      // Fail-fast if Gemini finished streaming but response extractor still saw 0 chars for 25s
+      if (
+        hasEverStreamed &&
+        streamEndedAt > 0 &&
+        lastObservedText.trim().length === 0 &&
+        now - streamEndedAt >= 25_000
+      ) {
+        finish({
+          kind: "alert",
+          alert: {
+            reason: "DOM_ERROR",
+            detail: `Stream completed but extracted response text remained empty after 25s; ${opts.getDiag?.() ?? ""}`,
+          },
+        });
       }
     };
 
     pollTimer = setInterval(evaluate, pollIntervalMs);
-    // Keep MV3 Service Worker awake & emitting Native Messaging heartbeats during long Gemini streaming/thinking
+    // Keep MV3 Service Worker awake & emit live X-Ray diagnostics during Gemini streaming/thinking
     if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
       keepaliveTimer = setInterval(() => {
         try {
-          void chrome.runtime.sendMessage({ type: "CONTENT_KEEPALIVE", job_id: opts.jobId });
+          const inp = adapter.getInputElement();
+          const inLen = inp
+            ? ((inp as HTMLTextAreaElement).value ?? inp.textContent ?? "").trim().length
+            : -1;
+          const diag = `job_wait(${opts.jobId.slice(-6)}):el=${Math.round((Date.now() - startedAt) / 1000)}s;stream=${adapter.isStreaming()};wasStr=${wasStreaming};inLen=${inLen};respLen=${lastObservedText.length};${opts.getDiag?.() ?? ""}`;
+          void chrome.runtime.sendMessage({
+            type: "CONTENT_KEEPALIVE",
+            job_id: opts.jobId,
+            diag,
+          });
         } catch {
           // ignore if runtime unavailable
         }

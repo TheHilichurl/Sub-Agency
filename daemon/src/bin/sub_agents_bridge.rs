@@ -312,6 +312,38 @@ fn handle_standby_json_line(raw_line: &str) -> Option<String> {
     serde_json::to_string(&resp).ok()
 }
 
+#[cfg(windows)]
+async fn connect_mcp_pipe_with_mode(
+    pipe_name: &str,
+    session_ws: &Path,
+    auto_start_bridge: bool,
+) -> Option<(
+    BufReader<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+    tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
+)> {
+    if let Some(c) = try_connect_live_pipe(pipe_name, session_ws).await {
+        return Some(c);
+    }
+    if !auto_start_bridge {
+        return None;
+    }
+    let pipe = connect_or_autostart_pipe(pipe_name, 10).await.ok()?;
+    let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
+    let init_note = json!({
+        "jsonrpc": "2.0",
+        "method": "blindbox/session_init",
+        "params": {
+            "workspace_root": session_ws.to_string_lossy()
+        }
+    });
+    let mut init_line = serde_json::to_vec(&init_note).ok()?;
+    init_line.push(b'\n');
+    if pipe_w.write_all(&init_line).await.is_err() || pipe_w.flush().await.is_err() {
+        return None;
+    }
+    Some((BufReader::new(pipe_r), pipe_w))
+}
+
 async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pipe_name = std::env::var("BLINDBOX_MCP_PIPE")
         .ok()
@@ -326,74 +358,10 @@ async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Er
 
     #[cfg(windows)]
     {
-        if auto_start_bridge {
-            let pipe = connect_or_autostart_pipe(&pipe_name, 10).await?;
-            let (pipe_r, mut pipe_w) = tokio::io::split(pipe);
-
-            let init_note = json!({
-                "jsonrpc": "2.0",
-                "method": "blindbox/session_init",
-                "params": {
-                    "workspace_root": session_ws.to_string_lossy()
-                }
-            });
-            let mut init_line = serde_json::to_vec(&init_note)?;
-            init_line.push(b'\n');
-            pipe_w.write_all(&init_line).await?;
-            pipe_w.flush().await?;
-
-            let mut pipe_reader = BufReader::new(pipe_r);
-            let mut stdin = BufReader::new(tokio::io::stdin());
-            let mut stdout = tokio::io::stdout();
-
-            let up = tokio::spawn(async move {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match stdin.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if pipe_w.write_all(line.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            if pipe_w.flush().await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = pipe_w.shutdown().await;
-            });
-
-            let down = tokio::spawn(async move {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match pipe_reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if stdout.write_all(line.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            if stdout.flush().await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-
-            tokio::select! {
-                _ = up => {}
-                _ = down => {}
-            }
-            return Ok(());
-        }
-
-        // Standby + Lazy Live-Pipe Mode: never spawns hidden --background ghosts.
+        // Resilient Auto-Reconnect Loop: survives OrbitAgents.exe restarts/upgrades without sending EOF to IDE!
         let mut stdin = BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
-        let mut conn = try_connect_live_pipe(&pipe_name, &session_ws).await;
+        let mut conn = connect_mcp_pipe_with_mode(&pipe_name, &session_ws, auto_start_bridge).await;
         let mut in_line = String::new();
         let mut pipe_line = String::new();
 
@@ -407,7 +375,10 @@ async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Er
                             if in_line.trim().is_empty() {
                                 continue;
                             }
-                            if let Some((r, mut w)) = try_connect_live_pipe(&pipe_name, &session_ws).await {
+                            if let Some((r, mut w)) =
+                                connect_mcp_pipe_with_mode(&pipe_name, &session_ws, auto_start_bridge)
+                                    .await
+                            {
                                 if w.write_all(in_line.as_bytes()).await.is_ok()
                                     && w.flush().await.is_ok()
                                 {
@@ -438,7 +409,9 @@ async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Er
                                         || pipe_w.flush().await.is_err()
                                     {
                                         conn = None;
-                                        if let Some((r2, mut w2)) = try_connect_live_pipe(&pipe_name, &session_ws).await {
+                                        if let Some((r2, mut w2)) =
+                                            connect_mcp_pipe_with_mode(&pipe_name, &session_ws, auto_start_bridge).await
+                                        {
                                             if w2.write_all(in_line.as_bytes()).await.is_ok()
                                                 && w2.flush().await.is_ok()
                                             {
@@ -458,7 +431,7 @@ async fn run_mcp_shim_mode(args: &[String]) -> Result<(), Box<dyn std::error::Er
                         out_res = pipe_reader.read_line(&mut pipe_line) => {
                             match out_res {
                                 Ok(0) | Err(_) => {
-                                    // Core Bridge closed: cleanly fall back to standby instead of exiting shim.
+                                    // Core Bridge closed or restarted: stay alive & reconnect seamlessly on next request.
                                     conn = None;
                                 }
                                 Ok(_) => {

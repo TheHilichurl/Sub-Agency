@@ -145,3 +145,40 @@ export const token = "ok";
   assert.ok(opsParsed.opsXml.includes('path="src/auth/token.ts"'));
   assert.equal(opsParsed.summary, "- Created src/auth/token.ts");
 });
+
+test("DefaultDomAdapter extracts Gemini 4 React/StyleX responses without model-response tag and ignores user prompt & Dictate button", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter } = await import("../dist/lib/domAdapter.mjs");
+
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <main>
+        <div class="x1n2onr6 user-bubble">
+          [ORBITAGENTS — AUTONOMOUS WORKER]
+          &lt;blindbox_ops job_id="job_g4" nonce="bbx_g4"&gt;example&lt;/blindbox_ops&gt;
+        </div>
+        <div class="x1n2onr6 assistant-turn-1">
+          <p>&lt;blindbox_out job_id="job_old" nonce="bbx_old"&gt;old&lt;/blindbox_out&gt;</p>
+          <p>&lt;blindbox_summary nonce="bbx_old"&gt;- old&lt;/blindbox_summary&gt;</p>
+        </div>
+        <div class="x1n2onr6 assistant-turn-2">
+          <p>&lt;blindbox_ops job_id="job_g4" nonce="bbx_g4"&gt;</p>
+          <pre><code class="language-xml">&lt;file_write path="src/calc.js" op="create"&gt;console.log("OK:42");&lt;/file_write&gt;</code></pre>
+          <p>&lt;/blindbox_ops&gt;</p>
+          <p>&lt;blindbox_summary nonce="bbx_g4"&gt;- Created calc.js&lt;/blindbox_summary&gt;</p>
+        </div>
+        <div class="input-area-container">
+          <div class="ql-editor" contenteditable="true" role="textbox"></div>
+          <button aria-label="Dictate" class="x1n2onr6"></button>
+        </div>
+      </main>
+    </body></html>`);
+
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const extracted = adapter.getLatestResponseText();
+  const parsed = parseWorkerResponse(extracted, "job_g4", "bbx_g4");
+  assert.equal(parsed.kind, "ops");
+  assert.ok(parsed.opsXml.includes('path="src/calc.js"'));
+  assert.equal(parsed.summary, "- Created calc.js");
+  assert.equal(adapter.getSubmitButton(), null, "Must never mistake Dictate mic button for Submit");
+});
