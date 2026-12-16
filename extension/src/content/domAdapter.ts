@@ -297,7 +297,7 @@ export interface WorkerDomAdapter {
   getDropZone(): HTMLElement | null;
   getResponseContainer(): HTMLElement;
   isStreaming(): boolean;
-  getLatestResponseText(): string;
+  getLatestResponseText(expectedNonce?: string): string;
   clickNewChat(): boolean;
   detectAlertCondition(): AlertCondition | null;
   checkDomHealth(): DomHealthReport;
@@ -541,7 +541,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     return false;
   }
 
-  public getLatestResponseText(): string {
+  public getLatestResponseText(expectedNonce?: string): string {
     const items = this.doc.querySelectorAll<HTMLElement>(this.profile.responseItemSelector);
     if (items.length > 0) {
       const last = items[items.length - 1];
@@ -553,7 +553,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     // Universal Gemini 4 (React/StyleX) & future-UI fallback:
     // Locate the assistant's latest turn container inside <main> that holds <blindbox_*> output
-    // WITHOUT matching our own prompt bubble or composer input.
+    // WITHOUT matching our own prompt bubble or older turns' completed tags.
     const root =
       this.doc.querySelector<HTMLElement>("main") ??
       this.doc.body;
@@ -567,14 +567,19 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       ) {
         return true;
       }
-      // Exclude any container that wraps our own injected system/user prompt text
+      // Exclude any container that wraps our own injected system/user/followup prompt text
       if (
         txt.includes("[SYSTEM EXECUTION CONTRACT") ||
         txt.includes("[ORBITAGENTS —") ||
         txt.includes("[TASK INSTRUCTION]") ||
         txt.includes("[USER REQUEST]") ||
         txt.includes("[LOCAL TOOL RESULTS") ||
-        txt.includes("[FOLLOW-UP TURN")
+        txt.includes("[FOLLOW-UP TURN") ||
+        txt.includes("[NEW USER MESSAGE") ||
+        txt.includes("[CRUD APPLY ERROR]") ||
+        txt.includes("[AUTO-FIX ATTEMPT") ||
+        txt.includes("MANDATORY OUTPUT TAGS for this turn:") ||
+        txt.includes("Tiếp tục hoàn thành tác vụ với job_id=")
       ) {
         return true;
       }
@@ -587,53 +592,65 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       )
     );
 
-    // Pass 1 (highest accuracy): reverse pre-order guarantees the VERY FIRST element containing
-    // BOTH the opening tag and the full closing tag (e.g. </blindbox_summary> or </blindbox_request>)
-    // is the tightest Lowest Common Ancestor of the LAST assistant turn!
-    let bestTier3: HTMLElement | null = null;
-    let bestTier2: HTMLElement | null = null;
-    let bestTier1: HTMLElement | null = null;
-    for (let i = candidates.length - 1; i >= 0; i--) {
-      const el = candidates[i];
-      if (el === root || el.tagName === "BODY" || el.tagName === "MAIN") continue;
-      const rawTxt = el.textContent ?? "";
-      if (rawTxt.length < 20 || rawTxt.length > 600_000) continue;
-      if (!/<blindbox_(?:out|ops|request|error)\b/i.test(rawTxt)) continue;
-      if (isPromptBubbleOrEditor(el, rawTxt)) continue;
+    const findBestTurn = (requireNonce: string | null): HTMLElement | null => {
+      let bestTier3: HTMLElement | null = null;
+      let bestTier2: HTMLElement | null = null;
+      let bestTier1: HTMLElement | null = null;
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const el = candidates[i];
+        if (el === root || el.tagName === "BODY" || el.tagName === "MAIN") continue;
+        const rawTxt = el.textContent ?? "";
+        if (rawTxt.length < 20 || rawTxt.length > 600_000) continue;
+        if (requireNonce && !rawTxt.includes(requireNonce)) continue;
+        if (!/<blindbox_(?:out|ops|request|error)\b/i.test(rawTxt)) continue;
+        if (isPromptBubbleOrEditor(el, rawTxt)) continue;
 
-      const hasFullTurn =
-        /<\/blindbox_summary>/i.test(rawTxt) ||
-        /<\/blindbox_request>/i.test(rawTxt) ||
-        /<\/blindbox_error>/i.test(rawTxt);
-      if (hasFullTurn) {
-        bestTier3 = el;
-        break;
-      }
-      if (!bestTier2 && /<\/blindbox_(?:out|ops)>/i.test(rawTxt)) {
-        bestTier2 = el;
-      } else if (!bestTier1) {
-        bestTier1 = el;
-      }
-    }
-
-    let chosen = bestTier3 ?? bestTier2 ?? bestTier1;
-    // While streaming (Tier 1 only — closing tag hasn't arrived yet), climb up from the opening <p>
-    // to the full assistant turn container so sibling <pre><code> blocks streaming underneath are counted!
-    if (!bestTier3 && !bestTier2 && chosen) {
-      let turnRoot = chosen;
-      let parent = turnRoot.parentElement;
-      while (parent && parent !== root && parent.tagName !== "BODY" && parent.tagName !== "MAIN") {
-        const pTxt = parent.textContent ?? "";
-        if (pTxt.length > 600_000 || isPromptBubbleOrEditor(parent, pTxt)) {
+        const hasFullTurn =
+          /<\/blindbox_summary>/i.test(rawTxt) ||
+          /<\/blindbox_request>/i.test(rawTxt) ||
+          /<\/blindbox_error>/i.test(rawTxt);
+        if (hasFullTurn) {
+          bestTier3 = el;
           break;
         }
-        turnRoot = parent;
-        parent = turnRoot.parentElement;
+        if (!bestTier2 && /<\/blindbox_(?:out|ops)>/i.test(rawTxt)) {
+          bestTier2 = el;
+        } else if (!bestTier1) {
+          bestTier1 = el;
+        }
       }
-      return extractResponsePreservingCode(turnRoot);
+
+      const chosen = bestTier3 ?? bestTier2 ?? bestTier1;
+      if (!bestTier3 && !bestTier2 && chosen) {
+        let turnRoot = chosen;
+        let parent = turnRoot.parentElement;
+        while (parent && parent !== root && parent.tagName !== "BODY" && parent.tagName !== "MAIN") {
+          const pTxt = parent.textContent ?? "";
+          if (pTxt.length > 600_000 || isPromptBubbleOrEditor(parent, pTxt)) {
+            break;
+          }
+          turnRoot = parent;
+          parent = turnRoot.parentElement;
+        }
+        return turnRoot;
+      }
+      return chosen;
+    };
+
+    // Pass 1 (Multi-turn safe): if expectedNonce is known, match ONLY the current turn's container
+    // so an older completed turn (e.g. Turn 1/2 </blindbox_request>) NEVER shadows Turn 3!
+    if (expectedNonce && expectedNonce.trim().length > 0) {
+      const exactTurn = findBestTurn(expectedNonce.trim());
+      if (exactTurn) {
+        return extractResponsePreservingCode(exactTurn);
+      }
+      return "";
     }
-    if (chosen) {
-      return extractResponsePreservingCode(chosen);
+
+    // Pass 2 (Generic / Turn 1 / pre-turn snapshot): match latest assistant turn with blindbox tags
+    const latestTurn = findBestTurn(null);
+    if (latestTurn) {
+      return extractResponsePreservingCode(latestTurn);
     }
 
     return "";

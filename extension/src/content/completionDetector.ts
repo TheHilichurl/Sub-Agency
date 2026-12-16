@@ -35,7 +35,7 @@ export async function waitForCompletion(
 
   const startedAt = Date.now();
   let lastMutationAt = startedAt;
-  let lastObservedText = adapter.getLatestResponseText();
+  let lastObservedText = adapter.getLatestResponseText(opts.delimiterNonce);
   let dirty = true;
   let lastExtractAt = 0;
   let wasStreaming = false;
@@ -147,7 +147,7 @@ export async function waitForCompletion(
         if (dirty || now - lastExtractAt >= 800) {
           dirty = false;
           lastExtractAt = now;
-          const streamingText = adapter.getLatestResponseText();
+          const streamingText = adapter.getLatestResponseText(opts.delimiterNonce);
           const isOldTurn = opts.ignoreText !== undefined && streamingText === opts.ignoreText;
           if (!isOldTurn && streamingText !== lastObservedText) {
             lastObservedText = streamingText;
@@ -208,8 +208,17 @@ export async function waitForCompletion(
       if (dirty || now - lastExtractAt >= 300) {
         dirty = false;
         lastExtractAt = now;
-        const currentText = adapter.getLatestResponseText();
+        const currentText = adapter.getLatestResponseText(opts.delimiterNonce);
         if (opts.ignoreText !== undefined && currentText === opts.ignoreText) {
+          if (!wasStreaming && now - startedAt >= 90_000) {
+            finish({
+              kind: "alert",
+              alert: {
+                reason: "DOM_ERROR",
+                detail: `Follow-up turn saw no new response after 90s (stuck on previous turn text); ${opts.getDiag?.() ?? ""}`,
+              },
+            });
+          }
           return;
         }
         if (currentText !== lastObservedText) {
@@ -221,6 +230,15 @@ export async function waitForCompletion(
       }
 
       if (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText) {
+        if (!wasStreaming && now - startedAt >= 90_000) {
+          finish({
+            kind: "alert",
+            alert: {
+              reason: "DOM_ERROR",
+              detail: `Follow-up turn saw no new response after 90s; ${opts.getDiag?.() ?? ""}`,
+            },
+          });
+        }
         return;
       }
 

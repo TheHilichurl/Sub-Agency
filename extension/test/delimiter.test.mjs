@@ -175,10 +175,17 @@ test("DefaultDomAdapter extracts Gemini 4 React/StyleX responses without model-r
     </body></html>`);
 
   const adapter = new DefaultDomAdapter(dom.window.document);
-  const extracted = adapter.getLatestResponseText();
+  const extracted = adapter.getLatestResponseText("bbx_g4");
   const parsed = parseWorkerResponse(extracted, "job_g4", "bbx_g4");
   assert.equal(parsed.kind, "ops");
   assert.ok(parsed.opsXml.includes('path="src/calc.js"'));
   assert.equal(parsed.summary, "- Created calc.js");
   assert.equal(adapter.getSubmitButton(), null, "Must never mistake Dictate mic button for Submit");
+
+  // Multi-turn nonce isolation: requesting a NEW turn's nonce must NOT return the older turn's completed tags!
+  assert.equal(
+    adapter.getLatestResponseText("bbx_turn3_new"),
+    "",
+    "Must not shadow Turn 3 with older completed Turn 2 tags"
+  );
 });
