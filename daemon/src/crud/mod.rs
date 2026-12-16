@@ -143,6 +143,7 @@ pub enum WorkerContextRequest {
     PoolStatus,
     SpawnWorker {
         name: String,
+        role: Option<String>,
         read_files: Vec<String>,
         write_files: Vec<String>,
         verify_cmd: Option<String>,
@@ -956,6 +957,10 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     .get("model")
                     .cloned()
                     .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"));
+                let role = attrs
+                    .get("role")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
                 let mut task = attrs.get("task").cloned().unwrap_or_default();
                 if !is_self_closing {
                     if let Some(close_rel) = text[gt_idx + 1..].find("</spawn_worker>") {
@@ -967,6 +972,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         if !task.trim().is_empty() {
                             requests.push(WorkerContextRequest::SpawnWorker {
                                 name,
+                                role,
                                 read_files,
                                 write_files,
                                 verify_cmd,
@@ -980,6 +986,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 if !task.trim().is_empty() {
                     requests.push(WorkerContextRequest::SpawnWorker {
                         name,
+                        role,
                         read_files,
                         write_files,
                         verify_cmd,

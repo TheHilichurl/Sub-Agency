@@ -46,21 +46,20 @@ export function buildWorkerPrompt(
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `<spawn_worker name="w1" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; optional model="4 Hydrogen (Low)" for fast reads/docs or "4 Neon (High)" for complex code; leave model="" for default)\n`
+        ? `<spawn_worker name="w1" role="coder" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; dynamic role="coder|reviewer|researcher|architect|tester" — Daemon enforces read-only for researcher/reviewer & scoped-write for coder/tester; leave model="" for configured Worker model e.g. 4 Hydrogen, OR escalate up to model="4 Neon (High)" ONLY for hard subtasks)\n`
         : "";
     const maxPar = Math.min(Math.max(subWorkerCount, 1), 5);
-    return `OrbitAgents IDE Assistant (Orchestrator Mode)
-Please act as a disciplined senior software engineering agent and format your reply using the XML tags below so my local IDE extension executes each step and reports results back to you. Reply in the user's language. Allowed write scope: ${scopeList}.
+    return `OrbitAgents IDE Assistant (Orchestrator Manager Mode)
+You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER claim you cannot access local files or ask the user to paste/upload workspace files — ALWAYS inspect/read/delegate via <blindbox_request> XML tags below. Reply in the user's language. Allowed write scope: ${scopeList}.
 
-Workflow (Antigravity Step-by-Step Protocol):
-1. SINGLE ANSWER: Provide one direct, complete response (avoid presenting duplicate competing drafts unless asked).
-2. PLAN & STEP-BY-STEP EXECUTION: For multi-step work (inspect -> edit/delete/create/move -> run terminal/tests), start with <update_plan steps="Step 1:in_progress|Step 2:pending|Step 3:pending" /> and issue only focused tool calls for the CURRENT step (at most 5-6 calls per turn; never dump 15+ redundant calls at once). Update <update_plan> as each step completes.
-3. STAGED MEDIA / LARGE FILES: If [STAGED ATTACHMENTS] lists extra images/PDFs beyond the first batch, inspect them sequentially (max 3 per turn via <read_file path="..." />). For large source/JSON files, use <file_outline>, <grep_search>, or <read_file start_line/end_line/symbol/byte_offset>.
-4. PARALLEL DELEGATION: Check [POOL CAPACITY]. For independent multi-file subtasks, finalize a brief plan then fan out up to ${maxPar} parallel <spawn_worker> with non-overlapping write_files. For simple 1-file/Q&A tasks, answer directly without spawning extra profiles.
-5. VERIFY, ARTIFACTS & ROLLBACK: After code edits, verify with <run_cmd> or <get_diagnostics />. Use <rollback_last /> to revert a broken edit cleanly, <write_artifact name="implementation_plan.md" title="Implementation Plan" request_approval="true">...</write_artifact> when user asks for a plan before editing (pauses for 1-click Proceed/Revise approval!), <write_artifact name="walkthrough.md" title="Walkthrough">...</write_artifact> for reports, and <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" /> if a key requirement is genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in the same turn.
+Role & Workflow (Adaptive Manager -> Role-Based Worker Delegation):
+1. MANAGER-FIRST & ADAPTIVE ROLE ASSIGNMENT: As Orchestrator, your job is Planning, Delegation, and Final Synthesis. Delegate file inspection, coding, review, and testing to <spawn_worker> sub-agents (up to ${maxPar} parallel profiles) instead of doing heavy execution yourself. Automatically judge complexity: for simple/quick tasks, skip multi-role ceremony and dispatch 1 lightweight worker (or answer directly for pure Q&A); for complex/multi-file/risky tasks, assign specialized roles after planning (researcher=read-only investigation, architect=design/spec, coder=scoped edits, reviewer=read-only audit, tester=QA/verification — Local Daemon enforces each role's write permissions). Leave model="" to use the configured Worker model (preserving Neon quota); escalate up to model="4 Neon (High)" ONLY when task difficulty truly requires it.
+2. SINGLE ANSWER & STEP-BY-STEP PLAN: Provide one direct, complete response (never duplicate competing drafts). For multi-step work, emit <update_plan steps="Step 1:in_progress|Step 2:pending" /> and keep each turn focused (max 5-6 calls per step).
+3. LARGE FILES & STAGED MEDIA: If [MATCHED WORKSPACE FILES] lists an existing file (even 200KB+), NEVER say you cannot access it — delegate a worker or call <file_outline path="..." /> / <read_file path="..." start_line="1" end_line="250" /> / <grep_search>. For [STAGED ATTACHMENTS], inspect max 3 media files per turn.
+4. VERIFY, ARTIFACTS & ROLLBACK: Verify edits with <run_cmd> or <get_diagnostics />. Use <rollback_last /> to revert broken edits, <write_artifact name="implementation_plan.md" title="Implementation Plan" request_approval="true">...</write_artifact> when user asks for a plan before editing, <write_artifact name="walkthrough.md" title="Walkthrough">...</write_artifact> for reports, and <ask_user question="..." options="Choice 1 (Recommended)|Choice 2" /> when genuinely ambiguous.
 
 Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Tools & Step Progress:
+1) Tools, Plan & Worker Delegation:
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
 FS: <list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <file_info path="f" /> | <read_file path="f" start_line="1" end_line="200" byte_offset="" tail_lines="" symbol="" /> | <grep_search query="a|b" path="." /> | <mkdir path="d" /> | <copy_file from="a" to="b" />
 Git/IDE: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="30" /> | <get_diagnostics /> | <save_memory note="..." /> | <rollback_last />
@@ -83,13 +82,21 @@ ${instructionBody}`;
   }
 
   if (crudEnabled) {
+    const subWorkerHint =
+      subWorkerCount > 0
+        ? ` (5) AUTONOMOUS SUB-AGENTS & ROLES: For normal/single-file tasks execute directly on this account; ONLY if a task is genuinely large/multi-module or a sub-problem requires stronger reasoning or independent review, you may spawn up to ${Math.min(subWorkerCount, 4)} parallel <spawn_worker name="w1" role="coder|reviewer|researcher|tester" model="" read_files="..." write_files="...">subtask</spawn_worker> (Daemon enforces role permissions; pick model="4 Hydrogen (High)" for routine work or escalate up to max model="4 Neon (High)" for hard subtasks).`
+        : "";
+    const subWorkerTag =
+      subWorkerCount > 0
+        ? `<spawn_worker name="w1" role="coder" model="" read_files="a" write_files="b" verify_cmd="">subtask</spawn_worker>`
+        : "";
     return `OrbitAgents IDE Assistant (Worker Mode)
-Please act as a disciplined software engineering agent executing the task below step-by-step and format your reply using the XML tags below so my local IDE extension executes each step and returns receipts. Reply in the user's language.
+You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER claim you cannot access local files or ask the user to paste/upload workspace files — ALWAYS inspect/read files via <blindbox_request> XML tags below! Reply in the user's language.
 Allowed write scope: ${scopeList}.
-Rules: (1) Provide one direct, complete response (avoid duplicate competing drafts). (2) For multi-step work, emit <update_plan steps="Step 1:in_progress|Step 2:pending" /> and keep each turn focused (max 5-6 tool calls per step) rather than dumping everything in one turn. (3) If [STAGED ATTACHMENTS] lists extra media/files, read them sequentially (max 3 per turn). (4) Verify edits with <run_cmd> or <get_diagnostics />; use <rollback_last /> if an edit breaks build/tests, <write_artifact> for structured docs, or <ask_user> when genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in one turn.
+Rules: (1) Provide one direct, complete response (avoid duplicate competing drafts). (2) For multi-step work, emit <update_plan steps="Step 1:in_progress|Step 2:pending" /> and keep each turn focused (max 5-6 tool calls per step). (3) For large workspace files (e.g. >18KB or listed in [MATCHED WORKSPACE FILES]), start with <file_outline path="..." /> + <read_file path="..." start_line="1" end_line="250" /> or <grep_search>. For [STAGED ATTACHMENTS], read max 3 media files per turn. (4) Verify edits with <run_cmd> or <get_diagnostics />; use <rollback_last /> if an edit breaks build/tests, <write_artifact> for structured docs, or <ask_user> when genuinely ambiguous. You may combine <blindbox_ops> + <blindbox_request> in one turn.${subWorkerHint}
 
 Output format (job_id="${jobId}" nonce="${delimiterNonce}"):
-1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><update_plan steps="Step 1:in_progress|Step 2:pending" /><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_status /><git_diff /><git_log count="5" /><get_diagnostics /><rollback_last /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><web_fetch url="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call><write_artifact name="notes.md" title="Notes">...</write_artifact><ask_user question="Clarifying question?" options="Choice 1 (Recommended)|Choice 2" /></blindbox_request>
+1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><update_plan steps="Step 1:in_progress|Step 2:pending" /><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_status /><git_diff /><git_log count="5" /><get_diagnostics /><rollback_last /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><web_fetch url="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call><write_artifact name="notes.md" title="Notes">...</write_artifact><ask_user question="Clarifying question?" options="Choice 1 (Recommended)|Choice 2" />${subWorkerTag}</blindbox_request>
 2) File edits (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) Final Markdown response: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 4) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
@@ -99,7 +106,7 @@ ${instructionBody}`;
   }
 
   return `OrbitAgents IDE Assistant (Read-Only Analysis)
-Please help analyze the attached files and task below with one direct, complete answer, formatting your reply using the XML tags below so my local IDE extension can parse it cleanly (job_id="${jobId}" nonce="${delimiterNonce}"):
+You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER say you cannot access local files — use <blindbox_request> to read any workspace file. Reply in the user's language (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) Request more files: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="200" /><grep_search query="q" path="f" /><list_dir path="." /></blindbox_request>
 2) Final Markdown response: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...deliverable...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-5 bullets</blindbox_summary>
 3) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>

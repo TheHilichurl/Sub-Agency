@@ -221,6 +221,7 @@ struct QueuedJobMeta {
     session_key: Option<String>,
     is_orchestrator: bool,
     model_override: Option<String>,
+    spawn_depth: u8,
     sub_applied_files: Vec<String>,
 }
 
@@ -1069,8 +1070,9 @@ impl Broker {
                             .model_override
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                            .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s))
                             .map(str::to_string),
+                        spawn_depth: spec.spawn_depth,
                         sub_applied_files: Vec::new(),
                     },
                 );
@@ -2004,7 +2006,7 @@ impl Broker {
                                 meta.context_dir,
                             ));
                         } else {
-                            let avail_subs = if meta.is_orchestrator {
+                            let avail_subs = if meta.spawn_depth < 2 {
                                 total_enabled_slots.saturating_sub(guard.pinned_sessions.len().max(1))
                             } else {
                                 0
@@ -2211,16 +2213,18 @@ impl Broker {
                     }
                 }
                 let followup_prompt = format!(
-                    "[NEW USER MESSAGE — PERSISTENT ORCHESTRATOR SESSION]\n\
+                    "[NEW USER MESSAGE — PERSISTENT IDE AGENT SESSION]\n\
                      Continue inside this SAME conversation (you already hold full context of previous turns).\n\
+                     IMPORTANT: You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER say you cannot access local files or ask the user to paste file contents — ALWAYS use <blindbox_request> below!\n\
                      MANDATORY OUTPUT TAGS for this turn: job_id=\"{jid}\", nonce=\"{delimiter_nonce}\"\n\
-                     - Need to inspect files, run terminal commands, or delegate parallel subtasks to other Chrome workers? Output:\n\
+                     - Need to inspect files, run terminal commands, or delegate parallel role-based subtasks to other Chrome workers? Output:\n\
                        <blindbox_request job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
                          <list_dir path=\".\" />\n\
-                         <read_file path=\"...\" />\n\
+                         <file_outline path=\"...\" />\n\
+                         <read_file path=\"...\" start_line=\"1\" end_line=\"250\" />\n\
                          <grep_search query=\"...\" />\n\
                          <run_cmd cmd=\"...\" />\n\
-                         <spawn_worker name=\"w1\" read_files=\"...\" write_files=\"...\" verify_cmd=\"\">Detailed subtask</spawn_worker>\n\
+                         <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|tester\" model=\"\" read_files=\"...\" write_files=\"...\" verify_cmd=\"\">Detailed subtask</spawn_worker>\n\
                        </blindbox_request>\n\
                      - Ready to apply file changes directly? Output <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{delimiter_nonce}\">...</blindbox_summary>.\n\
                      - Ready to answer the user? Output full clean Markdown inside <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_out> + <blindbox_summary nonce=\"{delimiter_nonce}\">...</blindbox_summary>.\n\n\
@@ -2669,11 +2673,12 @@ impl Broker {
                             }
 
                             // Execute any <spawn_worker> sub-tasks in parallel across OTHER Chrome accounts!
-                            let spawn_reqs: Vec<(String, Vec<String>, Vec<String>, Option<String>, Option<String>, String)> =
+                            let spawn_reqs: Vec<(String, Option<String>, Vec<String>, Vec<String>, Option<String>, Option<String>, String)> =
                                 reqs.iter()
                                     .filter_map(|r| match r {
                                         crud::WorkerContextRequest::SpawnWorker {
                                             name,
+                                            role,
                                             read_files,
                                             write_files,
                                             verify_cmd,
@@ -2681,6 +2686,7 @@ impl Broker {
                                             task,
                                         } => Some((
                                             name.clone(),
+                                            role.clone(),
                                             read_files.clone(),
                                             write_files.clone(),
                                             verify_cmd.clone(),
@@ -2691,21 +2697,50 @@ impl Broker {
                                     })
                                     .collect();
 
-                            if !spawn_reqs.is_empty() {
+                            if !spawn_reqs.is_empty() && meta.spawn_depth < 2 {
                                 let default_wm = sys_cfg.effective_worker_model();
+                                let mut prepared_subs: Vec<(String, String, String, DispatchTaskSpec)> =
+                                    Vec::with_capacity(spawn_reqs.len());
+                                for (wname, wrole, read_files, write_files, verify_cmd, req_model, task) in spawn_reqs {
+                                    let (norm_role, scoped_writes, role_banner) =
+                                        enforce_subworker_role_permissions(wrole.as_deref(), write_files);
+                                    let capped_model =
+                                        cap_subworker_model(req_model.as_deref(), &sys_cfg);
+                                    let display_m = capped_model
+                                        .clone()
+                                        .unwrap_or_else(|| default_wm.clone());
+                                    let scoped_task = format!("{role_banner}\n{task}");
+                                    let spec = DispatchTaskSpec {
+                                        base: DispatchTaskInput {
+                                            role: "coder".to_string(),
+                                            instruction: scoped_task,
+                                            read_files,
+                                            write_files: scoped_writes,
+                                            priority: Some(20),
+                                        },
+                                        apply_mode: Some(ApplyMode::Auto),
+                                        verify_cmd,
+                                        auto_release_lock: Some(true),
+                                        session_key: None,
+                                        is_orchestrator: false,
+                                        model_override: capped_model,
+                                        spawn_depth: meta.spawn_depth.saturating_add(1),
+                                    };
+                                    prepared_subs.push((wname, norm_role, display_m, spec));
+                                }
+                                let sub_summary = prepared_subs
+                                    .iter()
+                                    .map(|(n, r, m, _)| format!("{n} [{r} · {m}]"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
                                 let _ = self.events_tx.send(BrokerEvent::JobProgress {
                                     job_id: job_id.to_string(),
                                     session_id: meta.session_id.clone(),
                                     stage: "subworkers_dispatched".into(),
                                     detail: format!(
-                                        "Delegated {} parallel sub-worker(s) [{}]: {}",
-                                        spawn_reqs.len(),
-                                        default_wm,
-                                        spawn_reqs
-                                            .iter()
-                                            .map(|s| s.0.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
+                                        "Delegated {} parallel sub-worker(s): {}",
+                                        prepared_subs.len(),
+                                        sub_summary
                                     ),
                                 });
                                 // Keep Lead Orchestrator's heartbeat fresh while sub-workers execute
@@ -2716,27 +2751,9 @@ impl Broker {
                                     }
                                 }
                                 let sub_names: Vec<String> =
-                                    spawn_reqs.iter().map(|s| s.0.clone()).collect();
-                                let sub_specs: Vec<DispatchTaskSpec> = spawn_reqs
-                                    .into_iter()
-                                    .map(|(_, read_files, write_files, verify_cmd, model, task)| {
-                                        DispatchTaskSpec {
-                                            base: DispatchTaskInput {
-                                                role: "coder".to_string(),
-                                                instruction: task,
-                                                read_files,
-                                                write_files,
-                                                priority: Some(20),
-                                            },
-                                            apply_mode: Some(ApplyMode::Auto),
-                                            verify_cmd,
-                                            auto_release_lock: Some(true),
-                                            session_key: None,
-                                            is_orchestrator: false,
-                                            model_override: model,
-                                        }
-                                    })
-                                    .collect();
+                                    prepared_subs.iter().map(|s| format!("{} ({})", s.0, s.1)).collect();
+                                let sub_specs: Vec<DispatchTaskSpec> =
+                                    prepared_subs.into_iter().map(|s| s.3).collect();
 
                                 let broker_sub = Arc::clone(self);
                                 let sub_ws = Some(meta.workspace_root.clone());
@@ -3091,6 +3108,62 @@ impl Broker {
                     }
                 } else {
                     verify_status = Some("STAGED_PENDING_APPLY".to_string());
+                }
+            }
+        }
+
+        // Anti-Refusal Auto-Nudge: if Gemini mistakenly claims "I cannot access local files / please paste the file"
+        // on Turn 0 without calling ANY local tool, automatically nudge it ONCE with root workspace files + tool syntax!
+        if override_artifact.is_none()
+            && looks_like_local_file_access_refusal(&artifact_str)
+        {
+            let nudge_meta = {
+                let guard = self.state.lock().await;
+                guard.job_meta.get(job_id).cloned()
+            };
+            if let Some(meta) = nudge_meta {
+                if meta.tool_turns == 0 {
+                    let next_nonce = format!("bbx_{:08x}", rand::random::<u32>());
+                    let tree_hint = crud::scan_workspace(&meta.workspace_root, 2, 40)
+                        .get("tree_text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                        job_id: job_id.to_string(),
+                        session_id: meta.session_id.clone(),
+                        stage: "tool_exec".into(),
+                        detail: "Auto-nudging AI to use local workspace tools...".into(),
+                    });
+                    let nudge_prompt = format!(
+                        "[SYSTEM CORRECTION — LOCAL WORKSPACE BRIDGE IS ACTIVE]\n\
+                         Do NOT say you cannot access local files or ask the user to paste them! You HAVE direct local file access through this bridge.\n\
+                         Workspace root files:\n{tree_hint}\n\n\
+                         Immediately inspect the requested file(s) using <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\">\n\
+                         <file_outline path=\"...\" />\n\
+                         <read_file path=\"...\" start_line=\"1\" end_line=\"250\" />\n\
+                         </blindbox_request> (or delegate via <spawn_worker>)."
+                    );
+                    {
+                        let mut guard = self.state.lock().await;
+                        if let Some(m) = guard.job_meta.get_mut(job_id) {
+                            m.tool_turns = 1;
+                        }
+                        if let Some(job) = guard.jobs.get_mut(job_id) {
+                            job.tool_turns = job.tool_turns.saturating_add(1);
+                            job.delimiter_nonce = next_nonce.clone();
+                            job.updated_at = Utc::now();
+                            let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                        }
+                    }
+                    if self
+                        .transport
+                        .send_followup_prompt(slot_id, job_id, &nudge_prompt, &next_nonce, 1)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -4283,4 +4356,126 @@ fn normalize_model_family(raw: &str) -> String {
             .trim()
             .to_string()
     }
+}
+
+/// Hard RBAC enforcement for role-specialized sub-workers spawned dynamically by Orchestrator/Lead.
+fn enforce_subworker_role_permissions(
+    role_raw: Option<&str>,
+    write_files: Vec<String>,
+) -> (String, Vec<String>, String) {
+    let lower = role_raw.unwrap_or("coder").trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "reviewer" | "audit" | "auditor" => (
+            "reviewer".to_string(),
+            Vec::new(),
+            "[ASSIGNED ROLE: REVIEWER — READ-ONLY AUDIT (write permissions revoked by Local Daemon; inspect code/diffs & report concrete issues, risks, and fixes)]".to_string(),
+        ),
+        "researcher" | "analyst" | "investigator" | "explorer" => (
+            "researcher".to_string(),
+            Vec::new(),
+            "[ASSIGNED ROLE: RESEARCHER — READ-ONLY INVESTIGATION (write permissions revoked by Local Daemon; trace files, symbols, and root causes with exact line citations)]".to_string(),
+        ),
+        "architect" | "planner" => {
+            let docs_only: Vec<String> = write_files
+                .into_iter()
+                .filter(|p| {
+                    let lp = p.to_ascii_lowercase();
+                    lp.ends_with(".md") || lp.starts_with("docs/") || lp.contains("/docs/")
+                })
+                .collect();
+            (
+                "architect".to_string(),
+                docs_only,
+                "[ASSIGNED ROLE: ARCHITECT — DESIGN & SPEC (code mutations restricted; produce crisp architecture/specs/interfaces)]".to_string(),
+            )
+        }
+        "tester" | "qa" | "verifier" | "debugger" => (
+            if lower == "debugger" {
+                "debugger".to_string()
+            } else {
+                "tester".to_string()
+            },
+            write_files,
+            "[ASSIGNED ROLE: TESTER / VERIFIER — Reproduce issues, run tests/diagnostics via <run_cmd>, and verify fixes cleanly]".to_string(),
+        ),
+        _ => (
+            "coder".to_string(),
+            write_files,
+            "[ASSIGNED ROLE: CODER — SCOPED IMPLEMENTATION (apply clean minimal edits strictly inside your assigned write_files and verify)]".to_string(),
+        ),
+    }
+}
+
+/// Caps sub-worker model escalation at `4 Neon (High)` max (unless user explicitly set worker_model = 4 Carbon),
+/// and returns None when omitted so Broker strictly uses `sys_cfg.effective_worker_model()` (e.g. 4 Hydrogen High).
+fn cap_subworker_model(
+    requested: Option<&str>,
+    sys_cfg: &crate::config::SystemConfig,
+) -> Option<String> {
+    let raw = requested?.trim();
+    if crate::config::SystemConfig::is_follow_policy_value(raw) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if crate::config::SystemConfig::is_auto_tier_model(raw) {
+        return Some("Auto".to_string());
+    }
+    if lower.contains("carbon") && !sys_cfg.worker_model.to_ascii_lowercase().contains("carbon") {
+        // Hard escalation ceiling for sub-agents: max 4 Neon (High)
+        return Some(crate::config::SystemConfig::format_model_with_effort(
+            "4 Neon",
+            "High",
+            sys_cfg.gemini_session_mode,
+        ));
+    }
+    if lower.contains("neon") || lower.contains("hydrogen") || lower.contains("carbon") {
+        let effort = if lower.contains("low") {
+            "Low"
+        } else if lower.contains("medium") || lower.contains("med") {
+            "Medium"
+        } else if lower.contains("high") {
+            "High"
+        } else {
+            sys_cfg.worker_effort.as_str()
+        };
+        let base = if lower.contains("hydrogen") {
+            "4 Hydrogen"
+        } else if lower.contains("carbon") {
+            "4 Carbon"
+        } else {
+            "4 Neon"
+        };
+        return Some(crate::config::SystemConfig::format_model_with_effort(
+            base,
+            effort,
+            sys_cfg.gemini_session_mode,
+        ));
+    }
+    None
+}
+
+/// Detects vanilla chatbot refusals where Gemini forgot it has OrbitAgents local file tools.
+fn looks_like_local_file_access_refusal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.len() > 2600 {
+        return false;
+    }
+    let patterns = [
+        "không thể trực tiếp truy cập vào tệp",
+        "không thể truy cập vào tệp",
+        "không thể truy cập trực tiếp vào tệp",
+        "không thể đọc tệp trực tiếp",
+        "không có quyền truy cập vào tệp",
+        "hãy dán trực tiếp nội dung",
+        "vui lòng dán nội dung",
+        "tải tệp lên vào khung chat",
+        "cannot directly access",
+        "can't directly access",
+        "cannot access files on your",
+        "don't have access to your local",
+        "do not have access to your local",
+        "please paste the contents of",
+        "upload the file directly",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
 }

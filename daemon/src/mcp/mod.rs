@@ -1014,6 +1014,7 @@ async fn dispatch_tool_call(
                     session_key: a.session_key,
                     is_orchestrator: a.is_orchestrator,
                     model_override: a.model,
+                    spawn_depth: 0,
                 })
                 .collect();
 

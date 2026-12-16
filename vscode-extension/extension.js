@@ -938,7 +938,8 @@ class OrbitChatSession {
       const activeHeader =
         activeRel && !activeRel.startsWith("..") ? `[ACTIVE FILE]: ${activeRel}\n` : "";
 
-      if (isOrches && this._turnCount === 0) {
+      // ALWAYS scan workspace on Turn 0 (both Orchestrator AND Direct models) so AI always sees exact project paths!
+      if (this._turnCount === 0) {
         this._post({ type: "busyProgress", stage: "scan", detail: "Scanning workspace..." });
         try {
           const scan = await callOrbitPipe(
@@ -952,56 +953,114 @@ class OrbitChatSession {
             fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
           }
         } catch {}
-      } else if (this._turnCount === 0 && activeHeader) {
+      } else if (activeHeader) {
         fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
       }
 
       this._post({
         type: "busyProgress",
         stage: "dispatch",
-        detail: isOrches ? "Dispatching to Lead Orchestrator..." : "Running Single Chrome agent...",
+        detail: isOrches ? "Dispatching to Lead Orchestrator..." : "Running Chrome agent (Round-Robin)...",
       });
 
-      // Smart Turn-1 Auto-Preload (Pass-by-Reference): when the user explicitly names small workspace
-      // text files (<= 18 KB, max 3) and didn't attach files manually, preload them on Turn 1 to save a round-trip!
+      // Smart Mentioned-File Resolver (ALL turns, ANY file size, root + depth <= 3):
+      // - Small text files (<= 18 KB) are auto-preloaded into read_files (saves a full round-trip).
+      // - Large text files (> 18 KB, e.g. modskin.lua 283 KB) are announced in [MATCHED WORKSPACE FILES]
+      //   with exact canonical relative path, size & line count so AI NEVER says "cannot access local file"!
       const autoReadFiles = [];
-      if (this._turnCount === 0 && attachedNow.length === 0) {
+      const largeMatchedHints = [];
+      {
         const wsRoot = getWorkspaceRoot();
         const binExts = new Set([
           ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".tar", ".gz",
           ".7z", ".exe", ".dll", ".pdb", ".so", ".dylib", ".wasm", ".mp3", ".mp4", ".wav", ".mov",
           ".docx", ".xlsx", ".pptx", ".lock",
         ]);
-        const tryAddAutoRel = (relPath) => {
-          if (autoReadFiles.length >= 3) return;
+        const ignoreDirs = new Set([".git", "node_modules", "target", "dist", "agent-workspace", ".blindbox", "build", ".next"]);
+        const wsFiles = [];
+        const walkWs = (dir, relBase, depth) => {
+          if (depth > 3 || wsFiles.length >= 400) return;
+          let ents;
+          try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+          for (const ent of ents) {
+            if (wsFiles.length >= 400) break;
+            if (ent.isDirectory()) {
+              if (!ignoreDirs.has(ent.name)) walkWs(path.join(dir, ent.name), relBase ? `${relBase}/${ent.name}` : ent.name, depth + 1);
+            } else if (ent.isFile()) {
+              wsFiles.push(relBase ? `${relBase}/${ent.name}` : ent.name);
+            }
+          }
+        };
+        walkWs(wsRoot, "", 0);
+
+        const seenMatched = new Set();
+        const registerMatch = (relPath) => {
           const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
           if (!norm || norm.startsWith("..") || norm.startsWith(".git/") || /(^|\/)\.env(\.|$)/i.test(norm)) return;
-          if (autoReadFiles.includes(norm)) return;
+          if (seenMatched.has(norm)) return;
           const abs = path.join(wsRoot, norm);
           try {
             if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return;
             const st = fs.statSync(abs);
-            if (st.size === 0 || st.size > 18 * 1024) return;
             const ext = path.extname(abs).toLowerCase();
             if (binExts.has(ext)) return;
-            autoReadFiles.push(norm);
+            seenMatched.add(norm);
+            if (this._turnCount === 0 && attachedNow.length === 0 && st.size > 0 && st.size <= 18 * 1024 && autoReadFiles.length < 3) {
+              autoReadFiles.push(norm);
+            } else if (largeMatchedHints.length < 6) {
+              const kb = Math.max(1, Math.round(st.size / 1024));
+              let lineNote = "";
+              if (st.size <= 2 * 1024 * 1024) {
+                try {
+                  const buf = fs.readFileSync(abs);
+                  let nl = 1;
+                  for (let i = 0; i < buf.length; i++) if (buf[i] === 10) nl++;
+                  lineNote = `, ~${nl} lines`;
+                } catch {}
+              }
+              largeMatchedHints.push(
+                `- ${norm} (EXISTS in workspace: ${kb} KB${lineNote}) -> use <file_outline path="${norm}" /> or <read_file path="${norm}" start_line="1" end_line="250" />`
+              );
+            }
           } catch {}
         };
+
+        const promptLow = prompt.toLowerCase();
+        // 1) Explicit filename tokens (e.g. modskin.lua, src/foo.ts)
         const fileTokenRe = /\b([a-zA-Z0-9_.\-\/\\]+\.[a-zA-Z0-9]{1,8})\b/g;
         let fm;
-        while ((fm = fileTokenRe.exec(prompt)) !== null && autoReadFiles.length < 3) {
+        while ((fm = fileTokenRe.exec(prompt)) !== null && seenMatched.size < 6) {
           const cand = fm[1].replace(/\\/g, "/");
+          const candLow = cand.toLowerCase();
           if (fs.existsSync(path.join(wsRoot, cand))) {
-            tryAddAutoRel(cand);
+            registerMatch(cand);
+          } else {
+            const hit = wsFiles.find((f) => f.toLowerCase() === candLow || f.toLowerCase().endsWith("/" + candLow));
+            if (hit) registerMatch(hit);
+          }
+        }
+        // 2) Case-insensitive root/basename fuzzy match (e.g. user writes "file modskin" or "JanusMonitorBot")
+        if (seenMatched.size < 4) {
+          for (const f of wsFiles) {
+            if (seenMatched.size >= 6) break;
+            const base = path.basename(f).toLowerCase();
+            const stem = base.replace(/\.[^.]+$/, "");
+            if (base.length >= 4 && promptLow.includes(base)) {
+              registerMatch(f);
+            } else if (stem.length >= 5 && new RegExp(`\\b${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(prompt)) {
+              registerMatch(f);
+            }
           }
         }
         if (
           activeRel &&
           !activeRel.startsWith("..") &&
-          autoReadFiles.length < 3 &&
           /(this file|current file|file này|tệp này|file hiện tại|đoạn code|active file)/i.test(prompt)
         ) {
-          tryAddAutoRel(activeRel);
+          registerMatch(activeRel);
+        }
+        if (largeMatchedHints.length > 0) {
+          fullTask = `${fullTask}\n\n[MATCHED WORKSPACE FILES — ACCESSIBLE DIRECTLY VIA <blindbox_request>]\n${largeMatchedHints.join("\n")}`;
         }
       }
 
@@ -2807,7 +2866,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.6.2${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.6.3${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2842,7 +2901,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.2</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.6.3</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -2987,33 +3046,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
           </button>
 
-          <!-- Agent Mode: Orchestrator / Single -->
-          <div class="pop-anchor">
-            <button id="agentModeBtn" class="pill-trigger" title="Execution Mode">
-              <span id="agentModeLabel">Orchestrator</span>
-              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
-            </button>
-            <div id="agentModePop" class="popover">
-              <button class="pop-item selected" data-agent-mode="orchestrator">
-                <div class="pop-item-stack"><span>Orchestrator</span><span class="pop-item-sub">Lead + parallel workers</span></div>
-                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
-              </button>
-              <button class="pop-item" data-agent-mode="single">
-                <div class="pop-item-stack"><span>Single</span><span class="pop-item-sub">1 Chrome account</span></div>
-                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
-              </button>
-              <div class="more-sep"></div>
-              <button class="pop-item" id="popOpenOrchSettings">
-                <div class="pop-item-stack"><span>Orchestrator Settings…</span><span id="popOrchHint" class="pop-item-sub">Lead: 4 Neon · Worker: 4 Hydrogen</span></div>
-              </button>
-            </div>
-          </div>
-
-          <button id="orchQuickBtn" class="tool-btn" title="Orchestrator &amp; Per-Profile Model Settings">
-            <svg viewBox="0 0 24 24" style="width:13.5px;height:13.5px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          </button>
-
-          <!-- Session Mode: Chat / Task (placed right next to Agent Mode) -->
+          <!-- Session Mode: Chat / Task -->
           <div class="pop-anchor">
             <button id="sessionModeBtn" class="pill-trigger" title="Gemini Mode">
               <span id="sessionModeLabel">Chat</span>
@@ -3031,11 +3064,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             </div>
           </div>
 
-          <!-- Antigravity-Style Model Picker (strictly WITHOUT Effort merged in!) -->
+          <!-- Unified Antigravity-Style Model Picker (Orchestrator merged in + direct Fallback toggle!) -->
           <div class="pop-anchor">
-            <button id="modelBtn" class="pill-trigger model-trigger" title="Select Model">
+            <button id="modelBtn" class="pill-trigger model-trigger" title="Select Model or Orchestrator">
               <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-              <span id="modelLabel">4 Neon</span>
+              <span id="modelLabel">Orchestrator</span>
               <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
             </button>
             <div id="modelPop" class="popover model-popover">
@@ -3045,7 +3078,18 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
                 </button>
               </div>
-              <button class="pop-item selected" data-model="4 Neon">
+              <button class="pop-item selected" data-model="Orchestrator">
+                <div class="pop-item-stack">
+                  <div class="pop-item-left">
+                    <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+                    <span>Orchestrator</span>
+                    <span class="pop-tag">Multi</span>
+                  </div>
+                  <span id="popOrchHint" class="pop-item-sub">Lead: 4 Neon High · Worker: 4 Hydrogen High</span>
+                </div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" data-model="4 Neon">
                 <div class="pop-item-left">
                   <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
                   <span>Gemini 4 Neon</span>
@@ -3076,6 +3120,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
                 </div>
                 <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
               </button>
+              <div class="more-sep"></div>
+              <button class="pop-item" id="popToggleFallback">
+                <div class="pop-item-stack">
+                  <span>Auto-Fallback</span>
+                  <span class="pop-item-sub">Pro → Hydrogen → Auto</span>
+                </div>
+                <span id="popFallbackPill" class="menu-pill">ON</span>
+              </button>
+              <button class="pop-item" id="popOpenOrchSettings">
+                <div class="pop-item-stack"><span>Configure Orchestrator &amp; Profiles…</span></div>
+              </button>
               <div class="pop-foot">
                 <span>Model Quota</span>
                 <span id="popQuotaNote">--%</span>
@@ -3083,7 +3138,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             </div>
           </div>
 
-          <!-- Separate Effort Pill (never merged into Model!) -->
+          <!-- Separate Effort Pill (shown only for Direct 4 Neon / 4 Hydrogen) -->
           <div class="pop-anchor" id="effortAnchor">
             <button id="effortBtn" class="pill-trigger" title="Thinking Effort">
               <span id="effortLabel">Med</span>
@@ -3104,6 +3159,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               </button>
             </div>
           </div>
+
+          <!-- Compact 1-click Auto-Fallback pill + Orchestrator Settings shortcut right in Composer -->
+          <button id="fallbackQuickBtn" class="pill-trigger" title="Auto-Fallback (Pro → Hydrogen → Auto): ON — click to toggle">
+            <span id="fallbackQuickLabel">Fallback</span>
+          </button>
+          <button id="orchQuickBtn" class="tool-btn" title="Orchestrator &amp; Per-Profile Model Settings">
+            <svg viewBox="0 0 24 24" style="width:13.5px;height:13.5px;"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </button>
         </div>
 
         <button id="actionBtn" class="action-btn" title="Send (Enter)">
@@ -3177,9 +3240,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let isBusy = false;
   let liveTimelineEl = null;
 
-  const agentModeBtn = document.getElementById("agentModeBtn");
-  const agentModePop = document.getElementById("agentModePop");
-  const agentModeLabel = document.getElementById("agentModeLabel");
   const sessionModeBtn = document.getElementById("sessionModeBtn");
   const sessionModePop = document.getElementById("sessionModePop");
   const sessionModeLabel = document.getElementById("sessionModeLabel");
@@ -3191,9 +3251,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const effortBtn = document.getElementById("effortBtn");
   const effortPop = document.getElementById("effortPop");
   const effortLabel = document.getElementById("effortLabel");
+  const fallbackQuickBtn = document.getElementById("fallbackQuickBtn");
+  const fallbackQuickLabel = document.getElementById("fallbackQuickLabel");
+  const popToggleFallback = document.getElementById("popToggleFallback");
+  const popFallbackPill = document.getElementById("popFallbackPill");
 
   const ALL_POPS = [
-    [agentModeBtn, agentModePop],
     [sessionModeBtn, sessionModePop],
     [modelBtn, modelPop],
     [effortBtn, effortPop],
@@ -3246,11 +3309,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   });
 
   function syncControlLabels() {
-    agentModeLabel.textContent = agentMode === "single" ? "Single" : "Orchestrator";
-    agentModePop.querySelectorAll("[data-agent-mode]").forEach((el) => {
-      el.classList.toggle("selected", el.getAttribute("data-agent-mode") === agentMode);
-    });
-
     sessionModeLabel.textContent = sessionMode === "task" ? "Task" : "Chat";
     sessionModePop.querySelectorAll("[data-session-mode]").forEach((el) => {
       el.classList.toggle("selected", el.getAttribute("data-session-mode") === sessionMode);
@@ -3260,12 +3318,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       selectedModel = "4 Neon";
     }
     carbonModelOpt.style.display = sessionMode === "task" ? "none" : "flex";
-    modelLabel.textContent = selectedModel;
+    const activePickerValue = agentMode === "orchestrator" ? "Orchestrator" : selectedModel;
+    modelLabel.textContent = activePickerValue;
     modelPop.querySelectorAll("[data-model]").forEach((el) => {
-      el.classList.toggle("selected", el.getAttribute("data-model") === selectedModel);
+      el.classList.toggle("selected", el.getAttribute("data-model") === activePickerValue);
     });
 
-    const hideEffort = sessionMode === "task" || selectedModel === "4 Carbon" || selectedModel === "Auto";
+    const hideEffort =
+      agentMode === "orchestrator" ||
+      sessionMode === "task" ||
+      selectedModel === "4 Carbon" ||
+      selectedModel === "Auto";
     effortAnchor.style.display = hideEffort ? "none" : "inline-flex";
     effortLabel.textContent = selectedEffort === "Medium" ? "Med" : selectedEffort;
     effortPop.querySelectorAll("[data-effort]").forEach((el) => {
@@ -3276,21 +3339,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   function pushModelConfig() {
     modelSyncLockUntil = Date.now() + 2800;
     syncControlLabels();
+    syncOrchSummaryBadges();
     if (lastCaps) renderModelQuota(lastCaps);
     const payload = {
       type: "setModelDirect",
       gemini_mode: sessionMode,
-      selected_model: selectedModel,
-      thinking_level: selectedEffort,
+      selected_model: agentMode === "orchestrator" ? orchModel : selectedModel,
+      thinking_level: agentMode === "orchestrator" ? orchEffort : selectedEffort,
     };
-    // When user changes model/effort from the composer in Orchestrator mode, keep Orchestrator Lead synced too!
-    if (agentMode === "orchestrator") {
-      orchModel = selectedModel;
-      orchEffort = selectedEffort;
-      payload.orchestrator_model = selectedModel;
-      payload.orchestrator_effort = selectedEffort;
-      syncOrchSummaryBadges();
-    }
     vscode.postMessage(payload);
   }
 
@@ -3578,20 +3634,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   document.getElementById("popOpenOrchSettings").onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("menuOrchCfg").onclick = () => openOrchModal();
 
-  agentModePop.querySelectorAll("[data-agent-mode]").forEach((btn) => {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      agentMode = btn.getAttribute("data-agent-mode") || "orchestrator";
-      if (agentMode === "orchestrator") {
-        selectedModel = orchModel;
-        selectedEffort = orchEffort;
-      }
-      syncControlLabels();
-      syncOrchSummaryBadges();
-      if (lastCaps) renderModelQuota(lastCaps);
-      closeAllPopovers();
-    };
-  });
   sessionModePop.querySelectorAll("[data-session-mode]").forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -3603,11 +3645,27 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   modelPop.querySelectorAll("[data-model]").forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
-      selectedModel = btn.getAttribute("data-model") || "4 Neon";
+      const picked = btn.getAttribute("data-model") || "Orchestrator";
+      if (picked === "Orchestrator") {
+        agentMode = "orchestrator";
+        selectedModel = orchModel;
+        selectedEffort = orchEffort;
+      } else {
+        agentMode = "single";
+        selectedModel = picked;
+      }
       pushModelConfig();
       closeAllPopovers();
     };
   });
+  function toggleFallbackQuick(e) {
+    if (e) e.stopPropagation();
+    const next = !smartQuotaEnabled;
+    syncSmartQuotaUi(next);
+    vscode.postMessage({ type: "toggleSmartQuota", enabled: next });
+  }
+  if (popToggleFallback) popToggleFallback.onclick = toggleFallbackQuick;
+  if (fallbackQuickBtn) fallbackQuickBtn.onclick = toggleFallbackQuick;
   effortPop.querySelectorAll("[data-effort]").forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -3648,6 +3706,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     smartQuotaEnabled = Boolean(on);
     menuSmartQuotaPill.textContent = smartQuotaEnabled ? "ON" : "OFF";
     menuSmartQuotaPill.classList.toggle("safe", !smartQuotaEnabled);
+    if (popFallbackPill) {
+      popFallbackPill.textContent = smartQuotaEnabled ? "ON" : "OFF";
+      popFallbackPill.classList.toggle("safe", !smartQuotaEnabled);
+    }
+    if (fallbackQuickBtn && fallbackQuickLabel) {
+      fallbackQuickBtn.style.color = smartQuotaEnabled ? "#c4b5fd" : "var(--muted)";
+      fallbackQuickBtn.style.borderColor = smartQuotaEnabled ? "rgba(167,139,250,0.42)" : "transparent";
+      fallbackQuickBtn.title = "Auto-Fallback (Pro → Hydrogen → Auto): " + (smartQuotaEnabled ? "ON" : "OFF") + " — click to toggle";
+      fallbackQuickLabel.textContent = smartQuotaEnabled ? "Fallback" : "Fallback Off";
+    }
   }
 
   function syncSafetyUi() {

@@ -167,10 +167,10 @@ export async function executeWorkerJob(
     const reqLower = requestedModel.toLowerCase();
     if (requestedModel && reqLower !== "follow" && reqLower !== "global") {
       if (typeof adapter.selectModelDetailed === "function") {
-        const mRes = await adapter.selectModelDetailed(requestedModel);
-        if (!mRes.ok && !mRes.downgraded_to_auto) {
-          await new Promise((r) => setTimeout(r, 350));
-          await adapter.selectModelDetailed(requestedModel);
+        let mRes = await adapter.selectModelDetailed(requestedModel);
+        for (let retry = 0; retry < 2 && !mRes.ok && !mRes.downgraded_to_auto; retry++) {
+          await new Promise((r) => setTimeout(r, 420));
+          mRes = await adapter.selectModelDetailed(requestedModel);
         }
       } else {
         await adapter.selectModel(requestedModel);

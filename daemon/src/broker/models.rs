@@ -321,6 +321,8 @@ pub struct DispatchTaskSpec {
     pub is_orchestrator: bool,
     #[serde(default)]
     pub model_override: Option<String>,
+    #[serde(default)]
+    pub spawn_depth: u8,
 }
 
 impl From<DispatchTaskInput> for DispatchTaskSpec {
@@ -333,6 +335,7 @@ impl From<DispatchTaskInput> for DispatchTaskSpec {
             session_key: None,
             is_orchestrator: false,
             model_override: None,
+            spawn_depth: 0,
         }
     }
 }
