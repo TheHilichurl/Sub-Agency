@@ -50,6 +50,25 @@ foreach ($item in (Get-ChildItem -Path $DistDir -Force)) {
 $BuiltExe = Join-Path $DaemonDir "target\release\OrbitAgents.exe"
 Copy-Item $BuiltExe $OutExe -Force
 
+# Also sync to C:\SubAgentsBridge\OrbitAgents.exe if installed there so Restart/Startup always runs the latest build!
+$InstalledRoot = "C:\SubAgentsBridge"
+if (Test-Path $InstalledRoot) {
+    $InstalledExe = Join-Path $InstalledRoot "OrbitAgents.exe"
+    try {
+        if (Test-Path $InstalledExe) {
+            try {
+                Remove-Item -Path $InstalledExe -Force -ErrorAction Stop
+            } catch {
+                $staleInst = Join-Path $env:TEMP ("OrbitAgents.inst.stale." + [guid]::NewGuid().ToString("N") + ".exe")
+                Move-Item -Path $InstalledExe -Destination $staleInst -Force
+            }
+        }
+        Copy-Item $BuiltExe $InstalledExe -Force
+    } catch {
+        Write-Warning "Could not sync to ${InstalledExe}: $_"
+    }
+}
+
 # Verify dist/ contains strictly 1 file
 $distItems = Get-ChildItem -Path $DistDir -Force
 if ($distItems.Count -ne 1 -or $distItems[0].Name -ne "OrbitAgents.exe") {

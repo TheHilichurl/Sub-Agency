@@ -529,6 +529,92 @@ impl Broker {
         }
 
         let sys = self.config.get().system;
+        let selected_model = sys.effective_global_model();
+        let active_family = normalize_model_family(&selected_model);
+
+        // Model-scoped average quota aggregation (extensible to multiple model/provider families)
+        let mut by_family_acc: BTreeMap<String, (f64, usize, u32, u32, bool)> = BTreeMap::new();
+        for slot in guard.slots.values() {
+            if !slot.enabled {
+                continue;
+            }
+            if let Some(role) = role_filter {
+                if slot.role != role {
+                    continue;
+                }
+            }
+            let (pct, rem_opt, lim_opt, slot_family) = if let Some(q) = &slot.quota {
+                let p = q
+                    .remaining_percent
+                    .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
+                    .clamp(0.0, 100.0) as f64;
+                let fam = q
+                    .active_model
+                    .as_deref()
+                    .map(normalize_model_family)
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| active_family.clone());
+                (p, q.remaining_requests, q.limit_requests, fam)
+            } else {
+                (100.0, Some(sys.default_slot_quota_limit), Some(sys.default_slot_quota_limit), active_family.clone())
+            };
+            let entry = by_family_acc
+                .entry(slot_family)
+                .or_insert((0.0, 0, 0, 0, true));
+            entry.0 += pct;
+            entry.1 += 1;
+            if let (Some(r), Some(l)) = (rem_opt, lim_opt) {
+                entry.2 = entry.2.saturating_add(r);
+                entry.3 = entry.3.saturating_add(l);
+            } else {
+                entry.4 = false;
+            }
+        }
+
+        let mut quota_by_model: BTreeMap<String, crate::broker::models::ModelQuotaStats> =
+            BTreeMap::new();
+        for (fam, (sum_pct, cnt, tot_r, tot_l, has_counts)) in by_family_acc {
+            if cnt == 0 {
+                continue;
+            }
+            quota_by_model.insert(
+                fam.clone(),
+                crate::broker::models::ModelQuotaStats {
+                    model_family: fam,
+                    avg_remaining_percent: ((sum_pct / cnt as f64) * 10.0).round() as f32 / 10.0,
+                    slots_counted: cnt,
+                    total_remaining: has_counts.then_some(tot_r),
+                    total_limit: has_counts.then_some(tot_l),
+                },
+            );
+        }
+
+        // Compute active-model average strictly scoped to active_family (falling back to all enabled slots if none reported yet)
+        let active_model_quota = quota_by_model.get(&active_family).cloned().or_else(|| {
+            if total_slots == 0 {
+                return None;
+            }
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for slot in guard.slots.values().filter(|s| s.enabled) {
+                let p = slot
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.remaining_percent)
+                    .unwrap_or(100.0)
+                    .clamp(0.0, 100.0) as f64;
+                sum += p;
+                cnt += 1;
+            }
+            (cnt > 0).then(|| crate::broker::models::ModelQuotaStats {
+                model_family: active_family.clone(),
+                avg_remaining_percent: ((sum / cnt as f64) * 10.0).round() as f32 / 10.0,
+                slots_counted: cnt,
+                total_remaining: None,
+                total_limit: None,
+            })
+        });
+
         CapabilitiesReport {
             app_active: true,
             master_switch: sys.master_switch,
@@ -538,7 +624,9 @@ impl Broker {
             hide_chrome_windows: sys.hide_chrome_windows,
             supports_crud: true,
             supports_auto_verify: true,
-            selected_model: sys.effective_global_model(),
+            selected_model,
+            active_model_quota,
+            quota_by_model,
             total_slots,
             idle,
             busy,
@@ -2932,6 +3020,30 @@ impl Broker {
         self.transport.send_close_setup_window(slot_id).await
     }
 
+    /// Cleanly closes all active managed Chrome worker windows via Native Messaging
+    /// when OrbitAgents exits completely (never touches Edge or non-worker windows).
+    pub async fn close_all_worker_windows(&self) -> usize {
+        let slot_ids: Vec<String> = {
+            let guard = self.state.lock().await;
+            guard
+                .slots
+                .values()
+                .filter(|s| s.state != SlotState::Offline)
+                .map(|s| s.slot_id.clone())
+                .collect()
+        };
+        let mut closed = 0usize;
+        for sid in slot_ids {
+            if self.transport.send_close_setup_window(&sid).await.is_ok() {
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(450)).await;
+        }
+        closed
+    }
+
     pub async fn broadcast_selected_model(&self, model: &str) -> usize {
         let cfg = self.config.get();
         let online_ids: Vec<String> = {
@@ -3165,4 +3277,27 @@ struct PersistedSlotStats {
     pub jobs_dispatched: u64,
     #[serde(default)]
     pub last_dispatched_at: Option<chrono::DateTime<Utc>>,
+}
+
+fn normalize_model_family(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("hydrogen") {
+        "4 Hydrogen".to_string()
+    } else if lower.contains("carbon") {
+        "4 Carbon".to_string()
+    } else if lower.contains("neon") {
+        "4 Neon".to_string()
+    } else {
+        // Extensible for future custom model/provider links: strip trailing "(Effort)" suffix
+        clean
+            .split('(')
+            .next()
+            .unwrap_or(clean)
+            .trim()
+            .to_string()
+    }
 }

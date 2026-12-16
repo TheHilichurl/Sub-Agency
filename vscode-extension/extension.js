@@ -1431,6 +1431,47 @@ class OrbitChatController {
     color: var(--muted);
     white-space: nowrap;
   }
+  .subbar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .quota-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    padding: 0;
+    border: 1px solid #3c345a;
+    background: #100e18;
+    border-radius: 6px;
+    height: 18px;
+    min-width: 58px;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .quota-pill:hover { border-color: var(--accent-soft); }
+  .qp-fill {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: linear-gradient(90deg, #7c3aed, #9d5cff);
+    transition: width 0.25s ease;
+    width: 100%;
+  }
+  .qp-fill.low { background: linear-gradient(90deg, #b45309, #f59e0b); }
+  .qp-fill.empty { background: linear-gradient(90deg, #991b1b, #ef4444); }
+  .qp-text {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    text-align: center;
+    padding: 0 7px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.65);
+    white-space: nowrap;
+  }
   /* Drag & Drop Overlay */
   .drop-overlay {
     display: none;
@@ -1832,7 +1873,13 @@ class OrbitChatController {
         <option value="High">High</option>
       </select>
     </div>
-    <span id="poolTag" class="pool-tag">Connecting...</span>
+    <div class="subbar-right">
+      <button id="quotaPill" class="quota-pill" title="Average remaining quota for selected model (Click to refresh)">
+        <span id="qpFill" class="qp-fill"></span>
+        <span id="qpText" class="qp-text">--%</span>
+      </button>
+      <span id="poolTag" class="pool-tag">Connecting...</span>
+    </div>
   </div>
 
   <div id="messages" class="messages">
@@ -1898,9 +1945,49 @@ class OrbitChatController {
   const searchInput = document.getElementById("searchInput");
   const moreBtn = document.getElementById("moreBtn");
   const moreMenu = document.getElementById("moreMenu");
+  const quotaPill = document.getElementById("quotaPill");
+  const qpFill = document.getElementById("qpFill");
+  const qpText = document.getElementById("qpText");
+  let lastCaps = null;
   let isBusy = false;
   let safetyMode = "turbo"; // "turbo" | "safe"
   let liveTimelineEl = null;
+
+  function renderModelQuota(caps) {
+    if (!caps) {
+      qpText.textContent = "--%";
+      qpFill.style.width = "0%";
+      qpFill.className = "qp-fill";
+      quotaPill.title = "OrbitAgents offline";
+      return;
+    }
+    const selModel = geminiModelSel.value || "4 Neon";
+    const byModel = caps.quota_by_model || {};
+    const entry = byModel[selModel] || caps.active_model_quota || null;
+    if (!entry || typeof entry.avg_remaining_percent !== "number") {
+      qpText.textContent = "--%";
+      qpFill.style.width = "0%";
+      qpFill.className = "qp-fill";
+      quotaPill.title = selModel + ": no quota data yet (click to refresh)";
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(entry.avg_remaining_percent)));
+    qpText.textContent = pct + "%";
+    qpFill.style.width = pct + "%";
+    qpFill.className = "qp-fill" + (pct <= 0 ? " empty" : pct <= 25 ? " low" : "");
+    const slots = entry.slots_counted || caps.total_slots || 0;
+    const modelLbl = entry.model_family || selModel;
+    quotaPill.title =
+      modelLbl + " avg remaining: " + pct + "% (" + slots + " account" + (slots === 1 ? "" : "s") + ") • Click to refresh";
+  }
+
+  quotaPill.onclick = () => {
+    qpText.textContent = "...";
+    vscode.postMessage({ type: "refreshStatus" });
+  };
+  setInterval(() => {
+    if (!isBusy) vscode.postMessage({ type: "refreshStatus" });
+  }, 15000);
 
   const dockBtn = document.getElementById("dockRightBtn");
   if (dockBtn) dockBtn.onclick = () => vscode.postMessage({ type: "dockRight" });
@@ -1915,6 +2002,7 @@ class OrbitChatController {
   }
   function pushDirectModel() {
     syncEffortVisibility();
+    if (lastCaps) renderModelQuota(lastCaps);
     vscode.postMessage({
       type: "setModelDirect",
       gemini_mode: geminiModeSel.value,
@@ -2569,6 +2657,7 @@ class OrbitChatController {
     if (msg.type === "status") {
       if (msg.title) convTitleEl.textContent = msg.title;
       if (msg.online && msg.caps) {
+        lastCaps = msg.caps;
         dotEl.classList.add("on");
         const slots = msg.caps.total_slots || 0;
         const subs = Math.max(0, slots - 1);
@@ -2580,9 +2669,12 @@ class OrbitChatController {
         else if (/\\(medium\\)/i.test(rawModel)) geminiEffortSel.value = "Medium";
         else if (/\\(high\\)/i.test(rawModel)) geminiEffortSel.value = "High";
         syncEffortVisibility();
+        renderModelQuota(msg.caps);
         poolTag.textContent = slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " Chrome acc";
       } else {
+        lastCaps = null;
         dotEl.classList.remove("on");
+        renderModelQuota(null);
         poolTag.textContent = "OFFLINE";
       }
     } else if (msg.type === "prefillPrompt") {

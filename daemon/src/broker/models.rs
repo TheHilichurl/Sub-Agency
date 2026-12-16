@@ -204,6 +204,17 @@ pub struct RoleCapabilitySummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelQuotaStats {
+    pub model_family: String,
+    pub avg_remaining_percent: f32,
+    pub slots_counted: usize,
+    #[serde(default)]
+    pub total_remaining: Option<u32>,
+    #[serde(default)]
+    pub total_limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesReport {
     #[serde(default)]
     pub app_active: bool,
@@ -223,6 +234,10 @@ pub struct CapabilitiesReport {
     pub supports_auto_verify: bool,
     #[serde(default)]
     pub selected_model: String,
+    #[serde(default)]
+    pub active_model_quota: Option<ModelQuotaStats>,
+    #[serde(default)]
+    pub quota_by_model: BTreeMap<String, ModelQuotaStats>,
     pub total_slots: usize,
     pub idle: usize,
     pub busy: usize,

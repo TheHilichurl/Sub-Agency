@@ -305,6 +305,7 @@ export interface WorkerDomAdapter {
   selectModel(targetModel: string): Promise<boolean>;
   selectSessionMode?(mode: "chat" | "task"): Promise<boolean>;
   tryAutoApproveTaskPrompt?(): boolean;
+  tryDismissOnboardingOrConsentDialog?(): boolean;
   updateProfile(cfg: ExternalSelectorConfig): void;
 }
 
@@ -367,12 +368,69 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         txt === "allow" ||
         txt === "allow once" ||
         txt === "approve" ||
+        txt === "connect" ||
         txt === "luôn cho phép" ||
         txt === "cho phép" ||
+        txt === "kết nối" ||
         txt === "đồng ý"
       ) {
-        btn.click();
+        this.triggerUserClick(btn);
         return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Automatically accepts non-auth Gemini onboarding, "Hand off tasks to Gemini",
+   * and Connected Apps / Workspace extension permission dialogs so they never block
+   * model selection or prompt submission. Strictly skips login/CAPTCHA dialogs.
+   */
+  public tryDismissOnboardingOrConsentDialog(): boolean {
+    const loc = this.doc.defaultView?.location?.href ?? "";
+    if (loc.includes("accounts.google.com")) {
+      return false;
+    }
+
+    const dialogs = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(
+        '[role="dialog"], [aria-modal="true"], mat-dialog-container, .cdk-overlay-pane'
+      )
+    );
+    if (dialogs.length === 0) return false;
+
+    const CONSENT_CONTEXT_RE =
+      /(hand off tasks|tasks tailored to you|works on your behalf|supervise sensitive tasks|connected apps|personal intelligence|gemini apps|welcome to gemini|extensions|google workspace|connect to|allow.*connect|allow.*access|cho phép.*kết nối|kết nối.*ứng dụng|tiện ích mở rộng|bàn giao tác vụ|giao tác vụ|chào mừng.*gemini|quyền truy cập|remote browser)/i;
+    const POSITIVE_BTN_RE =
+      /^(continue|allow|always allow|allow once|connect|accept|accept all|agree|i agree|got it|get started|confirm|turn on|enable|approve|yes|ok|tiếp tục|cho phép|luôn cho phép|kết nối|chấp nhận|đồng ý|tôi đồng ý|đã hiểu|bắt đầu|xác nhận|bật)$/i;
+    const NEGATIVE_BTN_RE =
+      /(no thanks|cancel|decline|reject|dismiss|not now|close|never|hủy|không cảm ơn|từ chối|để sau|đóng)/i;
+
+    for (const dlg of dialogs) {
+      // Never touch CAPTCHA/Turnstile/Login dialogs
+      if (
+        dlg.querySelector(
+          'iframe[src*="recaptcha"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile, input[type="password"]'
+        )
+      ) {
+        continue;
+      }
+      const dlgText = (dlg.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (dlgText.length < 15 || !CONSENT_CONTEXT_RE.test(dlgText)) {
+        continue;
+      }
+      const btns = Array.from(dlg.querySelectorAll<HTMLElement>('button, [role="button"]'));
+      for (const btn of btns) {
+        if ((btn as HTMLButtonElement).disabled || btn.getAttribute("aria-disabled") === "true") {
+          continue;
+        }
+        const label = extractCleanButtonText(btn).trim();
+        if (!label || label.length > 40) continue;
+        if (NEGATIVE_BTN_RE.test(label)) continue;
+        if (POSITIVE_BTN_RE.test(label)) {
+          this.triggerUserClick(btn);
+          return true;
+        }
       }
     }
     return false;

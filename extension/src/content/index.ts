@@ -154,12 +154,16 @@ export async function executeWorkerJob(
   }
 
   try {
+    if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
+      await new Promise((r) => setTimeout(r, 350));
+    }
     if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
       await adapter.selectSessionMode?.(cmd.gemini_mode);
     }
     if (cmd.selected_model && cmd.selected_model.toLowerCase() !== "auto") {
       await adapter.selectModel(cmd.selected_model);
     }
+    adapter.tryDismissOnboardingOrConsentDialog?.();
     attachContextFiles(adapter, cmd.context_payloads ?? [], win);
     const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
     const fullInstruction = contextBlock
@@ -300,6 +304,9 @@ export async function executeFollowupTurn(
 
   const previousText = adapter.getLatestResponseText();
   try {
+    if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
     await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);
   } catch (err) {
     return {
@@ -405,6 +412,11 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     }
 
     if (message?.type === "GET_QUOTA_METRICS") {
+      const dismissAdapter = new DefaultDomAdapter(
+        document,
+        compileSelectorProfile(activeSelectorConfig)
+      );
+      dismissAdapter.tryDismissOnboardingOrConsentDialog();
       const quota = detectQuotaFromDocument(document, activeSelectorConfig);
       if (quota.active_model) {
         const lowerModel = quota.active_model.toLowerCase();
@@ -459,6 +471,9 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
           ? (message.gemini_mode as "chat" | "task")
           : null;
       void (async () => {
+        if (adapter.tryDismissOnboardingOrConsentDialog()) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
         if (targetMode) {
           await adapter.selectSessionMode(targetMode);
         }

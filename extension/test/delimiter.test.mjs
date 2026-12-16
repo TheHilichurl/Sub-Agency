@@ -189,3 +189,28 @@ test("DefaultDomAdapter extracts Gemini 4 React/StyleX responses without model-r
     "Must not shadow Turn 3 with older completed Turn 2 tags"
   );
 });
+
+test("DefaultDomAdapter auto-accepts Hand off tasks & Connected Apps consent modals while skipping No thanks", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter } = await import("../dist/lib/domAdapter.mjs");
+
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <div class="cdk-overlay-container">
+        <div role="dialog" aria-modal="true">
+          <h2>Hand off tasks to Gemini</h2>
+          <p>Gemini uses info from your Connected Apps, Personal Intelligence. Works on your behalf. Supervise sensitive tasks.</p>
+          <button id="noBtn">No thanks</button>
+          <button id="contBtn">Continue</button>
+        </div>
+      </div>
+    </body></html>`);
+
+  let clicked = "";
+  dom.window.document.getElementById("noBtn").addEventListener("click", () => { clicked = "no"; });
+  dom.window.document.getElementById("contBtn").addEventListener("click", () => { clicked = "continue"; });
+
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  assert.equal(adapter.tryDismissOnboardingOrConsentDialog(), true);
+  assert.equal(clicked, "continue");
+});

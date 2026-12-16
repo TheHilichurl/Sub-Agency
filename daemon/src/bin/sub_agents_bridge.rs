@@ -819,6 +819,7 @@ async fn run_cli_mode(cli_args: &[String]) -> Result<(), Box<dyn std::error::Err
 
 struct StartedBridgeGuard {
     rt: tokio::runtime::Runtime,
+    broker: Arc<Broker>,
     tray: Option<SystemTrayHandle>,
     reaper_handle: tokio::task::JoinHandle<()>,
     gc_handle: tokio::task::JoinHandle<()>,
@@ -830,6 +831,9 @@ struct StartedBridgeGuard {
 
 impl StartedBridgeGuard {
     fn shutdown(self) {
+        // Close all active Chrome worker windows cleanly before tearing down Native Messaging pipes
+        let closed = self.rt.block_on(self.broker.close_all_worker_windows());
+        tracing::info!(closed_worker_windows = closed, "closed managed Chrome worker windows on app shutdown");
         if let Some(h) = self.tray {
             h.shutdown();
         }
@@ -1046,6 +1050,7 @@ fn start_core_bridge_runtime(
         ui_svc,
         StartedBridgeGuard {
             rt,
+            broker,
             tray,
             reaper_handle,
             gc_handle,

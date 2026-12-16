@@ -653,6 +653,57 @@ impl BridgeUiService {
 
     pub fn request_app_quit(&self) {
         let _ = std::fs::write(self.bridge_root.join("manual_quit.flag"), b"1");
+        let _ = self
+            .runtime
+            .block_on(async { self.controller.broker().close_all_worker_windows().await });
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Cleanly closes managed Chrome worker windows, picks the newest OrbitAgents.exe
+    /// (auto-syncing into bridge_root if a newer build exists), and relaunches fresh!
+    pub fn request_app_restart(&self) {
+        let _ = std::fs::remove_file(self.bridge_root.join("manual_quit.flag"));
+        let _ = self
+            .runtime
+            .block_on(async { self.controller.broker().close_all_worker_windows().await });
+
+        let cur_exe = std::env::current_exe()
+            .unwrap_or_else(|_| self.bridge_root.join("OrbitAgents.exe"));
+        let installed_exe = self.bridge_root.join("OrbitAgents.exe");
+        let mut launch_exe = cur_exe.clone();
+
+        // Pick whichever binary on disk has the newest modified timestamp
+        let mtime = |p: &Path| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        if installed_exe.is_file() && installed_exe != cur_exe {
+            if let (Some(tm_cur), Some(tm_inst)) = (mtime(&cur_exe), mtime(&installed_exe)) {
+                if tm_inst > tm_cur {
+                    launch_exe = installed_exe;
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let escaped = launch_exe.to_string_lossy().replace('\'', "''");
+            let ps_cmd = format!(
+                "Start-Sleep -Milliseconds 900; Start-Process -FilePath '{escaped}'"
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new(&launch_exe).spawn();
+        }
+
         let _ = self.shutdown_tx.send(true);
     }
 }
@@ -1971,18 +2022,40 @@ impl RunningState {
                                         }
 
                                         ui.add_space(2.0);
-                                        if ui
-                                            .add_sized(
-                                                [inner_w, 28.0],
-                                                egui::Button::new("Quit Background App")
-                                                    .fill(STATUS_DANGER_DARK),
-                                            )
-                                            .clicked()
-                                        {
-                                            control.request_shutdown();
-                                            self.svc.request_app_quit();
-                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let half_w = ((inner_w - 6.0) / 2.0).max(80.0);
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new("Restart App")
+                                                        .fill(ACCENT_PURPLE),
+                                                )
+                                                .on_hover_text(
+                                                    "Cleanly restarts OrbitAgents using the latest build on disk",
+                                                )
+                                                .clicked()
+                                            {
+                                                control.request_shutdown();
+                                                self.svc.request_app_restart();
+                                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new("Quit App")
+                                                        .fill(STATUS_DANGER_DARK),
+                                                )
+                                                .on_hover_text(
+                                                    "Shuts down OrbitAgents and closes all active Chrome worker windows",
+                                                )
+                                                .clicked()
+                                            {
+                                                control.request_shutdown();
+                                                self.svc.request_app_quit();
+                                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                            }
+                                        });
                                     });
                             });
                         },
@@ -2254,62 +2327,46 @@ impl RunningState {
                                                                 });
                                                             });
 
-                                                            // Quota meter right beside account
+                                                            // Minimal purple quota bar with centered % inside
                                                             ui.vertical(|ui| {
                                                                 ui.set_min_width(quota_w);
                                                                 ui.set_max_width(quota_w);
+                                                                ui.add_space(6.0);
                                                                 if let Some(q) = &s.quota {
                                                                     let pct = q
                                                                         .remaining_percent
                                                                         .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
                                                                         .clamp(0.0, 100.0) as f32;
-                                                                    let cnt = match (q.remaining_requests, q.limit_requests) {
-                                                                        (Some(r), Some(l)) => format!("{r}/{l}"),
-                                                                        (Some(r), None) => format!("{r} left"),
-                                                                        _ => format!("{} used", q.used_in_window),
-                                                                    };
-                                                                    let tier = q.plan_tier.as_deref().unwrap_or("");
                                                                     let mdl = q.active_model.as_deref().unwrap_or("");
-                                                                    let age_s = (Utc::now() - q.updated_at).num_seconds().max(0);
-                                                                    ui.horizontal(|ui| {
-                                                                        ui.label(
-                                                                            egui::RichText::new(format!(
-                                                                                "{:.0}% ({cnt})",
-                                                                                pct
-                                                                            ))
-                                                                            .small()
-                                                                            .strong()
-                                                                            .color(TEXT_PRIMARY),
-                                                                        );
-                                                                        let tm = format!("{tier} {mdl}").trim().to_string();
-                                                                        if !tm.is_empty() {
-                                                                            ui.label(
-                                                                                egui::RichText::new(tm)
-                                                                                    .small()
-                                                                                    .color(ACCENT_LAVENDER),
-                                                                            );
-                                                                        }
-                                                                    });
+                                                                    let hover = if let Some(rst) = &q.reset_at {
+                                                                        format!("{:.0}% remaining • {mdl} • Reset: {rst}", pct)
+                                                                    } else if !mdl.is_empty() {
+                                                                        format!("{:.0}% remaining • {mdl}", pct)
+                                                                    } else {
+                                                                        format!("{:.0}% remaining", pct)
+                                                                    };
                                                                     let pb = egui::ProgressBar::new(pct / 100.0)
+                                                                        .text(
+                                                                            egui::RichText::new(format!("{:.0}%", pct))
+                                                                                .small()
+                                                                                .strong()
+                                                                                .color(TEXT_PRIMARY),
+                                                                        )
                                                                         .fill(quota_color(q.status))
                                                                         .corner_radius(6.0);
-                                                                    ui.add_sized([quota_w - 8.0, 12.0], pb);
-                                                                    let extra = if let Some(rst) = &q.reset_at {
-                                                                        format!("Reset: {rst} • {age_s}s ago")
-                                                                    } else {
-                                                                        format!("Updated {age_s}s ago")
-                                                                    };
-                                                                    ui.label(
-                                                                        egui::RichText::new(extra)
-                                                                            .small()
-                                                                            .color(TEXT_MUTED),
-                                                                    );
+                                                                    ui.add_sized([quota_w - 8.0, 18.0], pb)
+                                                                        .on_hover_text(hover);
                                                                 } else {
-                                                                    ui.label(
-                                                                        egui::RichText::new("No quota data yet")
-                                                                            .small()
-                                                                            .color(TEXT_MUTED),
-                                                                    );
+                                                                    let pb = egui::ProgressBar::new(1.0)
+                                                                        .text(
+                                                                            egui::RichText::new("100%")
+                                                                                .small()
+                                                                                .strong()
+                                                                                .color(TEXT_PRIMARY),
+                                                                        )
+                                                                        .fill(ACCENT_PURPLE)
+                                                                        .corner_radius(6.0);
+                                                                    ui.add_sized([quota_w - 8.0, 18.0], pb);
                                                                 }
                                                             });
 

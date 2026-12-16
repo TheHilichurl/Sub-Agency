@@ -96,6 +96,10 @@ export async function waitForCompletion(
         }
       }
 
+      // Auto-dismiss Gemini onboarding ("Hand off tasks to Gemini") & Connected Apps permission dialogs
+      if (tickCount === 1 || tickCount % 10 === 0) {
+        adapter.tryDismissOnboardingOrConsentDialog?.();
+      }
       if (opts.autoApproveTask && adapter.tryAutoApproveTaskPrompt) {
         adapter.tryAutoApproveTaskPrompt();
       }
