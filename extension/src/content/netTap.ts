@@ -180,7 +180,9 @@ export function flushWrbStream(state: WrbParseState): boolean {
 function isGeminiStreamUrl(url: string): boolean {
   return (
     url.includes("StreamGenerate") ||
-    url.includes("BardFrontendService/Stream")
+    url.includes("BardFrontendService/") ||
+    url.includes("GenerateContent") ||
+    url.includes("assistant.lamda")
   );
 }
 
@@ -355,18 +357,20 @@ function installMainWorldNetTap(): void {
             }
             if (isFinal) {
               flushWrbStream(st);
-              post({
-                __orbitNetTap: true,
-                kind: "done",
-                reqId,
-                startedAt,
-                text: st.bestText,
-                thinkingChars: st.thinkingChars,
-                bytes: consumed,
-              });
+              if (st.bestText.length > 0 || st.thinkingChars > 0) {
+                post({
+                  __orbitNetTap: true,
+                  kind: "done",
+                  reqId,
+                  startedAt,
+                  text: st.bestText,
+                  thinkingChars: st.thinkingChars,
+                  bytes: consumed,
+                });
+              }
             } else {
               const now = Date.now();
-              if (now - lastEmitAt >= 450) {
+              if ((st.bestText.length > 0 || st.thinkingChars > 0) && now - lastEmitAt >= 450) {
                 lastEmitAt = now;
                 post({
                   __orbitNetTap: true,
@@ -385,6 +389,9 @@ function installMainWorldNetTap(): void {
         };
 
         this.addEventListener("progress", () => ingest(false));
+        this.addEventListener("readystatechange", () => {
+          if (this.readyState === 3) ingest(false);
+        });
         this.addEventListener("load", () => ingest(true));
         this.addEventListener("error", () => {
           post({

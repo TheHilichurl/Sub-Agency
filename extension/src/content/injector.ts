@@ -161,17 +161,26 @@ export function attachContextFiles(
     return { attachedCount: 0, method: "none" };
   }
 
-  // Prevent crashing Gemini's 10-file upload limit when a sub-worker receives 10-20 text files:
-  // Text files are already inlined by formatContextFilesForPrompt(), so when > 3 files are present
-  // only browser-upload binary/media attachments (capped at 3 per turn)!
-  const isMediaExt = (p: string): boolean =>
-    /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
-      p
-    );
-  const uploadCandidates =
-    payloads.length <= 3
-      ? payloads
-      : payloads.filter((item) => isMediaExt(item.path)).slice(0, 3);
+  // Only browser-upload genuine binary/media files (images, PDF, Office, audio, video — max 3 per turn).
+  // Text/source files (.ts, .rs, .js, .md, .json, .lua, etc.) are already inlined cleanly by
+  // formatContextFilesForPrompt(): uploading them a second time wastes 2x tokens, adds upload latency,
+  // hits Gemini's 10-file limit, and enables Send prematurely before Quill syncs the prompt text!
+  const isMediaOrBinary = (item: ContextFilePayload): boolean => {
+    if (
+      /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
+        item.path
+      )
+    ) {
+      return true;
+    }
+    const bytes = base64ToBytes(item.content_base64);
+    const probeLen = Math.min(bytes.length, 256);
+    for (let i = 0; i < probeLen; i++) {
+      if (bytes[i] === 0) return true;
+    }
+    return false;
+  };
+  const uploadCandidates = payloads.filter(isMediaOrBinary).slice(0, 3);
   if (uploadCandidates.length === 0) {
     return { attachedCount: 0, method: "none" };
   }
@@ -410,6 +419,11 @@ export async function injectAndSubmitPrompt(
   if (typeof win.KeyboardEvent === "function") {
     input.dispatchEvent(new win.KeyboardEvent("keyup", { bubbles: true, key: " " }));
   }
+
+  // CRITICAL: Give Quill v2's async MutationObserver + Angular FormControl at least 160ms
+  // to ingest our DOM text BEFORE clicking Send! Without this settle pause, when a file
+  // attachment already enabled the Send button, clicking at 0ms submits { file, text: "" }!
+  await new Promise((r) => setTimeout(r, 160));
 
   // Wait up to 8000ms for Angular/React change detection to mount & enable the Send button (weak-network safe)
   const deadline = Date.now() + 8000;

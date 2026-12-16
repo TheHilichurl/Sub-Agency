@@ -95,11 +95,15 @@ const note = "too many requests and cf-turnstile handled safely";
       job_id: "job_gem_1",
       instruction_path: ".blindbox/jobs/job_gem_1/instruction.md",
       instruction_text: "Analyze src/sample.ts",
-      context_files: ["src/sample.ts"],
+      context_files: ["src/sample.ts", "assets/ui.png"],
       context_payloads: [
         {
           path: "src/sample.ts",
           content_base64: Buffer.from("export const x = 1;\n").toString("base64"),
+        },
+        {
+          path: "assets/ui.png",
+          content_base64: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]).toString("base64"),
         },
       ],
       drive_refs: [],

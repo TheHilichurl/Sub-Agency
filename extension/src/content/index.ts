@@ -154,6 +154,7 @@ export async function executeWorkerJob(
     };
   }
 
+  const previousText = adapter.getLatestResponseText();
   const netTap = createNetTapHandle(win);
   try {
     if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
@@ -212,6 +213,7 @@ export async function executeWorkerJob(
       malformedGraceMs: opts.malformedGraceMs,
       timeoutMs: opts.timeoutMs,
       pollIntervalMs: opts.pollIntervalMs,
+      ignoreText: previousText.trim().length > 0 ? previousText : undefined,
       autoApproveTask: cmd.gemini_mode === "task",
       onRetryUnsent: () => retrySubmitClick(adapter, win),
       getDiag: () => describeSubmitBtn(adapter),
