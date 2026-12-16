@@ -1142,6 +1142,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
         if (val !== null) el.innerHTML = val;
       });
     });
+
+    // 5. Auto-adapt repo & Release download links to current GitHub Pages repo slug (works for both OrbitAgents & Sub-Agency)
+    (function adaptRepoUrls() {
+      const host = location.hostname || "";
+      if (!host.endsWith(".github.io")) return;
+      const owner = host.split(".")[0];
+      const slug = (location.pathname.split("/").filter(Boolean)[0] || "OrbitAgents");
+      const baseRepo = "https://github.com/" + owner + "/" + slug;
+      document.querySelectorAll('a[href*="github.com/TheHilichurl/OrbitAgents"]').forEach((a) => {
+        a.href = a.href.replace("https://github.com/TheHilichurl/OrbitAgents", baseRepo);
+      });
+      const cloneEl = document.getElementById("buildCmdCode");
+      if (cloneEl && cloneEl.textContent) {
+        cloneEl.textContent = cloneEl.textContent
+          .replace("https://github.com/TheHilichurl/OrbitAgents.git", baseRepo + ".git")
+          .replace("cd OrbitAgents", "cd " + slug);
+      }
+    })();
   </script>
 </body>
 </html>
