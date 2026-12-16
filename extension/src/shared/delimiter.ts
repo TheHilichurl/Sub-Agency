@@ -132,32 +132,29 @@ ${instructionBody}`;
   }
 
   return `[SYSTEM EXECUTION CONTRACT — BLINDBOX WORKER]
+Use ONLY attached context or tools below. Do NOT fabricate code/paths.
+Choose ONE mode (job_id="${jobId}", nonce="${delimiterNonce}"):
 
-Bạn đang vận hành như một Worker độc lập trong hệ thống thực thi tác vụ kỹ thuật tự động.
-Phản hồi của bạn sẽ được phân tích tự động bởi bộ trích xuất (parser) trước khi bàn giao cho Orchestrator.
+1) NEED MORE CONTEXT (read slices of large files / search):
+<blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
+<file_outline path="rel/file" />
+<read_file path="rel/file" start_line="1" end_line="200" />
+<grep_search query="text" path="rel/file" />
+<list_dir path="." />
+</blindbox_request>
 
-QUY TẮC ĐẦU RA BẮT BUỘC:
-1. Chỉ sử dụng thông tin từ yêu cầu bên dưới và các tệp ngữ cảnh đính kèm. KHÔNG bịa đặt tên hàm, đường dẫn tệp hoặc cấu trúc dữ liệu không có trong ngữ cảnh.
-2. Đặt TOÀN BỘ sản phẩm kỹ thuật bàn giao (code, patch, spec, hoặc phân tích) vào bên trong cặp thẻ sau (giữ nguyên tuyệt đối \`job_id\` và \`nonce\`, không đặt văn bản giao tiếp thừa bên trong thẻ). Nếu đầu ra là mã nguồn (HTML/CSS/JS/TS/Rust/JSON...), BẮT BUỘC bọc trong 1 khối \`\`\`lang ... \`\`\` bên trong thẻ \`<blindbox_out>\` để trình duyệt không làm mất \`/**\` hoặc backtick:
-
+2) FINAL DELIVERABLE (wrap source code inside \`\`\`lang ... \`\`\`):
 <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">
-[Nội dung kết quả bàn giao hoàn chỉnh]
+...complete deliverable...
 </blindbox_out>
-
-3. Ngay sau thẻ đóng \`</blindbox_out>\`, xuất chính xác một bản tóm tắt kỹ thuật (tối đa 5 gạch đầu dòng: đã làm gì, file nào thay đổi, lưu ý/rủi ro chính) bên trong cặp thẻ sau:
-
 <blindbox_summary nonce="${delimiterNonce}">
-- ...
+- 1-5 concise bullet points
 </blindbox_summary>
 
-4. TRƯỜNG HỢP THIẾU NGỮ CẢNH HOẶC KHÔNG THỂ THỰC THI:
-Không cố đoán mò. Xuất thẻ lỗi sau thay cho \`<blindbox_out>\` và liệt kê chính xác tệp/thông tin cần bổ sung:
-
+3) CANNOT COMPLETE (MISSING CONTEXT):
 <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">
-[Mô tả ngắn gọn thông tin hoặc đường dẫn tệp còn thiếu]
+...missing file/info...
 </blindbox_error>
-
-5. Không lặp lại các thẻ \`<blindbox_out>\`, \`<blindbox_summary>\` hoặc \`<blindbox_error>\` dưới dạng ví dụ ở bất kỳ đâu khác trong câu trả lời.
 
 ---
 [TASK INSTRUCTION]

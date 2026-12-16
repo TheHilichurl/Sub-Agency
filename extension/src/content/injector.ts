@@ -320,26 +320,59 @@ export async function injectAndSubmitPrompt(
     return cur.trim().length === 0;
   };
 
+  const triggerRealisticClick = (btn: HTMLButtonElement): void => {
+    const MouseEv = win.MouseEvent ?? win.Event;
+    for (const evName of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      try {
+        btn.dispatchEvent(new MouseEv(evName, { bubbles: true, cancelable: true }));
+      } catch {
+        // ignore synthetic event error
+      }
+    }
+    btn.click();
+  };
+
   if (submitBtn && !isButtonDisabled(submitBtn)) {
-    submitBtn.click();
-    // Verify submission took effect within 450ms; if text is still in box (Angular lag), nudge with Enter and return cleanly
-    const verifyEnd = Date.now() + 450;
-    while (Date.now() < verifyEnd) {
+    // Attempt 1: realistic pointer/mouse + click sequence
+    triggerRealisticClick(submitBtn);
+    const verify1 = Date.now() + 500;
+    while (Date.now() < verify1) {
       if (promptSubmitted()) return;
       await new Promise((r) => setTimeout(r, 45));
     }
+
+    // Attempt 2: re-sync Angular form state & click refreshed submit button
+    if (!promptSubmitted()) {
+      input.dispatchEvent(new win.Event("input", { bubbles: true }));
+      const retryBtn = adapter.getSubmitButton() ?? submitBtn;
+      if (retryBtn && !isButtonDisabled(retryBtn)) {
+        retryBtn.focus?.();
+        triggerRealisticClick(retryBtn);
+      }
+      const verify2 = Date.now() + 500;
+      while (Date.now() < verify2) {
+        if (promptSubmitted()) return;
+        await new Promise((r) => setTimeout(r, 45));
+      }
+    }
+
+    // Attempt 3: Enter & Ctrl+Enter nudge on the focused editor
     if (!promptSubmitted() && typeof win.KeyboardEvent === "function") {
       input.focus();
-      const enterInit: KeyboardEventInit = {
-        key: "Enter",
-        code: "Enter",
-        keyCode: 13,
-        which: 13,
-        bubbles: true,
-        cancelable: true,
-      };
-      input.dispatchEvent(new win.KeyboardEvent("keydown", enterInit));
-      input.dispatchEvent(new win.KeyboardEvent("keyup", enterInit));
+      for (const ctrlKey of [false, true]) {
+        const enterInit: KeyboardEventInit = {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          ctrlKey,
+          bubbles: true,
+          cancelable: true,
+        };
+        input.dispatchEvent(new win.KeyboardEvent("keydown", enterInit));
+        input.dispatchEvent(new win.KeyboardEvent("keypress", enterInit));
+        input.dispatchEvent(new win.KeyboardEvent("keyup", enterInit));
+      }
     }
     return;
   }

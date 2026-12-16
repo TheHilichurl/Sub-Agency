@@ -37,10 +37,13 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     'button[aria-label*="Send" i]',
     'button[aria-label*="Gửi" i]',
     'button[aria-label*="Submit" i]',
+    'button[aria-label*="Ask" i]',
     'button[mattooltip*="Send" i]',
     'button[mattooltip*="Gửi" i]',
     'button:has(mat-icon[fonticon="send"])',
     'button:has(mat-icon[data-mat-icon-name="send"])',
+    'button:has(mat-icon[fonticon="arrow_upward"])',
+    'button:has(mat-icon[data-mat-icon-name="arrow_upward"])',
     ".send-button-container button",
     "button[data-blindbox-submit]",
     'button[data-testid="send-button"]',
@@ -384,6 +387,57 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   }
 
   public getSubmitButton(): HTMLButtonElement | null {
+    const isDisabled = (btn: HTMLButtonElement): boolean =>
+      Boolean(btn.disabled) || btn.getAttribute("aria-disabled") === "true";
+    const isExcludedAction = (btn: HTMLButtonElement): boolean => {
+      if (btn.closest("header, nav, mat-sidenav, bard-sidenav, .cdk-overlay-container")) {
+        return true;
+      }
+      const meta = (
+        (btn.getAttribute("aria-label") ?? "") +
+        " " +
+        (btn.getAttribute("mattooltip") ?? "") +
+        " " +
+        (btn.className ?? "")
+      ).toLowerCase();
+      return /(microphone|micro|voice|upload|add file|tải tệp|switch model|đổi mô hình|expand|collapse|mở rộng|new chat|stop|dừng)/i.test(
+        meta
+      );
+    };
+
+    // 1. Try configured submit selectors, preferring visible & enabled buttons inside the composer
+    for (const rawSel of this.profile.submitSelector.split(",")) {
+      const sel = rawSel.trim();
+      if (!sel) continue;
+      let list: NodeListOf<HTMLButtonElement>;
+      try {
+        list = this.doc.querySelectorAll<HTMLButtonElement>(sel);
+      } catch {
+        continue;
+      }
+      for (const btn of Array.from(list)) {
+        if (isExcludedAction(btn)) continue;
+        if (!isDisabled(btn)) return btn;
+      }
+    }
+
+    // 2. Smart Positional Fallback: locate the rightmost enabled action button inside the prompt box
+    //    (reliably finds Gemini 4's round blue ↑ button regardless of icon/aria-label changes!)
+    const input = this.getInputElement();
+    const composerRoot =
+      input?.closest<HTMLElement>(
+        ".input-area-container, input-container, .text-input-field, .input-area, fieldset, form"
+      ) ?? null;
+    if (composerRoot) {
+      const btns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>("button")).filter(
+        (b) => !isExcludedAction(b) && !isDisabled(b)
+      );
+      if (btns.length > 0) {
+        return btns[btns.length - 1];
+      }
+    }
+
+    // 3. Final fallback: any matching button even if currently disabled (so injector can wait for Angular to enable it)
     return this.queryFirst<HTMLButtonElement>(this.profile.submitSelector);
   }
 

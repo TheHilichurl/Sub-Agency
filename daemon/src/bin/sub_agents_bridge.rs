@@ -86,8 +86,8 @@ impl SlotLauncher for ChromeSlotLauncher {
             let hide_chrome = sys.hide_chrome_windows;
             tokio::spawn(async move {
                 if hide_chrome {
-                    for _ in 0..6 {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(700)).await;
+                    for _ in 0..25 {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
                         let _ = VirtualDesktopManager::set_worker_window_hidden(
                             pid, true, width, height,
                         );
@@ -989,7 +989,7 @@ fn start_core_bridge_runtime(
         let mut ev_rx = broker.subscribe_events();
         let cfg_for_ev = Arc::clone(&cfg);
         let quarantine_ui_handle = tokio::spawn(async move {
-            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(2));
+            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(1));
             loop {
                 tokio::select! {
                     ev = ev_rx.recv() => {

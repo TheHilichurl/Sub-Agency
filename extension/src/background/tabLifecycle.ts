@@ -238,12 +238,11 @@ export class TabLifecycleController {
           }
         }
         try {
+          // Activate the worker tab silently WITHOUT calling windows.update({ state: "normal" }),
+          // because windows.update forces hidden/transparent Chrome worker windows back into view!
           await this.tabs.update(this.workerTabId, { active: true });
-          if (typeof loaded.windowId === "number" && this.windows?.update) {
-            await this.windows.update(loaded.windowId, { state: "normal", focused: false });
-          }
         } catch {
-          // ignore non-critical window activation error
+          // ignore non-critical tab activation error
         }
 
         if ((loaded.url ?? "").includes("accounts.google.com")) {

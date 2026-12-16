@@ -182,7 +182,7 @@ mod win32 {
         EnumWindows, GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
         IsIconic, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
         ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
         WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
@@ -341,6 +341,17 @@ mod win32 {
                 && (cur_ex & WS_EX_TRANSPARENT) != 0
                 && (cur_ex & WS_EX_APPWINDOW) == 0;
             if already_hidden {
+                // Re-enforce alpha=0, HWND_BOTTOM & no Taskbar tab without toggling SW_HIDE (zero flicker, zero visibility leak!)
+                SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
                 set_taskbar_button_visible(hwnd, false);
                 return true;
             }
