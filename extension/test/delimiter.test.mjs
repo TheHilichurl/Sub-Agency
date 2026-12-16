@@ -119,7 +119,7 @@ test("buildWorkerPrompt supports autonomous CRUD mode and parses blindbox_ops / 
     crudEnabled: true,
     writeFiles: ["src/auth/**"],
   });
-  assert.ok(prompt.includes("AUTONOMOUS WORKER"));
+  assert.ok(prompt.includes("IDE ASSISTANT — WORKER"));
   assert.ok(prompt.includes("src/auth/**"));
   assert.ok(prompt.includes('<blindbox_ops job_id="job_crud" nonce="bbx_crud1">'));
   assert.ok(prompt.includes('<blindbox_request job_id="job_crud" nonce="bbx_crud1">'));

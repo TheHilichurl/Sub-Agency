@@ -406,6 +406,28 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         )
       );
 
+    // Auto-close accidental Google Drive Picker modal ("Chọn các tệp" / "Select files") if it ever covers Gemini
+    const pickerDialogs = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(
+        '.picker-dialog, [role="dialog"], [aria-modal="true"]'
+      )
+    );
+    for (const pd of pickerDialogs) {
+      const hasDriveFrame = Boolean(pd.querySelector('iframe[src*="docs.google.com/picker"]'));
+      const txt = (pd.textContent ?? "").toLowerCase();
+      if (hasDriveFrame || txt.includes("chọn các tệp") || txt.includes("select a file")) {
+        const closeBtn = pd.querySelector<HTMLElement>(
+          'button[aria-label*="Đóng" i], button[aria-label*="Close" i], .picker-dialog-title-close'
+        );
+        if (closeBtn) {
+          closeBtn.click();
+          return true;
+        }
+        this.closeOpenMenuOverlays();
+        return true;
+      }
+    }
+
     const dialogs = Array.from(
       this.doc.querySelectorAll<HTMLElement>(
         '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], mat-dialog-container, .cdk-overlay-pane'
@@ -507,7 +529,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|tải tệp|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép)/i.test(
         meta
       );
     };
@@ -783,6 +805,15 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const out: HTMLElement[] = [];
     for (const el of this.doc.querySelectorAll<HTMLElement>(selectors)) {
       if (!seen.has(el)) {
+        const itemTxt = extractCleanButtonText(el).toLowerCase();
+        // Never allow pre-mounted upload/Drive menu items to be clicked during model selection
+        if (
+          /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos)/i.test(
+            itemTxt
+          )
+        ) {
+          continue;
+        }
         seen.add(el);
         out.push(el);
       }

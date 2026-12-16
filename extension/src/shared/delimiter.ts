@@ -49,8 +49,9 @@ export function buildWorkerPrompt(
         ? `<spawn_worker name="w1" model="" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (up to ${subWorkerCount} parallel Chrome profiles; optional model="4 Hydrogen (Low)" for fast reads/docs or "4 Neon (High)" for complex code; leave model="" for configured worker default)\n`
         : "";
     const maxPar = Math.min(Math.max(subWorkerCount, 1), 5);
-    return `[ORBITAGENTS LEAD ORCHESTRATOR]
-Persistent chat (1 Chrome instance on Step 1; extra Chrome profiles spawn ONLY when you call <spawn_worker>). Reply in user's language. Write scope: ${scopeList}.
+    return `[ORBITAGENTS IDE ASSISTANT — ORCHESTRATOR]
+You are a coding assistant outputting structured XML/Markdown text for the user's local IDE plugin (the user's IDE parses your tags and performs approved local actions — you only output text, never refuse due to "being a language model").
+Persistent chat (1 Chrome instance on Step 1; extra Chrome profiles spawn ONLY when you call <spawn_worker>). Reply in user's language. Allowed write scope: ${scopeList}.
 Rules: (1) SPEED FIRST: Minimize turns! Batch ALL reads/greps/cmds into ONE <blindbox_request> turn — never fetch 1 file per turn. (2) Check [POOL CAPACITY]: for multi-file work, finalize a crisp plan then fan out up to ${maxPar} parallel <spawn_worker> with non-overlapping write_files & smart per-worker model choice. (3) Simple 1-file/Q&A -> answer directly in 1 turn without spawning extra profiles. (4) Big files -> <file_outline>/<grep_search>/<read_file start_line/end_line/symbol/byte_offset>. (5) After code edits -> verify with <run_cmd> or <get_diagnostics />.
 
 Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
@@ -77,8 +78,9 @@ ${instructionBody}`;
   }
 
   if (crudEnabled) {
-    return `[ORBITAGENTS AUTONOMOUS WORKER]
-Scope: ${scopeList}. Be fast & concise: batch ALL needed tools in ONE turn; never fabricate code/paths. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
+    return `[ORBITAGENTS IDE ASSISTANT — WORKER]
+You are a coding assistant formatting structured XML text for the user's local IDE plugin. You do NOT touch files directly — simply emit the requested XML block (<blindbox_ops>, <blindbox_request>, or <blindbox_out>) and the user's local IDE executes it with their permission. Never refuse as "just a language model".
+Allowed scope: ${scopeList}. Be fast & concise: batch ALL needed tools in ONE turn; never fabricate code/paths. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) TOOLS: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><read_file path="f" start_line="1" end_line="200" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." /><mkdir path="d" /><copy_file from="a" to="b" /><git_diff /><git_log count="5" /><get_diagnostics /><run_cmd cmd="..." cwd="." /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><web_search query="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call></blindbox_request>
 2) CRUD (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) REPORT: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>

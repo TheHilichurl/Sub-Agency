@@ -350,7 +350,12 @@ export async function waitForCompletion(
           /<(?:blindbox_|file_write|file_patch|read_file|grep_search|run_cmd|mcp_call|spawn_worker)\b/i.test(
             plainCandidate
           );
-        if (plainCandidate.length > 0 && !isOld && !hasPartialXml) {
+        const isGenericRefusal =
+          plainCandidate.length < 220 &&
+          /(tôi chỉ là một mô hình ngôn ngữ|i('m| am) (just )?a (large )?language model|as an ai( language model)?, i cannot)/i.test(
+            plainCandidate
+          );
+        if (plainCandidate.length > 0 && !isOld && !hasPartialXml && !isGenericRefusal) {
           finish({
             kind: "parsed",
             result: {
