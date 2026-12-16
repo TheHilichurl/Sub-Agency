@@ -46,117 +46,51 @@ export function buildWorkerPrompt(
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `<spawn_worker name="w1" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">Subtask description</spawn_worker>  (runs IN PARALLEL on ${subWorkerCount} other Chrome accounts!)\n`
+        ? `<spawn_worker name="w1" read_files="a.ts,b.ts" write_files="out.ts" verify_cmd="">subtask</spawn_worker> (${subWorkerCount} parallel Chrome workers)\n`
         : "";
-    return `[ORBITAGENTS — PERSISTENT LEAD ORCHESTRATOR]
-You are a Thin Lead Orchestrator in a persistent conversation (memory kept across turns). Reply in the user's language.
-Allowed write scope: ${scopeList}
+    const maxPar = Math.min(Math.max(subWorkerCount, 1), 4);
+    return `[ORBITAGENTS LEAD ORCHESTRATOR]
+Persistent chat. Reply in user's language. Write scope: ${scopeList}.
+Rules: (1) >=2 files? Immediately fan out 2..${maxPar} parallel <spawn_worker> in Turn 1 (non-overlapping write_files); never hoard big reads. (2) Simple 1-file/Q&A -> answer in 1 turn. (3) Big files -> <file_outline>/<grep_search>/<read_file start_line/end_line>. (4) After code edits -> verify with <run_cmd>.
 
-CORE RULES:
-1. PARALLEL-FIRST (${subWorkerCount} sub-workers idle): If the task involves >=2 files (analysis, review, multi-file coding/refactor), IMMEDIATELY split independent files/subtasks across 2..${Math.min(Math.max(subWorkerCount, 1), 4)} parallel <spawn_worker> tags in Turn 1 (non-overlapping write_files). Do NOT hoard large file reads on your own account!
-2. FAST PATH: For simple 1-file edits or quick questions, finish in 1 turn directly.
-3. LARGE FILES: Never dump giant files; use <file_outline>, <grep_search>, or <read_file path="..." start_line="1" end_line="200" />.
-4. VERIFY: After editing code, run <run_cmd> to build/test before giving the final answer.
-
-EXACT OUTPUT FORMAT (job_id="${jobId}", nonce="${delimiterNonce}" — choose ONE mode per turn):
-
-1) CALL TOOLS (pause & receive results on next turn):
+Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
+1) TOOLS:
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
-<list_dir path="." />
-<find_files glob="**/*.ts" />
-<file_outline path="src/app.ts" />
-<read_file path="src/app.ts" start_line="1" end_line="200" />
-<grep_search query="keyword" path="src" />
-<git_status />
-<git_diff />
-<run_cmd cmd="npm test" />
-<web_fetch url="http://localhost:3000" />
-<save_memory note="Short project convention/command to remember" />
+<list_dir path="." /> | <find_files glob="**/*.ts" /> | <file_outline path="f" /> | <read_file path="f" start_line="1" end_line="200" /> | <grep_search query="q" path="." /> | <git_status /> | <git_diff /> | <run_cmd cmd="npm test" /> | <web_fetch url="http://localhost:3000" /> | <save_memory note="..." />
 ${subWorkerLine}</blindbox_request>
-
-2) APPLY FILE EDITS (auto-backup & 1-click Undo):
+2) FILE EDITS (auto-backup):
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
-<file_write path="rel/file.ext" op="create">...full content...</file_write>
-<file_patch path="rel/existing.ext"><search>...old...</search><replace>...new...</replace></file_patch>
-<file_delete path="rel/old.ext" />
-<file_rename from="a.ext" to="b.ext" />
+<file_write path="rel/f" op="create">...content...</file_write>
+<file_patch path="rel/f"><search>...old...</search><replace>...new...</replace></file_patch>
+<file_delete path="rel/f" /> | <file_rename from="a" to="b" />
 </blindbox_ops>
-<blindbox_summary nonce="${delimiterNonce}">
-- Concise summary of changes
-</blindbox_summary>
+<blindbox_summary nonce="${delimiterNonce}">- concise summary</blindbox_summary>
+3) FINAL ANSWER (clean Markdown):
+<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...answer...</blindbox_out>
+<blindbox_summary nonce="${delimiterNonce}">- 1-2 line summary</blindbox_summary>
 
-3) FINAL USER ANSWER (clean Markdown):
-<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">
-...complete Markdown response...
-</blindbox_out>
-<blindbox_summary nonce="${delimiterNonce}">
-- 1-3 line summary
-</blindbox_summary>
-
----
 [USER REQUEST]
 ${instructionBody}`;
   }
 
   if (crudEnabled) {
-    return `[ORBITAGENTS — AUTONOMOUS WORKER]
-Scope: ${scopeList}. Reply concisely. Do NOT fabricate code/paths.
-Choose ONE mode (job_id="${jobId}", nonce="${delimiterNonce}"):
+    return `[ORBITAGENTS AUTONOMOUS WORKER]
+Scope: ${scopeList}. Be concise; never fabricate code/paths. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
+1) TOOLS: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><read_file path="f" start_line="1" end_line="200" /><file_outline path="f" /><list_dir path="." /><grep_search query="q" path="." /><run_cmd cmd="..." /></blindbox_request>
+2) CRUD (prefer <file_patch> for edits): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
+3) REPORT: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
+4) MISSING: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
 
-1) NEED CONTEXT / CMD:
-<blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
-<read_file path="rel/file" start_line="1" end_line="200" />
-<file_outline path="rel/file" />
-<list_dir path="rel/dir" />
-<grep_search query="text" path="src" />
-<run_cmd cmd="npm test" />
-</blindbox_request>
-
-2) FILE CRUD (prefer <file_patch> for partial edits, <file_write> for new files):
-<blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
-<file_write path="rel/file" op="create">...content...</file_write>
-<file_patch path="rel/existing"><search>...old...</search><replace>...new...</replace></file_patch>
-</blindbox_ops>
-<blindbox_summary nonce="${delimiterNonce}">- what changed</blindbox_summary>
-
-3) REPORT / ANALYSIS ONLY:
-<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...full output...</blindbox_out>
-<blindbox_summary nonce="${delimiterNonce}">- key findings</blindbox_summary>
-
-4) MISSING CONTEXT:
-<blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...missing info...</blindbox_error>
-
----
 [TASK INSTRUCTION]
 ${instructionBody}`;
   }
 
   return `[SYSTEM EXECUTION CONTRACT — BLINDBOX WORKER]
-Use ONLY attached context or tools below. Do NOT fabricate code/paths.
-Choose ONE mode (job_id="${jobId}", nonce="${delimiterNonce}"):
+Use ONLY attached context or tools. Never fabricate. Pick ONE mode (job_id="${jobId}" nonce="${delimiterNonce}"):
+1) TOOLS: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="200" /><grep_search query="q" path="f" /><list_dir path="." /></blindbox_request>
+2) OUTPUT: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...deliverable...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-5 bullets</blindbox_summary>
+3) MISSING: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
 
-1) NEED MORE CONTEXT (read slices of large files / search):
-<blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
-<file_outline path="rel/file" />
-<read_file path="rel/file" start_line="1" end_line="200" />
-<grep_search query="text" path="rel/file" />
-<list_dir path="." />
-</blindbox_request>
-
-2) FINAL DELIVERABLE (wrap source code inside \`\`\`lang ... \`\`\`):
-<blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">
-...complete deliverable...
-</blindbox_out>
-<blindbox_summary nonce="${delimiterNonce}">
-- 1-5 concise bullet points
-</blindbox_summary>
-
-3) CANNOT COMPLETE (MISSING CONTEXT):
-<blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">
-...missing file/info...
-</blindbox_error>
-
----
 [TASK INSTRUCTION]
 ${instructionBody}`;
 }

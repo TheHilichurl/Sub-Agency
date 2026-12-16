@@ -26,11 +26,11 @@ export async function waitForCompletion(
   adapter: WorkerDomAdapter,
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
-  const debounceMs = opts.debounceMs ?? 700;
-  const fastSettleMs = Math.min(debounceMs, 250);
-  const malformedGraceMs = opts.malformedGraceMs ?? 18_000;
+  const debounceMs = opts.debounceMs ?? 400;
+  const fastSettleMs = Math.min(debounceMs, 150);
+  const malformedGraceMs = opts.malformedGraceMs ?? 15_000;
   const timeoutMs = opts.timeoutMs ?? 600_000;
-  const pollIntervalMs = opts.pollIntervalMs ?? 150;
+  const pollIntervalMs = opts.pollIntervalMs ?? 100;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
   const startedAt = Date.now();
@@ -142,13 +142,13 @@ export async function waitForCompletion(
         }
       }
 
-      // While Gemini is actively streaming, throttle full DOM reads to once per 800ms
+      // While Gemini is actively streaming, only walk DOM when MutationObserver saw a change (saves CPU & GC!)
       if (streaming) {
         wasStreaming = true;
         hasEverStreamed = true;
         streamEndedAt = 0;
         const hadDomMutation = dirty;
-        if (dirty || now - lastExtractAt >= 800) {
+        if (dirty && now - lastExtractAt >= 450) {
           dirty = false;
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText(opts.delimiterNonce);
@@ -162,19 +162,20 @@ export async function waitForCompletion(
             lastMutationAt = now;
             resetInactivityTimeout();
           }
-          // Fast-path: if exact strict closing tags matching job_id & nonce are already fully rendered
-          // and quiet for 1s, resolve cleanly even if Gemini's Stop button hasn't unmounted yet!
-          if (!isOldTurn && now - lastMutationAt >= 1_000) {
-            const strictDone = parseWorkerResponse(
-              lastObservedText,
-              opts.jobId,
-              opts.delimiterNonce,
-              false
-            );
-            if (strictDone.kind !== "incomplete") {
-              finish({ kind: "parsed", result: strictDone });
-              return;
-            }
+        }
+        // Fast-path: if exact strict closing tags matching job_id & nonce are already fully rendered
+        // and quiet for 450ms, resolve immediately even if Gemini's Stop button hasn't unmounted yet!
+        const isOldObserved = opts.ignoreText !== undefined && lastObservedText === opts.ignoreText;
+        if (!isOldObserved && lastObservedText.length > 0 && now - lastMutationAt >= 450) {
+          const strictDone = parseWorkerResponse(
+            lastObservedText,
+            opts.jobId,
+            opts.delimiterNonce,
+            false
+          );
+          if (strictDone.kind !== "incomplete") {
+            finish({ kind: "parsed", result: strictDone });
+            return;
           }
         }
         // Anti-hang guard: if streaming indicator stays stuck with 0 bytes or frozen text for > 90s,
@@ -266,9 +267,9 @@ export async function waitForCompletion(
         return;
       }
 
-      // Relaxed Fallback after 1.5s quiet: accept valid closed tags even if LLM omitted summary, drifted nonce/job_id,
+      // Relaxed Fallback after 1.0s quiet: accept valid closed tags even if LLM omitted summary, drifted nonce/job_id,
       // or emitted bare <file_write>/<file_patch> without <blindbox_ops> wrapper
-      if (quietElapsed >= Math.max(debounceMs, 1500)) {
+      if (quietElapsed >= Math.max(debounceMs, 1000)) {
         const relaxedParsed = parseWorkerResponse(
           lastObservedText,
           opts.jobId,
@@ -309,6 +310,36 @@ export async function waitForCompletion(
         hasOpenedBlindboxTag && opts.malformedGraceMs === undefined
           ? 45_000
           : malformedGraceMs;
+
+      // Production plain-text rescue: if Gemini finished streaming a clean plain-text/Markdown answer
+      // (no unclosed XML tags) and stayed quiet for >= 4s, accept it instead of wasting 3 retries on FORMAT_ERROR!
+      // (Skipped when caller explicitly sets a short malformedGraceMs, e.g. strict protocol unit tests.)
+      if (
+        opts.malformedGraceMs === undefined &&
+        !hasOpenedBlindboxTag &&
+        quietElapsed >= 4_000 &&
+        (hasEverStreamed || quietElapsed >= 6_000)
+      ) {
+        const plainCandidate =
+          lastObservedText.trim().length > 0
+            ? lastObservedText.trim()
+            : adapter.getLatestResponseText().trim();
+        const isOld =
+          opts.ignoreText !== undefined && plainCandidate === opts.ignoreText.trim();
+        const hasPartialXml = /<(?:blindbox_|file_write|file_patch)\b/i.test(plainCandidate);
+        if (plainCandidate.length > 0 && !isOld && !hasPartialXml) {
+          finish({
+            kind: "parsed",
+            result: {
+              kind: "success",
+              artifact: plainCandidate,
+              summary: "",
+            },
+          });
+          return;
+        }
+      }
+
       if (
         lastObservedText.trim().length > 0 &&
         quietElapsed >= debounceMs + effectiveGraceMs

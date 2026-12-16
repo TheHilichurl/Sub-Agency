@@ -405,10 +405,10 @@ export async function injectAndSubmitPrompt(
   if (submitBtn && !isButtonDisabled(submitBtn)) {
     // Attempt 1: realistic pointer/mouse + click sequence
     triggerRealisticClick(submitBtn);
-    const verify1 = Date.now() + 500;
+    const verify1 = Date.now() + 400;
     while (Date.now() < verify1) {
       if (promptSubmitted()) return;
-      await new Promise((r) => setTimeout(r, 45));
+      await new Promise((r) => setTimeout(r, 25));
     }
 
     // Attempt 2: dismiss any late consent dialog, re-sync Angular form state & click refreshed submit button
@@ -422,10 +422,10 @@ export async function injectAndSubmitPrompt(
         retryBtn.focus?.();
         triggerRealisticClick(retryBtn);
       }
-      const verify2 = Date.now() + 500;
+      const verify2 = Date.now() + 400;
       while (Date.now() < verify2) {
         if (promptSubmitted()) return;
-        await new Promise((r) => setTimeout(r, 45));
+        await new Promise((r) => setTimeout(r, 25));
       }
     }
 

@@ -1088,9 +1088,28 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const current = extractCleanButtonText(picker);
     diagParts.push(`picker=${pickerTag}[${pickerTestId}]`, `before=${current}`);
 
+    const formatEffortName = (lvl: "low" | "medium" | "high"): string =>
+      lvl === "high" ? "High" : lvl === "medium" ? "Medium" : "Low";
+    const pickerHasEffort = Boolean(
+      effort && current && new RegExp(`\\b(${effort}|${effort === "high" ? "cao" : effort === "medium" ? "trung bình" : "thấp"})\\b`, "i").test(current)
+    );
     let baseMatched = Boolean(current && scoreBaseCandidate(current) >= 94);
-    let effortMatched = !effort;
-    let verifiedEffort: string | null = null;
+    let effortMatched = !effort || (baseMatched && pickerHasEffort);
+    let verifiedEffort: string | null = effort && baseMatched && pickerHasEffort ? formatEffortName(effort) : null;
+
+    // 0ms fast-skip: Gemini 4 picker already displays exact model + effort (e.g. "Neon Medium")!
+    if (baseMatched && effortMatched) {
+      diagParts.push("fast_skip=already_matched");
+      return {
+        ok: true,
+        active_model: current,
+        verified_effort: verifiedEffort,
+        picker_found: true,
+        base_matched: true,
+        effort_matched: true,
+        diag: diagParts.join(";").slice(0, 380),
+      };
+    }
 
     if (!baseMatched) {
       const options = await this.openPickerAndWaitForMenu(picker);
@@ -1128,8 +1147,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       diagParts.push("base=already");
     }
 
-    // Step 2: Select Thinking level (Low / Medium / High) if requested
-    if (effort) {
+    // Step 2: Select Thinking level (Low / Medium / High) if requested and not already matched on picker
+    if (effort && !effortMatched) {
       const formatEffort = (lvl: "low" | "medium" | "high"): string =>
         lvl === "high" ? "High" : lvl === "medium" ? "Medium" : "Low";
 

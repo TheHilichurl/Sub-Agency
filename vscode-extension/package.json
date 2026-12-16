@@ -44,6 +44,11 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "orbitagents.newChatWindow",
+        "title": "OrbitAgents: New Parallel Chat Window",
+        "icon": "$(empty-window)"
+      },
+      {
         "command": "orbitagents.newChat",
         "title": "OrbitAgents: New Chat",
         "icon": "$(add)"

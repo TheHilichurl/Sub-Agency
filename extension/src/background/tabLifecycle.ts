@@ -125,7 +125,7 @@ export class TabLifecycleController {
               finish();
               return;
             }
-            if (Date.now() - startedAt >= 8_000 && matchesUrl(t.url)) {
+            if (Date.now() - startedAt >= 2_500 && matchesUrl(t.url)) {
               const health = (await this.tabs
                 .sendMessage(tabId, { type: "CHECK_DOM_HEALTH" })
                 .catch(() => undefined)) as DomHealthReport | undefined;
@@ -137,7 +137,7 @@ export class TabLifecycleController {
             // ignore transient tabs.get errors while navigating
           }
         })();
-      }, 2_000);
+      }, 450);
 
       const listener = (updatedId: number, info: { status?: string; url?: string }) => {
         if (updatedId !== tabId || info.status !== "complete") return;

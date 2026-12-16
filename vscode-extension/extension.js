@@ -8,7 +8,7 @@ const PIPE_PATH = "\\\\.\\pipe\\blindbox_bridge_mcp";
 const MAX_ATTACHED_FILES = 10;
 const HISTORY_STORAGE_KEY = "orbitagents.savedConversations.v1";
 
-let activeControllerRef = null;
+let activeManagerRef = null;
 
 function resolveOrbitInstallRoot() {
   try {
@@ -101,9 +101,10 @@ async function ensureOrbitBackgroundRunning(onStatus) {
   return { started: false, ok: false };
 }
 
-function shutdownOrbitIfUnusedByAntigravity(sessionKey) {
-  // Release pinned VS Code session first (best-effort)
-  if (sessionKey) {
+function shutdownOrbitIfUnusedByAntigravity(sessionKeys) {
+  const keys = Array.isArray(sessionKeys) ? sessionKeys : sessionKeys ? [sessionKeys] : [];
+  for (const sessionKey of keys) {
+    if (!sessionKey) continue;
     try {
       const sock = net.createConnection(PIPE_PATH);
       sock.on("connect", () => {
@@ -120,7 +121,6 @@ function shutdownOrbitIfUnusedByAntigravity(sessionKey) {
       sock.on("error", () => {});
     } catch {}
   }
-  // Auto-stop OrbitAgents.exe background daemon if NO Antigravity IDE --mcp-shim is active
   try {
     const found = resolveOrbitExePath();
     if (found && found.dataDir) {
@@ -188,7 +188,7 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 910000, opts = {}) {
     socket.on("error", (err) => {
       finish(
         new Error(
-          `Cannot connect to OrbitAgents (${err.code || err.message}). Make sure OrbitAgents.exe is running.`
+          `Cannot connect to OrbitAgents (${err.code || err.message}). Make sure OrbitAgents is running.`
         )
       );
     });
@@ -287,12 +287,12 @@ function readFullJobOutput(job) {
     }
   }
 
-  const cleanSummary = (s) =>
+  const cleanNoise = (s) =>
     String(s || "")
       .replace(/^\|\s*\|\s*(\r?\n\|\s*---\s*\|)?\s*/gm, "")
       .trim();
 
-  fullSummary = cleanSummary(fullSummary);
+  fullSummary = cleanNoise(fullSummary);
 
   let displayMarkdown = fullText;
   if (
@@ -312,14 +312,14 @@ function readFullJobOutput(job) {
       displayMarkdown = fullSummary;
     } else if (Array.isArray(job?.applied_files) && job.applied_files.length > 0) {
       displayMarkdown =
-        "Đã cập nhật các tệp sau:\n\n" +
+        "Updated files:\n\n" +
         job.applied_files.map((f) => `- \`${String(f)}\``).join("\n");
     } else {
       displayMarkdown = "Completed requested file operations.";
     }
   }
 
-  displayMarkdown = cleanSummary(displayMarkdown);
+  displayMarkdown = cleanNoise(displayMarkdown);
 
   if (!displayMarkdown) {
     displayMarkdown = fullSummary || "Completed.";
@@ -372,7 +372,7 @@ function collectChangeStats(wsRoot, completedJobs) {
   let totalRemoved = 0;
 
   for (const job of completedJobs || []) {
-    const jobId = job.job_id || "";
+    const jobId = job.backup_id || job.job_id || "";
     const backupFilesDir = jobId
       ? path.join(wsRoot, "agent-workspace", "backups", jobId, "files")
       : "";
@@ -415,116 +415,72 @@ function collectChangeStats(wsRoot, completedJobs) {
   return { files, totalAdded, totalRemoved };
 }
 
-class OrbitChatController {
-  constructor(context) {
-    this._context = context;
-    this._sidebarView = null;
-    this._rightPanel = null;
+/**
+ * Independent chat session bound 1:1 to a single VS Code Sidebar or spawned WebviewPanel.
+ * Multiple OrbitChatSession instances run concurrently in parallel with isolated session_keys!
+ */
+class OrbitChatSession {
+  constructor(manager, opts = {}) {
+    this._manager = manager;
+    this._context = manager.context;
+    this._isWindow = Boolean(opts.isWindow);
+    this._windowNumber = opts.windowNumber || 1;
+    this._webview = null;
+    this._panel = null;
     this._sessionKey = makeSessionKey();
     this._turnCount = 0;
-    this._conversationTitle = "New OrbitAgents Chat";
+    this._conversationTitle = "";
     this._messages = [];
     this._activeSocket = null;
     this._cancelledRun = false;
-    this._attachedFiles = []; // { label, readPath, isExternal }
-    this._didPrewarm = false;
-    this._pollTimer = setInterval(() => {
-      if (this._sidebarView || this._rightPanel) {
-        void this.pushStatus();
-      }
-    }, 5000);
+    this._attachedFiles = [];
+    this._disposed = false;
   }
 
-  dispose() {
-    if (this._pollTimer) clearInterval(this._pollTimer);
+  get sessionKey() {
+    return this._sessionKey;
   }
 
-  _loadHistoryList() {
-    return this._context.workspaceState.get(HISTORY_STORAGE_KEY, []);
-  }
-
-  async _saveCurrentConversation() {
-    if (this._messages.length === 0) return;
-    const list = [...this._loadHistoryList()];
-    const item = {
-      sessionKey: this._sessionKey,
-      title: this._conversationTitle,
-      updatedAt: Date.now(),
-      messages: this._messages.slice(-40),
-    };
-    const idx = list.findIndex((c) => c.sessionKey === this._sessionKey);
-    if (idx >= 0) list[idx] = item;
-    else list.unshift(item);
-    await this._context.workspaceState.update(HISTORY_STORAGE_KEY, list.slice(0, 20));
-    this._broadcast({ type: "historyList", items: this._summarizeHistory(list.slice(0, 20)) });
-  }
-
-  _summarizeHistory(list) {
-    return (list || []).map((c) => ({
-      sessionKey: c.sessionKey,
-      title: c.title || "Untitled Chat",
-      updatedAt: c.updatedAt || Date.now(),
-      count: (c.messages || []).length,
-    }));
-  }
-
-  attachSidebar(webviewView) {
-    this._sidebarView = webviewView;
-    webviewView.webview.options = { enableScripts: true };
-    webviewView.webview.html = this._getHtml(false);
-    this._wireWebview(webviewView.webview, false);
-    this._syncFullStateTo(webviewView.webview);
-    void this.pushStatus();
-  }
-
-  async openRightPanel() {
-    if (this._rightPanel) {
-      this._rightPanel.reveal(vscode.ViewColumn.Beside, false);
-      void this.pushStatus();
-      return;
+  bindWebview(webview, panel = null) {
+    this._webview = webview;
+    this._panel = panel;
+    webview.options = { enableScripts: true };
+    webview.html = buildChatWebviewHtml(this._isWindow, this._windowNumber);
+    this._wireWebview(webview);
+    this._syncFullStateTo(webview);
+    if (this._manager.lastStatusPayload) {
+      this._post({ ...this._manager.lastStatusPayload, title: this._conversationTitle });
     }
+  }
 
-    const panel = vscode.window.createWebviewPanel(
-      "orbitagents.rightPanel",
-      "OrbitAgents",
-      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false },
-      {
-        enableScripts: true,
-        retainContextWhenHidden: true,
-      }
-    );
-    panel.iconPath = vscode.Uri.file(path.join(this._context.extensionPath, "icon.svg"));
-    panel.webview.html = this._getHtml(true);
-    this._rightPanel = panel;
-    this._wireWebview(panel.webview, true);
-    this._syncFullStateTo(panel.webview);
+  disposeSession() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._cancelledRun = true;
+    if (this._activeSocket) {
+      try {
+        this._activeSocket.destroy();
+      } catch {}
+      this._activeSocket = null;
+    }
+    const oldKey = this._sessionKey;
+    if (oldKey) {
+      callOrbitPipe("reset_session", { session_key: oldKey }, 4000).catch(() => {});
+    }
+    this._webview = null;
+    this._panel = null;
+  }
 
-    panel.onDidDispose(() => {
-      this._rightPanel = null;
-    });
-
+  _post(payload) {
+    if (!this._webview || this._disposed) return;
     try {
-      await vscode.commands.executeCommand("workbench.action.lockEditorGroup");
-    } catch {
-      // ignore
-    }
-
-    void this.pushStatus();
-  }
-
-  async _maybePrewarm() {
-    if (this._didPrewarm) return;
-    this._didPrewarm = true;
-    try {
-      await callOrbitPipe("prewarm_workers", { max_count: 3 }, 6000);
-    } catch {
-      this._didPrewarm = false;
-    }
+      this._webview.postMessage(payload);
+    } catch {}
   }
 
   _syncFullStateTo(webview) {
-    const hist = this._loadHistoryList();
-    webview.postMessage({ type: "historyList", items: this._summarizeHistory(hist) });
+    const hist = this._manager.loadHistoryList();
+    webview.postMessage({ type: "historyList", items: this._manager.summarizeHistory(hist) });
     webview.postMessage({
       type: "attachedFiles",
       files: this._attachedFiles.map((f) => f.label),
@@ -539,45 +495,51 @@ class OrbitChatController {
     }
   }
 
+  async _saveCurrentConversation() {
+    if (this._messages.length === 0) return;
+    await this._manager.saveConversation({
+      sessionKey: this._sessionKey,
+      title: this._conversationTitle || "Chat",
+      updatedAt: Date.now(),
+      messages: this._messages.slice(-40),
+    });
+  }
+
   async resetConversation() {
-    await this._saveCurrentConversation();
     const oldKey = this._sessionKey;
+    await this._saveCurrentConversation();
     this._sessionKey = makeSessionKey();
     this._turnCount = 0;
+    this._conversationTitle = "";
     this._messages = [];
-    this._conversationTitle = "New OrbitAgents Chat";
     this._attachedFiles = [];
-    this._broadcast({ type: "resetChat", title: this._conversationTitle });
-    this._broadcast({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
-    if (oldKey) {
-      try {
-        await callOrbitPipe("reset_session", { session_key: oldKey }, 5000);
-      } catch {
-        // ignore if offline
-      }
+    if (this._panel) {
+      this._panel.title = this._windowNumber > 1 ? `OrbitAgents #${this._windowNumber}` : "OrbitAgents";
     }
+    this._post({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
+    this._post({ type: "resetChat", title: "" });
+    try {
+      await callOrbitPipe("reset_session", { session_key: oldKey }, 4000);
+    } catch {}
   }
 
   async openHistoryConversation(sessionKey) {
-    const list = this._loadHistoryList();
+    const list = this._manager.loadHistoryList();
     const found = list.find((c) => c.sessionKey === sessionKey);
     if (!found) return;
     await this._saveCurrentConversation();
     this._sessionKey = found.sessionKey;
-    this._conversationTitle = found.title || "OrbitAgents Chat";
+    this._conversationTitle = found.title || "";
     this._messages = Array.isArray(found.messages) ? [...found.messages] : [];
     this._turnCount = this._messages.filter((m) => m.kind === "assistant").length;
-    this._broadcast({
+    if (this._panel && this._conversationTitle) {
+      this._panel.title = this._conversationTitle.slice(0, 26);
+    }
+    this._post({
       type: "hydrateConversation",
       title: this._conversationTitle,
       messages: this._messages,
     });
-  }
-
-  async clearHistory() {
-    await this._context.workspaceState.update(HISTORY_STORAGE_KEY, []);
-    this._broadcast({ type: "historyList", items: [] });
-    vscode.window.setStatusBarMessage("Cleared OrbitAgents chat history", 2000);
   }
 
   async exportConversationMarkdown() {
@@ -586,135 +548,15 @@ class OrbitChatController {
       return;
     }
     const md =
-      `# ${this._conversationTitle}\n\n` +
+      `# ${this._conversationTitle || "OrbitAgents Chat"}\n\n` +
       this._messages
         .map((m) => {
           if (m.kind === "user") return `## User\n\n${m.text}\n`;
           return `## OrbitAgents\n\n${m.markdown || ""}\n`;
         })
         .join("\n---\n\n");
-    const doc = await vscode.workspace.openTextDocument({
-      language: "markdown",
-      content: md,
-    });
+    const doc = await vscode.workspace.openTextDocument({ language: "markdown", content: md });
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
-  }
-
-  async askAboutSelection() {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      vscode.window.showInformationMessage("Select some code in an editor first.");
-      return;
-    }
-    const ws = getWorkspaceRoot();
-    const sel = editor.selection;
-    const startLine = sel.start.line + 1;
-    const endLine = sel.end.line + 1;
-    const rel = path.relative(ws, editor.document.uri.fsPath).replace(/\\/g, "/");
-    const selectedText = editor.document.getText(sel).trim();
-
-    if (!this._sidebarView && !this._rightPanel) {
-      await this.openRightPanel();
-    } else if (this._rightPanel) {
-      this._rightPanel.reveal(vscode.ViewColumn.Beside, false);
-    }
-
-    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      this._addAttachedItem({ label: rel, readPath: rel, isExternal: false });
-    }
-
-    const action = await vscode.window.showQuickPick(
-      [
-        { label: "Explain this code", prefix: `Giải thích chi tiết đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
-        { label: "Find & fix bugs", prefix: `Tìm lỗi tiềm ẩn và sửa trực tiếp đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
-        { label: "Refactor & optimize", prefix: `Refactor và tối ưu hiệu năng đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
-        { label: "Custom question (prefill box)", prefix: `Về ${rel} (L${startLine}-L${endLine}): `, prefillOnly: true },
-      ],
-      { placeHolder: `OrbitAgents action for ${rel}:L${startLine}-L${endLine}` }
-    );
-    if (!action) return;
-
-    const snippet = selectedText ? `\n\`\`\`\n${selectedText.slice(0, 2000)}\n\`\`\`` : "";
-    if (action.prefillOnly) {
-      this._broadcast({ type: "prefillPrompt", text: action.prefix });
-    } else {
-      await this.handleUserPrompt(`${action.prefix}${snippet}`, "orchestrator", "", "auto");
-    }
-  }
-
-  async fixWorkspaceProblems() {
-    const ws = getWorkspaceRoot();
-    const allDiags = vscode.languages.getDiagnostics();
-    const lines = [];
-    const affectedFiles = [];
-    for (const [uri, diags] of allDiags) {
-      if (uri.scheme !== "file") continue;
-      const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
-      if (!rel || rel.startsWith("..")) continue;
-      const serious = diags.filter(
-        (d) =>
-          d.severity === vscode.DiagnosticSeverity.Error ||
-          d.severity === vscode.DiagnosticSeverity.Warning
-      );
-      if (serious.length === 0) continue;
-      if (!affectedFiles.includes(rel) && affectedFiles.length < MAX_ATTACHED_FILES) {
-        affectedFiles.push(rel);
-      }
-      for (const d of serious.slice(0, 12)) {
-        const sev = d.severity === vscode.DiagnosticSeverity.Error ? "ERROR" : "WARN";
-        lines.push(`- [${sev}] ${rel}:L${d.range.start.line + 1}: ${d.message}`);
-      }
-      if (lines.length >= 40) break;
-    }
-
-    if (lines.length === 0) {
-      vscode.window.showInformationMessage("No Errors or Warnings found in VS Code Problems!");
-      return;
-    }
-
-    if (!this._sidebarView && !this._rightPanel) {
-      await this.openRightPanel();
-    }
-    for (const f of affectedFiles) {
-      this._addAttachedItem({ label: f, readPath: f, isExternal: false });
-    }
-    const prompt =
-      `Sửa triệt để các lỗi/cảnh báo sau từ VS Code Problems Panel (chia sub-worker nếu nhiều file, sau đó kiểm chứng lại):\n` +
-      lines.join("\n");
-    await this.handleUserPrompt(prompt, "orchestrator", "", "auto");
-  }
-
-  async switchModelQuickPick() {
-    const choices = [
-      { label: "4 Hydrogen (Low)", model: "4 Hydrogen", effort: "Low", mode: "chat" },
-      { label: "4 Hydrogen (Medium)", model: "4 Hydrogen", effort: "Medium", mode: "chat" },
-      { label: "4 Hydrogen (High)", model: "4 Hydrogen", effort: "High", mode: "chat" },
-      { label: "4 Neon (Low)", model: "4 Neon", effort: "Low", mode: "chat" },
-      { label: "4 Neon (Medium)", model: "4 Neon", effort: "Medium", mode: "chat" },
-      { label: "4 Neon (High)", model: "4 Neon", effort: "High", mode: "chat" },
-      { label: "4 Carbon (Ultra)", model: "4 Carbon", effort: "High", mode: "chat" },
-      { label: "Task Mode • 4 Hydrogen (Remote)", model: "4 Hydrogen", effort: "Medium", mode: "task" },
-      { label: "Task Mode • 4 Neon (Remote)", model: "4 Neon", effort: "High", mode: "task" },
-    ];
-    const picked = await vscode.window.showQuickPick(choices, {
-      placeHolder: "Switch Gemini Model & Mode for all OrbitAgents Chrome workers",
-    });
-    if (!picked) return;
-    try {
-      await callOrbitPipe(
-        "set_runtime_config",
-        {
-          selected_model: picked.model,
-          thinking_level: picked.effort,
-          gemini_mode: picked.mode,
-        },
-        8000
-      );
-      vscode.window.setStatusBarMessage(`OrbitAgents switched to ${picked.label}`, 3000);
-      await this.pushStatus();
-    } catch (err) {
-      vscode.window.showErrorMessage(`Model switch failed: ${err.message}`);
-    }
   }
 
   async cancelActiveRun() {
@@ -722,22 +564,26 @@ class OrbitChatController {
     if (this._activeSocket) {
       try {
         this._activeSocket.destroy();
-      } catch {
-        // ignore
-      }
+      } catch {}
       this._activeSocket = null;
     }
-    this._broadcast({
-      type: "assistantError",
-      error: "Stopped by user.",
+    this._post({ type: "assistantError", error: "Stopped by user." });
+  }
+
+  _addAttachedItem(item) {
+    if (this._attachedFiles.length >= MAX_ATTACHED_FILES) return;
+    if (this._attachedFiles.some((f) => f.label === item.label)) return;
+    this._attachedFiles.push(item);
+    this._post({
+      type: "attachedFiles",
+      files: this._attachedFiles.map((f) => f.label),
+      max: MAX_ATTACHED_FILES,
     });
   }
 
   async pickFilesToAttach() {
     if (this._attachedFiles.length >= MAX_ATTACHED_FILES) {
-      vscode.window.showWarningMessage(
-        `Maximum ${MAX_ATTACHED_FILES} files can be attached per message.`
-      );
+      vscode.window.showWarningMessage(`Maximum ${MAX_ATTACHED_FILES} files per message.`);
       return;
     }
 
@@ -746,12 +592,12 @@ class OrbitChatController {
     const modeOptions = [
       {
         label: "$(file-code) Select Workspace File(s)...",
-        description: `Pick code/text files inside ${path.basename(ws)}`,
+        description: `Inside ${path.basename(ws)}`,
         action: "workspace",
       },
       {
         label: "$(folder-opened) Browse Any File from Computer...",
-        description: "Attach images, PDF, Word, JSON, CSV, code, etc. (max 10 files)",
+        description: "Images, PDF, Office, Code, Audio, Video (max 10)",
         action: "disk",
       },
     ];
@@ -760,7 +606,7 @@ class OrbitChatController {
       if (rel && !rel.startsWith("..")) {
         modeOptions.unshift({
           label: `$(file) Attach Active File: ${rel}`,
-          description: "Currently open in editor",
+          description: "Open in editor",
           action: "active",
           relPath: rel,
         });
@@ -768,7 +614,7 @@ class OrbitChatController {
     }
 
     const chosen = await vscode.window.showQuickPick(modeOptions, {
-      placeHolder: `Attach files (${this._attachedFiles.length}/${MAX_ATTACHED_FILES} attached)`,
+      placeHolder: `Attach files (${this._attachedFiles.length}/${MAX_ATTACHED_FILES})`,
     });
     if (!chosen) return;
 
@@ -791,7 +637,7 @@ class OrbitChatController {
 
       const picked = await vscode.window.showQuickPick(quickItems, {
         canPickMany: true,
-        placeHolder: `Select up to ${MAX_ATTACHED_FILES - this._attachedFiles.length} workspace file(s)`,
+        placeHolder: `Select up to ${MAX_ATTACHED_FILES - this._attachedFiles.length} file(s)`,
       });
       if (!picked) return;
       for (const item of picked) {
@@ -806,7 +652,7 @@ class OrbitChatController {
         canSelectMany: true,
         canSelectFiles: true,
         canSelectFolders: false,
-        openLabel: "Attach to OrbitAgents",
+        openLabel: "Attach",
         filters: {
           "All Google Gemini Supported Files": [
             "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "lua", "go", "java", "kt", "swift",
@@ -840,32 +686,21 @@ class OrbitChatController {
           try {
             fs.mkdirSync(attachDir, { recursive: true });
             const base = path.basename(fsPath);
-            const destAbs = path.join(attachDir, base);
-            fs.copyFileSync(fsPath, destAbs);
-            const relStaged = `agent-workspace/attachments/${base}`;
-            this._addAttachedItem({ label: base, readPath: relStaged, isExternal: true });
+            fs.copyFileSync(fsPath, path.join(attachDir, base));
+            this._addAttachedItem({
+              label: base,
+              readPath: `agent-workspace/attachments/${base}`,
+              isExternal: true,
+            });
           } catch (err) {
             vscode.window.showErrorMessage(`Failed to attach ${path.basename(fsPath)}: ${err.message}`);
           }
         }
       }
       if (truncated) {
-        vscode.window.showWarningMessage(
-          `Only the first ${MAX_ATTACHED_FILES} files were attached (limit: ${MAX_ATTACHED_FILES}).`
-        );
+        vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} max).`);
       }
     }
-  }
-
-  _addAttachedItem(item) {
-    if (this._attachedFiles.length >= MAX_ATTACHED_FILES) return;
-    if (this._attachedFiles.some((f) => f.label === item.label)) return;
-    this._attachedFiles.push(item);
-    this._broadcast({
-      type: "attachedFiles",
-      files: this._attachedFiles.map((f) => f.label),
-      max: MAX_ATTACHED_FILES,
-    });
   }
 
   async handleDroppedFiles(files) {
@@ -883,19 +718,18 @@ class OrbitChatController {
       if (!b64) continue;
       try {
         fs.mkdirSync(attachDir, { recursive: true });
-        const destAbs = path.join(attachDir, rawName);
-        fs.writeFileSync(destAbs, Buffer.from(b64, "base64"));
+        fs.writeFileSync(path.join(attachDir, rawName), Buffer.from(b64, "base64"));
         this._addAttachedItem({
           label: rawName,
           readPath: `agent-workspace/attachments/${rawName}`,
           isExternal: true,
         });
       } catch (err) {
-        vscode.window.showErrorMessage(`Failed to attach dropped file ${rawName}: ${err.message}`);
+        vscode.window.showErrorMessage(`Failed to attach ${rawName}: ${err.message}`);
       }
     }
     if (truncated) {
-      vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} files max).`);
+      vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} max).`);
     }
   }
 
@@ -926,111 +760,11 @@ class OrbitChatController {
             isExternal: true,
           });
         }
-      } catch {
-        // ignore invalid URI
-      }
+      } catch {}
     }
     if (truncated) {
-      vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} files max).`);
+      vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} max).`);
     }
-  }
-
-  async applyDirectModelConfig(payload) {
-    try {
-      await callOrbitPipe(
-        "set_runtime_config",
-        {
-          selected_model: payload.selected_model || undefined,
-          thinking_level: payload.thinking_level || undefined,
-          gemini_mode: payload.gemini_mode || undefined,
-        },
-        8000
-      );
-      await this.pushStatus();
-    } catch (err) {
-      vscode.window.showErrorMessage(`Failed to update model/effort: ${err.message}`);
-    }
-  }
-
-  _broadcast(payload) {
-    if (this._sidebarView) {
-      try {
-        this._sidebarView.webview.postMessage(payload);
-      } catch {}
-    }
-    if (this._rightPanel) {
-      try {
-        this._rightPanel.webview.postMessage(payload);
-      } catch {}
-    }
-  }
-
-  _wireWebview(webview, isRightPanel) {
-    webview.onDidReceiveMessage(async (msg) => {
-      if (msg.type === "refreshStatus") {
-        await ensureOrbitBackgroundRunning();
-        await this.pushStatus();
-      } else if (msg.type === "dockRight") {
-        await this.openRightPanel();
-        if (!isRightPanel) {
-          try {
-            await vscode.commands.executeCommand("workbench.view.explorer");
-          } catch {}
-        }
-      } else if (msg.type === "newChat") {
-        await this.resetConversation();
-      } else if (msg.type === "openHistory") {
-        await this.openHistoryConversation(msg.sessionKey);
-      } else if (msg.type === "clearHistory") {
-        await this.clearHistory();
-      } else if (msg.type === "exportMarkdown") {
-        await this.exportConversationMarkdown();
-      } else if (msg.type === "switchModel") {
-        await this.switchModelQuickPick();
-      } else if (msg.type === "setModelDirect") {
-        await this.applyDirectModelConfig(msg);
-      } else if (msg.type === "dropFiles") {
-        await this.handleDroppedFiles(msg.files || []);
-      } else if (msg.type === "dropUris") {
-        await this.handleDroppedUris(msg.uris || []);
-      } else if (msg.type === "fixProblems") {
-        await this.fixWorkspaceProblems();
-      } else if (msg.type === "pickFiles") {
-        await this.pickFilesToAttach();
-      } else if (msg.type === "removeFile") {
-        this._attachedFiles = this._attachedFiles.filter((f) => f.label !== msg.path);
-        this._broadcast({
-          type: "attachedFiles",
-          files: this._attachedFiles.map((f) => f.label),
-          max: MAX_ATTACHED_FILES,
-        });
-      } else if (msg.type === "stopRun") {
-        await this.cancelActiveRun();
-      } else if (msg.type === "sendPrompt") {
-        await this.handleUserPrompt(
-          msg.text || "",
-          msg.mode || "orchestrator",
-          msg.verifyCmd || "",
-          msg.safetyMode === "safe" ? "staged" : "auto"
-        );
-      } else if (msg.type === "applyStaged") {
-        await this.handleApplyStaged(msg.jobId);
-      } else if (msg.type === "discardStaged") {
-        await this.handleDiscardStaged(msg.jobId);
-      } else if (msg.type === "rollback") {
-        await this.handleRollback(msg.jobId);
-      } else if (msg.type === "openFile") {
-        await this.openWorkspaceFile(msg.path || "");
-      } else if (msg.type === "reviewFiles") {
-        await this.openReviewDiff(msg.files || []);
-      } else if (msg.type === "copyText") {
-        await vscode.env.clipboard.writeText(String(msg.text || ""));
-        vscode.window.setStatusBarMessage("Copied to clipboard", 2000);
-      } else if (msg.type === "copyCode") {
-        await vscode.env.clipboard.writeText(String(msg.code || ""));
-        vscode.window.setStatusBarMessage("Copied code to clipboard", 2000);
-      }
-    });
   }
 
   async handleApplyStaged(jobId) {
@@ -1038,15 +772,15 @@ class OrbitChatController {
     try {
       const rep = await callOrbitPipe("apply_blindbox", { job_id: jobId, dry_run: false }, 15000);
       await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000).catch(() => {});
-      this._broadcast({
+      this._post({
         type: "stagedActionResult",
         ok: true,
         action: "applied",
         jobId,
-        summary: rep.diff_preview || "Applied staged edits cleanly.",
+        summary: rep.diff_preview || "Applied staged edits.",
       });
     } catch (err) {
-      this._broadcast({
+      this._post({
         type: "stagedActionResult",
         ok: false,
         action: "applied",
@@ -1060,15 +794,15 @@ class OrbitChatController {
     if (!jobId) return;
     try {
       await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000);
-      this._broadcast({
+      this._post({
         type: "stagedActionResult",
         ok: true,
         action: "discarded",
         jobId,
-        summary: "Discarded staged edits and released file locks.",
+        summary: "Discarded staged edits.",
       });
     } catch (err) {
-      this._broadcast({
+      this._post({
         type: "stagedActionResult",
         ok: false,
         action: "discarded",
@@ -1078,112 +812,18 @@ class OrbitChatController {
     }
   }
 
-  async openReviewDiff(files) {
-    const ws = getWorkspaceRoot();
-    if (!Array.isArray(files) || files.length === 0) return;
-
-    let target = files[0];
-    if (files.length > 1) {
-      const picked = await vscode.window.showQuickPick(
-        files.map((f) => ({
-          label: f.rel,
-          description: `+${f.added} -${f.removed}`,
-          file: f,
-        })),
-        { placeHolder: "Select changed file to review diff" }
-      );
-      if (!picked) return;
-      target = picked.file;
-    }
-
-    const curAbs = path.join(ws, target.rel);
-    if (target.backupPath && fs.existsSync(target.backupPath) && fs.existsSync(curAbs)) {
-      await vscode.commands.executeCommand(
-        "vscode.diff",
-        vscode.Uri.file(target.backupPath),
-        vscode.Uri.file(curAbs),
-        `${path.basename(target.rel)} (Before ↔ OrbitAgents)`,
-        { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
-      );
-    } else if (fs.existsSync(curAbs)) {
-      const doc = await vscode.workspace.openTextDocument(curAbs);
-      await vscode.window.showTextDocument(doc, {
-        viewColumn: vscode.ViewColumn.One,
-        preserveFocus: false,
-      });
-    } else {
-      vscode.window.showWarningMessage(`File no longer exists: ${target.rel}`);
-    }
-  }
-
-  async openWorkspaceFile(rawPath) {
-    const ws = getWorkspaceRoot();
-    let clean = String(rawPath || "")
-      .replace(/^file:\/+/i, "")
-      .replace(/^[+~PR-]\s+/, "")
-      .replace(/^["'`]|["'`]$/g, "")
-      .replace(/#L\d+(?:-L?\d+)?$/i, "")
-      .trim();
-    if (!clean) return;
-
-    const candidates = [
-      path.isAbsolute(clean) ? clean : path.join(ws, clean),
-      path.join(ws, "agent-workspace", clean),
-    ];
-    let hit = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
-    if (!hit && !clean.includes("/") && !clean.includes("\\")) {
-      const found = await vscode.workspace.findFiles(
-        `**/${clean}`,
-        "**/{.git,node_modules,target,dist}/**",
-        1
-      );
-      if (found.length > 0) hit = found[0].fsPath;
-    }
-
-    if (hit) {
-      const doc = await vscode.workspace.openTextDocument(hit);
-      await vscode.window.showTextDocument(doc, {
-        viewColumn: vscode.ViewColumn.One,
-        preserveFocus: false,
-      });
-    } else {
-      vscode.window.showWarningMessage(`File not found: ${clean}`);
-    }
-  }
-
-  async pushStatus() {
-    try {
-      const caps = await callOrbitPipe("list_capabilities", {}, 8000);
-      this._broadcast({
-        type: "status",
-        online: true,
-        caps,
-        workspace: path.basename(getWorkspaceRoot()),
-        title: this._conversationTitle,
-      });
-    } catch (err) {
-      this._broadcast({
-        type: "status",
-        online: false,
-        error: err.message,
-        workspace: path.basename(getWorkspaceRoot()),
-        title: this._conversationTitle,
-      });
-    }
-  }
-
   async handleRollback(jobId) {
     if (!jobId) return;
     try {
       const res = await callOrbitPipe("rollback_blindbox", { job_id: jobId }, 15000);
-      this._broadcast({
+      this._post({
         type: "rollbackResult",
         ok: true,
         jobId,
         restored: res.restored_files || [],
       });
     } catch (err) {
-      this._broadcast({
+      this._post({
         type: "rollbackResult",
         ok: false,
         jobId,
@@ -1196,15 +836,19 @@ class OrbitChatController {
     const prompt = text.trim();
     if (!prompt) return;
 
+    this._manager.markActiveSession(this);
     this._cancelledRun = false;
     const attachedNow = [...this._attachedFiles];
     this._attachedFiles = [];
-    this._broadcast({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
+    this._post({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
 
     const startedAt = Date.now();
     if (this._turnCount === 0) {
-      this._conversationTitle = prompt.length > 38 ? prompt.slice(0, 38) + "..." : prompt;
-      this._broadcast({ type: "setTitle", title: this._conversationTitle });
+      this._conversationTitle = prompt.length > 36 ? prompt.slice(0, 36) + "…" : prompt;
+      this._post({ type: "setTitle", title: this._conversationTitle });
+      if (this._panel) {
+        this._panel.title = this._conversationTitle.slice(0, 26);
+      }
     }
 
     const userMsg = {
@@ -1214,80 +858,66 @@ class OrbitChatController {
       timestamp: startedAt,
     };
     this._messages.push(userMsg);
-    this._broadcast({ type: "userMessage", ...userMsg });
-    this._broadcast({ type: "busyStart", label: "Connecting to OrbitAgents..." });
+    this._post({ type: "userMessage", ...userMsg });
+    this._post({ type: "busyStart", label: "Connecting..." });
 
     try {
       const boot = await ensureOrbitBackgroundRunning((label) => {
-        this._broadcast({ type: "busyProgress", stage: "boot", detail: label });
+        this._post({ type: "busyProgress", stage: "boot", detail: label });
       });
       if (boot.started) {
-        await this.pushStatus();
+        await this._manager.pushStatusAll();
       }
       const caps = await callOrbitPipe("list_capabilities", {}, 8000);
       const totalSlots = caps.total_slots || 0;
       if (!caps.master_switch || totalSlots === 0) {
-        this._broadcast({
+        this._post({
           type: "assistantError",
-          error:
-            "No active Chrome accounts (total_slots=0). Open OrbitAgents.exe and turn ON at least 1 Chrome account.",
+          error: "No active Chrome accounts. Open OrbitAgents and enable at least 1 account.",
         });
         return;
       }
 
-      const isOrches = mode !== "direct";
+      const isOrches = mode !== "single" && mode !== "direct";
       let fullTask = prompt;
 
       if (isOrches && this._turnCount === 0) {
-        this._broadcast({
-          type: "busyProgress",
-          stage: "scan",
-          detail: `Scanning workspace for Lead Orchestrator (${totalSlots} Chrome accounts)...`,
-        });
+        this._post({ type: "busyProgress", stage: "scan", detail: "Scanning workspace..." });
         try {
           const scan = await callOrbitPipe(
             "scan_workspace",
-            { max_depth: 4, max_entries: 250 },
-            30000
+            { max_depth: 3, max_entries: 160 },
+            20000
           );
           if (scan && scan.tree_text) {
-            fullTask = `[WORKSPACE FILE TREE]\n${scan.tree_text}\n\n[USER REQUEST]\n${prompt}`;
+            fullTask = `[WORKSPACE]\n${scan.tree_text}\n\n[REQUEST]\n${prompt}`;
           }
-        } catch {
-          // proceed without pre-scan
-        }
+        } catch {}
       }
 
-      const subCount = Math.max(0, totalSlots - 1);
-      this._broadcast({
+      this._post({
         type: "busyProgress",
         stage: "dispatch",
-        detail: isOrches
-          ? subCount > 0
-            ? `Lead Orchestrator active (+ ${subCount} parallel sub-workers ready)...`
-            : "Lead Orchestrator active..."
-          : "Running direct Chrome worker...",
+        detail: isOrches ? "Dispatching to Lead Orchestrator..." : "Running Single Chrome agent...",
       });
 
       const agentSpec = {
-        name: isOrches ? "lead_orchestrator" : "direct_worker",
+        name: isOrches ? "lead_orchestrator" : "single_agent",
         role: "coder",
         task: fullTask,
         read_files: attachedNow.map((f) => f.readPath),
         write_files: ["*"],
         apply_mode: applyMode,
         verify_cmd: verifyCmd.trim() || undefined,
-        session_key: isOrches ? this._sessionKey : undefined,
+        // Both Orchestrator & Single bind to this window's unique sessionKey so multiple concurrent chat windows
+        // NEVER collide or mix conversations on the same Chrome profile!
+        session_key: this._sessionKey,
         is_orchestrator: isOrches,
       };
 
       const runRes = await callOrbitPipe(
         "spawn_agents",
-        {
-          wait: true,
-          timeout_sec: 900,
-          agents: [agentSpec],
-        },
+        { wait: true, timeout_sec: 900, agents: [agentSpec] },
         910000,
         {
           streamProgress: true,
@@ -1296,7 +926,7 @@ class OrbitChatController {
           },
           onProgress: (ev) => {
             if (!this._cancelledRun && ev && ev.detail) {
-              this._broadcast({
+              this._post({
                 type: "busyProgress",
                 stage: ev.stage || "step",
                 detail: ev.detail,
@@ -1307,14 +937,14 @@ class OrbitChatController {
       );
       this._activeSocket = null;
 
-      if (this._cancelledRun) return;
+      if (this._cancelledRun || this._disposed) return;
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const enrichedCompleted = (runRes.completed || []).map((job, idx) => {
         const extracted = readFullJobOutput(job);
         return {
           ...job,
-          task_name: isOrches ? "Lead Orchestrator" : `Worker ${idx + 1}`,
+          task_name: isOrches ? "Lead Orchestrator" : `Single Agent ${idx + 1}`,
           full_markdown: extracted.markdown,
           full_summary: extracted.summary,
         };
@@ -1349,42 +979,428 @@ class OrbitChatController {
         await this._saveCurrentConversation();
       }
 
-      this._broadcast({
-        type: "assistantResult",
-        ...assistantPayload,
-      });
-      await this.pushStatus();
+      this._post({ type: "assistantResult", ...assistantPayload });
+      await this._manager.pushStatusAll();
     } catch (err) {
       this._activeSocket = null;
-      if (this._cancelledRun) return;
-      this._broadcast({
-        type: "assistantError",
-        error: err.message || String(err),
-      });
+      if (this._cancelledRun || this._disposed) return;
+      this._post({ type: "assistantError", error: err.message || String(err) });
     }
   }
 
-  _getHtml(isRightPanel) {
-    return `<!DOCTYPE html>
+  _wireWebview(webview) {
+    webview.onDidReceiveMessage(async (msg) => {
+      this._manager.markActiveSession(this);
+      if (msg.type === "refreshStatus") {
+        await ensureOrbitBackgroundRunning();
+        await this._manager.pushStatusAll();
+      } else if (msg.type === "spawnWindow") {
+        await this._manager.spawnChatWindow();
+      } else if (msg.type === "newChat") {
+        await this.resetConversation();
+      } else if (msg.type === "openHistory") {
+        await this.openHistoryConversation(msg.sessionKey);
+      } else if (msg.type === "clearHistory") {
+        await this._manager.clearHistory();
+      } else if (msg.type === "exportMarkdown") {
+        await this.exportConversationMarkdown();
+      } else if (msg.type === "setModelDirect") {
+        await this._manager.applyDirectModelConfig(msg);
+      } else if (msg.type === "dropFiles") {
+        await this.handleDroppedFiles(msg.files || []);
+      } else if (msg.type === "dropUris") {
+        await this.handleDroppedUris(msg.uris || []);
+      } else if (msg.type === "fixProblems") {
+        await this._manager.fixWorkspaceProblems(this);
+      } else if (msg.type === "pickFiles") {
+        await this.pickFilesToAttach();
+      } else if (msg.type === "removeFile") {
+        this._attachedFiles = this._attachedFiles.filter((f) => f.label !== msg.path);
+        this._post({
+          type: "attachedFiles",
+          files: this._attachedFiles.map((f) => f.label),
+          max: MAX_ATTACHED_FILES,
+        });
+      } else if (msg.type === "stopRun") {
+        await this.cancelActiveRun();
+      } else if (msg.type === "sendPrompt") {
+        await this.handleUserPrompt(
+          msg.text || "",
+          msg.mode || "orchestrator",
+          msg.verifyCmd || "",
+          msg.safetyMode === "safe" ? "staged" : "auto"
+        );
+      } else if (msg.type === "applyStaged") {
+        await this.handleApplyStaged(msg.jobId);
+      } else if (msg.type === "discardStaged") {
+        await this.handleDiscardStaged(msg.jobId);
+      } else if (msg.type === "rollback") {
+        await this.handleRollback(msg.jobId);
+      } else if (msg.type === "openFile") {
+        await this._manager.openWorkspaceFile(msg.path || "");
+      } else if (msg.type === "reviewFiles") {
+        await this._manager.openReviewDiff(msg.files || []);
+      } else if (msg.type === "copyText") {
+        await vscode.env.clipboard.writeText(String(msg.text || ""));
+        vscode.window.setStatusBarMessage("Copied", 1800);
+      } else if (msg.type === "copyCode") {
+        await vscode.env.clipboard.writeText(String(msg.code || ""));
+        vscode.window.setStatusBarMessage("Copied code", 1800);
+      }
+    });
+  }
+}
+
+/**
+ * Coordinates all concurrent OrbitChatSession instances (Sidebar + unlimited spawned Chat Windows),
+ * sharing a single low-overhead status poll and persistent history store.
+ */
+class OrbitChatManager {
+  constructor(context) {
+    this.context = context;
+    this.sidebarSession = null;
+    this.windowSessions = new Set();
+    this.activeSession = null;
+    this.lastStatusPayload = null;
+    this._windowCounter = 0;
+    this._pollTimer = setInterval(() => {
+      if (this.sidebarSession || this.windowSessions.size > 0) {
+        void this.pushStatusAll();
+      }
+    }, 6000);
+  }
+
+  dispose() {
+    if (this._pollTimer) clearInterval(this._pollTimer);
+    for (const s of this.allSessions()) {
+      s.disposeSession();
+    }
+    this.windowSessions.clear();
+    this.sidebarSession = null;
+  }
+
+  allSessions() {
+    const out = [];
+    if (this.sidebarSession) out.push(this.sidebarSession);
+    for (const w of this.windowSessions) out.push(w);
+    return out;
+  }
+
+  allSessionKeys() {
+    return this.allSessions().map((s) => s.sessionKey).filter(Boolean);
+  }
+
+  markActiveSession(session) {
+    if (session && !session._disposed) {
+      this.activeSession = session;
+    }
+  }
+
+  loadHistoryList() {
+    return this.context.workspaceState.get(HISTORY_STORAGE_KEY, []);
+  }
+
+  summarizeHistory(list) {
+    return (list || []).map((c) => ({
+      sessionKey: c.sessionKey,
+      title: c.title || "Untitled Chat",
+      updatedAt: c.updatedAt || Date.now(),
+      count: (c.messages || []).length,
+    }));
+  }
+
+  async saveConversation(item) {
+    const list = [...this.loadHistoryList()];
+    const idx = list.findIndex((c) => c.sessionKey === item.sessionKey);
+    if (idx >= 0) list[idx] = item;
+    else list.unshift(item);
+    const trimmed = list.slice(0, 25);
+    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed);
+    const payload = { type: "historyList", items: this.summarizeHistory(trimmed) };
+    for (const s of this.allSessions()) s._post(payload);
+  }
+
+  async clearHistory() {
+    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, []);
+    for (const s of this.allSessions()) s._post({ type: "historyList", items: [] });
+    vscode.window.setStatusBarMessage("Cleared chat history", 1800);
+  }
+
+  attachSidebar(webviewView) {
+    if (!this.sidebarSession || this.sidebarSession._disposed) {
+      this.sidebarSession = new OrbitChatSession(this, { isWindow: false, windowNumber: 0 });
+    }
+    this.sidebarSession.bindWebview(webviewView.webview, null);
+    this.markActiveSession(this.sidebarSession);
+    void this.pushStatusAll();
+  }
+
+  async openRightPanel() {
+    for (const s of this.windowSessions) {
+      if (s._panel) {
+        s._panel.reveal(vscode.ViewColumn.Beside, false);
+        this.markActiveSession(s);
+        void this.pushStatusAll();
+        return s;
+      }
+    }
+    return await this.spawnChatWindow();
+  }
+
+  async spawnChatWindow() {
+    this._windowCounter += 1;
+    const winNum = this._windowCounter;
+    const title = winNum > 1 ? `OrbitAgents #${winNum}` : "OrbitAgents";
+    const panel = vscode.window.createWebviewPanel(
+      "orbitagents.chatWindow",
+      title,
+      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false },
+      { enableScripts: true, retainContextWhenHidden: true }
+    );
+    panel.iconPath = vscode.Uri.file(path.join(this.context.extensionPath, "icon.svg"));
+
+    const session = new OrbitChatSession(this, { isWindow: true, windowNumber: winNum });
+    this.windowSessions.add(session);
+    session.bindWebview(panel.webview, panel);
+    this.markActiveSession(session);
+
+    panel.onDidChangeViewState((e) => {
+      if (e.webviewPanel.active) {
+        this.markActiveSession(session);
+      }
+    });
+    panel.onDidDispose(() => {
+      this.windowSessions.delete(session);
+      if (this.activeSession === session) {
+        this.activeSession = this.sidebarSession || Array.from(this.windowSessions)[0] || null;
+      }
+      session.disposeSession();
+    });
+
+    void this.pushStatusAll();
+    return session;
+  }
+
+  async getOrCreateTargetSession() {
+    if (this.activeSession && !this.activeSession._disposed && this.activeSession._webview) {
+      return this.activeSession;
+    }
+    if (this.sidebarSession && !this.sidebarSession._disposed && this.sidebarSession._webview) {
+      return this.sidebarSession;
+    }
+    return await this.openRightPanel();
+  }
+
+  async resetActiveChat() {
+    const target = await this.getOrCreateTargetSession();
+    if (target) await target.resetConversation();
+  }
+
+  async applyDirectModelConfig(payload) {
+    try {
+      await callOrbitPipe(
+        "set_runtime_config",
+        {
+          selected_model: payload.selected_model || undefined,
+          thinking_level: payload.thinking_level || undefined,
+          gemini_mode: payload.gemini_mode || undefined,
+        },
+        8000
+      );
+      await this.pushStatusAll();
+    } catch (err) {
+      vscode.window.showErrorMessage(`Model switch failed: ${err.message}`);
+    }
+  }
+
+  async pushStatusAll() {
+    let payload;
+    try {
+      const caps = await callOrbitPipe("list_capabilities", {}, 6000);
+      payload = {
+        type: "status",
+        online: true,
+        caps,
+        workspace: path.basename(getWorkspaceRoot()),
+        openWindows: this.allSessions().length,
+      };
+    } catch (err) {
+      payload = {
+        type: "status",
+        online: false,
+        error: err.message,
+        workspace: path.basename(getWorkspaceRoot()),
+        openWindows: this.allSessions().length,
+      };
+    }
+    this.lastStatusPayload = payload;
+    for (const s of this.allSessions()) {
+      s._post({ ...payload, title: s._conversationTitle });
+    }
+  }
+
+  async askAboutSelection() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      vscode.window.showInformationMessage("Select some code in an editor first.");
+      return;
+    }
+    const ws = getWorkspaceRoot();
+    const sel = editor.selection;
+    const startLine = sel.start.line + 1;
+    const endLine = sel.end.line + 1;
+    const rel = path.relative(ws, editor.document.uri.fsPath).replace(/\\/g, "/");
+    const selectedText = editor.document.getText(sel).trim();
+
+    const target = await this.getOrCreateTargetSession();
+    if (target._panel) target._panel.reveal(vscode.ViewColumn.Beside, false);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      target._addAttachedItem({ label: rel, readPath: rel, isExternal: false });
+    }
+
+    const action = await vscode.window.showQuickPick(
+      [
+        { label: "Explain this code", prefix: `Giải thích chi tiết đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
+        { label: "Find & fix bugs", prefix: `Tìm lỗi tiềm ẩn và sửa trực tiếp đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
+        { label: "Refactor & optimize", prefix: `Refactor và tối ưu hiệu năng đoạn code ở ${rel} (L${startLine}-L${endLine}):` },
+        { label: "Custom question (prefill)", prefix: `Về ${rel} (L${startLine}-L${endLine}): `, prefillOnly: true },
+      ],
+      { placeHolder: `OrbitAgents for ${rel}:L${startLine}-L${endLine}` }
+    );
+    if (!action) return;
+
+    const snippet = selectedText ? `\n\`\`\`\n${selectedText.slice(0, 2000)}\n\`\`\`` : "";
+    if (action.prefillOnly) {
+      target._post({ type: "prefillPrompt", text: action.prefix });
+    } else {
+      await target.handleUserPrompt(`${action.prefix}${snippet}`, "orchestrator", "", "auto");
+    }
+  }
+
+  async fixWorkspaceProblems(preferredSession = null) {
+    const ws = getWorkspaceRoot();
+    const allDiags = vscode.languages.getDiagnostics();
+    const lines = [];
+    const affectedFiles = [];
+    for (const [uri, diags] of allDiags) {
+      if (uri.scheme !== "file") continue;
+      const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
+      if (!rel || rel.startsWith("..")) continue;
+      const serious = diags.filter(
+        (d) =>
+          d.severity === vscode.DiagnosticSeverity.Error ||
+          d.severity === vscode.DiagnosticSeverity.Warning
+      );
+      if (serious.length === 0) continue;
+      if (!affectedFiles.includes(rel) && affectedFiles.length < MAX_ATTACHED_FILES) {
+        affectedFiles.push(rel);
+      }
+      for (const d of serious.slice(0, 12)) {
+        const sev = d.severity === vscode.DiagnosticSeverity.Error ? "ERROR" : "WARN";
+        lines.push(`- [${sev}] ${rel}:L${d.range.start.line + 1}: ${d.message}`);
+      }
+      if (lines.length >= 40) break;
+    }
+
+    if (lines.length === 0) {
+      vscode.window.showInformationMessage("No Errors or Warnings in VS Code Problems.");
+      return;
+    }
+
+    const target = preferredSession || (await this.getOrCreateTargetSession());
+    for (const f of affectedFiles) {
+      target._addAttachedItem({ label: f, readPath: f, isExternal: false });
+    }
+    const prompt =
+      `Sửa triệt để các lỗi/cảnh báo sau từ VS Code Problems (chia sub-worker nếu nhiều file rồi kiểm chứng):\n` +
+      lines.join("\n");
+    await target.handleUserPrompt(prompt, "orchestrator", "", "auto");
+  }
+
+  async openReviewDiff(files) {
+    const ws = getWorkspaceRoot();
+    if (!Array.isArray(files) || files.length === 0) return;
+
+    let target = files[0];
+    if (files.length > 1) {
+      const picked = await vscode.window.showQuickPick(
+        files.map((f) => ({ label: f.rel, description: `+${f.added} -${f.removed}`, file: f })),
+        { placeHolder: "Select file to review diff" }
+      );
+      if (!picked) return;
+      target = picked.file;
+    }
+
+    const curAbs = path.join(ws, target.rel);
+    if (target.backupPath && fs.existsSync(target.backupPath) && fs.existsSync(curAbs)) {
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        vscode.Uri.file(target.backupPath),
+        vscode.Uri.file(curAbs),
+        `${path.basename(target.rel)} (Before ↔ OrbitAgents)`,
+        { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
+      );
+    } else if (fs.existsSync(curAbs)) {
+      const doc = await vscode.workspace.openTextDocument(curAbs);
+      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+    } else {
+      vscode.window.showWarningMessage(`File no longer exists: ${target.rel}`);
+    }
+  }
+
+  async openWorkspaceFile(rawPath) {
+    const ws = getWorkspaceRoot();
+    const clean = String(rawPath || "")
+      .replace(/^file:\/+/i, "")
+      .replace(/^[+~PR-]\s+/, "")
+      .replace(/^["'`]|["'`]$/g, "")
+      .replace(/#L\d+(?:-L?\d+)?$/i, "")
+      .trim();
+    if (!clean) return;
+
+    const candidates = [
+      path.isAbsolute(clean) ? clean : path.join(ws, clean),
+      path.join(ws, "agent-workspace", clean),
+    ];
+    let hit = candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+    if (!hit && !clean.includes("/") && !clean.includes("\\")) {
+      const found = await vscode.workspace.findFiles(`**/${clean}`, "**/{.git,node_modules,target,dist}/**", 1);
+      if (found.length > 0) hit = found[0].fsPath;
+    }
+
+    if (hit) {
+      const doc = await vscode.workspace.openTextDocument(hit);
+      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+    } else {
+      vscode.window.showWarningMessage(`File not found: ${clean}`);
+    }
+  }
+}
+
+function buildChatWebviewHtml(isWindow, windowNumber) {
+  const winBadge = isWindow && windowNumber > 1 ? ` #${windowNumber}` : "";
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <style>
   :root {
-    --bg: #121118;
-    --surface: #1a1824;
-    --surface-2: #232032;
-    --border: #2e2a42;
-    --border-soft: #232033;
+    --bg: #0f0e15;
+    --surface: #171521;
+    --surface-2: #201d2e;
+    --surface-3: #2a2540;
+    --border: rgba(139, 92, 246, 0.16);
+    --border-strong: rgba(139, 92, 246, 0.34);
+    --border-soft: rgba(255, 255, 255, 0.06);
     --accent: #8b5cf6;
     --accent-hover: #7c3aed;
     --accent-soft: #c4b5fd;
-    --link: #6cb6ff;
-    --amber: #e2b86b;
-    --text: #eae8f3;
-    --text-soft: #bdb8cf;
-    --muted: #827c99;
+    --link: #7cc4ff;
+    --amber: #e6be73;
+    --text: #eeecf7;
+    --text-soft: #b8b3cc;
+    --muted: #7a7494;
     --ok: #34d399;
     --err: #f87171;
   }
@@ -1396,8 +1412,8 @@ class OrbitChatController {
     background: var(--bg);
     color: var(--text);
     font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 13.8px;
-    line-height: 1.66;
+    font-size: 13.5px;
+    line-height: 1.62;
     -webkit-font-smoothing: antialiased;
   }
   .app {
@@ -1408,94 +1424,60 @@ class OrbitChatController {
     position: relative;
   }
 
-  /* Antigravity Header Bar (Purple Onyx theme) */
+  /* Minimal Top Header: Usage (top-left) + Version + 4 crisp actions */
   .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 4px;
-    padding: 6px 8px;
+    gap: 8px;
+    padding: 7px 10px;
     border-bottom: 1px solid var(--border-soft);
-    background: #161420;
+    background: rgba(19, 17, 27, 0.94);
     flex-shrink: 0;
+    z-index: 20;
   }
-  .top-left, .top-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-  .title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; padding: 0 4px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
-  .dot.on { background: var(--ok); box-shadow: 0 0 7px rgba(52, 211, 153, 0.55); }
-  .conv-title { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .icon-btn {
-    background: transparent; color: var(--text-soft); border: 1px solid transparent;
-    border-radius: 6px; width: 26px; height: 26px; font-size: 13px; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center;
-  }
-  .icon-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
-  .icon-btn.active { background: rgba(139, 92, 246, 0.2); border-color: rgba(139, 92, 246, 0.45); color: var(--accent-soft); }
-
-  .subbar {
+  .top-left {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 5px;
-    padding: 4px 8px;
-    font-size: 11px;
-    color: var(--muted);
-    background: #14121d;
-    border-bottom: 1px solid var(--border-soft);
-    flex-shrink: 0;
-    flex-wrap: wrap;
-  }
-  .model-controls {
-    display: flex;
-    align-items: center;
-    gap: 4px;
+    gap: 7px;
     min-width: 0;
     flex: 1;
   }
-  .mini-sel {
-    background: #1d192c;
-    color: var(--accent-soft);
-    border: 1px solid rgba(139, 92, 246, 0.32);
-    border-radius: 6px;
-    padding: 2px 5px;
-    font-size: 11px;
-    outline: none;
-    cursor: pointer;
-    max-width: 110px;
-  }
-  .mini-sel:hover { border-color: var(--accent); color: #fff; }
-  .mini-sel option { background: #1a1824; color: #eae8f3; }
-  .pool-tag {
-    font-size: 10.8px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-  .subbar-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
     flex-shrink: 0;
+    transition: background 0.2s, box-shadow 0.2s;
+  }
+  .dot.on {
+    background: var(--ok);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
   }
   .quota-pill {
     position: relative;
     display: inline-flex;
     align-items: center;
     padding: 0;
-    border: 1px solid #3c345a;
+    border: 1px solid rgba(167, 139, 250, 0.3);
     background: #100e18;
-    border-radius: 6px;
-    height: 18px;
-    min-width: 58px;
+    border-radius: 999px;
+    height: 20px;
+    min-width: 54px;
     overflow: hidden;
     cursor: pointer;
+    flex-shrink: 0;
+    transition: border-color 0.16s ease, transform 0.12s ease;
   }
   .quota-pill:hover { border-color: var(--accent-soft); }
+  .quota-pill:active { transform: scale(0.97); }
   .qp-fill {
     position: absolute;
     left: 0; top: 0; bottom: 0;
-    background: linear-gradient(90deg, #7c3aed, #9d5cff);
-    transition: width 0.25s ease;
-    width: 100%;
+    background: linear-gradient(90deg, #6d28d9, #9333ea, #a855f7);
+    transition: width 0.3s ease;
+    width: 0%;
   }
   .qp-fill.low { background: linear-gradient(90deg, #b45309, #f59e0b); }
   .qp-fill.empty { background: linear-gradient(90deg, #991b1b, #ef4444); }
@@ -1504,21 +1486,156 @@ class OrbitChatController {
     z-index: 1;
     width: 100%;
     text-align: center;
-    padding: 0 7px;
+    padding: 0 8px;
     font-size: 10.5px;
     font-weight: 700;
+    letter-spacing: 0.02em;
     color: #fff;
-    text-shadow: 0 1px 2px rgba(0,0,0,0.65);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
     white-space: nowrap;
   }
-  /* Drag & Drop Overlay */
+  .ver-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-soft);
+    border-radius: 5px;
+    padding: 1px 5px;
+    letter-spacing: 0.01em;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .conv-title {
+    font-size: 12.2px;
+    font-weight: 500;
+    color: var(--text-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .top-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .icon-btn {
+    background: transparent;
+    color: var(--text-soft);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    width: 27px;
+    height: 27px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .icon-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
+  .icon-btn.active { background: rgba(139, 92, 246, 0.18); border-color: var(--border-strong); color: var(--accent-soft); }
+  .icon-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Drawers & Top Popover Menu */
+  .more-menu {
+    display: none;
+    position: absolute;
+    top: 40px;
+    right: 10px;
+    background: #1a1726;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 5px;
+    z-index: 60;
+    min-width: 196px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    flex-direction: column;
+    gap: 1px;
+  }
+  .more-menu.show { display: flex; }
+  .more-menu button {
+    background: transparent;
+    border: none;
+    color: var(--text-soft);
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-size: 12.2px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .more-menu button:hover { background: var(--surface-2); color: #fff; }
+  .more-sep { height: 1px; background: var(--border-soft); margin: 4px 6px; }
+  .menu-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(52, 211, 153, 0.14);
+    color: var(--ok);
+  }
+  .menu-pill.safe { background: rgba(230, 190, 115, 0.16); color: var(--amber); }
+
+  .search-bar {
+    display: none;
+    padding: 6px 10px;
+    background: #151320;
+    border-bottom: 1px solid var(--border-soft);
+    gap: 6px;
+    align-items: center;
+  }
+  .search-bar.show { display: flex; }
+  .search-bar input {
+    flex: 1;
+    background: #0e0d15;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 12px;
+    outline: none;
+  }
+  .search-bar input:focus { border-color: var(--accent); }
+
+  .history-drawer {
+    display: none;
+    max-height: 220px;
+    overflow-y: auto;
+    background: #151320;
+    border-bottom: 1px solid var(--border-soft);
+    padding: 6px 8px;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .history-drawer.show { display: flex; }
+  .hist-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 12.2px;
+    color: var(--text-soft);
+  }
+  .hist-item:hover { background: var(--surface-2); color: #fff; }
+  .hist-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .hist-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+
   .drop-overlay {
     display: none;
     position: absolute;
-    inset: 0;
-    background: rgba(18, 17, 24, 0.88);
-    border: 2px dashed var(--accent);
-    z-index: 50;
+    inset: 8px;
+    background: rgba(15, 14, 21, 0.9);
+    border: 1.5px dashed var(--accent);
+    border-radius: 14px;
+    z-index: 80;
     align-items: center;
     justify-content: center;
     flex-direction: column;
@@ -1528,148 +1645,177 @@ class OrbitChatController {
     pointer-events: none;
   }
   .drop-overlay.show { display: flex; }
-  .drop-overlay strong { font-size: 15px; color: var(--accent-soft); }
-  .drop-overlay span { font-size: 12px; color: var(--text-soft); }
+  .drop-overlay strong { font-size: 14.5px; color: var(--accent-soft); }
+  .drop-overlay span { font-size: 11.8px; color: var(--muted); }
 
-  .search-bar {
-    display: none; padding: 6px 10px; background: #171522;
-    border-bottom: 1px solid var(--border); gap: 6px; align-items: center;
-  }
-  .search-bar.show { display: flex; }
-  .search-bar input {
-    flex: 1; background: #100f16; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 4px 8px; font-size: 12px; outline: none;
-  }
-  .search-bar input:focus { border-color: var(--accent); }
-
-  .history-drawer {
-    display: none; max-height: 230px; overflow-y: auto; background: #171522;
-    border-bottom: 1px solid var(--border); padding: 6px 8px; flex-direction: column; gap: 4px;
-  }
-  .history-drawer.show { display: flex; }
-  .hist-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; color: var(--text-soft);
-  }
-  .hist-item:hover { background: var(--surface-2); color: #fff; }
-  .hist-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
-  .hist-meta { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
-
-  .more-menu {
-    display: none; position: absolute; top: 38px; right: 10px; background: #1d1a2a;
-    border: 1px solid var(--border); border-radius: 8px; padding: 4px; z-index: 30;
-    min-width: 185px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); flex-direction: column;
-  }
-  .more-menu.show { display: flex; }
-  .more-menu button {
-    background: transparent; border: none; color: var(--text-soft); text-align: left;
-    padding: 6px 10px; border-radius: 5px; font-size: 12px; cursor: pointer;
-  }
-  .more-menu button:hover { background: var(--surface-2); color: #fff; }
-
-  /* Messages area */
+  /* Messages Stream */
   .messages {
-    flex: 1; overflow-y: auto; padding: 15px 15px 20px;
-    display: flex; flex-direction: column; gap: 18px;
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 16px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
   }
-  .messages::-webkit-scrollbar { width: 6px; }
-  .messages::-webkit-scrollbar-thumb { background: #2e2a42; border-radius: 3px; }
+  .messages::-webkit-scrollbar { width: 5px; }
+  .messages::-webkit-scrollbar-thumb { background: rgba(139, 92, 246, 0.22); border-radius: 99px; }
+  .messages::-webkit-scrollbar-thumb:hover { background: rgba(139, 92, 246, 0.4); }
   .hidden-search { display: none !important; }
 
-  .welcome { margin: auto 0; padding: 16px 8px; text-align: center; color: var(--text-soft); }
-  .welcome h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; color: var(--text); }
-  .welcome p { margin: 0 auto 14px; max-width: 340px; font-size: 12.2px; color: var(--muted); }
-  .quick-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+  /* Clean Minimal Welcome */
+  .welcome {
+    margin: auto 0;
+    padding: 20px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    text-align: center;
+  }
+  .welcome-logo {
+    width: 34px;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 11px;
+    background: radial-gradient(circle at 30% 30%, rgba(167, 139, 250, 0.25), rgba(124, 58, 237, 0.08));
+    border: 1px solid rgba(167, 139, 250, 0.28);
+    box-shadow: 0 6px 20px rgba(124, 58, 237, 0.16);
+  }
+  .welcome-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .quick-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 7px;
+    max-width: 380px;
+  }
   .quick-chip {
-    background: var(--surface); border: 1px solid var(--border); color: var(--text-soft);
-    border-radius: 14px; padding: 5px 11px; font-size: 11.8px; cursor: pointer;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-soft);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 11.8px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
   }
   .quick-chip:hover { border-color: var(--accent); color: #fff; background: var(--surface-2); }
 
-  /* User message */
-  .user-row { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  /* User Bubble */
+  .user-row { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
   .user-bubble {
-    background: #25203a; border: 1px solid #3f3566; color: var(--text);
-    border-radius: 12px; padding: 8px 13px; max-width: 92%;
-    white-space: pre-wrap; word-break: break-word; font-size: 13.4px;
+    background: linear-gradient(180deg, #25203a, #201c33);
+    border: 1px solid rgba(139, 92, 246, 0.28);
+    color: var(--text);
+    border-radius: 13px 13px 4px 13px;
+    padding: 8px 13px;
+    max-width: 90%;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13.3px;
   }
   .user-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
   .mini-chip {
-    font-size: 10.8px; background: #1e1a2e; border: 1px solid #383059;
-    color: var(--accent-soft); border-radius: 5px; padding: 1px 6px;
+    font-size: 10.6px;
+    background: #1b172b;
+    border: 1px solid var(--border);
+    color: var(--accent-soft);
+    border-radius: 5px;
+    padding: 1px 6px;
   }
 
-  /* Live Activity Timeline (Antigravity real-time steps!) */
+  /* Live Activity Timeline */
   .live-timeline {
-    background: #171522;
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 9px 11px;
+    border-radius: 11px;
+    padding: 9px 12px;
     display: flex;
     flex-direction: column;
     gap: 5px;
     font-size: 12px;
     color: var(--text-soft);
   }
-  .live-step {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
+  .live-step { display: flex; align-items: center; gap: 7px; }
   .live-step.done { color: var(--muted); }
   .live-step.active { color: var(--accent-soft); font-weight: 500; }
   .spinner {
     width: 11px; height: 11px;
-    border: 2px solid rgba(196, 181, 253, 0.28);
+    border: 1.8px solid rgba(196, 181, 253, 0.25);
     border-top-color: var(--accent-soft);
     border-radius: 50%;
-    animation: spin 0.8s linear infinite;
+    animation: spin 0.75s linear infinite;
     flex-shrink: 0;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Antigravity-exact Typography & Interactive Inline File Links */
+  /* Assistant Typography */
   .assistant-turn { display: flex; flex-direction: column; gap: 8px; }
   .worked-toggle {
-    display: inline-flex; align-items: center; gap: 6px; font-size: 11.8px;
-    color: var(--muted); cursor: pointer; user-select: none; width: fit-content;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+    width: fit-content;
   }
   .worked-toggle:hover { color: var(--text-soft); }
   .worked-details {
-    display: none; background: var(--surface); border: 1px solid var(--border-soft);
-    border-radius: 8px; padding: 7px 10px; font-size: 11.8px; color: var(--text-soft);
-    flex-direction: column; gap: 5px;
+    display: none;
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    border-radius: 9px;
+    padding: 7px 10px;
+    font-size: 11.6px;
+    color: var(--text-soft);
+    flex-direction: column;
+    gap: 4px;
   }
   .worked-details.open { display: flex; }
-  .worker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 0; }
+  .worker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 0; }
 
-  .md-body { color: var(--text); font-size: 13.8px; line-height: 1.68; word-break: break-word; }
-  .md-body h1, .md-body h2, .md-body h3 { margin: 14px 0 6px; font-weight: 600; color: #f5f3ff; line-height: 1.35; }
-  .md-body h1 { font-size: 16.5px; }
-  .md-body h2 { font-size: 15px; }
-  .md-body h3 { font-size: 14px; color: var(--accent-soft); }
-  .md-body p { margin: 5px 0 10px; }
-  .md-body ul, .md-body ol { margin: 6px 0 10px; padding-left: 20px; }
-  .md-body li { margin: 4px 0; }
-  .md-body strong { color: #ffffff; font-weight: 600; }
+  .md-body { color: var(--text); font-size: 13.6px; line-height: 1.66; word-break: break-word; }
+  .md-body h1, .md-body h2, .md-body h3 { margin: 14px 0 6px; font-weight: 600; color: #f6f4ff; line-height: 1.35; }
+  .md-body h1 { font-size: 16px; }
+  .md-body h2 { font-size: 14.6px; }
+  .md-body h3 { font-size: 13.8px; color: var(--accent-soft); }
+  .md-body p { margin: 5px 0 9px; }
+  .md-body ul, .md-body ol { margin: 5px 0 9px; padding-left: 20px; }
+  .md-body li { margin: 3.5px 0; }
+  .md-body strong { color: #fff; font-weight: 600; }
   .md-body blockquote {
-    margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--accent);
-    background: rgba(139, 92, 246, 0.08); border-radius: 0 6px 6px 0; color: var(--text-soft);
+    margin: 8px 0;
+    padding: 6px 12px;
+    border-left: 2.5px solid var(--accent);
+    background: rgba(139, 92, 246, 0.08);
+    border-radius: 0 7px 7px 0;
+    color: var(--text-soft);
   }
   .md-body code.inline {
     font-family: "Cascadia Code", Consolas, monospace;
-    font-size: 12.2px;
-    background: #23202e;
+    font-size: 12px;
+    background: #201d2d;
     color: var(--amber);
-    border: 1px solid #332e44;
+    border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 5px;
     padding: 1px 5px;
   }
-  /* Clickable Antigravity-style inline file link: 📄 implementation_plan.md */
   .md-file-link {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     color: var(--link);
     font-weight: 500;
     cursor: pointer;
@@ -1677,65 +1823,46 @@ class OrbitChatController {
     border-radius: 4px;
     padding: 0 3px;
   }
-  .md-file-link:hover {
-    text-decoration: underline;
-    background: rgba(108, 182, 255, 0.12);
-  }
-  /* Artifact / Document card (like Antigravity's Implementation Plan card) */
-  .artifact-card {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    background: #1a1826;
-    border: 1px solid var(--border);
-    border-radius: 9px;
-    padding: 8px 11px;
-    cursor: pointer;
-    color: var(--text);
-    font-size: 12.8px;
-    font-weight: 500;
-  }
-  .artifact-card:hover { border-color: var(--accent); background: #221e33; }
+  .md-file-link:hover { text-decoration: underline; background: rgba(124, 196, 255, 0.11); }
 
-  .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: #0e0d14; }
+  .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #0b0a11; }
   .code-hdr {
     display: flex; justify-content: space-between; align-items: center;
-    padding: 4px 10px; background: #191724; border-bottom: 1px solid var(--border);
+    padding: 4px 10px; background: #161420; border-bottom: 1px solid var(--border-soft);
     font-size: 11px; color: var(--muted);
   }
   .copy-btn {
     background: transparent; border: 1px solid var(--border); color: var(--text-soft);
-    border-radius: 4px; padding: 1px 7px; font-size: 10.5px; cursor: pointer;
+    border-radius: 5px; padding: 1px 7px; font-size: 10.5px; cursor: pointer;
   }
   .copy-btn:hover { background: var(--surface-2); color: #fff; }
   .code-wrap pre {
     margin: 0; padding: 10px 12px; overflow-x: auto;
-    font-family: "Cascadia Code", Consolas, monospace; font-size: 12.2px; line-height: 1.54; color: #e0ddf5;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.54; color: #e2dff6;
   }
   .tok-kw { color: #c084fc; font-weight: 500; }
   .tok-str { color: #86efac; }
   .tok-num { color: #f59e0b; }
   .tok-cmt { color: #6c6782; font-style: italic; }
 
-  .md-body table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.4px; }
+  .md-body table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.2px; }
   .md-body th, .md-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
   .md-body th { background: var(--surface); color: var(--accent-soft); font-weight: 600; }
 
-  /* Antigravity "N file(s) changed +A -R > [ Review ]" & Safe-Mode Approval Card */
-  .change-card { background: #181622; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-top: 2px; }
+  /* File Change Card & Approval Gate */
+  .change-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-top: 2px; }
   .change-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; }
-  .change-left { display: inline-flex; align-items: center; gap: 7px; font-size: 12.2px; color: var(--text-soft); cursor: pointer; user-select: none; min-width: 0; }
+  .change-left { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-soft); cursor: pointer; user-select: none; min-width: 0; }
   .change-left:hover { color: #fff; }
-  .diff-add { color: #4ade80; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
-  .diff-del { color: #f87171; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.8px; }
+  .diff-add { color: #4ade80; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.6px; }
+  .diff-del { color: #f87171; font-weight: 600; font-family: "Cascadia Code", Consolas, monospace; font-size: 11.6px; }
   .review-btn {
-    background: #232033; border: 1px solid #3a3454; color: var(--text); border-radius: 7px;
-    padding: 4px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+    background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text); border-radius: 7px;
+    padding: 3.5px 10px; font-size: 11.8px; font-weight: 500; cursor: pointer;
     display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
   }
-  .review-btn:hover { background: #312a4d; border-color: var(--accent); }
-  .change-list { display: none; border-top: 1px solid var(--border-soft); padding: 6px 8px; flex-direction: column; gap: 4px; }
+  .review-btn:hover { background: var(--surface-3); border-color: var(--accent); }
+  .change-list { display: none; border-top: 1px solid var(--border-soft); padding: 5px 8px; flex-direction: column; gap: 3px; }
   .change-list.open { display: flex; }
   .change-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 12px; cursor: pointer; }
   .change-item:hover { background: var(--surface-2); }
@@ -1743,192 +1870,373 @@ class OrbitChatController {
   .change-item-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ext-badge {
     font-family: "Cascadia Code", Consolas, monospace; font-size: 9.5px; font-weight: 700;
-    padding: 1px 4px; border-radius: 3px; background: rgba(226, 184, 107, 0.16); color: var(--amber); flex-shrink: 0;
+    padding: 1px 4px; border-radius: 3px; background: rgba(230, 190, 115, 0.14); color: var(--amber); flex-shrink: 0;
   }
 
   .approval-card {
     background: rgba(139, 92, 246, 0.1);
-    border: 1px solid rgba(139, 92, 246, 0.42);
+    border: 1px solid rgba(139, 92, 246, 0.38);
     border-radius: 10px;
-    padding: 9px 11px;
+    padding: 8px 11px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 12.2px;
+    font-size: 12px;
   }
   .approval-btns { display: flex; gap: 6px; flex-shrink: 0; }
-  .btn-approve { background: #16a34a; color: #fff; border: none; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .btn-approve { background: #16a34a; color: #fff; border: none; border-radius: 6px; padding: 4px 10px; font-size: 11.8px; font-weight: 600; cursor: pointer; }
   .btn-approve:hover { background: #15803d; }
-  .btn-discard { background: transparent; color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4); border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer; }
+  .btn-discard { background: transparent; color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4); border-radius: 6px; padding: 4px 9px; font-size: 11.8px; cursor: pointer; }
   .btn-discard:hover { background: rgba(248, 113, 113, 0.16); }
 
-  .msg-footer { display: flex; align-items: center; gap: 4px; margin-top: 2px; color: var(--muted); font-size: 11.5px; }
+  .msg-footer { display: flex; align-items: center; gap: 3px; margin-top: 1px; color: var(--muted); font-size: 11.2px; opacity: 0.72; transition: opacity 0.15s; }
+  .assistant-turn:hover .msg-footer { opacity: 1; }
   .foot-btn {
     background: transparent; border: 1px solid transparent; color: var(--muted);
-    border-radius: 5px; padding: 2px 5px; font-size: 12.5px; cursor: pointer;
+    border-radius: 5px; padding: 2px 5px; font-size: 12px; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center;
   }
   .foot-btn:hover { background: var(--surface-2); color: var(--text); }
-  .foot-btn.voted { color: var(--accent-soft); }
-  .foot-time { margin-left: 4px; font-size: 11px; color: var(--muted); }
+  .foot-time { margin-left: 4px; font-size: 10.8px; color: var(--muted); }
 
-  .badge { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px; }
+  .badge { font-size: 9.8px; font-weight: 700; padding: 1px 5px; border-radius: 4px; }
   .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
   .badge.err { background: rgba(248, 113, 113, 0.14); color: var(--err); }
   .error-box {
-    background: rgba(248, 113, 113, 0.08); border: 1px solid rgba(248, 113, 113, 0.35);
-    color: #fecaca; border-radius: 8px; padding: 9px 11px; font-size: 12.2px;
+    background: rgba(248, 113, 113, 0.08);
+    border: 1px solid rgba(248, 113, 113, 0.32);
+    color: #fecaca;
+    border-radius: 9px;
+    padding: 9px 11px;
+    font-size: 12px;
   }
 
-  /* Responsive Purple Onyx Composer */
-  .composer-wrap { padding: 8px 10px 10px; border-top: 1px solid var(--border-soft); background: #14121d; flex-shrink: 0; }
-  .composer-box {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-    padding: 8px 10px 7px; display: flex; flex-direction: column; gap: 6px;
+  /* Antigravity-Class Composer */
+  .composer-wrap {
+    padding: 8px 11px 11px;
+    background: linear-gradient(180deg, rgba(15, 14, 21, 0), rgba(15, 14, 21, 0.96) 24%);
+    flex-shrink: 0;
+    position: relative;
   }
-  .composer-box:focus-within { border-color: var(--accent); }
+  .composer-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 9px 11px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+    transition: border-color 0.16s, box-shadow 0.16s;
+  }
+  .composer-box:focus-within {
+    border-color: rgba(139, 92, 246, 0.55);
+    box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.18), 0 8px 26px rgba(0, 0, 0, 0.42);
+  }
   .attached-row { display: none; flex-wrap: wrap; align-items: center; gap: 5px; }
   .attached-row.show { display: flex; }
-  .att-count { font-size: 10.5px; color: var(--muted); margin-right: 2px; }
+  .att-count { font-size: 10.5px; color: var(--muted); }
   .att-chip {
     display: inline-flex; align-items: center; gap: 4px;
-    background: #25203a; border: 1px solid #3f3566; color: var(--accent-soft);
+    background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--accent-soft);
     border-radius: 6px; padding: 2px 6px; font-size: 11px;
   }
   .att-chip button { background: none; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 12px; }
   .att-chip button:hover { color: #fff; }
+
+  .active-flags { display: none; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .active-flags.show { display: flex; }
+  .flag-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10.5px; font-weight: 600; padding: 1.5px 7px; border-radius: 999px;
+    background: rgba(230, 190, 115, 0.14); border: 1px solid rgba(230, 190, 115, 0.34); color: var(--amber);
+    cursor: pointer;
+  }
+
   textarea {
-    width: 100%; min-height: 40px; max-height: 160px; resize: none;
-    background: transparent; color: var(--text); border: none; outline: none;
-    font-family: inherit; font-size: 13.2px; line-height: 1.45;
+    width: 100%;
+    min-height: 28px;
+    max-height: 160px;
+    resize: none;
+    background: transparent;
+    color: var(--text);
+    border: none;
+    outline: none;
+    font-family: inherit;
+    font-size: 13.3px;
+    line-height: 1.48;
   }
   textarea::placeholder { color: var(--muted); }
   .verify-row { display: none; }
   .verify-row.show { display: flex; }
   .verify-in {
-    width: 100%; background: #12101a; color: var(--text-soft); border: 1px solid var(--border);
-    border-radius: 6px; padding: 4px 8px; font-size: 11.5px; outline: none;
+    width: 100%;
+    background: #100f18;
+    color: var(--text-soft);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    outline: none;
   }
   .verify-in:focus { border-color: var(--accent); }
-  .composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; }
-  .composer-left { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 1; }
+
+  /* Composer Bottom Controls Row with Custom Upward Popovers */
+  .composer-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  .composer-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
   .tool-btn {
-    background: transparent; border: 1px solid transparent; color: var(--text-soft);
-    border-radius: 6px; width: 25px; height: 25px; font-size: 13.5px; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
-  }
-  .tool-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
-  .tool-btn.active { background: rgba(139, 92, 246, 0.2); border-color: rgba(139, 92, 246, 0.45); color: var(--accent-soft); }
-  select.mode-sel {
-    background: transparent; color: var(--text-soft); border: 1px solid transparent;
-    border-radius: 6px; padding: 3px 4px; font-size: 11.2px; outline: none; cursor: pointer;
-    min-width: 0; max-width: 120px; text-overflow: ellipsis;
-  }
-  select.mode-sel:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
-  select.mode-sel option { background: #1a1824; color: #eae8f3; }
-  .safety-pill {
-    background: rgba(52, 211, 153, 0.12);
-    border: 1px solid rgba(52, 211, 153, 0.32);
-    color: var(--ok);
-    border-radius: 6px;
-    padding: 2px 6px;
-    font-size: 10.5px;
-    font-weight: 600;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-soft);
+    border-radius: 7px;
+    width: 25px;
+    height: 25px;
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 0.14s, color 0.14s;
+  }
+  .tool-btn:hover { background: var(--surface-2); color: #fff; }
+  .tool-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; }
+
+  .pop-anchor { position: relative; display: inline-flex; }
+  .pill-trigger {
+    background: transparent;
+    color: var(--text-soft);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    height: 25px;
+    padding: 0 7px;
+    font-size: 11.6px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+  }
+  .pill-trigger:hover, .pill-trigger.open {
+    background: var(--surface-2);
+    border-color: var(--border);
+    color: #fff;
+  }
+  .pill-trigger .chev {
+    width: 11px;
+    height: 11px;
+    opacity: 0.65;
     flex-shrink: 0;
   }
-  .safety-pill.safe {
-    background: rgba(226, 184, 107, 0.14);
-    border-color: rgba(226, 184, 107, 0.4);
-    color: var(--amber);
+  .pill-trigger.model-trigger {
+    color: var(--text);
   }
+  .sparkle-svg { width: 13px; height: 13px; flex-shrink: 0; }
+
+  /* Antigravity-Style Floating Upward Popover Menu */
+  .popover {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    background: #1a1826;
+    border: 1px solid rgba(167, 139, 250, 0.25);
+    border-radius: 12px;
+    padding: 5px;
+    z-index: 70;
+    min-width: 156px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.03);
+    flex-direction: column;
+    gap: 2px;
+  }
+  .popover.model-popover { min-width: 242px; }
+  .popover.effort-popover { min-width: 138px; }
+  .popover.show { display: flex; animation: popIn 0.12s ease-out; }
+  @keyframes popIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .pop-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 9px 6px;
+    font-size: 11.2px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.01em;
+  }
+  .pop-refresh {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 2px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .pop-refresh:hover { background: var(--surface-2); color: #fff; }
+  .pop-item {
+    background: transparent;
+    border: none;
+    color: var(--text);
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 12.4px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    transition: background 0.12s;
+  }
+  .pop-item:hover { background: rgba(139, 92, 246, 0.15); }
+  .pop-item.selected { background: rgba(139, 92, 246, 0.2); }
+  .pop-item-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .pop-item-stack { display: flex; flex-direction: column; gap: 1px; }
+  .pop-item-sub { font-size: 10.6px; color: var(--muted); font-weight: 400; }
+  .pop-tag {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--accent-soft);
+    background: rgba(139, 92, 246, 0.18);
+    border: 1px solid rgba(139, 92, 246, 0.28);
+    border-radius: 999px;
+    padding: 1px 6px;
+  }
+  .pop-check {
+    width: 14px;
+    height: 14px;
+    color: var(--accent-soft);
+    opacity: 0;
+    flex-shrink: 0;
+  }
+  .pop-item.selected .pop-check { opacity: 1; }
+  .pop-foot {
+    margin-top: 3px;
+    padding: 6px 9px 4px;
+    border-top: 1px solid var(--border-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
   .action-btn {
-    width: 28px; height: 28px; border-radius: 50%; border: none;
-    background: var(--accent); color: #fff; font-size: 14px; font-weight: 700;
-    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    width: 27px;
+    height: 27px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 0.14s, transform 0.12s;
   }
   .action-btn:hover { background: var(--accent-hover); }
-  .action-btn.stop { background: #dc2626; border-radius: 7px; font-size: 11px; }
+  .action-btn:active { transform: scale(0.95); }
+  .action-btn.stop { background: #dc2626; border-radius: 7px; }
   .action-btn.stop:hover { background: #b91c1c; }
+  .action-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="gemGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="50%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+</svg>
 <div class="app">
   <div class="topbar">
     <div class="top-left">
-      <button class="icon-btn" id="historyBtn" title="Conversation History">☰</button>
-      <button class="icon-btn" id="searchBtn" title="Search in Conversation">⌕</button>
-    </div>
-    <div class="title-wrap">
-      <span id="dot" class="dot"></span>
-      <span id="convTitle" class="conv-title">New OrbitAgents Chat</span>
+      <span id="dot" class="dot" title="Connection status"></span>
+      <button id="quotaPill" class="quota-pill" title="Average remaining quota (click to refresh)">
+        <span id="qpFill" class="qp-fill"></span>
+        <span id="qpText" class="qp-text">--%</span>
+      </button>
+      <span id="verTag" class="ver-tag">v0.3.14${winBadge}</span>
+      <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
-      <button class="icon-btn" id="moreBtn" title="More Options">⋮</button>
-      <button class="icon-btn" id="newChatBtn" title="New Conversation">＋</button>
-      ${
-        isRightPanel
-          ? ""
-          : `<button class="icon-btn" id="dockRightBtn" title="Open as Dedicated Right Panel">◨</button>`
-      }
+      <button class="icon-btn" id="newChatBtn" title="New Chat">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button class="icon-btn" id="spawnWinBtn" title="New Parallel Chat Window">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+      </button>
+      <button class="icon-btn" id="historyBtn" title="History">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      </button>
+      <button class="icon-btn" id="moreBtn" title="More">
+        <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+      </button>
     </div>
   </div>
 
   <div id="moreMenu" class="more-menu">
-    <button id="menuModel">Switch Gemini Model / Mode...</button>
-    <button id="menuFix">Fix Workspace Problems (Diagnostics)</button>
-    <button id="menuExport">Export Chat as Markdown</button>
-    <button id="menuRefresh">Refresh Connection</button>
-    <button id="menuClearHist">Clear Saved History</button>
+    <button id="menuSearch"><span>Search in Chat</span></button>
+    <button id="menuSafety"><span>Write Mode</span><span id="menuSafetyPill" class="menu-pill">Turbo</span></button>
+    <button id="menuVerify"><span>Verify Command</span></button>
+    <button id="menuFix"><span>Fix Diagnostics</span></button>
+    <div class="more-sep"></div>
+    <button id="menuExport"><span>Export Markdown</span></button>
+    <button id="menuRefresh"><span>Refresh Status</span></button>
+    <button id="menuClearHist"><span>Clear History</span></button>
   </div>
 
   <div id="searchBar" class="search-bar">
-    <input id="searchInput" placeholder="Filter messages in this chat..." />
-    <button class="icon-btn" id="searchClose" title="Close Search">×</button>
+    <input id="searchInput" placeholder="Filter messages..." />
+    <button class="icon-btn" id="searchClose" title="Close">×</button>
   </div>
 
   <div id="historyDrawer" class="history-drawer"></div>
 
   <div id="dropOverlay" class="drop-overlay">
-    <strong>📎 Drop files to attach (max 10)</strong>
-    <span>Supports Code, PDF, Images, Word/Excel/PPT, CSV, JSON, Audio &amp; Video</span>
-  </div>
-
-  <div class="subbar">
-    <div class="model-controls">
-      <select id="geminiModeSel" class="mini-sel" title="Gemini Session Mode">
-        <option value="chat">Chat</option>
-        <option value="task">Task</option>
-      </select>
-      <select id="geminiModelSel" class="mini-sel" title="Gemini Model">
-        <option value="4 Hydrogen">4 Hydrogen</option>
-        <option value="4 Neon">4 Neon</option>
-        <option value="4 Carbon">4 Carbon</option>
-      </select>
-      <select id="geminiEffortSel" class="mini-sel" title="Thinking Effort Level">
-        <option value="Low">Low</option>
-        <option value="Medium">Med</option>
-        <option value="High">High</option>
-      </select>
-    </div>
-    <div class="subbar-right">
-      <button id="quotaPill" class="quota-pill" title="Average remaining quota for selected model (Click to refresh)">
-        <span id="qpFill" class="qp-fill"></span>
-        <span id="qpText" class="qp-text">--%</span>
-      </button>
-      <span id="poolTag" class="pool-tag">Connecting...</span>
-    </div>
+    <strong>Drop files to attach</strong>
+    <span>Up to 10 files (Code, PDF, Images, Office, Audio, Video)</span>
   </div>
 
   <div id="messages" class="messages">
     <div id="welcome" class="welcome">
-      <h2>OrbitAgents</h2>
-      <p>Persistent Lead Orchestrator + parallel Chrome Sub-Workers with live progress, Review Diff, Diagnostics &amp; 1-click Undo.</p>
+      <div class="welcome-logo">
+        <svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+      </div>
+      <div class="welcome-title">OrbitAgents</div>
       <div class="quick-chips">
-        <button class="quick-chip" data-q="Hãy chia các file trong dự án cho các sub-worker đọc song song rồi tổng hợp chi tiết cấu trúc và chức năng từng file">Phân tích song song dự án</button>
-        <button class="quick-chip" data-q="Review codebase hiện tại, tìm bug tiềm ẩn và đề xuất phương án sửa">Review &amp; tìm lỗi</button>
-        <button class="quick-chip" data-q="Tạo file README.md chuyên nghiệp mô tả đầy đủ kiến trúc và cách sử dụng dự án này">Tạo README.md</button>
+        <button class="quick-chip" data-q="Chia các file trong dự án cho các sub-worker đọc song song rồi tổng hợp cấu trúc và chức năng từng file">Phân tích dự án</button>
+        <button class="quick-chip" data-q="Review codebase hiện tại, tìm bug tiềm ẩn và đề xuất cách sửa">Review &amp; tìm lỗi</button>
+        <button class="quick-chip" data-q="Tạo file README.md chuyên nghiệp mô tả kiến trúc và cách dùng dự án này">Tạo README.md</button>
       </div>
     </div>
   </div>
@@ -1936,22 +2244,123 @@ class OrbitChatController {
   <div class="composer-wrap">
     <div class="composer-box">
       <div id="attachedRow" class="attached-row"></div>
-      <textarea id="prompt" rows="2" placeholder="Ask anything... (Drag & drop or ＋ up to 10 files, Ctrl+V image)"></textarea>
+      <div id="activeFlags" class="active-flags"></div>
+      <textarea id="prompt" rows="1" placeholder="Ask anything..."></textarea>
       <div id="verifyRow" class="verify-row">
-        <input id="verifyCmd" class="verify-in" placeholder="Optional verify command (e.g. npm test, cargo check)" />
+        <input id="verifyCmd" class="verify-in" placeholder="Verify command (e.g. npm test, cargo check)" />
       </div>
       <div class="composer-footer">
         <div class="composer-left">
-          <button id="attachBtn" class="tool-btn" title="Attach any file(s) — up to 10 files">＋</button>
-          <button id="fixDiagBtn" class="tool-btn" title="Fix VS Code Problems (Errors & Warnings)">🩺</button>
-          <button id="verifyToggle" class="tool-btn" title="Toggle Verify Command">⌘</button>
-          <select id="mode" class="mode-sel" title="Agent Mode">
-            <option value="orchestrator">Orchestrator</option>
-            <option value="direct">Direct (1)</option>
-          </select>
-          <button id="safetyPill" class="safety-pill" title="Turbo: auto-apply CRUD edits with backup | Safe: review & approve before writing to disk">Turbo</button>
+          <button id="attachBtn" class="tool-btn" title="Attach files (max 10)">
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+
+          <!-- Agent Mode: Orchestrator / Single -->
+          <div class="pop-anchor">
+            <button id="agentModeBtn" class="pill-trigger" title="Execution Mode">
+              <span id="agentModeLabel">Orchestrator</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div id="agentModePop" class="popover">
+              <button class="pop-item selected" data-agent-mode="orchestrator">
+                <div class="pop-item-stack"><span>Orchestrator</span><span class="pop-item-sub">Lead + parallel workers</span></div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" data-agent-mode="single">
+                <div class="pop-item-stack"><span>Single</span><span class="pop-item-sub">1 Chrome account</span></div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Session Mode: Chat / Task (placed right next to Agent Mode) -->
+          <div class="pop-anchor">
+            <button id="sessionModeBtn" class="pill-trigger" title="Gemini Mode">
+              <span id="sessionModeLabel">Chat</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div id="sessionModePop" class="popover">
+              <button class="pop-item selected" data-session-mode="chat">
+                <span>Chat</span>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" data-session-mode="task">
+                <span>Task</span>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Antigravity-Style Model Picker (strictly WITHOUT Effort merged in!) -->
+          <div class="pop-anchor">
+            <button id="modelBtn" class="pill-trigger model-trigger" title="Select Model">
+              <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+              <span id="modelLabel">4 Neon</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div id="modelPop" class="popover model-popover">
+              <div class="pop-hdr">
+                <span>Model</span>
+                <button id="popRefreshBtn" class="pop-refresh" title="Refresh Quota">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+                </button>
+              </div>
+              <button class="pop-item selected" data-model="4 Neon">
+                <div class="pop-item-left">
+                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+                  <span>Gemini 4 Neon</span>
+                  <span class="pop-tag">New</span>
+                </div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" data-model="4 Hydrogen">
+                <div class="pop-item-left">
+                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+                  <span>Gemini 4 Hydrogen</span>
+                </div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" id="carbonModelOpt" data-model="4 Carbon">
+                <div class="pop-item-left">
+                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
+                  <span>Gemini 4 Carbon</span>
+                  <span class="pop-tag">Ultra</span>
+                </div>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <div class="pop-foot">
+                <span>Model Quota</span>
+                <span id="popQuotaNote">--%</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Separate Effort Pill (never merged into Model!) -->
+          <div class="pop-anchor" id="effortAnchor">
+            <button id="effortBtn" class="pill-trigger" title="Thinking Effort">
+              <span id="effortLabel">Med</span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div id="effortPop" class="popover effort-popover">
+              <button class="pop-item" data-effort="Low">
+                <span>Low</span>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item selected" data-effort="Medium">
+                <span>Medium</span>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+              <button class="pop-item" data-effort="High">
+                <span>High</span>
+                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
+              </button>
+            </div>
+          </div>
         </div>
-        <button id="actionBtn" class="action-btn" title="Send (Enter)">↑</button>
+
+        <button id="actionBtn" class="action-btn" title="Send (Enter)">
+          <svg id="actionIcon" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+        </button>
       </div>
     </div>
   </div>
@@ -1962,52 +2371,216 @@ class OrbitChatController {
   const messagesEl = document.getElementById("messages");
   const promptEl = document.getElementById("prompt");
   const actionBtn = document.getElementById("actionBtn");
-  const modeEl = document.getElementById("mode");
-  const safetyPill = document.getElementById("safetyPill");
+  const actionIcon = document.getElementById("actionIcon");
   const verifyEl = document.getElementById("verifyCmd");
   const verifyRow = document.getElementById("verifyRow");
-  const verifyToggle = document.getElementById("verifyToggle");
   const attachBtn = document.getElementById("attachBtn");
-  const fixDiagBtn = document.getElementById("fixDiagBtn");
   const attachedRow = document.getElementById("attachedRow");
+  const activeFlags = document.getElementById("activeFlags");
   const dotEl = document.getElementById("dot");
   const convTitleEl = document.getElementById("convTitle");
-  const geminiModeSel = document.getElementById("geminiModeSel");
-  const geminiModelSel = document.getElementById("geminiModelSel");
-  const geminiEffortSel = document.getElementById("geminiEffortSel");
-  const poolTag = document.getElementById("poolTag");
+  const verTag = document.getElementById("verTag");
   const dropOverlay = document.getElementById("dropOverlay");
   const historyBtn = document.getElementById("historyBtn");
   const historyDrawer = document.getElementById("historyDrawer");
-  const searchBtn = document.getElementById("searchBtn");
   const searchBar = document.getElementById("searchBar");
   const searchInput = document.getElementById("searchInput");
   const moreBtn = document.getElementById("moreBtn");
   const moreMenu = document.getElementById("moreMenu");
+  const menuSafetyPill = document.getElementById("menuSafetyPill");
   const quotaPill = document.getElementById("quotaPill");
   const qpFill = document.getElementById("qpFill");
   const qpText = document.getElementById("qpText");
+  const popQuotaNote = document.getElementById("popQuotaNote");
+
+  // Custom Popover Controls State
+  let agentMode = "orchestrator"; // "orchestrator" | "single"
+  let sessionMode = "chat";       // "chat" | "task"
+  let selectedModel = "4 Neon";   // "4 Neon" | "4 Hydrogen" | "4 Carbon"
+  let selectedEffort = "Medium";  // "Low" | "Medium" | "High"
+  let safetyMode = "turbo";       // "turbo" | "safe"
   let lastCaps = null;
   let isBusy = false;
-  let safetyMode = "turbo"; // "turbo" | "safe"
   let liveTimelineEl = null;
+
+  const agentModeBtn = document.getElementById("agentModeBtn");
+  const agentModePop = document.getElementById("agentModePop");
+  const agentModeLabel = document.getElementById("agentModeLabel");
+  const sessionModeBtn = document.getElementById("sessionModeBtn");
+  const sessionModePop = document.getElementById("sessionModePop");
+  const sessionModeLabel = document.getElementById("sessionModeLabel");
+  const modelBtn = document.getElementById("modelBtn");
+  const modelPop = document.getElementById("modelPop");
+  const modelLabel = document.getElementById("modelLabel");
+  const carbonModelOpt = document.getElementById("carbonModelOpt");
+  const effortAnchor = document.getElementById("effortAnchor");
+  const effortBtn = document.getElementById("effortBtn");
+  const effortPop = document.getElementById("effortPop");
+  const effortLabel = document.getElementById("effortLabel");
+
+  const ALL_POPS = [
+    [agentModeBtn, agentModePop],
+    [sessionModeBtn, sessionModePop],
+    [modelBtn, modelPop],
+    [effortBtn, effortPop],
+  ];
+
+  function closeAllPopovers(exceptPop = null) {
+    moreMenu.classList.remove("show");
+    ALL_POPS.forEach(([btn, pop]) => {
+      if (pop !== exceptPop) {
+        pop.classList.remove("show");
+        btn.classList.remove("open");
+      }
+    });
+  }
+
+  function wirePopoverToggle(btn, pop) {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = !pop.classList.contains("show");
+      closeAllPopovers(willOpen ? pop : null);
+      pop.style.left = "0";
+      pop.style.right = "auto";
+      pop.classList.toggle("show", willOpen);
+      btn.classList.toggle("open", willOpen);
+      if (willOpen) {
+        const rect = pop.getBoundingClientRect();
+        if (rect.right > window.innerWidth - 8) {
+          pop.style.left = "auto";
+          pop.style.right = "0";
+          const r2 = pop.getBoundingClientRect();
+          if (r2.left < 8) {
+            pop.style.right = (r2.left - 8) + "px";
+          }
+        }
+      }
+    };
+  }
+  ALL_POPS.forEach(([b, p]) => wirePopoverToggle(b, p));
+
+  document.addEventListener("click", () => closeAllPopovers());
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeAllPopovers();
+  });
+
+  function syncControlLabels() {
+    agentModeLabel.textContent = agentMode === "single" ? "Single" : "Orchestrator";
+    agentModePop.querySelectorAll("[data-agent-mode]").forEach((el) => {
+      el.classList.toggle("selected", el.getAttribute("data-agent-mode") === agentMode);
+    });
+
+    sessionModeLabel.textContent = sessionMode === "task" ? "Task" : "Chat";
+    sessionModePop.querySelectorAll("[data-session-mode]").forEach((el) => {
+      el.classList.toggle("selected", el.getAttribute("data-session-mode") === sessionMode);
+    });
+
+    if (sessionMode === "task" && selectedModel === "4 Carbon") {
+      selectedModel = "4 Neon";
+    }
+    carbonModelOpt.style.display = sessionMode === "task" ? "none" : "flex";
+    modelLabel.textContent = selectedModel;
+    modelPop.querySelectorAll("[data-model]").forEach((el) => {
+      el.classList.toggle("selected", el.getAttribute("data-model") === selectedModel);
+    });
+
+    const hideEffort = sessionMode === "task" || selectedModel === "4 Carbon";
+    effortAnchor.style.display = hideEffort ? "none" : "inline-flex";
+    effortLabel.textContent = selectedEffort === "Medium" ? "Med" : selectedEffort;
+    effortPop.querySelectorAll("[data-effort]").forEach((el) => {
+      el.classList.toggle("selected", el.getAttribute("data-effort") === selectedEffort);
+    });
+  }
+
+  function pushModelConfig() {
+    syncControlLabels();
+    if (lastCaps) renderModelQuota(lastCaps);
+    vscode.postMessage({
+      type: "setModelDirect",
+      gemini_mode: sessionMode,
+      selected_model: selectedModel,
+      thinking_level: selectedEffort,
+    });
+  }
+
+  agentModePop.querySelectorAll("[data-agent-mode]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      agentMode = btn.getAttribute("data-agent-mode") || "orchestrator";
+      syncControlLabels();
+      closeAllPopovers();
+    };
+  });
+  sessionModePop.querySelectorAll("[data-session-mode]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      sessionMode = btn.getAttribute("data-session-mode") || "chat";
+      pushModelConfig();
+      closeAllPopovers();
+    };
+  });
+  modelPop.querySelectorAll("[data-model]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      selectedModel = btn.getAttribute("data-model") || "4 Neon";
+      pushModelConfig();
+      closeAllPopovers();
+    };
+  });
+  effortPop.querySelectorAll("[data-effort]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      selectedEffort = btn.getAttribute("data-effort") || "Medium";
+      pushModelConfig();
+      closeAllPopovers();
+    };
+  });
+  document.getElementById("popRefreshBtn").onclick = (e) => {
+    e.stopPropagation();
+    qpText.textContent = "...";
+    vscode.postMessage({ type: "refreshStatus" });
+  };
+
+  function renderActiveFlags() {
+    activeFlags.innerHTML = "";
+    const hasSafe = safetyMode === "safe";
+    activeFlags.classList.toggle("show", hasSafe);
+    if (hasSafe) {
+      const chip = document.createElement("span");
+      chip.className = "flag-chip";
+      chip.textContent = "Safe Mode ×";
+      chip.title = "Click to switch back to Turbo auto-apply";
+      chip.onclick = () => {
+        safetyMode = "turbo";
+        syncSafetyUi();
+      };
+      activeFlags.appendChild(chip);
+    }
+  }
+
+  function syncSafetyUi() {
+    menuSafetyPill.textContent = safetyMode === "turbo" ? "Turbo" : "Safe";
+    menuSafetyPill.classList.toggle("safe", safetyMode === "safe");
+    renderActiveFlags();
+  }
 
   function renderModelQuota(caps) {
     if (!caps) {
       qpText.textContent = "--%";
       qpFill.style.width = "0%";
       qpFill.className = "qp-fill";
+      popQuotaNote.textContent = "Offline";
       quotaPill.title = "OrbitAgents offline";
       return;
     }
-    const selModel = geminiModelSel.value || "4 Neon";
     const byModel = caps.quota_by_model || {};
-    const entry = byModel[selModel] || caps.active_model_quota || null;
+    const entry = byModel[selectedModel] || caps.active_model_quota || null;
     if (!entry || typeof entry.avg_remaining_percent !== "number") {
       qpText.textContent = "--%";
       qpFill.style.width = "0%";
       qpFill.className = "qp-fill";
-      quotaPill.title = selModel + ": no quota data yet (click to refresh)";
+      popQuotaNote.textContent = "--%";
+      quotaPill.title = selectedModel + ": click to refresh";
       return;
     }
     const pct = Math.max(0, Math.min(100, Math.round(entry.avg_remaining_percent)));
@@ -2015,45 +2588,56 @@ class OrbitChatController {
     qpFill.style.width = pct + "%";
     qpFill.className = "qp-fill" + (pct <= 0 ? " empty" : pct <= 25 ? " low" : "");
     const slots = entry.slots_counted || caps.total_slots || 0;
-    const modelLbl = entry.model_family || selModel;
-    quotaPill.title =
-      modelLbl + " avg remaining: " + pct + "% (" + slots + " account" + (slots === 1 ? "" : "s") + ") • Click to refresh";
+    const modelLbl = entry.model_family || selectedModel;
+    popQuotaNote.textContent = pct + "% (" + slots + " acc)";
+    quotaPill.title = modelLbl + ": " + pct + "% avg (" + slots + " accounts) • Click to refresh";
   }
 
   quotaPill.onclick = () => {
     qpText.textContent = "...";
     vscode.postMessage({ type: "refreshStatus" });
   };
-  setInterval(() => {
-    if (!isBusy) vscode.postMessage({ type: "refreshStatus" });
-  }, 15000);
-
-  const dockBtn = document.getElementById("dockRightBtn");
-  if (dockBtn) dockBtn.onclick = () => vscode.postMessage({ type: "dockRight" });
   document.getElementById("newChatBtn").onclick = () => vscode.postMessage({ type: "newChat" });
+  document.getElementById("spawnWinBtn").onclick = () => vscode.postMessage({ type: "spawnWindow" });
   attachBtn.onclick = () => vscode.postMessage({ type: "pickFiles" });
-  fixDiagBtn.onclick = () => vscode.postMessage({ type: "fixProblems" });
 
-  function syncEffortVisibility() {
-    const isTask = geminiModeSel.value === "task";
-    const isCarbon = geminiModelSel.value === "4 Carbon";
-    geminiEffortSel.style.display = isTask || isCarbon ? "none" : "inline-block";
-  }
-  function pushDirectModel() {
-    syncEffortVisibility();
-    if (lastCaps) renderModelQuota(lastCaps);
-    vscode.postMessage({
-      type: "setModelDirect",
-      gemini_mode: geminiModeSel.value,
-      selected_model: geminiModelSel.value,
-      thinking_level: geminiEffortSel.value,
-    });
-  }
-  geminiModeSel.onchange = pushDirectModel;
-  geminiModelSel.onchange = pushDirectModel;
-  geminiEffortSel.onchange = pushDirectModel;
+  historyBtn.onclick = () => {
+    const on = historyDrawer.classList.toggle("show");
+    historyBtn.classList.toggle("active", on);
+  };
+  moreBtn.onclick = (e) => {
+    e.stopPropagation();
+    const willOpen = !moreMenu.classList.contains("show");
+    closeAllPopovers();
+    moreMenu.classList.toggle("show", willOpen);
+  };
 
-  // Full Drag & Drop (Windows Explorer files + VS Code Explorer Shift+Drag URIs) + Ctrl+V Image Paste!
+  document.getElementById("menuSearch").onclick = () => {
+    const on = searchBar.classList.toggle("show");
+    if (on) searchInput.focus();
+    else { searchInput.value = ""; applySearchFilter(""); }
+  };
+  document.getElementById("searchClose").onclick = () => {
+    searchBar.classList.remove("show");
+    searchInput.value = "";
+    applySearchFilter("");
+  };
+  searchInput.addEventListener("input", () => applySearchFilter(searchInput.value));
+
+  document.getElementById("menuSafety").onclick = () => {
+    safetyMode = safetyMode === "turbo" ? "safe" : "turbo";
+    syncSafetyUi();
+  };
+  document.getElementById("menuVerify").onclick = () => {
+    const on = verifyRow.classList.toggle("show");
+    if (on) verifyEl.focus();
+  };
+  document.getElementById("menuFix").onclick = () => vscode.postMessage({ type: "fixProblems" });
+  document.getElementById("menuExport").onclick = () => vscode.postMessage({ type: "exportMarkdown" });
+  document.getElementById("menuRefresh").onclick = () => vscode.postMessage({ type: "refreshStatus" });
+  document.getElementById("menuClearHist").onclick = () => vscode.postMessage({ type: "clearHistory" });
+
+  // Drag & Drop + Ctrl+V Paste
   let dragDepth = 0;
   function readFilesToDrop(fileList) {
     const arr = Array.from(fileList || []).slice(0, 10);
@@ -2066,11 +2650,7 @@ class OrbitChatController {
             reader.onload = () => {
               const res = String(reader.result || "");
               const comma = res.indexOf(",");
-              resolve({
-                name: file.name || "attachment.bin",
-                base64: comma >= 0 ? res.slice(comma + 1) : "",
-                size: file.size || 0,
-              });
+              resolve({ name: file.name || "attachment.bin", base64: comma >= 0 ? res.slice(comma + 1) : "", size: file.size || 0 });
             };
             reader.onerror = () => resolve(null);
             reader.readAsDataURL(file);
@@ -2078,44 +2658,23 @@ class OrbitChatController {
       )
     ).then((items) => {
       const valid = items.filter((x) => x && x.base64);
-      if (valid.length > 0) {
-        vscode.postMessage({ type: "dropFiles", files: valid });
-      }
+      if (valid.length > 0) vscode.postMessage({ type: "dropFiles", files: valid });
     });
   }
 
-  document.addEventListener("dragenter", (e) => {
-    e.preventDefault();
-    dragDepth++;
-    dropOverlay.classList.add("show");
-  });
-  document.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-  });
-  document.addEventListener("dragleave", (e) => {
-    e.preventDefault();
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) dropOverlay.classList.remove("show");
-  });
+  document.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; dropOverlay.classList.add("show"); });
+  document.addEventListener("dragover", (e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "copy"; });
+  document.addEventListener("dragleave", (e) => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) dropOverlay.classList.remove("show"); });
   document.addEventListener("drop", (e) => {
     e.preventDefault();
     dragDepth = 0;
     dropOverlay.classList.remove("show");
     const dt = e.dataTransfer;
     if (!dt) return;
-    if (dt.files && dt.files.length > 0) {
-      readFilesToDrop(dt.files);
-      return;
-    }
+    if (dt.files && dt.files.length > 0) { readFilesToDrop(dt.files); return; }
     const uriList = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
-    const uris = uriList
-      .split(/\\r?\\n/)
-      .map((s) => s.trim())
-      .filter((s) => s && !s.startsWith("#") && s.startsWith("file:"));
-    if (uris.length > 0) {
-      vscode.postMessage({ type: "dropUris", uris });
-    }
+    const uris = uriList.split(/\\r?\\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#") && s.startsWith("file:"));
+    if (uris.length > 0) vscode.postMessage({ type: "dropUris", uris });
   });
 
   promptEl.addEventListener("paste", (e) => {
@@ -2126,9 +2685,7 @@ class OrbitChatController {
         const f = it.getAsFile();
         if (f) {
           const ext = (f.type && f.type.split("/")[1]) || "png";
-          const named = f.name && f.name !== "image.png"
-            ? f
-            : new File([f], "pasted_" + Date.now() + "." + ext, { type: f.type || "image/png" });
+          const named = f.name && f.name !== "image.png" ? f : new File([f], "pasted_" + Date.now() + "." + ext, { type: f.type || "image/png" });
           pastedFiles.push(named);
         }
       }
@@ -2138,44 +2695,6 @@ class OrbitChatController {
       readFilesToDrop(pastedFiles);
     }
   });
-
-  safetyPill.onclick = () => {
-    safetyMode = safetyMode === "turbo" ? "safe" : "turbo";
-    safetyPill.textContent = safetyMode === "turbo" ? "Turbo" : "Safe";
-    safetyPill.classList.toggle("safe", safetyMode === "safe");
-  };
-
-  historyBtn.onclick = () => {
-    const on = historyDrawer.classList.toggle("show");
-    historyBtn.classList.toggle("active", on);
-  };
-  searchBtn.onclick = () => {
-    const on = searchBar.classList.toggle("show");
-    searchBtn.classList.toggle("active", on);
-    if (on) searchInput.focus();
-    else { searchInput.value = ""; applySearchFilter(""); }
-  };
-  document.getElementById("searchClose").onclick = () => {
-    searchBar.classList.remove("show");
-    searchBtn.classList.remove("active");
-    searchInput.value = "";
-    applySearchFilter("");
-  };
-  searchInput.addEventListener("input", () => applySearchFilter(searchInput.value));
-
-  moreBtn.onclick = (e) => { e.stopPropagation(); moreMenu.classList.toggle("show"); };
-  document.addEventListener("click", () => moreMenu.classList.remove("show"));
-  document.getElementById("menuModel").onclick = () => vscode.postMessage({ type: "switchModel" });
-  document.getElementById("menuFix").onclick = () => vscode.postMessage({ type: "fixProblems" });
-  document.getElementById("menuExport").onclick = () => vscode.postMessage({ type: "exportMarkdown" });
-  document.getElementById("menuRefresh").onclick = () => vscode.postMessage({ type: "refreshStatus" });
-  document.getElementById("menuClearHist").onclick = () => vscode.postMessage({ type: "clearHistory" });
-
-  verifyToggle.onclick = () => {
-    const on = verifyRow.classList.toggle("show");
-    verifyToggle.classList.toggle("active", on);
-    if (on) verifyEl.focus();
-  };
 
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
@@ -2191,6 +2710,8 @@ class OrbitChatController {
     });
   }
   wireQuickChips();
+  syncControlLabels();
+  syncSafetyUi();
 
   function applySearchFilter(query) {
     const q = String(query || "").trim().toLowerCase();
@@ -2201,14 +2722,14 @@ class OrbitChatController {
   }
 
   function formatRelTime(ts) {
-    if (!ts) return "just now";
+    if (!ts) return "now";
     const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-    if (diffSec < 60) return "just now";
+    if (diffSec < 60) return "now";
     const mins = Math.floor(diffSec / 60);
-    if (mins < 60) return mins + "m ago";
+    if (mins < 60) return mins + "m";
     const hrs = Math.floor(mins / 60);
-    if (hrs < 24) return hrs + "h ago";
-    return Math.floor(hrs / 24) + "d ago";
+    if (hrs < 24) return hrs + "h";
+    return Math.floor(hrs / 24) + "d";
   }
 
   setInterval(() => {
@@ -2218,11 +2739,7 @@ class OrbitChatController {
   }, 30000);
 
   function escHtml(s) {
-    return String(s || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   function fileExt(filePath) {
@@ -2243,7 +2760,6 @@ class OrbitChatController {
   function renderMarkdown(md) {
     const codeBlocks = [];
     let src = String(md || "").replace(/\\r\\n/g, "\\n");
-
     src = src.replace(/\`\`\`([a-zA-Z0-9_+-]*)\\n([\\s\\S]*?)\`\`\`/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push({ lang: lang || "code", code: code.replace(/\\n$/, "") });
@@ -2263,18 +2779,14 @@ class OrbitChatController {
     };
 
     const inlineFormat = (line) => {
-      // Markdown links [text](path) -> clickable Antigravity file links!
       let out = escHtml(line);
       out = out.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, (_, label, href) => {
-        if (/^https?:\\/\\//i.test(href)) {
-          return '<a class="md-file-link" href="' + href + '">' + label + "</a>";
-        }
-        return '<span class="md-file-link" data-open-file="' + href + '">📄 ' + label + "</span>";
+        if (/^https?:\\/\\//i.test(href)) return '<a class="md-file-link" href="' + href + '">' + label + "</a>";
+        return '<span class="md-file-link" data-open-file="' + href + '">' + label + "</span>";
       });
-      // Inline code — clickable file pill if it looks like a filename, warm amber code pill otherwise
       out = out.replace(/\`([^\`]+)\`/g, (_, code) => {
         if (/^[a-zA-Z0-9_./\\\\-]+\\.(lua|ts|tsx|js|jsx|rs|py|json|toml|md|html|css|txt|ps1|sh|yaml|yml|cs)$/i.test(code.trim()) && !code.includes(" ")) {
-          return '<span class="md-file-link" data-open-file="' + code.trim() + '">📄 ' + code.trim() + "</span>";
+          return '<span class="md-file-link" data-open-file="' + code.trim() + '">' + code.trim() + "</span>";
         }
         return '<code class="inline">' + code + "</code>";
       });
@@ -2298,15 +2810,12 @@ class OrbitChatController {
           '</div>';
         continue;
       }
-
       if (!trimmed) { closeLists(); continue; }
-
       if (trimmed.startsWith("> ")) {
         closeLists();
         html += "<blockquote>" + inlineFormat(trimmed.slice(2)) + "</blockquote>";
         continue;
       }
-
       if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
         const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
         const nextLine = (lines[i + 1] || "").trim();
@@ -2324,7 +2833,6 @@ class OrbitChatController {
         html += "</tbody></table>";
         inTable = false;
       }
-
       const hMatch = trimmed.match(/^(#{1,4})\\s+(.*)$/);
       if (hMatch) {
         closeLists();
@@ -2332,7 +2840,6 @@ class OrbitChatController {
         html += "<h" + lvl + ">" + inlineFormat(hMatch[2]) + "</h" + lvl + ">";
         continue;
       }
-
       const ulMatch = trimmed.match(/^[-*•]\\s+(.*)$/);
       if (ulMatch) {
         if (inOl) { html += "</ol>"; inOl = false; }
@@ -2340,7 +2847,6 @@ class OrbitChatController {
         html += "<li>" + inlineFormat(ulMatch[1]) + "</li>";
         continue;
       }
-
       const olMatch = trimmed.match(/^\\d+\\.\\s+(.*)$/);
       if (olMatch) {
         if (inUl) { html += "</ul>"; inUl = false; }
@@ -2348,7 +2854,6 @@ class OrbitChatController {
         html += "<li>" + inlineFormat(olMatch[1]) + "</li>";
         continue;
       }
-
       closeLists();
       html += "<p>" + inlineFormat(trimmed) + "</p>";
     }
@@ -2360,16 +2865,9 @@ class OrbitChatController {
     const w = document.getElementById("welcome");
     if (w) w.remove();
   }
-
-  function scrollBottom() {
-    messagesEl.scrollTop = messagesEl.scrollHeight;
-  }
-
+  function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
   function clearLiveTimeline() {
-    if (liveTimelineEl) {
-      liveTimelineEl.remove();
-      liveTimelineEl = null;
-    }
+    if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
   }
 
   function addLiveStep(detail) {
@@ -2379,7 +2877,6 @@ class OrbitChatController {
       liveTimelineEl.className = "live-timeline";
       messagesEl.appendChild(liveTimelineEl);
     }
-    // Mark previous active step as done
     liveTimelineEl.querySelectorAll(".live-step.active").forEach((el) => {
       el.classList.remove("active");
       el.classList.add("done");
@@ -2397,12 +2894,12 @@ class OrbitChatController {
     isBusy = busy;
     if (busy) {
       actionBtn.classList.add("stop");
-      actionBtn.textContent = "■";
-      actionBtn.title = "Stop running task";
+      actionIcon.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>';
+      actionBtn.title = "Stop";
     } else {
       clearLiveTimeline();
       actionBtn.classList.remove("stop");
-      actionBtn.textContent = "↑";
+      actionIcon.innerHTML = '<path d="M12 19V5M5 12l7-7 7 7"/>';
       actionBtn.title = "Send (Enter)";
     }
   }
@@ -2438,42 +2935,31 @@ class OrbitChatController {
     const failed = msg.failed || [];
     const secs = msg.elapsedSec || 1;
     const turnsUsed = completed.reduce((acc, j) => acc + (j.tool_turns || 0), 0);
-    const stepTxt = turnsUsed > 0 ? " • " + turnsUsed + " tool steps" : "";
+    const stepTxt = turnsUsed > 0 ? " · " + turnsUsed + " steps" : "";
 
     const toggle = document.createElement("div");
     toggle.className = "worked-toggle";
-    toggle.textContent = "Worked for " + secs + "s" + stepTxt + " ▸";
+    toggle.textContent = "Worked " + secs + "s" + stepTxt + " ▸";
 
     const details = document.createElement("div");
     details.className = "worked-details";
     toggle.onclick = () => {
       const open = details.classList.toggle("open");
-      toggle.textContent = "Worked for " + secs + "s" + stepTxt + (open ? " ▾" : " ▸");
+      toggle.textContent = "Worked " + secs + "s" + stepTxt + (open ? " ▾" : " ▸");
     };
 
     completed.forEach((job) => {
       const wRow = document.createElement("div");
       wRow.className = "worker-row";
-      const left = document.createElement("span");
       const slot = job.assigned_slot_id ? " (" + job.assigned_slot_id + ")" : "";
-      const vStatus =
-        job.verify_status && job.verify_status !== "skipped"
-          ? " • Verify: " + job.verify_status
-          : "";
-      left.innerHTML =
-        '<span class="badge ok">DONE</span> ' +
-        escHtml(job.task_name || "OrbitAgent") +
-        escHtml(slot + vStatus);
-      wRow.appendChild(left);
+      const vStatus = job.verify_status && job.verify_status !== "skipped" ? " · " + job.verify_status : "";
+      wRow.innerHTML = '<span><span class="badge ok">DONE</span> ' + escHtml((job.task_name || "Agent") + slot + vStatus) + "</span>";
       details.appendChild(wRow);
     });
-
     failed.forEach((job) => {
       const wRow = document.createElement("div");
       wRow.className = "worker-row";
-      wRow.innerHTML =
-        '<span class="badge err">FAILED</span> ' +
-        escHtml(job.error_code || job.status || "Error");
+      wRow.innerHTML = '<span><span class="badge err">ERR</span> ' + escHtml(job.error_code || job.status || "Error") + "</span>";
       details.appendChild(wRow);
     });
 
@@ -2491,9 +2977,7 @@ class OrbitChatController {
     } else if (failed.length > 0) {
       mdContainer.innerHTML =
         '<div class="error-box">' +
-        failed
-          .map((f) => escHtml((f.error_code || "FAILED") + (f.summary ? ": " + f.summary : "")))
-          .join("<br/>") +
+        failed.map((f) => escHtml((f.error_code || "FAILED") + (f.summary ? ": " + f.summary : ""))).join("<br/>") +
         "</div>";
     } else {
       mdContainer.innerHTML = "<p>Done.</p>";
@@ -2502,56 +2986,42 @@ class OrbitChatController {
     mdContainer.querySelectorAll(".copy-btn").forEach((btn) => {
       btn.onclick = () => {
         const b64 = btn.getAttribute("data-code-b64") || "";
-        const code = decodeURIComponent(escape(atob(b64)));
-        vscode.postMessage({ type: "copyCode", code });
-        btn.textContent = "Copied!";
-        setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+        vscode.postMessage({ type: "copyCode", code: decodeURIComponent(escape(atob(b64))) });
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1400);
       };
     });
     mdContainer.querySelectorAll("[data-open-file]").forEach((lnk) => {
-      lnk.onclick = () => {
-        vscode.postMessage({ type: "openFile", path: lnk.getAttribute("data-open-file") });
-      };
+      lnk.onclick = () => vscode.postMessage({ type: "openFile", path: lnk.getAttribute("data-open-file") });
     });
     turn.appendChild(mdContainer);
 
-    // Safe Mode Staged Approval Gate ([ ✓ Apply Changes ] [ ✕ Discard ])
-    const stagedIds = msg.stagedPendingJobs || [];
-    stagedIds.forEach((jid) => {
+    (msg.stagedPendingJobs || []).forEach((jid) => {
       const appCard = document.createElement("div");
       appCard.className = "approval-card";
-      appCard.innerHTML = '<span>🛡️ Safe Mode: Review &amp; approve staged file edits?</span>';
+      appCard.innerHTML = "<span>Apply staged edits?</span>";
       const btns = document.createElement("div");
       btns.className = "approval-btns";
       const okBtn = document.createElement("button");
       okBtn.className = "btn-approve";
-      okBtn.textContent = "✓ Apply";
-      okBtn.onclick = () => {
-        vscode.postMessage({ type: "applyStaged", jobId: jid });
-        appCard.remove();
-      };
+      okBtn.textContent = "Apply";
+      okBtn.onclick = () => { vscode.postMessage({ type: "applyStaged", jobId: jid }); appCard.remove(); };
       const noBtn = document.createElement("button");
       noBtn.className = "btn-discard";
-      noBtn.textContent = "✕ Discard";
-      noBtn.onclick = () => {
-        vscode.postMessage({ type: "discardStaged", jobId: jid });
-        appCard.remove();
-      };
+      noBtn.textContent = "Discard";
+      noBtn.onclick = () => { vscode.postMessage({ type: "discardStaged", jobId: jid }); appCard.remove(); };
       btns.appendChild(okBtn);
       btns.appendChild(noBtn);
       appCard.appendChild(btns);
       turn.appendChild(appCard);
     });
 
-    // Antigravity "N file(s) changed +A -R >   [ 📄 Review ]" bar
     const stats = msg.changeStats || { files: [], totalAdded: 0, totalRemoved: 0 };
     if (stats.files && stats.files.length > 0) {
       const card = document.createElement("div");
       card.className = "change-card";
-
       const bar = document.createElement("div");
       bar.className = "change-bar";
-
       const left = document.createElement("div");
       left.className = "change-left";
       const n = stats.files.length;
@@ -2560,13 +3030,10 @@ class OrbitChatController {
         '<span class="diff-add">+' + (stats.totalAdded || 0) + "</span>" +
         '<span class="diff-del">-' + (stats.totalRemoved || 0) + "</span>" +
         '<span class="chev">▸</span>';
-
       const reviewBtn = document.createElement("button");
       reviewBtn.className = "review-btn";
-      reviewBtn.innerHTML = "📄 Review";
-      reviewBtn.title = "Open side-by-side diff in VS Code";
+      reviewBtn.textContent = "Review";
       reviewBtn.onclick = () => vscode.postMessage({ type: "reviewFiles", files: stats.files });
-
       bar.appendChild(left);
       bar.appendChild(reviewBtn);
       card.appendChild(bar);
@@ -2577,15 +3044,10 @@ class OrbitChatController {
         const row = document.createElement("div");
         row.className = "change-item";
         row.innerHTML =
-          '<span class="change-item-left"><span class="ext-badge">' +
-          escHtml(fileExt(f.rel)) +
-          '</span><span class="change-item-name">' +
-          escHtml(f.rel) +
-          '</span></span><span><span class="diff-add">+' +
-          (f.added || 0) +
-          '</span> <span class="diff-del">-' +
-          (f.removed || 0) +
-          "</span></span>";
+          '<span class="change-item-left"><span class="ext-badge">' + escHtml(fileExt(f.rel)) +
+          '</span><span class="change-item-name">' + escHtml(f.rel) +
+          '</span></span><span><span class="diff-add">+' + (f.added || 0) +
+          '</span> <span class="diff-del">-' + (f.removed || 0) + "</span></span>";
         row.onclick = () => vscode.postMessage({ type: "reviewFiles", files: [f] });
         listEl.appendChild(row);
       });
@@ -2594,23 +3056,21 @@ class OrbitChatController {
         const ch = left.querySelector(".chev");
         if (ch) ch.textContent = open ? "▾" : "▸";
       };
-
       card.appendChild(listEl);
       turn.appendChild(card);
     }
 
-    // Message footer action row
     const footer = document.createElement("div");
     footer.className = "msg-footer";
 
     const copyAllBtn = document.createElement("button");
     copyAllBtn.className = "foot-btn";
     copyAllBtn.textContent = "⧉";
-    copyAllBtn.title = "Copy response";
+    copyAllBtn.title = "Copy";
     copyAllBtn.onclick = () => {
       vscode.postMessage({ type: "copyText", text: fullMd });
       copyAllBtn.textContent = "✓";
-      setTimeout(() => { copyAllBtn.textContent = "⧉"; }, 1400);
+      setTimeout(() => { copyAllBtn.textContent = "⧉"; }, 1200);
     };
     footer.appendChild(copyAllBtn);
 
@@ -2619,7 +3079,7 @@ class OrbitChatController {
       const undoBtn = document.createElement("button");
       undoBtn.className = "foot-btn";
       undoBtn.textContent = "↩";
-      undoBtn.title = "Undo / Revert file changes from this turn";
+      undoBtn.title = "Undo file changes";
       undoBtn.onclick = () => vscode.postMessage({ type: "rollback", jobId: undoJob.job_id });
       footer.appendChild(undoBtn);
     }
@@ -2628,13 +3088,13 @@ class OrbitChatController {
       const retryBtn = document.createElement("button");
       retryBtn.className = "foot-btn";
       retryBtn.textContent = "↻";
-      retryBtn.title = "Retry this prompt";
+      retryBtn.title = "Retry";
       retryBtn.onclick = () => {
         if (!isBusy) {
           vscode.postMessage({
             type: "sendPrompt",
             text: msg.promptText,
-            mode: modeEl.value,
+            mode: agentMode,
             verifyCmd: verifyEl.value,
             safetyMode,
           });
@@ -2642,17 +3102,6 @@ class OrbitChatController {
       };
       footer.appendChild(retryBtn);
     }
-
-    const upBtn = document.createElement("button");
-    upBtn.className = "foot-btn";
-    upBtn.textContent = "👍";
-    const downBtn = document.createElement("button");
-    downBtn.className = "foot-btn";
-    downBtn.textContent = "👎";
-    upBtn.onclick = () => { upBtn.classList.toggle("voted"); downBtn.classList.remove("voted"); };
-    downBtn.onclick = () => { downBtn.classList.toggle("voted"); upBtn.classList.remove("voted"); };
-    footer.appendChild(upBtn);
-    footer.appendChild(downBtn);
 
     const timeSpan = document.createElement("span");
     timeSpan.className = "foot-time";
@@ -2677,7 +3126,7 @@ class OrbitChatController {
     vscode.postMessage({
       type: "sendPrompt",
       text,
-      mode: modeEl.value,
+      mode: agentMode,
       verifyCmd: verifyEl.value,
       safetyMode,
     });
@@ -2694,29 +3143,26 @@ class OrbitChatController {
   window.addEventListener("message", (event) => {
     const msg = event.data;
     if (msg.type === "status") {
-      if (msg.title) convTitleEl.textContent = msg.title;
+      if (typeof msg.title === "string") convTitleEl.textContent = msg.title;
       if (msg.online && msg.caps) {
         lastCaps = msg.caps;
         dotEl.classList.add("on");
-        const slots = msg.caps.total_slots || 0;
-        const subs = Math.max(0, slots - 1);
         const rawModel = String(msg.caps.selected_model || msg.caps.active_model || "");
-        if (rawModel.toLowerCase().includes("hydrogen")) geminiModelSel.value = "4 Hydrogen";
-        else if (rawModel.toLowerCase().includes("carbon")) geminiModelSel.value = "4 Carbon";
-        else if (rawModel.toLowerCase().includes("neon")) geminiModelSel.value = "4 Neon";
-        if (/\\(low\\)/i.test(rawModel)) geminiEffortSel.value = "Low";
-        else if (/\\(medium\\)/i.test(rawModel)) geminiEffortSel.value = "Medium";
-        else if (/\\(high\\)/i.test(rawModel)) geminiEffortSel.value = "High";
-        syncEffortVisibility();
+        if (rawModel.toLowerCase().includes("hydrogen")) selectedModel = "4 Hydrogen";
+        else if (rawModel.toLowerCase().includes("carbon")) selectedModel = "4 Carbon";
+        else if (rawModel.toLowerCase().includes("neon")) selectedModel = "4 Neon";
+        if (/\\(low\\)/i.test(rawModel)) selectedEffort = "Low";
+        else if (/\\(medium\\)/i.test(rawModel)) selectedEffort = "Medium";
+        else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
+        if (msg.caps.app_version) {
+          verTag.textContent = "v" + msg.caps.app_version + "${winBadge}";
+        }
+        syncControlLabels();
         renderModelQuota(msg.caps);
-        const verTag = msg.caps.app_version ? "v" + msg.caps.app_version + " • " : "";
-        poolTag.textContent = verTag + (slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " Chrome acc");
-        poolTag.title = msg.caps.app_version ? "OrbitAgents v" + msg.caps.app_version : "OrbitAgents";
       } else {
         lastCaps = null;
         dotEl.classList.remove("on");
         renderModelQuota(null);
-        poolTag.textContent = "OFFLINE";
       }
     } else if (msg.type === "prefillPrompt") {
       promptEl.value = msg.text || "";
@@ -2725,14 +3171,12 @@ class OrbitChatController {
       const items = msg.items || [];
       historyDrawer.innerHTML = "";
       if (items.length === 0) {
-        historyDrawer.innerHTML = '<div class="hist-meta" style="padding:6px 8px;">No saved conversations yet.</div>';
+        historyDrawer.innerHTML = '<div class="hist-meta" style="padding:6px 8px;">No history yet.</div>';
       } else {
         items.forEach((it) => {
           const row = document.createElement("div");
           row.className = "hist-item";
-          row.innerHTML =
-            '<span class="hist-title">' + escHtml(it.title) + '</span>' +
-            '<span class="hist-meta">' + formatRelTime(it.updatedAt) + "</span>";
+          row.innerHTML = '<span class="hist-title">' + escHtml(it.title) + '</span><span class="hist-meta">' + formatRelTime(it.updatedAt) + "</span>";
           row.onclick = () => {
             historyDrawer.classList.remove("show");
             historyBtn.classList.remove("active");
@@ -2742,7 +3186,7 @@ class OrbitChatController {
         });
       }
     } else if (msg.type === "hydrateConversation") {
-      convTitleEl.textContent = msg.title || "OrbitAgents Chat";
+      convTitleEl.textContent = msg.title || "";
       messagesEl.innerHTML = "";
       (msg.messages || []).forEach((m) => {
         if (m.kind === "user") renderUserMessage(m);
@@ -2773,12 +3217,14 @@ class OrbitChatController {
         attachedRow.appendChild(chip);
       });
     } else if (msg.type === "setTitle") {
-      convTitleEl.textContent = msg.title || "OrbitAgents";
+      convTitleEl.textContent = msg.title || "";
     } else if (msg.type === "resetChat") {
-      convTitleEl.textContent = msg.title || "New OrbitAgents Chat";
+      convTitleEl.textContent = "";
       messagesEl.innerHTML =
-        '<div id="welcome" class="welcome"><h2>OrbitAgents</h2>' +
-        '<p>Persistent Lead Orchestrator ready for a fresh conversation.</p></div>';
+        '<div id="welcome" class="welcome">' +
+          '<div class="welcome-logo"><svg width="20" height="20" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg></div>' +
+          '<div class="welcome-title">OrbitAgents</div>' +
+        "</div>";
       setBusy(false);
     } else if (msg.type === "userMessage") {
       renderUserMessage(msg);
@@ -2793,7 +3239,7 @@ class OrbitChatController {
       setBusy(false);
       const box = document.createElement("div");
       box.className = "error-box";
-      box.textContent = "Error: " + msg.error;
+      box.textContent = msg.error;
       messagesEl.appendChild(box);
       scrollBottom();
     } else if (msg.type === "assistantResult") {
@@ -2803,16 +3249,14 @@ class OrbitChatController {
     } else if (msg.type === "stagedActionResult") {
       const box = document.createElement("div");
       box.className = msg.ok ? "worked-details open" : "error-box";
-      box.textContent = msg.ok
-        ? (msg.action === "applied" ? "✓ " : "✕ ") + msg.summary
-        : "Action failed: " + msg.error;
+      box.textContent = msg.ok ? (msg.action === "applied" ? "✓ " : "✕ ") + msg.summary : "Error: " + msg.error;
       messagesEl.appendChild(box);
       scrollBottom();
     } else if (msg.type === "rollbackResult") {
       const box = document.createElement("div");
       box.className = msg.ok ? "worked-details open" : "error-box";
       box.textContent = msg.ok
-        ? "↩ Rolled back " + msg.jobId + " (" + (msg.restored || []).join(", ") + ")"
+        ? "↩ Rolled back (" + (msg.restored || []).join(", ") + ")"
         : "Rollback failed: " + msg.error;
       messagesEl.appendChild(box);
       scrollBottom();
@@ -2821,20 +3265,19 @@ class OrbitChatController {
 </script>
 </body>
 </html>`;
-  }
 }
 
 function activate(context) {
-  const controller = new OrbitChatController(context);
-  activeControllerRef = controller;
-  context.subscriptions.push({ dispose: () => controller.dispose() });
+  const manager = new OrbitChatManager(context);
+  activeManagerRef = manager;
+  context.subscriptions.push({ dispose: () => manager.dispose() });
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       "orbitagents.chatView",
       {
         resolveWebviewView(webviewView) {
-          controller.attachSidebar(webviewView);
+          manager.attachSidebar(webviewView);
         },
       },
       { webviewOptions: { retainContextWhenHidden: true } }
@@ -2842,35 +3285,28 @@ function activate(context) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("orbitagents.openRightPanel", () =>
-      controller.openRightPanel()
-    ),
-    vscode.commands.registerCommand("orbitagents.newChat", () =>
-      controller.resetConversation()
-    ),
-    vscode.commands.registerCommand("orbitagents.askSelection", () =>
-      controller.askAboutSelection()
-    ),
-    vscode.commands.registerCommand("orbitagents.fixProblems", () =>
-      controller.fixWorkspaceProblems()
-    )
+    vscode.commands.registerCommand("orbitagents.openRightPanel", () => manager.openRightPanel()),
+    vscode.commands.registerCommand("orbitagents.newChatWindow", () => manager.spawnChatWindow()),
+    vscode.commands.registerCommand("orbitagents.newChat", () => manager.resetActiveChat()),
+    vscode.commands.registerCommand("orbitagents.askSelection", () => manager.askAboutSelection()),
+    vscode.commands.registerCommand("orbitagents.fixProblems", () => manager.fixWorkspaceProblems())
   );
 
   const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusItem.text = "$(sparkle) OrbitAgents";
-  statusItem.tooltip = "Open OrbitAgents Chat Panel on the Right (Ctrl+Alt+O)";
+  statusItem.tooltip = "Open OrbitAgents Chat (Ctrl+Alt+O)";
   statusItem.command = "orbitagents.openRightPanel";
   statusItem.show();
   context.subscriptions.push(statusItem);
 }
 
 function deactivate() {
-  const skey = activeControllerRef ? activeControllerRef._sessionKey : null;
-  if (activeControllerRef) {
-    activeControllerRef.dispose();
-    activeControllerRef = null;
+  const keys = activeManagerRef ? activeManagerRef.allSessionKeys() : [];
+  if (activeManagerRef) {
+    activeManagerRef.dispose();
+    activeManagerRef = null;
   }
-  shutdownOrbitIfUnusedByAntigravity(skey);
+  shutdownOrbitIfUnusedByAntigravity(keys);
 }
 
 module.exports = { activate, deactivate };

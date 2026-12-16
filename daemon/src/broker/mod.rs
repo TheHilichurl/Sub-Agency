@@ -1453,6 +1453,11 @@ impl Broker {
                         })
                         .map(|s| s.slot_id.clone());
                         if let Some(ref sid) = picked {
+                            // Multi-window isolation: evict any OTHER idle session that previously pointed to this slot
+                            // so two concurrent chat windows can NEVER share or cross-contaminate the same Gemini thread.
+                            guard
+                                .pinned_sessions
+                                .retain(|k, (existing_sid, _)| k == skey || existing_sid != sid);
                             guard
                                 .pinned_sessions
                                 .insert(skey.clone(), (sid.clone(), false));
@@ -1546,7 +1551,7 @@ impl Broker {
                             ));
                         } else {
                             let avail_subs = if meta.is_orchestrator {
-                                total_enabled_slots.saturating_sub(1)
+                                total_enabled_slots.saturating_sub(guard.pinned_sessions.len().max(1))
                             } else {
                                 0
                             };
@@ -2058,7 +2063,7 @@ impl Broker {
                                                         )
                                                         .unwrap_or_default();
                                                         let excerpt: String =
-                                                            full_art.chars().take(20_000).collect();
+                                                            full_art.chars().take(12_000).collect();
                                                         sub_out.push_str(&format!(
                                                             "\n=== WORKER `{wname}` (slot={}, status=COMPLETED, applied_files={:?}, verify={:?}) ===\n{}\n",
                                                             env.assigned_slot_id.as_deref().unwrap_or("?"),
@@ -2119,11 +2124,8 @@ impl Broker {
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
                             let followup_prompt = format!(
-                                "{context_block}\n\n[FOLLOW-UP TURN {next_turn}/{max}]\n\
-                                 Tiếp tục hoàn thành tác vụ với job_id=\"{job_id}\" và nonce MỚI=\"{next_nonce}\":\n\
-                                 - Nếu cần đọc thêm tệp, chạy lệnh terminal (<run_cmd>), hoặc giao việc song song cho sub-worker (<spawn_worker>): xuất <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_request>.\n\
-                                 - Nếu sẵn sàng ghi/sửa tệp: xuất <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{next_nonce}\">...</blindbox_summary>.\n\
-                                 - Nếu đã đủ thông tin để trả lời người dùng: xuất câu trả lời Markdown đầy đủ, chi tiết bên trong <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out> + <blindbox_summary nonce=\"{next_nonce}\">...</blindbox_summary>.",
+                                "{context_block}\n\n[TURN {next_turn}/{max} | job_id=\"{job_id}\" nonce=\"{next_nonce}\"]\n\
+                                 Reply using ONE tag: <blindbox_request> (more tools/sub-workers), <blindbox_ops>+<blindbox_summary> (file edits), or <blindbox_out>+<blindbox_summary> (final Markdown answer).",
                                 max = sys_cfg.max_worker_tool_turns
                             );
 

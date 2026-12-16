@@ -88,10 +88,11 @@ if (Test-Path $InstalledRoot) {
 }
 
 # Also sync VS Code sidebar extension if installed
-$VsCodeExtSrc = Join-Path $RepoRoot "vscode-extension\extension.js"
-$VsCodeExtDst = Join-Path $env:USERPROFILE ".vscode\extensions\orbitagents.orbitagents-sidebar-0.1.0\extension.js"
-if ((Test-Path $VsCodeExtSrc) -and (Test-Path (Split-Path -Parent $VsCodeExtDst))) {
-    Copy-Item $VsCodeExtSrc $VsCodeExtDst -Force
+$VsCodeExtDir = Join-Path $RepoRoot "vscode-extension"
+$VsCodeInstallDir = Join-Path $env:USERPROFILE ".vscode\extensions\orbitagents.orbitagents-sidebar-0.1.0"
+if ((Test-Path $VsCodeExtDir) -and (Test-Path $VsCodeInstallDir)) {
+    Copy-Item (Join-Path $VsCodeExtDir "extension.js") (Join-Path $VsCodeInstallDir "extension.js") -Force
+    Copy-Item (Join-Path $VsCodeExtDir "package.json") (Join-Path $VsCodeInstallDir "package.json") -Force
 }
 
 # Verify dist/ contains strictly 1 file
