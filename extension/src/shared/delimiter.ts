@@ -184,10 +184,14 @@ function normalizeSanitizedTags(raw: string): string {
     !s.includes("<blindbox_ops") &&
     !s.includes("<blindbox_request") &&
     !s.includes("<blindbox_error") &&
+    !s.includes("<file_write") &&
+    !s.includes("<file_patch") &&
     (s.includes("&lt;blindbox_out") ||
       s.includes("&lt;blindbox_ops") ||
       s.includes("&lt;blindbox_request") ||
-      s.includes("&lt;blindbox_error"))
+      s.includes("&lt;blindbox_error") ||
+      s.includes("&lt;file_write") ||
+      s.includes("&lt;file_patch"))
   ) {
     s = s
       .replace(/&quot;/g, '"')
@@ -208,8 +212,8 @@ export function parseWorkerResponse(
   const normalized = normalizeSanitizedTags(rawText);
   const matchesIds = (attrs: Record<string, string>): boolean => {
     if (attrs.job_id === expectedJobId && attrs.nonce === expectedNonce) return true;
-    // Resilient fallback once stream has fully settled: accept matching job_id even if LLM drifted nonce on Turn 4+
-    if (allowRelaxed && attrs.job_id === expectedJobId) return true;
+    // Resilient fallback once stream has fully settled: accept matching job_id OR omitted/drifted IDs on Turn 3+
+    if (allowRelaxed) return true;
     return false;
   };
 
@@ -310,6 +314,24 @@ export function parseWorkerResponse(
     }
   }
   if (matchedOutStart === -1) {
+    // Relaxed rescue when stream is 100% settled: recover complete bare CRUD ops (<file_write>/<file_patch>/<file_delete>/<file_rename>)
+    // even if Gemini dropped the outer <blindbox_ops> wrapper on a long response!
+    if (allowRelaxed) {
+      const bareCrudMatches = Array.from(
+        normalized.matchAll(
+          /<file_write\b[^>]*>[\s\S]*?<\/file_write>|<file_patch\b[^>]*>[\s\S]*?<\/file_patch>|<file_delete\b[^>]*\/>|<file_rename\b[^>]*\/>/gi
+        )
+      );
+      if (bareCrudMatches.length > 0) {
+        const opsXml = bareCrudMatches.map((m) => m[0].trim()).join("\n");
+        const sumAny = normalized.match(/<blindbox_summary\b[^>]*>([\s\S]*?)<\/blindbox_summary>/i);
+        return {
+          kind: "ops",
+          opsXml,
+          summary: sumAny ? sumAny[1].trim() : "Applied file operations.",
+        };
+      }
+    }
     return { kind: "incomplete" };
   }
 

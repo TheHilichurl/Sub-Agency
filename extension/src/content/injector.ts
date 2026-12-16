@@ -371,7 +371,12 @@ export async function injectAndSubmitPrompt(
   // Wait up to 8000ms for Angular/React change detection to mount & enable the Send button (weak-network safe)
   const deadline = Date.now() + 8000;
   let submitBtn = adapter.getSubmitButton();
+  let waitTicks = 0;
   while ((!submitBtn || isButtonDisabled(submitBtn)) && Date.now() < deadline) {
+    if (waitTicks % 6 === 0) {
+      adapter.tryDismissOnboardingOrConsentDialog?.();
+    }
+    waitTicks++;
     await new Promise((r) => setTimeout(r, 35));
     submitBtn = adapter.getSubmitButton();
   }
@@ -406,8 +411,11 @@ export async function injectAndSubmitPrompt(
       await new Promise((r) => setTimeout(r, 45));
     }
 
-    // Attempt 2: re-sync Angular form state & click refreshed submit button
+    // Attempt 2: dismiss any late consent dialog, re-sync Angular form state & click refreshed submit button
     if (!promptSubmitted()) {
+      if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
       input.dispatchEvent(new win.Event("input", { bubbles: true }));
       const retryBtn = adapter.getSubmitButton() ?? submitBtn;
       if (retryBtn && !isButtonDisabled(retryBtn)) {

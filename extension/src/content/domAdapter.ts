@@ -392,27 +392,29 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       return false;
     }
 
-    const dialogs = Array.from(
-      this.doc.querySelectorAll<HTMLElement>(
-        '[role="dialog"], [aria-modal="true"], mat-dialog-container, .cdk-overlay-pane'
-      )
-    );
-    if (dialogs.length === 0) return false;
-
     const CONSENT_CONTEXT_RE =
-      /(hand off tasks|tasks tailored to you|works on your behalf|supervise sensitive tasks|connected apps|personal intelligence|gemini apps|welcome to gemini|extensions|google workspace|connect to|allow.*connect|allow.*access|cho phép.*kết nối|kết nối.*ứng dụng|tiện ích mở rộng|bàn giao tác vụ|giao tác vụ|chào mừng.*gemini|quyền truy cập|remote browser)/i;
+      /(hand off tasks|tasks tailored to you|works on your behalf|supervise sensitive tasks|creating content from images|images and files|upload.*files|use your files|connected apps|personal intelligence|gemini apps|welcome to gemini|extensions|google workspace|connect to|allow.*connect|allow.*access|cho phép.*kết nối|kết nối.*ứng dụng|tiện ích mở rộng|bàn giao tác vụ|giao tác vụ|tạo nội dung từ hình ảnh|hình ảnh và tệp|chào mừng.*gemini|quyền truy cập|remote browser)/i;
     const POSITIVE_BTN_RE =
       /^(continue|allow|always allow|allow once|connect|accept|accept all|agree|i agree|got it|get started|confirm|turn on|enable|approve|yes|ok|tiếp tục|cho phép|luôn cho phép|kết nối|chấp nhận|đồng ý|tôi đồng ý|đã hiểu|bắt đầu|xác nhận|bật)$/i;
     const NEGATIVE_BTN_RE =
       /(no thanks|cancel|decline|reject|dismiss|not now|close|never|hủy|không cảm ơn|từ chối|để sau|đóng)/i;
 
-    for (const dlg of dialogs) {
-      // Never touch CAPTCHA/Turnstile/Login dialogs
-      if (
-        dlg.querySelector(
+    const hasForbiddenGate = (container: HTMLElement): boolean =>
+      Boolean(
+        container.querySelector(
           'iframe[src*="recaptcha"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile, input[type="password"]'
         )
-      ) {
+      );
+
+    const dialogs = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(
+        '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open], mat-dialog-container, .cdk-overlay-pane'
+      )
+    );
+
+    for (const dlg of dialogs) {
+      // Never touch CAPTCHA/Turnstile/Login dialogs
+      if (hasForbiddenGate(dlg)) {
         continue;
       }
       const dlgText = (dlg.textContent ?? "").replace(/\s+/g, " ").trim();
@@ -431,6 +433,32 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           this.triggerUserClick(btn);
           return true;
         }
+      }
+    }
+
+    // Gemini 4 React/StyleX fallback: some consent modals (e.g. "Creating content from images and files" -> Agree)
+    // render as styled overlay <div>s without role="dialog" or mat-dialog-container.
+    const allButtons = Array.from(this.doc.querySelectorAll<HTMLElement>('button, [role="button"]'));
+    for (const btn of allButtons) {
+      if ((btn as HTMLButtonElement).disabled || btn.getAttribute("aria-disabled") === "true") {
+        continue;
+      }
+      if (btn.closest("model-response, message-content, nav, mat-sidenav, header, .input-area-container")) {
+        continue;
+      }
+      const label = extractCleanButtonText(btn).trim();
+      if (!label || label.length > 40 || NEGATIVE_BTN_RE.test(label) || !POSITIVE_BTN_RE.test(label)) {
+        continue;
+      }
+      let cur: HTMLElement | null = btn.parentElement;
+      for (let depth = 0; depth < 6 && cur && cur !== this.doc.body && cur.tagName?.toUpperCase() !== "MAIN"; depth++) {
+        if (hasForbiddenGate(cur)) break;
+        const txt = (cur.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (txt.length >= 15 && txt.length <= 1400 && CONSENT_CONTEXT_RE.test(txt)) {
+          this.triggerUserClick(btn);
+          return true;
+        }
+        cur = cur.parentElement;
       }
     }
     return false;
@@ -660,7 +688,10 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         const rawTxt = el.textContent ?? "";
         if (rawTxt.length < 20 || rawTxt.length > 600_000) continue;
         if (requireNonce && !rawTxt.includes(requireNonce)) continue;
-        if (!/<blindbox_(?:out|ops|request|error)\b/i.test(rawTxt)) continue;
+        const hasTag = requireNonce
+          ? /<blindbox_(?:out|ops|request|error)\b/i.test(rawTxt)
+          : /<(?:blindbox_(?:out|ops|request|error)|file_write|file_patch)\b/i.test(rawTxt);
+        if (!hasTag) continue;
         if (isPromptBubbleOrEditor(el, rawTxt)) continue;
 
         const hasFullTurn =
@@ -671,7 +702,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           bestTier3 = el;
           break;
         }
-        if (!bestTier2 && /<\/blindbox_(?:out|ops)>/i.test(rawTxt)) {
+        if (!bestTier2 && /<\/(?:blindbox_(?:out|ops)|file_write|file_patch)>/i.test(rawTxt)) {
           bestTier2 = el;
         } else if (!bestTier1) {
           bestTier1 = el;
@@ -1685,14 +1716,19 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     }
 
     if (tag === "TABLE") {
-      ensureNewline(2);
       const rows = Array.from(el.querySelectorAll("tr"));
-      let headerDone = false;
+      const parsedRows: string[][] = [];
       for (const row of rows) {
         const cells = Array.from(row.querySelectorAll("th, td")).map((c) =>
           (c.textContent ?? "").replace(/\s+/g, " ").trim().replace(/\|/g, "\\|")
         );
-        if (cells.length === 0) continue;
+        if (cells.length === 0 || cells.every((c) => c.length === 0)) continue;
+        parsedRows.push(cells);
+      }
+      if (parsedRows.length === 0) return;
+      ensureNewline(2);
+      let headerDone = false;
+      for (const cells of parsedRows) {
         out += `| ${cells.join(" | ")} |\n`;
         if (!headerDone) {
           out += `| ${cells.map(() => "---").join(" | ")} |\n`;

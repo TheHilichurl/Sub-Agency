@@ -164,7 +164,14 @@ export async function executeWorkerJob(
       await adapter.selectModel(cmd.selected_model);
     }
     adapter.tryDismissOnboardingOrConsentDialog?.();
-    attachContextFiles(adapter, cmd.context_payloads ?? [], win);
+    const attachRes = attachContextFiles(adapter, cmd.context_payloads ?? [], win);
+    if (attachRes.attachedCount > 0) {
+      // Gemini may show "Creating content from images and files" -> Agree right after attaching files
+      await new Promise((r) => setTimeout(r, 250));
+      if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
     const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
     const fullInstruction = contextBlock
       ? `${contextBlock}${cmd.instruction_text ?? ""}`

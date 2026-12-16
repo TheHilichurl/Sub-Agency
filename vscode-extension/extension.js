@@ -287,13 +287,39 @@ function readFullJobOutput(job) {
     }
   }
 
+  const cleanSummary = (s) =>
+    String(s || "")
+      .replace(/^\|\s*\|\s*(\r?\n\|\s*---\s*\|)?\s*/gm, "")
+      .trim();
+
+  fullSummary = cleanSummary(fullSummary);
+
   let displayMarkdown = fullText;
-  if (displayMarkdown && /<blindbox_ops\b/i.test(displayMarkdown)) {
+  if (
+    displayMarkdown &&
+    /<(?:blindbox_ops|file_write|file_patch|file_delete|file_rename)\b/i.test(displayMarkdown)
+  ) {
     const stripped = displayMarkdown
       .replace(/<blindbox_ops\b[^>]*>[\s\S]*?<\/blindbox_ops>/gi, "")
+      .replace(/<file_write\b[^>]*>[\s\S]*?<\/file_write>/gi, "")
+      .replace(/<file_patch\b[^>]*>[\s\S]*?<\/file_patch>/gi, "")
+      .replace(/<file_delete\b[^>]*\/>/gi, "")
+      .replace(/<file_rename\b[^>]*\/>/gi, "")
       .trim();
-    displayMarkdown = stripped || fullSummary || "Completed requested file operations.";
+    if (stripped) {
+      displayMarkdown = stripped;
+    } else if (fullSummary) {
+      displayMarkdown = fullSummary;
+    } else if (Array.isArray(job?.applied_files) && job.applied_files.length > 0) {
+      displayMarkdown =
+        "Đã cập nhật các tệp sau:\n\n" +
+        job.applied_files.map((f) => `- \`${String(f)}\``).join("\n");
+    } else {
+      displayMarkdown = "Completed requested file operations.";
+    }
   }
+
+  displayMarkdown = cleanSummary(displayMarkdown);
 
   if (!displayMarkdown) {
     displayMarkdown = fullSummary || "Completed.";

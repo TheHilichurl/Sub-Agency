@@ -266,7 +266,8 @@ export async function waitForCompletion(
         return;
       }
 
-      // Relaxed Fallback after 1.5s quiet: accept valid closed tags matching job_id even if LLM omitted summary or drifted nonce
+      // Relaxed Fallback after 1.5s quiet: accept valid closed tags even if LLM omitted summary, drifted nonce/job_id,
+      // or emitted bare <file_write>/<file_patch> without <blindbox_ops> wrapper
       if (quietElapsed >= Math.max(debounceMs, 1500)) {
         const relaxedParsed = parseWorkerResponse(
           lastObservedText,
@@ -277,6 +278,26 @@ export async function waitForCompletion(
         if (relaxedParsed.kind !== "incomplete") {
           finish({ kind: "parsed", result: relaxedParsed });
           return;
+        }
+        // If nonce-scoped extraction missed a drifted-nonce / bare-<file_write> final turn after stream ended,
+        // probe the latest turn unconditionally (strictly rejecting opts.ignoreText so old turns never shadow!)
+        if ((hasEverStreamed && streamEndedAt > 0 && now - streamEndedAt >= 2000) || quietElapsed >= 3000) {
+          const latestUnscoped = adapter.getLatestResponseText();
+          if (
+            latestUnscoped.trim().length > 0 &&
+            (opts.ignoreText === undefined || latestUnscoped !== opts.ignoreText)
+          ) {
+            const rescued = parseWorkerResponse(
+              latestUnscoped,
+              opts.jobId,
+              opts.delimiterNonce,
+              true
+            );
+            if (rescued.kind !== "incomplete") {
+              finish({ kind: "parsed", result: rescued });
+              return;
+            }
+          }
         }
       }
 

@@ -287,3 +287,55 @@ test("extractResponsePreservingCode cleanly converts Gemini 4 React/StyleX Markd
   assert.ok(!md.includes("Code snippet"), `Must strip Code snippet label:\n${md}`);
   assert.ok(md.includes("```plaintext\nlayer-1 -> layer-2\n```"), "Expected plaintext code fence, got:\n" + md);
 });
+
+test("DefaultDomAdapter auto-agrees 'Creating content from images and files' React overlay modal without role=dialog", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter } = await import("../dist/lib/domAdapter.mjs");
+
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html><body>
+      <div class="x-overlay-backdrop">
+        <div class="x-card">
+          <h3>Creating content from images and files</h3>
+          <div class="actions">
+            <button id="cancelBtn">Cancel</button>
+            <button id="agreeBtn">Agree</button>
+          </div>
+        </div>
+      </div>
+    </body></html>`);
+
+  let clicked = "";
+  dom.window.document.getElementById("cancelBtn").addEventListener("click", () => { clicked = "cancel"; });
+  dom.window.document.getElementById("agreeBtn").addEventListener("click", () => { clicked = "agree"; });
+
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  assert.equal(adapter.tryDismissOnboardingOrConsentDialog(), true);
+  assert.equal(clicked, "agree");
+});
+
+test("parseWorkerResponse relaxed rescue recovers bare <file_write> and drifted job_id, while empty HTML table emits no stray pipes", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { extractResponsePreservingCode } = await import("../dist/lib/domAdapter.mjs");
+
+  const bareWrite = `<file_write path="README.md" op="create"># Title\nClean body</file_write>`;
+  assert.equal(parseWorkerResponse(bareWrite, "job_x", "bbx_1", false).kind, "incomplete");
+  const rescued = parseWorkerResponse(bareWrite, "job_x", "bbx_1", true);
+  assert.equal(rescued.kind, "ops");
+  assert.ok(rescued.opsXml.includes('path="README.md"'));
+
+  const driftedOut = `<blindbox_out job_id="job_typo" nonce="bbx_old">Hello world</blindbox_out><blindbox_summary nonce="bbx_old">- Done</blindbox_summary>`;
+  assert.equal(parseWorkerResponse(driftedOut, "job_real", "bbx_new", false).kind, "incomplete");
+  const rescuedOut = parseWorkerResponse(driftedOut, "job_real", "bbx_new", true);
+  assert.equal(rescuedOut.kind, "success");
+  assert.equal(rescuedOut.artifact, "Hello world");
+
+  // Unformatted text without any XML tags must still remain incomplete (FORMAT_ERROR)
+  assert.equal(parseWorkerResponse("Here is an unformatted answer without XML tags.", "job_x", "bbx_1", true).kind, "incomplete");
+
+  // Empty decorative HTML table must not emit "|  |"
+  const dom = new JSDOM(`<!DOCTYPE html><html><body><div><table><tr><td> </td></tr></table><p>- Clean bullet</p></div></body></html>`);
+  const md = extractResponsePreservingCode(dom.window.document.querySelector("div"));
+  assert.ok(!md.includes("|  |"), `Must not emit empty pipe row, got:\n${md}`);
+  assert.equal(md, "- Clean bullet");
+});
