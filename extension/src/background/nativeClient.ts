@@ -265,7 +265,7 @@ export class NativeClient {
         }
         const rawBytes = base64ToUint8(combined);
         const jsonStr = new TextDecoder().decode(rawBytes);
-        const assembled = JSON.parse(jsonStr) as DispatchJobCommand;
+        const assembled = JSON.parse(jsonStr) as DaemonToExtMessage;
         await this.deps.onCommand(assembled);
       }
       return;

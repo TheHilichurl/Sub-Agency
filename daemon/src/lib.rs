@@ -9,5 +9,6 @@ pub mod crud;
 pub mod desktop;
 pub mod lock;
 pub mod mcp;
+pub mod mcp_client;
 pub mod native_msg;
 pub mod storage;

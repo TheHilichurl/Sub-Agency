@@ -127,6 +127,8 @@ pub enum DaemonToExtMessage {
         prompt_text: String,
         delimiter_nonce: String,
         turn_index: u32,
+        #[serde(default)]
+        context_payloads: Vec<ContextFilePayload>,
     },
     #[serde(rename = "DISPATCH_JOB_CHUNK")]
     DispatchJobChunk {

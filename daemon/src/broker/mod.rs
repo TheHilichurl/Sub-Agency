@@ -123,6 +123,18 @@ pub trait WorkerTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn send_followup_prompt_with_files<'a>(
+        &'a self,
+        slot_id: &'a str,
+        job_id: &'a str,
+        prompt_text: &'a str,
+        delimiter_nonce: &'a str,
+        turn_index: u32,
+        _attachments: &'a [(String, PathBuf)],
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.send_followup_prompt(slot_id, job_id, prompt_text, delimiter_nonce, turn_index)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -947,6 +959,13 @@ impl Broker {
                 let mem = crud::load_project_memory_context(&canon_ws);
                 if !mem.is_empty() {
                     prefix_blocks.push_str(&mem);
+                }
+                let mcp_names = crate::mcp_client::list_configured_server_names(&canon_ws);
+                if !mcp_names.is_empty() {
+                    prefix_blocks.push_str(&format!(
+                        "[EXTERNAL MCP SERVERS]: {} — use <mcp_list /> & <mcp_call server=\"...\" tool=\"...\">{{...}}</mcp_call>\n\n",
+                        mcp_names.join(", ")
+                    ));
                 }
             }
             let effective_instruction = if prefix_blocks.is_empty() {
@@ -2199,7 +2218,11 @@ impl Broker {
                 || artifact_str.contains("<git_log")
                 || artifact_str.contains("<git_blame")
                 || artifact_str.contains("<web_fetch")
+                || artifact_str.contains("<web_search")
                 || artifact_str.contains("<http_request")
+                || artifact_str.contains("<mcp_list")
+                || artifact_str.contains("<mcp_call")
+                || artifact_str.contains("<mcp_read_resource")
                 || artifact_str.contains("<save_memory")
                 || artifact_str.contains("<bg_start")
                 || artifact_str.contains("<bg_logs")
@@ -2299,7 +2322,7 @@ impl Broker {
                             } else {
                                 HashMap::new()
                             };
-                            let mut context_block = crud::fulfill_worker_requests_with_cache(
+                            let fulfilled = crud::fulfill_worker_requests_with_cache(
                                 &meta.workspace_root,
                                 &reqs,
                                 sys_cfg.allow_worker_shell,
@@ -2308,6 +2331,8 @@ impl Broker {
                                 meta.tool_turns + 1,
                             )
                             .await;
+                            let mut context_block = fulfilled.text;
+                            let media_attachments = fulfilled.media_attachments;
                             if has_plan_update {
                                 context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
                             }
@@ -2525,12 +2550,13 @@ impl Broker {
 
                             if let Err(err) = self
                                 .transport
-                                .send_followup_prompt(
+                                .send_followup_prompt_with_files(
                                     slot_id,
                                     job_id,
                                     &followup_prompt,
                                     &next_nonce,
                                     next_turn,
+                                    &media_attachments,
                                 )
                                 .await
                             {
@@ -3498,6 +3524,10 @@ impl Broker {
         let stopped_bg = crate::crud::stop_all_bg_processes();
         if stopped_bg > 0 {
             tracing::info!(stopped_bg, "terminated managed background processes on shutdown");
+        }
+        let stopped_mcp = crate::mcp_client::global_mcp_hub().shutdown_all().await;
+        if stopped_mcp > 0 {
+            tracing::info!(stopped_mcp, "terminated managed external MCP servers on shutdown");
         }
         let slot_ids: Vec<String> = {
             let guard = self.state.lock().await;

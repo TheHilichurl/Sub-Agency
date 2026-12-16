@@ -26,8 +26,8 @@ export async function waitForCompletion(
   adapter: WorkerDomAdapter,
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
-  const debounceMs = opts.debounceMs ?? 400;
-  const fastSettleMs = Math.min(debounceMs, 150);
+  const debounceMs = opts.debounceMs ?? 350;
+  const fastSettleMs = Math.min(debounceMs, 100);
   const malformedGraceMs = opts.malformedGraceMs ?? 15_000;
   const timeoutMs = opts.timeoutMs ?? 600_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 100;
@@ -164,9 +164,10 @@ export async function waitForCompletion(
           }
         }
         // Fast-path: if exact strict closing tags matching job_id & nonce are already fully rendered
-        // and quiet for 450ms, resolve immediately even if Gemini's Stop button hasn't unmounted yet!
+        // and quiet for 220ms (tool requests) or 420ms (final output), resolve immediately!
         const isOldObserved = opts.ignoreText !== undefined && lastObservedText === opts.ignoreText;
-        if (!isOldObserved && lastObservedText.length > 0 && now - lastMutationAt >= 450) {
+        const fastThreshold = lastObservedText.includes("</blindbox_request>") ? 220 : 420;
+        if (!isOldObserved && lastObservedText.length > 0 && now - lastMutationAt >= fastThreshold) {
           const strictDone = parseWorkerResponse(
             lastObservedText,
             opts.jobId,
@@ -326,7 +327,10 @@ export async function waitForCompletion(
             : adapter.getLatestResponseText().trim();
         const isOld =
           opts.ignoreText !== undefined && plainCandidate === opts.ignoreText.trim();
-        const hasPartialXml = /<(?:blindbox_|file_write|file_patch)\b/i.test(plainCandidate);
+        const hasPartialXml =
+          /<(?:blindbox_|file_write|file_patch|read_file|grep_search|run_cmd|mcp_call|spawn_worker)\b/i.test(
+            plainCandidate
+          );
         if (plainCandidate.length > 0 && !isOld && !hasPartialXml) {
           finish({
             kind: "parsed",

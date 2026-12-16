@@ -696,22 +696,73 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         delimiter_nonce: &'a str,
         turn_index: u32,
     ) -> BoxFuture<'a, Result<(), String>> {
+        self.send_followup_prompt_with_files(slot_id, job_id, prompt_text, delimiter_nonce, turn_index, &[])
+    }
+
+    fn send_followup_prompt_with_files<'a>(
+        &'a self,
+        slot_id: &'a str,
+        job_id: &'a str,
+        prompt_text: &'a str,
+        delimiter_nonce: &'a str,
+        turn_index: u32,
+        attachments: &'a [(String, PathBuf)],
+    ) -> BoxFuture<'a, Result<(), String>> {
         let sid = slot_id.to_string();
         let jid = job_id.to_string();
         let txt = prompt_text.to_string();
         let nonce = delimiter_nonce.to_string();
+        let att_list = attachments.to_vec();
         Box::pin(async move {
-            self.send_to_slot(
-                &sid,
-                DaemonToExtMessage::FollowupPrompt {
-                    slot_id: sid.clone(),
-                    job_id: jid,
-                    prompt_text: txt,
-                    delimiter_nonce: nonce,
-                    turn_index,
-                },
-            )
-            .await
+            const MAX_BINARY_ATTACH_BYTES: u64 = 15 * 1024 * 1024;
+            let mut context_payloads = Vec::with_capacity(att_list.len());
+            for (rel, abs) in att_list {
+                let Ok(meta) = std::fs::metadata(&abs) else {
+                    continue;
+                };
+                if meta.len() > MAX_BINARY_ATTACH_BYTES {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(&abs) {
+                    context_payloads.push(ContextFilePayload {
+                        path: rel,
+                        content_base64: encode_base64(&bytes),
+                    });
+                }
+            }
+
+            let full_msg = DaemonToExtMessage::FollowupPrompt {
+                slot_id: sid.clone(),
+                job_id: jid.clone(),
+                prompt_text: txt,
+                delimiter_nonce: nonce,
+                turn_index,
+                context_payloads,
+            };
+            let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
+            if encoded_json.len() <= MAX_OUTBOUND_FRAME_BYTES {
+                self.send_to_slot(&sid, full_msg).await
+            } else {
+                let b64 = encode_base64(&encoded_json);
+                let chunks: Vec<&[u8]> = b64.as_bytes().chunks(OUTBOUND_CHUNK_B64_SIZE).collect();
+                let total_chunks = chunks.len();
+                let chunk_key = format!("{jid}_t{turn_index}");
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let chunk_str = std::str::from_utf8(chunk).unwrap_or_default().to_string();
+                    self.send_to_slot(
+                        &sid,
+                        DaemonToExtMessage::DispatchJobChunk {
+                            slot_id: sid.clone(),
+                            job_id: chunk_key.clone(),
+                            chunk_index: idx,
+                            total_chunks,
+                            data_base64: chunk_str,
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
         })
     }
 }

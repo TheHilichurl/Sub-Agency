@@ -304,15 +304,23 @@ export async function executeFollowupTurn(
 
   // Wait briefly if previous turn's streaming/stop-button teardown is still finishing in Gemini's UI
   const settleDeadline = Date.now() + 5_000;
+  let waitedForStream = false;
   while (adapter.isStreaming() && Date.now() < settleDeadline) {
-    await new Promise((r) => setTimeout(r, 150));
+    waitedForStream = true;
+    await new Promise((r) => setTimeout(r, 120));
   }
-  await new Promise((r) => setTimeout(r, 250));
+  await new Promise((r) => setTimeout(r, waitedForStream ? 180 : 80));
 
   const previousText = adapter.getLatestResponseText();
   try {
     if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    if (cmd.context_payloads && cmd.context_payloads.length > 0) {
+      await attachContextFiles(adapter, cmd.context_payloads, win);
+      if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
     await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);
   } catch (err) {

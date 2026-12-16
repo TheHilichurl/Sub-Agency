@@ -39,6 +39,10 @@ pub enum WorkerContextRequest {
         path: String,
         start_line: Option<usize>,
         end_line: Option<usize>,
+        byte_offset: Option<u64>,
+        max_bytes: Option<usize>,
+        tail_lines: Option<usize>,
+        symbol: Option<String>,
     },
     ListDir {
         path: String,
@@ -85,11 +89,26 @@ pub enum WorkerContextRequest {
     WebFetch {
         url: String,
     },
+    WebSearch {
+        query: String,
+    },
     HttpRequest {
         method: String,
         url: String,
         headers: Option<String>,
         body: Option<String>,
+    },
+    McpList {
+        server: Option<String>,
+    },
+    McpCall {
+        server: String,
+        tool: String,
+        args_json: String,
+    },
+    McpReadResource {
+        server: String,
+        uri: String,
     },
     BgStart {
         id: String,
@@ -298,7 +317,11 @@ fn unescape_crud_tags(raw: &str) -> String {
             "git_log",
             "git_blame",
             "web_fetch",
+            "web_search",
             "http_request",
+            "mcp_list",
+            "mcp_call",
+            "mcp_read_resource",
             "save_memory",
             "bg_start",
             "bg_logs",
@@ -480,7 +503,11 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<git_log",
         "<git_blame",
         "<web_fetch",
+        "<web_search",
         "<http_request",
+        "<mcp_list",
+        "<mcp_call",
+        "<mcp_read_resource",
         "<bg_start",
         "<bg_logs",
         "<bg_stop",
@@ -516,10 +543,30 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     let end_line = attrs
                         .get("end_line")
                         .and_then(|s| s.trim().parse::<usize>().ok());
+                    let byte_offset = attrs
+                        .get("byte_offset")
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    let max_bytes = attrs
+                        .get("max_bytes")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .map(|n| n.clamp(512, 65536));
+                    let tail_lines = attrs
+                        .get("tail_lines")
+                        .or_else(|| attrs.get("tail"))
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .map(|n| n.clamp(1, 600));
+                    let symbol = attrs
+                        .get("symbol")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty());
                     requests.push(WorkerContextRequest::ReadFile {
                         path,
                         start_line,
                         end_line,
+                        byte_offset,
+                        max_bytes,
+                        tail_lines,
+                        symbol,
                     });
                 }
             }
@@ -640,6 +687,60 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 if let Some(url) = attrs.get("url").cloned() {
                     if !url.trim().is_empty() {
                         requests.push(WorkerContextRequest::WebFetch { url });
+                    }
+                }
+            }
+            "<web_search" => {
+                if let Some(query) = attrs
+                    .get("query")
+                    .or_else(|| attrs.get("q"))
+                    .cloned()
+                {
+                    if !query.trim().is_empty() {
+                        requests.push(WorkerContextRequest::WebSearch { query });
+                    }
+                }
+            }
+            "<mcp_list" => {
+                requests.push(WorkerContextRequest::McpList {
+                    server: attrs.get("server").cloned().filter(|s| !s.trim().is_empty()),
+                });
+            }
+            "<mcp_call" => {
+                if let (Some(server), Some(tool)) = (attrs.get("server").cloned(), attrs.get("tool").cloned()) {
+                    if !server.trim().is_empty() && !tool.trim().is_empty() {
+                        let mut args_json = attrs
+                            .get("args")
+                            .or_else(|| attrs.get("arguments"))
+                            .cloned()
+                            .unwrap_or_default();
+                        if !is_self_closing {
+                            if let Some(close_rel) = text[gt_idx + 1..].find("</mcp_call>") {
+                                let inner = text[gt_idx + 1..gt_idx + 1 + close_rel].trim();
+                                if !inner.is_empty() {
+                                    args_json = inner.to_string();
+                                }
+                                cursor = gt_idx + 1 + close_rel + "</mcp_call>".len();
+                                requests.push(WorkerContextRequest::McpCall {
+                                    server,
+                                    tool,
+                                    args_json,
+                                });
+                                continue;
+                            }
+                        }
+                        requests.push(WorkerContextRequest::McpCall {
+                            server,
+                            tool,
+                            args_json,
+                        });
+                    }
+                }
+            }
+            "<mcp_read_resource" => {
+                if let (Some(server), Some(uri)) = (attrs.get("server").cloned(), attrs.get("uri").cloned()) {
+                    if !server.trim().is_empty() && !uri.trim().is_empty() {
+                        requests.push(WorkerContextRequest::McpReadResource { server, uri });
                     }
                 }
             }
@@ -1431,15 +1532,426 @@ pub fn rollback_backup(workspace_root: &Path, job_id: &str) -> Result<Vec<String
     Ok(restored)
 }
 
+#[derive(Debug, Clone)]
+pub struct FulfillWithMedia {
+    pub text: String,
+    pub media_attachments: Vec<(String, PathBuf)>,
+}
+
+fn is_gemini_attachable_media(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    for ext in [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+        ".pdf", ".docx", ".xlsx", ".pptx",
+        ".mp3", ".wav", ".ogg", ".flac", ".m4a",
+        ".mp4", ".webm", ".mov",
+    ] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_text_bytes_lossy(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let u16s: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    let trimmed = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        &raw[3..]
+    } else {
+        raw
+    };
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+fn is_symbol_declaration_line(trimmed: &str, sym_lower: &str) -> bool {
+    let tl = trimmed.to_ascii_lowercase();
+    if !tl.contains(sym_lower) {
+        return false;
+    }
+    let prefixes = [
+        "fn ", "pub fn ", "pub async fn ", "async fn ", "pub(crate) fn ",
+        "struct ", "pub struct ", "enum ", "pub enum ", "impl ", "trait ", "pub trait ",
+        "function ", "async function ", "export function ", "export async function ",
+        "export class ", "export interface ", "export type ", "export const ", "export default ",
+        "class ", "interface ", "def ", "async def ", "local function ", "func ", "type ",
+        "public ", "private ", "protected ", "const ", "let ", "var ",
+    ];
+    prefixes.iter().any(|p| tl.starts_with(p))
+}
+
+fn read_workspace_file_smart(
+    canon_ws: &Path,
+    path: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    byte_offset: Option<u64>,
+    max_bytes: Option<usize>,
+    tail_lines: Option<usize>,
+    symbol: Option<&str>,
+    budget_bytes: usize,
+) -> (String, Option<(String, PathBuf)>, Option<(usize, usize)>) {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    let rel = match normalize_rel_path(path, false) {
+        Ok(r) => r,
+        Err(e) => return (format!("\n--- READ_FILE {path} ERROR: {e} ---\n"), None, None),
+    };
+    if is_sensitive_or_reserved_path(&rel) {
+        return (
+            format!("\n--- READ_FILE {rel} ERROR: sensitive/reserved path blocked ---\n"),
+            None,
+            None,
+        );
+    }
+    let abs = canon_ws.join(&rel);
+    let canon_file = match std::fs::canonicalize(&abs) {
+        Ok(c) if c.starts_with(canon_ws) => c,
+        _ => return (format!("\n--- READ_FILE {rel} ERROR: file not found ---\n"), None, None),
+    };
+    let mut file = match std::fs::File::open(&canon_file) {
+        Ok(f) => f,
+        Err(err) => return (format!("\n--- READ_FILE {rel} ERROR: {err} ---\n"), None, None),
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    // 1. Native Multimodal Media / Document Auto-Attachment (PNG/JPG/PDF/DOCX/XLSX/MP3/MP4 <= 15 MB)
+    if is_gemini_attachable_media(&rel) {
+        const MAX_MEDIA_BYTES: u64 = 15 * 1024 * 1024;
+        if file_len <= MAX_MEDIA_BYTES {
+            return (
+                format!(
+                    "\n--- READ_FILE '{rel}': natively attached ({:.1} KB) for visual/document inspection in this turn ---\n",
+                    file_len as f64 / 1024.0
+                ),
+                Some((rel, canon_file)),
+                None,
+            );
+        }
+        return (
+            format!(
+                "\n--- READ_FILE '{rel}': media file too large ({:.2} MB > 15 MB limit) ---\n",
+                file_len as f64 / (1024.0 * 1024.0)
+            ),
+            None,
+            None,
+        );
+    }
+
+    // 2. Encoding & Binary probe (allows UTF-16LE/BE BOM text files!)
+    let mut probe = [0u8; 1024];
+    let n = file.read(&mut probe).unwrap_or(0);
+    let is_utf16 = n >= 2
+        && ((probe[0] == 0xFF && probe[1] == 0xFE) || (probe[0] == 0xFE && probe[1] == 0xFF));
+    if !is_utf16 && probe[..n].contains(&0) {
+        return (
+            format!(
+                "\n--- READ_FILE {rel}: [binary file, {} bytes skipped] ---\n",
+                file_len
+            ),
+            None,
+            None,
+        );
+    }
+
+    // 3. Byte-Offset Window Mode (ideal for 1-line minified JS/Lua or massive JSON dumps)
+    if let Some(offset) = byte_offset {
+        if offset >= file_len {
+            return (
+                format!("\n--- FILE: {rel} (byte_offset={offset} >= size={file_len}, EOF) ---\n"),
+                None,
+                None,
+            );
+        }
+        let cap = max_bytes.unwrap_or(16_384).min(budget_bytes.max(1024));
+        let _ = file.seek(SeekFrom::Start(offset));
+        let mut buf = vec![0u8; cap];
+        let read_n = file.read(&mut buf).unwrap_or(0);
+        buf.truncate(read_n);
+        let text = decode_text_bytes_lossy(&buf);
+        let next_off = offset + read_n as u64;
+        let more_note = if next_off < file_len {
+            format!("next_byte_offset={next_off}, total_bytes={file_len}")
+        } else {
+            format!("EOF, total_bytes={file_len}")
+        };
+        return (
+            format!("\n--- FILE: {rel} (bytes {offset}..{next_off}; {more_note}) ---\n{text}\n"),
+            None,
+            None,
+        );
+    }
+
+    // 4. UTF-16 text file fallback (decode whole file up to 4 MB safely)
+    if is_utf16 && file_len <= 4 * 1024 * 1024 {
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut all = Vec::with_capacity(file_len as usize);
+        let _ = file.read_to_end(&mut all);
+        let decoded = decode_text_bytes_lossy(&all);
+        let lines: Vec<&str> = decoded.lines().collect();
+        let total = lines.len();
+        let (s, e) = if let Some(tl) = tail_lines {
+            let start = total.saturating_sub(tl).saturating_add(1);
+            (start, total)
+        } else {
+            let start = start_line.unwrap_or(1).max(1);
+            let end = end_line.unwrap_or(start.saturating_add(400)).min(total);
+            (start, end)
+        };
+        let mut snippet = String::new();
+        let mut last = s.saturating_sub(1);
+        for idx in s..=e {
+            if let Some(ln) = lines.get(idx.saturating_sub(1)) {
+                snippet.push_str(&format!("{idx}: {ln}\n"));
+                last = idx;
+                if snippet.len() >= budget_bytes {
+                    snippet.push_str("...[truncated]...\n");
+                    break;
+                }
+            }
+        }
+        return (
+            format!("\n--- FILE: {rel} (UTF-16, lines {s}..{last} of {total}) ---\n{snippet}"),
+            None,
+            Some((s, last)),
+        );
+    }
+
+    // 5. Tail-Lines Mode (O(1) seek for huge logs, exact line numbers for normal files)
+    if let Some(tail_n) = tail_lines {
+        let _ = file.seek(SeekFrom::Start(0));
+        if file_len > 2 * 1024 * 1024 {
+            let seek_back = (tail_n as u64).saturating_mul(512).min(file_len);
+            let _ = file.seek(SeekFrom::Start(file_len - seek_back));
+            let mut buf = Vec::new();
+            let _ = file.read_to_end(&mut buf);
+            let decoded = String::from_utf8_lossy(&buf);
+            let lines: Vec<&str> = decoded.lines().collect();
+            let start_idx = lines.len().saturating_sub(tail_n);
+            let mut snippet = String::new();
+            for ln in &lines[start_idx..] {
+                let capped: String = if ln.len() > 2000 {
+                    format!("{}...[truncated]", ln.chars().take(2000).collect::<String>())
+                } else {
+                    (*ln).to_string()
+                };
+                snippet.push_str(&capped);
+                snippet.push('\n');
+                if snippet.len() >= budget_bytes {
+                    break;
+                }
+            }
+            return (
+                format!(
+                    "\n--- FILE: {rel} (last {} lines of {:.2} MB) ---\n{snippet}",
+                    lines.len().saturating_sub(start_idx),
+                    file_len as f64 / (1024.0 * 1024.0)
+                ),
+                None,
+                None,
+            );
+        }
+        let mut reader = BufReader::new(file);
+        let mut ring: std::collections::VecDeque<(usize, String)> =
+            std::collections::VecDeque::with_capacity(tail_n + 1);
+        let mut raw_buf = Vec::with_capacity(512);
+        let mut cur_line = 0usize;
+        loop {
+            raw_buf.clear();
+            let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+                break;
+            };
+            if rn == 0 {
+                break;
+            }
+            cur_line += 1;
+            let text = if cur_line == 1 {
+                decode_text_bytes_lossy(&raw_buf)
+            } else {
+                String::from_utf8_lossy(&raw_buf).into_owned()
+            };
+            let clean = text.trim_end_matches(['\r', '\n']).to_string();
+            if ring.len() == tail_n {
+                ring.pop_front();
+            }
+            ring.push_back((cur_line, clean));
+        }
+        let first_l = ring.front().map(|x| x.0).unwrap_or(1);
+        let last_l = ring.back().map(|x| x.0).unwrap_or(0);
+        let mut snippet = String::new();
+        for (ln_no, ln) in ring {
+            let capped = if ln.len() > 2000 {
+                format!("{}...[truncated]", ln.chars().take(2000).collect::<String>())
+            } else {
+                ln
+            };
+            snippet.push_str(&format!("{ln_no}: {capped}\n"));
+            if snippet.len() >= budget_bytes {
+                snippet.push_str("...[truncated]...\n");
+                break;
+            }
+        }
+        return (
+            format!("\n--- FILE: {rel} (tail lines {first_l}..{last_l} of {cur_line}) ---\n{snippet}"),
+            None,
+            Some((first_l, last_l)),
+        );
+    }
+
+    // 6. Symbol-Jump Mode: locate symbol declaration and return [hit - 3 .. hit + 120] in 1 turn!
+    let mut resolved_start = start_line.unwrap_or(1).max(1);
+    let mut resolved_end = end_line.unwrap_or(resolved_start.saturating_add(400));
+    if let Some(sym) = symbol {
+        let sym_lower = sym.trim().to_ascii_lowercase();
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut reader = BufReader::new(&file);
+        let mut raw_buf = Vec::with_capacity(512);
+        let mut cur_line = 0usize;
+        let mut decl_hit: Option<usize> = None;
+        let mut first_hit: Option<usize> = None;
+        loop {
+            raw_buf.clear();
+            let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+                break;
+            };
+            if rn == 0 {
+                break;
+            }
+            cur_line += 1;
+            let text = String::from_utf8_lossy(&raw_buf);
+            let trimmed = text.trim();
+            if is_symbol_declaration_line(trimmed, &sym_lower) {
+                decl_hit = Some(cur_line);
+                break;
+            }
+            if first_hit.is_none() && trimmed.to_ascii_lowercase().contains(&sym_lower) {
+                first_hit = Some(cur_line);
+            }
+        }
+        let Some(hit_line) = decl_hit.or(first_hit) else {
+            return (
+                format!("\n--- READ_FILE {rel}: symbol '{sym}' not found ({cur_line} lines scanned) ---\n"),
+                None,
+                None,
+            );
+        };
+        resolved_start = hit_line.saturating_sub(3).max(1);
+        resolved_end = end_line.unwrap_or(hit_line.saturating_add(120));
+    }
+
+    // 7. Standard Lossless Streaming Line-Range Mode (UTF-8 lossy, never aborts on bad bytes)
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut reader = BufReader::new(file);
+    let mut raw_buf = Vec::with_capacity(512);
+    let mut snippet = String::new();
+    let mut cur_line: usize = 0;
+    let mut last_read: usize = 0;
+    let mut truncated = false;
+    let mut long_line_hit = false;
+
+    loop {
+        raw_buf.clear();
+        let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+            break;
+        };
+        if rn == 0 {
+            break;
+        }
+        cur_line += 1;
+        if cur_line < resolved_start {
+            continue;
+        }
+        if cur_line > resolved_end {
+            truncated = true;
+            break;
+        }
+        let decoded = if cur_line == 1 {
+            decode_text_bytes_lossy(&raw_buf)
+        } else {
+            String::from_utf8_lossy(&raw_buf).into_owned()
+        };
+        let line = decoded.trim_end_matches(['\r', '\n']);
+        let capped: String = if line.len() > 2000 {
+            long_line_hit = true;
+            let prefix: String = line.chars().take(2000).collect();
+            format!(
+                "{prefix}...[line truncated, {} chars — use byte_offset=\"2000\" to read further]",
+                line.len()
+            )
+        } else {
+            line.to_string()
+        };
+        snippet.push_str(&format!("{cur_line}: {capped}\n"));
+        last_read = cur_line;
+        if snippet.len() >= budget_bytes {
+            snippet.push_str("...[truncated]...\n");
+            truncated = true;
+            break;
+        }
+    }
+
+    let size_note = if truncated || long_line_hit {
+        format!(
+            "{:.2} MB, use start_line/end_line or byte_offset to read more",
+            file_len as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        format!("{cur_line} lines")
+    };
+    let sym_note = symbol
+        .map(|s| format!(", symbol='{s}'"))
+        .unwrap_or_default();
+    (
+        format!(
+            "\n--- FILE: {rel} (lines {resolved_start}..{last_read}{sym_note}; {size_note}) ---\n{snippet}"
+        ),
+        None,
+        if !truncated && !long_line_hit {
+            Some((resolved_start, last_read))
+        } else if last_read >= resolved_start {
+            Some((resolved_start, last_read))
+        } else {
+            None
+        },
+    )
+}
+
 pub fn fulfill_worker_requests(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
     max_total_bytes: usize,
 ) -> String {
+    fulfill_worker_requests_sync_inner(workspace_root, requests, max_total_bytes).text
+}
+
+fn fulfill_worker_requests_sync_inner(
+    workspace_root: &Path,
+    requests: &[WorkerContextRequest],
+    max_total_bytes: usize,
+) -> FulfillWithMedia {
     let canon_ws =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut out = String::from("[REQUESTED CONTEXT]\n");
+    let mut media_attachments: Vec<(String, PathBuf)> = Vec::new();
     let mut used_bytes = 0usize;
+
+    // Fair multi-file budget sharing: count ReadFile ops so 1 giant file never starves siblings
+    let mut remaining_reads = requests
+        .iter()
+        .filter(|r| matches!(r, WorkerContextRequest::ReadFile { .. }))
+        .count();
 
     for req in requests {
         if used_bytes >= max_total_bytes {
@@ -1451,88 +1963,33 @@ pub fn fulfill_worker_requests(
                 path,
                 start_line,
                 end_line,
+                byte_offset,
+                max_bytes,
+                tail_lines,
+                symbol,
             } => {
-                let rel = match normalize_rel_path(path, false) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        out.push_str(&format!("\n--- READ_FILE {path} ERROR: {e} ---\n"));
-                        continue;
-                    }
+                let rem_budget = max_total_bytes.saturating_sub(used_bytes);
+                let fair_cap = if remaining_reads > 1 {
+                    (rem_budget / remaining_reads).max(4096).min(rem_budget)
+                } else {
+                    rem_budget
                 };
-                if is_sensitive_or_reserved_path(&rel) {
-                    out.push_str(&format!(
-                        "\n--- READ_FILE {rel} ERROR: sensitive/reserved path blocked ---\n"
-                    ));
-                    continue;
-                }
-                let abs = canon_ws.join(&rel);
-                let canon_file = match std::fs::canonicalize(&abs) {
-                    Ok(c) if c.starts_with(&canon_ws) => c,
-                    _ => {
-                        out.push_str(&format!("\n--- READ_FILE {rel} ERROR: file not found ---\n"));
-                        continue;
-                    }
-                };
-                match std::fs::File::open(&canon_file) {
-                    Ok(mut file) => {
-                        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-                        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                        let mut probe = [0u8; 1024];
-                        let n = file.read(&mut probe).unwrap_or(0);
-                        if probe[..n].contains(&0) {
-                            out.push_str(&format!(
-                                "\n--- READ_FILE {rel}: [binary file, {} bytes skipped] ---\n",
-                                file_len
-                            ));
-                            continue;
-                        }
-                        let _ = file.seek(SeekFrom::Start(0));
-                        let reader = BufReader::new(file);
-                        let s = start_line.unwrap_or(1).max(1);
-                        let max_e = end_line.unwrap_or(s.saturating_add(400));
-                        let mut snippet = String::new();
-                        let mut cur_line: usize = 0;
-                        let mut last_read: usize = 0;
-                        let mut truncated = false;
-                        for line_res in reader.lines() {
-                            cur_line += 1;
-                            if cur_line < s {
-                                continue;
-                            }
-                            if cur_line > max_e {
-                                truncated = true;
-                                break;
-                            }
-                            let Ok(line) = line_res else {
-                                break;
-                            };
-                            let capped: String = if line.len() > 2000 {
-                                let prefix: String = line.chars().take(2000).collect();
-                                format!("{prefix}...[line truncated, {} chars]", line.len())
-                            } else {
-                                line
-                            };
-                            snippet.push_str(&format!("{cur_line}: {capped}\n"));
-                            last_read = cur_line;
-                            if snippet.len() + used_bytes >= max_total_bytes {
-                                snippet.push_str("...[truncated]...\n");
-                                truncated = true;
-                                break;
-                            }
-                        }
-                        used_bytes += snippet.len();
-                        let size_note = if truncated {
-                            format!("{:.2} MB, use start_line/end_line to read more", file_len as f64 / (1024.0 * 1024.0))
-                        } else {
-                            format!("{cur_line} lines")
-                        };
-                        out.push_str(&format!(
-                            "\n--- FILE: {rel} (lines {s}..{last_read}; {size_note}) ---\n{snippet}"
-                        ));
-                    }
-                    Err(err) => {
-                        out.push_str(&format!("\n--- READ_FILE {rel} ERROR: {err} ---\n"));
-                    }
+                remaining_reads = remaining_reads.saturating_sub(1);
+                let (chunk, media_opt, _) = read_workspace_file_smart(
+                    &canon_ws,
+                    path,
+                    *start_line,
+                    *end_line,
+                    *byte_offset,
+                    *max_bytes,
+                    *tail_lines,
+                    symbol.as_deref(),
+                    fair_cap,
+                );
+                used_bytes += chunk.len();
+                out.push_str(&chunk);
+                if let Some(m) = media_opt {
+                    media_attachments.push(m);
                 }
             }
             WorkerContextRequest::ListDir { path } => {
@@ -1636,7 +2093,11 @@ pub fn fulfill_worker_requests(
             | WorkerContextRequest::GitLog { .. }
             | WorkerContextRequest::GitBlame { .. }
             | WorkerContextRequest::WebFetch { .. }
+            | WorkerContextRequest::WebSearch { .. }
             | WorkerContextRequest::HttpRequest { .. }
+            | WorkerContextRequest::McpList { .. }
+            | WorkerContextRequest::McpCall { .. }
+            | WorkerContextRequest::McpReadResource { .. }
             | WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
             | WorkerContextRequest::BgStop { .. }
@@ -1646,7 +2107,10 @@ pub fn fulfill_worker_requests(
         }
     }
 
-    out
+    FulfillWithMedia {
+        text: out,
+        media_attachments,
+    }
 }
 
 pub fn is_dangerous_shell_command(cmd: &str) -> Option<&'static str> {
@@ -2039,7 +2503,9 @@ fn find_workspace_files_glob(canon_ws: &Path, glob_pat: &str, max_results: usize
     }
 }
 
+/// Streaming BufReader outline extractor (handles up to 64 MB files without loading into RAM).
 fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
     let rel = match normalize_rel_path(rel_raw, false) {
         Ok(r) => r,
         Err(e) => return format!("\n--- FILE_OUTLINE '{rel_raw}' ERROR: {e} ---\n"),
@@ -2048,13 +2514,40 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
         return format!("\n--- FILE_OUTLINE '{rel}' BLOCKED: sensitive path ---\n");
     }
     let abs = canon_ws.join(&rel);
-    let Ok(content) = std::fs::read_to_string(&abs) else {
-        return format!("\n--- FILE_OUTLINE '{rel}' ERROR: file not found or binary ---\n");
+    let Ok(mut file) = std::fs::File::open(&abs) else {
+        return format!("\n--- FILE_OUTLINE '{rel}' ERROR: file not found ---\n");
     };
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len > 64 * 1024 * 1024 {
+        return format!(
+            "\n--- FILE_OUTLINE '{rel}' SKIPPED: file too large ({:.1} MB > 64 MB; use <grep_search> or <read_file byte_offset=\"0\" />) ---\n",
+            file_len as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let mut probe = [0u8; 512];
+    let n = file.read(&mut probe).unwrap_or(0);
+    if probe[..n].contains(&0) {
+        return format!("\n--- FILE_OUTLINE '{rel}' SKIPPED: binary file ({file_len} bytes) ---\n");
+    }
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut reader = std::io::BufReader::new(file);
+    let mut raw_buf = Vec::with_capacity(512);
+    let mut total_lines = 0usize;
     let mut symbols = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
+
+    loop {
+        raw_buf.clear();
+        let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+            break;
+        };
+        if rn == 0 {
+            break;
+        }
+        total_lines += 1;
+        if symbols.len() >= 180 {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw_buf);
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
             continue;
@@ -2062,6 +2555,7 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
         let is_sym = trimmed.starts_with("fn ")
             || trimmed.starts_with("pub fn ")
             || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("pub(crate) fn ")
             || trimmed.starts_with("async fn ")
             || trimmed.starts_with("struct ")
             || trimmed.starts_with("pub struct ")
@@ -2086,19 +2580,17 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
             || trimmed.starts_with("func ")
             || trimmed.starts_with("type ")
             || trimmed.starts_with("public class ")
-            || trimmed.starts_with("public interface ");
+            || trimmed.starts_with("public interface ")
+            || trimmed.starts_with("public static ")
+            || trimmed.starts_with("public async ");
         if is_sym {
             let excerpt: String = trimmed.chars().take(120).collect();
-            symbols.push(format!("L{}: {excerpt}", idx + 1));
-            if symbols.len() >= 150 {
-                break;
-            }
+            symbols.push(format!("L{total_lines}: {excerpt}"));
         }
     }
     if symbols.is_empty() {
         format!(
-            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {} bytes, no top-level symbols matched) ---\n",
-            content.len()
+            "\n--- FILE_OUTLINE '{rel}' ({total_lines} lines, {file_len} bytes, no top-level symbols matched) ---\n"
         )
     } else {
         format!(
@@ -2455,12 +2947,87 @@ async fn run_http_request(
     }
 }
 
+async fn run_web_search(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return "\n--- WEB_SEARCH ERROR: empty query ---\n".to_string();
+    }
+    let encoded: String = trimmed
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+    let url = format!("https://lite.duckduckgo.com/lite/?q={encoded}");
+    #[cfg(windows)]
+    let mut command = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = tokio::process::Command::new("curl.exe");
+        c.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "262144",
+            "-A",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OrbitAgents/0.3",
+            &url,
+        ]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = tokio::process::Command::new("curl");
+        c.args(["-sS", "-L", "--max-time", "10", "--max-filesize", "262144", &url]);
+        c
+    };
+
+    match tokio::time::timeout(std::time::Duration::from_secs(12), command.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let html = String::from_utf8_lossy(&out.stdout);
+            let mut plain = String::with_capacity(html.len().min(12_000));
+            let mut in_tag = false;
+            for ch in html.chars() {
+                if ch == '<' {
+                    in_tag = true;
+                    plain.push(' ');
+                } else if ch == '>' {
+                    in_tag = false;
+                } else if !in_tag {
+                    plain.push(ch);
+                }
+                if plain.len() >= 10_000 {
+                    break;
+                }
+            }
+            let lines: Vec<String> = plain
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|l| l.len() > 24)
+                .take(30)
+                .collect();
+            let body = lines.join("\n");
+            format!("\n--- WEB_SEARCH '{trimmed}' ---\n{body}\n")
+        }
+        Ok(Ok(out)) => format!(
+            "\n--- WEB_SEARCH '{trimmed}' FAILED: {} ---\n",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Ok(Err(e)) => format!("\n--- WEB_SEARCH '{trimmed}' ERROR: {e} ---\n"),
+        Err(_) => format!("\n--- WEB_SEARCH '{trimmed}' TIMED OUT (12s) ---\n"),
+    }
+}
+
 pub async fn fulfill_worker_requests_async(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
     allow_shell: bool,
     max_total_bytes: usize,
-) -> String {
+) -> FulfillWithMedia {
     let mut non_cmd = Vec::new();
     let mut cmds: Vec<(String, Option<String>, Option<u64>)> = Vec::new();
     let mut want_git_status = false;
@@ -2468,7 +3035,11 @@ pub async fn fulfill_worker_requests_async(
     let mut git_logs: Vec<(usize, Option<String>)> = Vec::new();
     let mut git_blames: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
     let mut fetches: Vec<String> = Vec::new();
+    let mut searches: Vec<String> = Vec::new();
     let mut http_reqs: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut mcp_lists: Vec<Option<String>> = Vec::new();
+    let mut mcp_calls: Vec<(String, String, String)> = Vec::new();
+    let mut mcp_resources: Vec<(String, String)> = Vec::new();
     let mut bg_ops: Vec<WorkerContextRequest> = Vec::new();
 
     for r in requests {
@@ -2483,8 +3054,16 @@ pub async fn fulfill_worker_requests_async(
                 git_blames.push((path.clone(), *start_line, *end_line))
             }
             WorkerContextRequest::WebFetch { url } => fetches.push(url.clone()),
+            WorkerContextRequest::WebSearch { query } => searches.push(query.clone()),
             WorkerContextRequest::HttpRequest { method, url, headers, body } => {
                 http_reqs.push((method.clone(), url.clone(), headers.clone(), body.clone()))
+            }
+            WorkerContextRequest::McpList { server } => mcp_lists.push(server.clone()),
+            WorkerContextRequest::McpCall { server, tool, args_json } => {
+                mcp_calls.push((server.clone(), tool.clone(), args_json.clone()))
+            }
+            WorkerContextRequest::McpReadResource { server, uri } => {
+                mcp_resources.push((server.clone(), uri.clone()))
             }
             WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
@@ -2495,11 +3074,16 @@ pub async fn fulfill_worker_requests_async(
             other => non_cmd.push(other.clone()),
         }
     }
-    let mut out = if non_cmd.is_empty() {
-        String::from("[REQUESTED CONTEXT]\n")
+    let sync_res = if non_cmd.is_empty() {
+        FulfillWithMedia {
+            text: String::from("[REQUESTED CONTEXT]\n"),
+            media_attachments: Vec::new(),
+        }
     } else {
-        fulfill_worker_requests(workspace_root, &non_cmd, max_total_bytes)
+        fulfill_worker_requests_sync_inner(workspace_root, &non_cmd, max_total_bytes)
     };
+    let mut out = sync_res.text;
+    let media_attachments = sync_res.media_attachments;
 
     if want_git_status {
         let res = run_verify_command(workspace_root, "git status -sb", 15).await;
@@ -2530,9 +3114,8 @@ pub async fn fulfill_worker_requests_async(
                 (Some(s), None) => format!("-L {s},+40 "),
                 _ => "-L 1,40 ".to_string(),
             };
-            let cmd = format!("git blame --line-porcelain=0 {range}-- \"{}\"", rel.replace('"', ""));
-            let cmd_clean = cmd.replace("--line-porcelain=0 ", "");
-            let res = run_verify_command(workspace_root, &cmd_clean, 15).await;
+            let cmd = format!("git blame {range}-- \"{}\"", rel.replace('"', ""));
+            let res = run_verify_command(workspace_root, &cmd, 15).await;
             out.push_str(&format!("\n--- GIT_BLAME `{rel}` (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
         }
     }
@@ -2550,11 +3133,75 @@ pub async fn fulfill_worker_requests_async(
             _ => {}
         }
     }
+
+    // Parallel execution for network + External MCP calls (finishes in max latency instead of sum!)
+    let mut io_join = tokio::task::JoinSet::new();
+    let mut seq = 0usize;
     for url in fetches {
-        out.push_str(&run_web_fetch(&url).await);
+        let idx = seq;
+        seq += 1;
+        io_join.spawn(async move { (idx, run_web_fetch(&url).await) });
+    }
+    for q in searches {
+        let idx = seq;
+        seq += 1;
+        io_join.spawn(async move { (idx, run_web_search(&q).await) });
     }
     for (meth, url, hdrs, body) in http_reqs {
-        out.push_str(&run_http_request(&meth, &url, hdrs.as_deref(), body.as_deref()).await);
+        let idx = seq;
+        seq += 1;
+        io_join.spawn(async move {
+            (idx, run_http_request(&meth, &url, hdrs.as_deref(), body.as_deref()).await)
+        });
+    }
+    for srv_filter in mcp_lists {
+        let idx = seq;
+        seq += 1;
+        let ws = workspace_root.to_path_buf();
+        io_join.spawn(async move {
+            (
+                idx,
+                crate::mcp_client::global_mcp_hub()
+                    .list_tools_formatted(&ws, srv_filter.as_deref())
+                    .await,
+            )
+        });
+    }
+    for (srv, tool, args_json) in mcp_calls {
+        let idx = seq;
+        seq += 1;
+        let ws = workspace_root.to_path_buf();
+        io_join.spawn(async move {
+            (
+                idx,
+                crate::mcp_client::global_mcp_hub()
+                    .call_tool_formatted(&ws, &srv, &tool, &args_json)
+                    .await,
+            )
+        });
+    }
+    for (srv, uri) in mcp_resources {
+        let idx = seq;
+        seq += 1;
+        let ws = workspace_root.to_path_buf();
+        io_join.spawn(async move {
+            (
+                idx,
+                crate::mcp_client::global_mcp_hub()
+                    .read_resource_formatted(&ws, &srv, &uri)
+                    .await,
+            )
+        });
+    }
+    let mut io_results = Vec::new();
+    while let Some(joined) = io_join.join_next().await {
+        if let Ok(pair) = joined {
+            io_results.push(pair);
+        }
+    }
+    io_results.sort_by_key(|(idx, _)| *idx);
+    for (_, chunk) in io_results {
+        out.push_str(&chunk);
     }
 
     // Run batched <run_cmd> commands in parallel for faster multi-check execution!
@@ -2599,7 +3246,10 @@ pub async fn fulfill_worker_requests_async(
             res.command, res.exit_code, res.duration_ms, res.output_excerpt
         ));
     }
-    out
+    FulfillWithMedia {
+        text: out,
+        media_attachments,
+    }
 }
 
 fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
@@ -2608,12 +3258,25 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
             path,
             start_line,
             end_line,
-        } => Some(format!(
-            "READ_FILE:{}:{}:{}",
-            path.trim(),
-            start_line.unwrap_or(0),
-            end_line.unwrap_or(0)
-        )),
+            byte_offset,
+            max_bytes,
+            tail_lines,
+            symbol,
+        } => {
+            if is_gemini_attachable_media(path) {
+                return None; // Always pass through media auto-attachment
+            }
+            Some(format!(
+                "READ_FILE:{}:{}:{}:{}:{}:{}:{}",
+                path.trim(),
+                start_line.unwrap_or(0),
+                end_line.unwrap_or(0),
+                byte_offset.unwrap_or(u64::MAX),
+                max_bytes.unwrap_or(0),
+                tail_lines.unwrap_or(0),
+                symbol.as_deref().unwrap_or("")
+            ))
+        }
         WorkerContextRequest::FileOutline { path } => Some(format!("FILE_OUTLINE:{}", path.trim())),
         WorkerContextRequest::ListDir { path } => Some(format!("LIST_DIR:{}", path.trim())),
         WorkerContextRequest::FindFiles { glob } => Some(format!("FIND_FILES:{}", glob.trim())),
@@ -2621,9 +3284,21 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
     }
 }
 
-/// Runs worker tool requests with per-session read deduplication: if a read-only request
-/// produces the exact same SHA-256 content as an earlier turn, returns a 1-line dedup marker
-/// instead of burning thousands of duplicate context tokens.
+fn file_mtime_sig(workspace_root: &Path, rel: &str) -> Option<String> {
+    let md = std::fs::metadata(workspace_root.join(rel)).ok()?;
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some(format!("{}:{mtime}", md.len()))
+}
+
+/// Runs worker tool requests with:
+/// - Fair multi-file budget sharing
+/// - Exact SHA-256 + Interval-Aware read deduplication (avoids resending sub-ranges already read & unchanged)
+/// - Native multimodal media attachment collection (PNG/JPG/PDF/DOCX/etc.)
 pub async fn fulfill_worker_requests_with_cache(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
@@ -2631,19 +3306,77 @@ pub async fn fulfill_worker_requests_with_cache(
     max_total_bytes: usize,
     seen_reads: &mut std::collections::HashMap<String, (u32, String)>,
     current_turn: u32,
-) -> String {
+) -> FulfillWithMedia {
     use sha2::{Digest, Sha256};
 
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut out = String::from("[REQUESTED CONTEXT]\n");
+    let mut media_attachments: Vec<(String, PathBuf)> = Vec::new();
     let mut non_cacheable = Vec::new();
     let mut remaining = max_total_bytes;
 
+    let mut remaining_reads = requests
+        .iter()
+        .filter(|r| matches!(r, WorkerContextRequest::ReadFile { .. }))
+        .count();
+
     for req in requests {
         if let Some(key) = cache_key_for_request(req) {
-            let chunk = fulfill_worker_requests(workspace_root, std::slice::from_ref(req), remaining.max(4096));
-            let body = chunk
+            // Interval-aware dedup check for line-range <read_file> (e.g. 1..150 already inside 1..200)
+            if let WorkerContextRequest::ReadFile {
+                path,
+                start_line,
+                end_line,
+                byte_offset: None,
+                tail_lines: None,
+                symbol: None,
+                ..
+            } = req
+            {
+                if let Ok(rel) = normalize_rel_path(path, false) {
+                    if let Some(sig) = file_mtime_sig(&canon_ws, &rel) {
+                        let req_s = start_line.unwrap_or(1).max(1);
+                        let req_e = end_line.unwrap_or(req_s.saturating_add(400));
+                        let iv_key = format!("IV:{rel}");
+                        if let Some((prev_turn, prev_val)) = seen_reads.get(&iv_key) {
+                            let parts: Vec<&str> = prev_val.split('|').collect();
+                            if parts.len() == 3 && parts[2] == sig {
+                                if let (Ok(ps), Ok(pe)) =
+                                    (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+                                {
+                                    if req_s >= ps && req_e <= pe {
+                                        remaining_reads = remaining_reads.saturating_sub(1);
+                                        out.push_str(&format!(
+                                            "\n--- READ_FILE '{rel}' ({req_s}..{req_e}): ALREADY_READ within lines {ps}..{pe} on Turn {prev_turn} (unchanged; reuse earlier output above) ---\n"
+                                        ));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let per_cap = if matches!(req, WorkerContextRequest::ReadFile { .. }) && remaining_reads > 1 {
+                let c = (remaining / remaining_reads).max(4096).min(remaining);
+                remaining_reads = remaining_reads.saturating_sub(1);
+                c
+            } else {
+                if matches!(req, WorkerContextRequest::ReadFile { .. }) {
+                    remaining_reads = remaining_reads.saturating_sub(1);
+                }
+                remaining.max(4096)
+            };
+
+            let sync_one =
+                fulfill_worker_requests_sync_inner(workspace_root, std::slice::from_ref(req), per_cap);
+            media_attachments.extend(sync_one.media_attachments);
+            let body = sync_one
+                .text
                 .strip_prefix("[REQUESTED CONTEXT]\n")
-                .unwrap_or(&chunk)
+                .unwrap_or(&sync_one.text)
                 .trim_start_matches('\n');
             let mut hasher = Sha256::new();
             hasher.update(body.as_bytes());
@@ -2658,6 +3391,29 @@ pub async fn fulfill_worker_requests_with_cache(
                 }
             }
             seen_reads.insert(key, (current_turn, hash_short));
+
+            // Record covered line interval for interval-aware dedup on future turns
+            if let WorkerContextRequest::ReadFile {
+                path,
+                start_line,
+                end_line,
+                byte_offset: None,
+                tail_lines: None,
+                symbol: None,
+                ..
+            } = req
+            {
+                if !body.contains("...[truncated]...") && !body.contains("ERROR:") {
+                    if let Ok(rel) = normalize_rel_path(path, false) {
+                        if let Some(sig) = file_mtime_sig(&canon_ws, &rel) {
+                            let rs = start_line.unwrap_or(1).max(1);
+                            let re = end_line.unwrap_or(rs.saturating_add(400));
+                            seen_reads.insert(format!("IV:{rel}"), (current_turn, format!("{rs}|{re}|{sig}")));
+                        }
+                    }
+                }
+            }
+
             remaining = remaining.saturating_sub(body.len());
             out.push('\n');
             out.push_str(body);
@@ -2674,10 +3430,14 @@ pub async fn fulfill_worker_requests_with_cache(
             remaining.max(8192),
         )
         .await;
-        let rest_body = rest.strip_prefix("[REQUESTED CONTEXT]\n").unwrap_or(&rest);
+        media_attachments.extend(rest.media_attachments);
+        let rest_body = rest.text.strip_prefix("[REQUESTED CONTEXT]\n").unwrap_or(&rest.text);
         out.push_str(rest_body);
     }
-    out
+    FulfillWithMedia {
+        text: out,
+        media_attachments,
+    }
 }
 
 fn should_skip_scan_dir(name: &str) -> bool {
@@ -2933,6 +3693,10 @@ const a = 2;
                 path: "src/main.rs".into(),
                 start_line: Some(10),
                 end_line: Some(25),
+                byte_offset: None,
+                max_bytes: None,
+                tail_lines: None,
+                symbol: None,
             }
         );
         assert_eq!(
@@ -3041,24 +3805,111 @@ const a = 2;
             path: "sample.ts".into(),
             start_line: Some(1),
             end_line: Some(25),
+            byte_offset: None,
+            max_bytes: None,
+            tail_lines: None,
+            symbol: None,
         }];
         let mut cache = std::collections::HashMap::new();
 
         // Turn 1: full content
-        let t1 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 1).await;
+        let t1 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 1)
+            .await
+            .text;
         assert!(t1.contains("hello world from OrbitAgents"));
         assert!(!t1.contains("UNCHANGED"));
 
-        // Turn 2: exact same file -> deduped to 1 line
-        let t2 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 2).await;
-        assert!(t2.contains("UNCHANGED since Turn 1"));
+        // Turn 2: sub-range (lines 5..15) already covered by 1..25 -> interval-aware dedup!
+        let sub_req = vec![WorkerContextRequest::ReadFile {
+            path: "sample.ts".into(),
+            start_line: Some(5),
+            end_line: Some(15),
+            byte_offset: None,
+            max_bytes: None,
+            tail_lines: None,
+            symbol: None,
+        }];
+        let t2 = fulfill_worker_requests_with_cache(ws, &sub_req, false, 32768, &mut cache, 2)
+            .await
+            .text;
+        assert!(t2.contains("ALREADY_READ within lines 1..25 on Turn 1"), "Got: {t2}");
         assert!(t2.len() < t1.len() / 2);
 
         // Turn 3: file edited -> cache automatically invalidated, fresh content returned!
         std::fs::write(ws.join("sample.ts"), format!("// UPDATED_V2\n{big_body}")).unwrap();
-        let t3 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 3).await;
+        let t3 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 3)
+            .await
+            .text;
         assert!(t3.contains("UPDATED_V2"));
         assert!(!t3.contains("UNCHANGED"));
+    }
+
+    #[tokio::test]
+    async fn test_v0318_smart_read_file_and_mcp_tags() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        // 1. Minified 1-line file read via byte_offset
+        let min_line = format!("{}TARGET_TOKEN_END{}", "a".repeat(5000), "z".repeat(100));
+        std::fs::write(ws.join("bundle.min.js"), &min_line).unwrap();
+        let reqs_off = parse_blindbox_requests(
+            r#"<read_file path="bundle.min.js" byte_offset="4990" max_bytes="512" />"#,
+        )
+        .unwrap();
+        let out_off = fulfill_worker_requests(ws, &reqs_off, 32768);
+        assert!(out_off.contains("TARGET_TOKEN_END"), "Got: {out_off}");
+
+        // 2. Symbol-jump mode & tail_lines mode
+        let mut src = String::new();
+        for i in 1..=80 {
+            src.push_str(&format!("// comment line {i}\n"));
+        }
+        src.push_str("pub async fn secret_worker_entry() {\n    println!(\"FOUND_SYMBOL\");\n}\n");
+        for i in 84..=120 {
+            src.push_str(&format!("// tail line {i}\n"));
+        }
+        std::fs::write(ws.join("mod.rs"), &src).unwrap();
+        let sym_reqs =
+            parse_blindbox_requests(r#"<read_file path="mod.rs" symbol="secret_worker_entry" />"#)
+                .unwrap();
+        let sym_out = fulfill_worker_requests(ws, &sym_reqs, 32768);
+        assert!(sym_out.contains("FOUND_SYMBOL"), "Got: {sym_out}");
+
+        let tail_reqs =
+            parse_blindbox_requests(r#"<read_file path="mod.rs" tail_lines="5" />"#).unwrap();
+        let tail_out = fulfill_worker_requests(ws, &tail_reqs, 32768);
+        assert!(tail_out.contains("tail line 120"), "Got: {tail_out}");
+
+        // 3. Native multimodal media auto-attachment (.png)
+        std::fs::write(ws.join("ui.png"), [0x89u8, b'P', b'N', b'G', 0, 0, 1, 2]).unwrap();
+        let media_reqs = parse_blindbox_requests(r#"<read_file path="ui.png" />"#).unwrap();
+        let mut cache = std::collections::HashMap::new();
+        let media_res =
+            fulfill_worker_requests_with_cache(ws, &media_reqs, false, 32768, &mut cache, 1).await;
+        assert!(media_res.text.contains("natively attached"));
+        assert_eq!(media_res.media_attachments.len(), 1);
+        assert_eq!(media_res.media_attachments[0].0, "ui.png");
+
+        // 4. UTF-16LE file reading
+        let utf16_text = "hello utf16\nline two\n";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in utf16_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(ws.join("win16.txt"), &utf16_bytes).unwrap();
+        let u16_reqs = parse_blindbox_requests(r#"<read_file path="win16.txt" />"#).unwrap();
+        let u16_out = fulfill_worker_requests(ws, &u16_reqs, 32768);
+        assert!(u16_out.contains("hello utf16"), "Got: {u16_out}");
+
+        // 5. Parse web_search & MCP tags
+        let mcp_xml = r#"
+<web_search query="rust tokio joinset" />
+<mcp_list server="github" />
+<mcp_call server="github" tool="list_issues">{"state":"open"}</mcp_call>
+<mcp_read_resource server="docs" uri="file:///guide.md" />
+"#;
+        let parsed = parse_blindbox_requests(mcp_xml).unwrap();
+        assert_eq!(parsed.len(), 4);
     }
 
     #[tokio::test]

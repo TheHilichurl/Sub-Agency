@@ -1067,6 +1067,8 @@ class OrbitChatSession {
         await this.handleDroppedUris(msg.uris || []);
       } else if (msg.type === "fixProblems") {
         await this._manager.fixWorkspaceProblems(this);
+      } else if (msg.type === "openMcpConfig") {
+        await this._manager.openMcpConfigFile();
       } else if (msg.type === "pickFiles") {
         await this.pickFilesToAttach();
       } else if (msg.type === "removeFile") {
@@ -1434,6 +1436,51 @@ class OrbitChatManager {
     } else {
       vscode.window.showWarningMessage(`File no longer exists: ${target.rel}`);
     }
+  }
+
+  async openMcpConfigFile() {
+    const ws = getWorkspaceRoot();
+    const globalPath = path.join(BRIDGE_DIR, "config", "mcp_servers.json");
+    const wsPath = path.join(ws, ".orbitmcp.json");
+    const choice = await vscode.window.showQuickPick(
+      [
+        {
+          label: "$(globe) Global MCP Servers (All Workspaces)",
+          description: globalPath,
+          target: globalPath,
+        },
+        {
+          label: "$(folder) Workspace MCP Servers (.orbitmcp.json)",
+          description: wsPath,
+          target: wsPath,
+        },
+      ],
+      { placeHolder: "Select MCP config file to edit (standard mcpServers JSON format)" }
+    );
+    if (!choice) return;
+    if (!fs.existsSync(choice.target)) {
+      fs.mkdirSync(path.dirname(choice.target), { recursive: true });
+      fs.writeFileSync(
+        choice.target,
+        JSON.stringify(
+          {
+            mcpServers: {
+              example_server: {
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-everything"],
+                env: {},
+                disabled: true,
+              },
+            },
+          },
+          null,
+          2
+        ) + "\n",
+        "utf8"
+      );
+    }
+    const doc = await vscode.workspace.openTextDocument(choice.target);
+    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
   }
 
   async openWorkspaceFile(rawPath) {
@@ -2470,7 +2517,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.3.17${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.3.18${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2491,6 +2538,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   <div id="moreMenu" class="more-menu">
     <button id="menuOrchCfg"><span>Orchestrator &amp; Models</span><span id="menuPolicyBadge" class="menu-pill">Auto</span></button>
+    <button id="menuMcpCfg"><span>External MCP Servers…</span></button>
     <button id="menuCompact"><span>Compact Context</span><span id="menuCtxPct" class="menu-pill">0%</span></button>
     <button id="menuSmartQuota"><span>Quota Fallback</span><span id="menuSmartQuotaPill" class="menu-pill">ON</span></button>
     <button id="menuSafety"><span>Write Mode</span><span id="menuSafetyPill" class="menu-pill">Turbo</span></button>
@@ -2502,7 +2550,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.17</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.18</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3184,6 +3232,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   };
   searchInput.addEventListener("input", () => applySearchFilter(searchInput.value));
 
+  document.getElementById("menuMcpCfg").onclick = () => {
+    vscode.postMessage({ type: "openMcpConfig" });
+  };
   document.getElementById("menuCompact").onclick = () => {
     vscode.postMessage({ type: "compactSession" });
   };

@@ -339,3 +339,12 @@ test("parseWorkerResponse relaxed rescue recovers bare <file_write> and drifted 
   assert.ok(!md.includes("|  |"), `Must not emit empty pipe row, got:\n${md}`);
   assert.equal(md, "- Clean bullet");
 });
+
+test("parseWorkerResponse relaxed rescue recovers bare tool calls (<read_file>, <mcp_call>) when <blindbox_request> is omitted", () => {
+  const bareTools = `Let me inspect the file and MCP server:\n<read_file path="src/app.ts" symbol="main" />\n<mcp_call server="github" tool="list_issues">{"state":"open"}</mcp_call>`;
+  assert.equal(parseWorkerResponse(bareTools, "job_t", "bbx_t", false).kind, "incomplete");
+  const rescued = parseWorkerResponse(bareTools, "job_t", "bbx_t", true);
+  assert.equal(rescued.kind, "request");
+  assert.ok(rescued.requestXml.includes('symbol="main"'));
+  assert.ok(rescued.requestXml.includes('server="github"'));
+});
