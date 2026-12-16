@@ -107,6 +107,45 @@ export function formatContextFilesForPrompt(payloads: ContextFilePayload[]): str
   return `[ATTACHED CONTEXT FILES — READ-ONLY SNAPSHOT]\n${sections.join("\n\n")}\n\n`;
 }
 
+function guessMimeType(filePath: string): string {
+  const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
+  const map: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    gif: "image/gif",
+    heic: "image/heic",
+    heif: "image/heif",
+    pdf: "application/pdf",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xls: "application/vnd.ms-excel",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ppt: "application/vnd.ms-powerpoint",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    csv: "text/csv",
+    tsv: "text/tab-separated-values",
+    json: "application/json",
+    xml: "application/xml",
+    html: "text/html",
+    css: "text/css",
+    md: "text/markdown",
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    ogg: "audio/ogg",
+    flac: "audio/flac",
+    aac: "audio/aac",
+    m4a: "audio/mp4",
+    mp4: "video/mp4",
+    mov: "video/quicktime",
+    webm: "video/webm",
+    mpeg: "video/mpeg",
+    avi: "video/x-msvideo",
+  };
+  return map[ext] ?? "text/plain";
+}
+
 export function attachContextFiles(
   adapter: WorkerDomAdapter,
   payloads: ContextFilePayload[],
@@ -125,10 +164,10 @@ export function attachContextFiles(
   const dt = new DataTransferCtor();
   for (const item of payloads) {
     const bytes = base64ToBytes(item.content_base64);
-    const fileName = item.path.replace(/\//g, "__");
+    const fileName = item.path.split("/").pop() || item.path.replace(/\//g, "__");
     const part = new Uint8Array(bytes.byteLength);
     part.set(bytes);
-    const file = new FileCtor([part.buffer], fileName, { type: "text/plain" });
+    const file = new FileCtor([part.buffer], fileName, { type: guessMimeType(item.path) });
     dt.items.add(file);
   }
 

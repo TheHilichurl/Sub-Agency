@@ -338,13 +338,15 @@ export class TabLifecycleController {
 
   public async closeSetupWindow(): Promise<void> {
     const tid = this.workerTabId;
+    // Clear tracked IDs BEFORE closing so chrome.tabs.onRemoved never fires a false DOM_ERROR alert!
+    this.workerTabId = null;
+    this.anchorTabId = null;
+    this.client.setState("HIBERNATED", null);
     if (tid !== null) {
       try {
         const tab = await this.tabs.get(tid);
         if (typeof tab.windowId === "number" && this.windows?.remove) {
           await this.windows.remove(tab.windowId);
-          this.workerTabId = null;
-          this.anchorTabId = null;
           return;
         }
       } catch {
@@ -357,7 +359,6 @@ export class TabLifecycleController {
           // ignore
         }
       }
-      this.workerTabId = null;
       return;
     }
     if (this.tabs.query && this.windows?.remove) {
@@ -438,7 +439,9 @@ export class TabLifecycleController {
         );
         void this.client.emitHeartbeat();
       } else if (res.alert_reason) {
-        this.client.setState("QUARANTINED", null);
+        const isHardQuarantine =
+          res.alert_reason === "NEEDS_HUMAN" || res.alert_reason === "SESSION_EXPIRED";
+        this.client.setState(isHardQuarantine ? "QUARANTINED" : "HIBERNATED", null);
         this.client.send({
           type: "SLOT_ALERT",
           slot_id: cmd.slot_id,
@@ -459,7 +462,7 @@ export class TabLifecycleController {
         });
       }
     } catch (err) {
-      this.client.setState("QUARANTINED", null);
+      this.client.setState("HIBERNATED", null);
       this.client.send({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
@@ -514,7 +517,9 @@ export class TabLifecycleController {
         );
         void this.client.emitHeartbeat();
       } else if (res.alert_reason) {
-        this.client.setState("QUARANTINED", null);
+        const isHardQuarantine =
+          res.alert_reason === "NEEDS_HUMAN" || res.alert_reason === "SESSION_EXPIRED";
+        this.client.setState(isHardQuarantine ? "QUARANTINED" : "HIBERNATED", null);
         this.client.send({
           type: "SLOT_ALERT",
           slot_id: cmd.slot_id,
@@ -535,7 +540,7 @@ export class TabLifecycleController {
         });
       }
     } catch (err) {
-      this.client.setState("QUARANTINED", null);
+      this.client.setState("HIBERNATED", null);
       this.client.send({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
@@ -558,15 +563,21 @@ export class TabLifecycleController {
     const slotId = this.client.getSlotId();
     this.workerTabId = null;
 
-    if (slotId) {
-      this.client.setState("QUARANTINED", null);
-      this.client.send({
-        type: "SLOT_ALERT",
-        slot_id: slotId,
-        job_id: lostJob,
-        reason: "DOM_ERROR",
-        detail: "Worker tab was closed unexpectedly",
-      });
+    if (!slotId) return;
+    // If no job was actively running, simply return cleanly to HIBERNATED without quarantining!
+    if (!lostJob) {
+      this.client.setState("HIBERNATED", null);
+      void this.client.emitHeartbeat();
+      return;
     }
+
+    this.client.setState("HIBERNATED", null);
+    this.client.send({
+      type: "SLOT_ALERT",
+      slot_id: slotId,
+      job_id: lostJob,
+      reason: "DOM_ERROR",
+      detail: "Worker tab was closed during active job",
+    });
   }
 }

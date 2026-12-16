@@ -647,11 +647,18 @@ class OrbitChatController {
         canSelectFolders: false,
         openLabel: "Attach to OrbitAgents",
         filters: {
-          "All Supported Files": [
-            "ts", "tsx", "js", "jsx", "py", "rs", "lua", "go", "java", "c", "cpp", "h", "cs",
-            "html", "css", "scss", "json", "toml", "yaml", "yml", "xml", "md", "txt", "csv",
-            "sql", "sh", "ps1", "png", "jpg", "jpeg", "webp", "gif", "pdf", "docx", "xlsx"
+          "All Google Gemini Supported Files": [
+            "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "lua", "go", "java", "kt", "swift",
+            "c", "cpp", "h", "hpp", "cs", "php", "rb", "dart", "r", "scala", "html", "css", "scss",
+            "json", "toml", "yaml", "yml", "xml", "md", "txt", "csv", "tsv", "sql", "sh", "ps1", "bat",
+            "png", "jpg", "jpeg", "webp", "gif", "heic", "heif",
+            "pdf", "doc", "docx", "rtf", "odt", "xls", "xlsx", "ppt", "pptx",
+            "mp3", "wav", "ogg", "flac", "aac", "m4a",
+            "mp4", "mov", "webm", "mpeg", "avi"
           ],
+          "Images": ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"],
+          "Documents & Data": ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "txt", "md", "json"],
+          "Audio & Video": ["mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mov", "webm", "mpeg", "avi"],
           "All Files": ["*"],
         },
       });
@@ -700,6 +707,90 @@ class OrbitChatController {
     });
   }
 
+  async handleDroppedFiles(files) {
+    if (!Array.isArray(files) || files.length === 0) return;
+    const ws = getWorkspaceRoot();
+    const attachDir = path.join(ws, "agent-workspace", "attachments");
+    let truncated = false;
+    for (const f of files) {
+      if (this._attachedFiles.length >= MAX_ATTACHED_FILES) {
+        truncated = true;
+        break;
+      }
+      const rawName = path.basename(String(f.name || "attachment.bin")).replace(/[<>:"/\\|?*]+/g, "_");
+      const b64 = String(f.base64 || "");
+      if (!b64) continue;
+      try {
+        fs.mkdirSync(attachDir, { recursive: true });
+        const destAbs = path.join(attachDir, rawName);
+        fs.writeFileSync(destAbs, Buffer.from(b64, "base64"));
+        this._addAttachedItem({
+          label: rawName,
+          readPath: `agent-workspace/attachments/${rawName}`,
+          isExternal: true,
+        });
+      } catch (err) {
+        vscode.window.showErrorMessage(`Failed to attach dropped file ${rawName}: ${err.message}`);
+      }
+    }
+    if (truncated) {
+      vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} files max).`);
+    }
+  }
+
+  async handleDroppedUris(uriLines) {
+    if (!Array.isArray(uriLines) || uriLines.length === 0) return;
+    const ws = getWorkspaceRoot();
+    const attachDir = path.join(ws, "agent-workspace", "attachments");
+    let truncated = false;
+    for (const raw of uriLines) {
+      if (this._attachedFiles.length >= MAX_ATTACHED_FILES) {
+        truncated = true;
+        break;
+      }
+      try {
+        const uri = vscode.Uri.parse(String(raw).trim());
+        const fsPath = uri.fsPath;
+        if (!fsPath || !fs.existsSync(fsPath) || !fs.statSync(fsPath).isFile()) continue;
+        const relInside = path.relative(ws, fsPath).replace(/\\/g, "/");
+        if (relInside && !relInside.startsWith("..") && !path.isAbsolute(relInside)) {
+          this._addAttachedItem({ label: relInside, readPath: relInside, isExternal: false });
+        } else {
+          fs.mkdirSync(attachDir, { recursive: true });
+          const base = path.basename(fsPath);
+          fs.copyFileSync(fsPath, path.join(attachDir, base));
+          this._addAttachedItem({
+            label: base,
+            readPath: `agent-workspace/attachments/${base}`,
+            isExternal: true,
+          });
+        }
+      } catch {
+        // ignore invalid URI
+      }
+    }
+    if (truncated) {
+      vscode.window.showWarningMessage(`Attachment limit reached (${MAX_ATTACHED_FILES} files max).`);
+    }
+  }
+
+  async applyDirectModelConfig(payload) {
+    try {
+      await callOrbitPipe(
+        "set_runtime_config",
+        {
+          selected_model: payload.selected_model || undefined,
+          thinking_level: payload.thinking_level || undefined,
+          gemini_mode: payload.gemini_mode || undefined,
+        },
+        8000
+      );
+      await this.pushStatus();
+    } catch (err) {
+      vscode.window.showErrorMessage(`Failed to update model/effort: ${err.message}`);
+    }
+  }
+
   _broadcast(payload) {
     if (this._sidebarView) {
       try {
@@ -734,6 +825,12 @@ class OrbitChatController {
         await this.exportConversationMarkdown();
       } else if (msg.type === "switchModel") {
         await this.switchModelQuickPick();
+      } else if (msg.type === "setModelDirect") {
+        await this.applyDirectModelConfig(msg);
+      } else if (msg.type === "dropFiles") {
+        await this.handleDroppedFiles(msg.files || []);
+      } else if (msg.type === "dropUris") {
+        await this.handleDroppedUris(msg.uris || []);
       } else if (msg.type === "fixProblems") {
         await this.fixWorkspaceProblems();
       } else if (msg.type === "pickFiles") {
@@ -1171,28 +1268,59 @@ class OrbitChatController {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    padding: 4px 10px;
-    font-size: 11.2px;
+    gap: 5px;
+    padding: 4px 8px;
+    font-size: 11px;
     color: var(--muted);
     background: #14121d;
     border-bottom: 1px solid var(--border-soft);
     flex-shrink: 0;
+    flex-wrap: wrap;
   }
-  .model-pill {
-    background: rgba(139, 92, 246, 0.14);
-    border: 1px solid rgba(139, 92, 246, 0.32);
+  .model-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+  .mini-sel {
+    background: #1d192c;
     color: var(--accent-soft);
-    border-radius: 12px;
-    padding: 1px 8px;
+    border: 1px solid rgba(139, 92, 246, 0.32);
+    border-radius: 6px;
+    padding: 2px 5px;
     font-size: 11px;
+    outline: none;
     cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 72%;
+    max-width: 110px;
   }
-  .model-pill:hover { background: rgba(139, 92, 246, 0.26); color: #fff; }
+  .mini-sel:hover { border-color: var(--accent); color: #fff; }
+  .mini-sel option { background: #1a1824; color: #eae8f3; }
+  .pool-tag {
+    font-size: 10.8px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  /* Drag & Drop Overlay */
+  .drop-overlay {
+    display: none;
+    position: absolute;
+    inset: 0;
+    background: rgba(18, 17, 24, 0.88);
+    border: 2px dashed var(--accent);
+    z-index: 50;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 6px;
+    text-align: center;
+    padding: 20px;
+    pointer-events: none;
+  }
+  .drop-overlay.show { display: flex; }
+  .drop-overlay strong { font-size: 15px; color: var(--accent-soft); }
+  .drop-overlay span { font-size: 12px; color: var(--text-soft); }
 
   .search-bar {
     display: none; padding: 6px 10px; background: #171522;
@@ -1553,9 +1681,29 @@ class OrbitChatController {
 
   <div id="historyDrawer" class="history-drawer"></div>
 
+  <div id="dropOverlay" class="drop-overlay">
+    <strong>📎 Drop files to attach (max 10)</strong>
+    <span>Supports Code, PDF, Images, Word/Excel/PPT, CSV, JSON, Audio &amp; Video</span>
+  </div>
+
   <div class="subbar">
-    <button id="modelPill" class="model-pill" title="Click to switch Gemini model & effort for all Chrome workers">Connecting...</button>
-    <span id="wsText"></span>
+    <div class="model-controls">
+      <select id="geminiModeSel" class="mini-sel" title="Gemini Session Mode">
+        <option value="chat">Chat</option>
+        <option value="task">Task</option>
+      </select>
+      <select id="geminiModelSel" class="mini-sel" title="Gemini Model">
+        <option value="4 Hydrogen">4 Hydrogen</option>
+        <option value="4 Neon">4 Neon</option>
+        <option value="4 Carbon">4 Carbon</option>
+      </select>
+      <select id="geminiEffortSel" class="mini-sel" title="Thinking Effort Level">
+        <option value="Low">Low</option>
+        <option value="Medium">Med</option>
+        <option value="High">High</option>
+      </select>
+    </div>
+    <span id="poolTag" class="pool-tag">Connecting...</span>
   </div>
 
   <div id="messages" class="messages">
@@ -1573,7 +1721,7 @@ class OrbitChatController {
   <div class="composer-wrap">
     <div class="composer-box">
       <div id="attachedRow" class="attached-row"></div>
-      <textarea id="prompt" rows="2" placeholder="Ask anything... (＋ attach up to 10 files, Enter to send)"></textarea>
+      <textarea id="prompt" rows="2" placeholder="Ask anything... (Drag & drop or ＋ up to 10 files, Ctrl+V image)"></textarea>
       <div id="verifyRow" class="verify-row">
         <input id="verifyCmd" class="verify-in" placeholder="Optional verify command (e.g. npm test, cargo check)" />
       </div>
@@ -1609,8 +1757,11 @@ class OrbitChatController {
   const attachedRow = document.getElementById("attachedRow");
   const dotEl = document.getElementById("dot");
   const convTitleEl = document.getElementById("convTitle");
-  const modelPill = document.getElementById("modelPill");
-  const wsText = document.getElementById("wsText");
+  const geminiModeSel = document.getElementById("geminiModeSel");
+  const geminiModelSel = document.getElementById("geminiModelSel");
+  const geminiEffortSel = document.getElementById("geminiEffortSel");
+  const poolTag = document.getElementById("poolTag");
+  const dropOverlay = document.getElementById("dropOverlay");
   const historyBtn = document.getElementById("historyBtn");
   const historyDrawer = document.getElementById("historyDrawer");
   const searchBtn = document.getElementById("searchBtn");
@@ -1627,7 +1778,110 @@ class OrbitChatController {
   document.getElementById("newChatBtn").onclick = () => vscode.postMessage({ type: "newChat" });
   attachBtn.onclick = () => vscode.postMessage({ type: "pickFiles" });
   fixDiagBtn.onclick = () => vscode.postMessage({ type: "fixProblems" });
-  modelPill.onclick = () => vscode.postMessage({ type: "switchModel" });
+
+  function syncEffortVisibility() {
+    const isTask = geminiModeSel.value === "task";
+    const isCarbon = geminiModelSel.value === "4 Carbon";
+    geminiEffortSel.style.display = isTask || isCarbon ? "none" : "inline-block";
+  }
+  function pushDirectModel() {
+    syncEffortVisibility();
+    vscode.postMessage({
+      type: "setModelDirect",
+      gemini_mode: geminiModeSel.value,
+      selected_model: geminiModelSel.value,
+      thinking_level: geminiEffortSel.value,
+    });
+  }
+  geminiModeSel.onchange = pushDirectModel;
+  geminiModelSel.onchange = pushDirectModel;
+  geminiEffortSel.onchange = pushDirectModel;
+
+  // Full Drag & Drop (Windows Explorer files + VS Code Explorer Shift+Drag URIs) + Ctrl+V Image Paste!
+  let dragDepth = 0;
+  function readFilesToDrop(fileList) {
+    const arr = Array.from(fileList || []).slice(0, 10);
+    if (arr.length === 0) return;
+    Promise.all(
+      arr.map(
+        (file) =>
+          new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              const comma = res.indexOf(",");
+              resolve({
+                name: file.name || "attachment.bin",
+                base64: comma >= 0 ? res.slice(comma + 1) : "",
+                size: file.size || 0,
+              });
+            };
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(file);
+          })
+      )
+    ).then((items) => {
+      const valid = items.filter((x) => x && x.base64);
+      if (valid.length > 0) {
+        vscode.postMessage({ type: "dropFiles", files: valid });
+      }
+    });
+  }
+
+  document.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.add("show");
+  });
+  document.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  });
+  document.addEventListener("dragleave", (e) => {
+    e.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay.classList.remove("show");
+  });
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.remove("show");
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    if (dt.files && dt.files.length > 0) {
+      readFilesToDrop(dt.files);
+      return;
+    }
+    const uriList = dt.getData("text/uri-list") || dt.getData("text/plain") || "";
+    const uris = uriList
+      .split(/\\r?\\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && !s.startsWith("#") && s.startsWith("file:"));
+    if (uris.length > 0) {
+      vscode.postMessage({ type: "dropUris", uris });
+    }
+  });
+
+  promptEl.addEventListener("paste", (e) => {
+    const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+    const pastedFiles = [];
+    items.forEach((it) => {
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) {
+          const ext = (f.type && f.type.split("/")[1]) || "png";
+          const named = f.name && f.name !== "image.png"
+            ? f
+            : new File([f], "pasted_" + Date.now() + "." + ext, { type: f.type || "image/png" });
+          pastedFiles.push(named);
+        }
+      }
+    });
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      readFilesToDrop(pastedFiles);
+    }
+  });
 
   safetyPill.onclick = () => {
     safetyMode = safetyMode === "turbo" ? "safe" : "turbo";
@@ -2185,17 +2439,22 @@ class OrbitChatController {
     const msg = event.data;
     if (msg.type === "status") {
       if (msg.title) convTitleEl.textContent = msg.title;
-      wsText.textContent = msg.workspace || "";
       if (msg.online && msg.caps) {
         dotEl.classList.add("on");
         const slots = msg.caps.total_slots || 0;
         const subs = Math.max(0, slots - 1);
-        const model = msg.caps.selected_model || msg.caps.active_model || "Gemini";
-        modelPill.textContent =
-          (slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " acc") + " • " + model + " ▾";
+        const rawModel = String(msg.caps.selected_model || msg.caps.active_model || "");
+        if (rawModel.toLowerCase().includes("hydrogen")) geminiModelSel.value = "4 Hydrogen";
+        else if (rawModel.toLowerCase().includes("carbon")) geminiModelSel.value = "4 Carbon";
+        else if (rawModel.toLowerCase().includes("neon")) geminiModelSel.value = "4 Neon";
+        if (/\\(low\\)/i.test(rawModel)) geminiEffortSel.value = "Low";
+        else if (/\\(medium\\)/i.test(rawModel)) geminiEffortSel.value = "Medium";
+        else if (/\\(high\\)/i.test(rawModel)) geminiEffortSel.value = "High";
+        syncEffortVisibility();
+        poolTag.textContent = slots >= 2 ? "1 Lead + " + subs + " Workers" : slots + " Chrome acc";
       } else {
         dotEl.classList.remove("on");
-        modelPill.textContent = "OFFLINE — waiting for OrbitAgents.exe";
+        poolTag.textContent = "OFFLINE";
       }
     } else if (msg.type === "prefillPrompt") {
       promptEl.value = msg.text || "";

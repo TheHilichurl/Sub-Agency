@@ -2498,21 +2498,35 @@ impl Broker {
         reason: &str,
         detail: &str,
     ) -> Result<(), BrokerError> {
+        let needs_quarantine = reason == "NEEDS_HUMAN"
+            || (reason == "SESSION_EXPIRED" && !detail.contains("Heartbeat timeout"));
         tracing::warn!(
             slot_id = %slot_id,
             job_id = ?job_id,
             reason = %reason,
             detail = %detail,
-            "slot alert -> quarantined"
+            quarantine = needs_quarantine,
+            "slot alert received"
         );
-        let affected_job = {
+        let (affected_job, new_slot_state) = {
             let mut guard = self.state.lock().await;
             let slot = guard
                 .slots
                 .get_mut(slot_id)
                 .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
-            slot.state = SlotState::Quarantined;
-            slot.quarantine_reason = Some(format!("{reason}: {detail}"));
+            let next_state = if needs_quarantine {
+                SlotState::Quarantined
+            } else if detail.contains("Heartbeat timeout") {
+                SlotState::Offline
+            } else {
+                SlotState::Hibernated
+            };
+            slot.state = next_state;
+            slot.quarantine_reason = if needs_quarantine {
+                Some(format!("{reason}: {detail}"))
+            } else {
+                None
+            };
             if reason == "RATE_LIMITED" {
                 let mut q = slot.quota.clone().unwrap_or_else(|| {
                     compute_estimated_quota(0, self.config.get().system.default_slot_quota_limit, None)
@@ -2527,7 +2541,7 @@ impl Broker {
             }
             let active = slot.active_job_id.take();
             let jid_out = job_id.map(str::to_string).or(active);
-            // Auto-Quota Failover: unpin any persistent Lead Orchestrator session attached to this quarantined slot
+            // Auto-Quota Failover: unpin any persistent Lead Orchestrator session attached to this failed slot
             // so requeue_or_fail_job seamlessly migrates the conversation to the next highest-quota Chrome account!
             guard
                 .pinned_sessions
@@ -2535,16 +2549,18 @@ impl Broker {
             if reason == "RATE_LIMITED" {
                 self.persist_quota_snapshot(&guard.slots);
             }
-            jid_out
+            (jid_out, next_state)
         };
 
-        let _ = self.events_tx.send(BrokerEvent::SlotQuarantined {
-            slot_id: slot_id.to_string(),
-            reason: format!("{reason}: {detail}"),
-        });
+        if needs_quarantine {
+            let _ = self.events_tx.send(BrokerEvent::SlotQuarantined {
+                slot_id: slot_id.to_string(),
+                reason: format!("{reason}: {detail}"),
+            });
+        }
         let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
             slot_id: slot_id.to_string(),
-            state: SlotState::Quarantined,
+            state: new_slot_state,
         });
 
         if let Some(jid) = affected_job {
@@ -3049,6 +3065,28 @@ pub fn compute_estimated_quota(
     }
 }
 
+fn tier_aware_quota_limit(tier: Option<&str>, active_model: Option<&str>, fallback: u32) -> u32 {
+    let t = tier.unwrap_or("").to_ascii_lowercase();
+    let m = active_model.unwrap_or("").to_ascii_lowercase();
+    if t.contains("ultra") {
+        500
+    } else if t.contains("pro") || t.contains("advanced") {
+        if m.contains("hydrogen") || m.contains("flash") {
+            300
+        } else {
+            100
+        }
+    } else if t.contains("free") {
+        if m.contains("neon") || m.contains("pro") {
+            15
+        } else {
+            50
+        }
+    } else {
+        fallback.max(1)
+    }
+}
+
 fn merge_quota_report(
     existing: Option<&QuotaInfo>,
     reported: QuotaInfo,
@@ -3056,19 +3094,26 @@ fn merge_quota_report(
 ) -> QuotaInfo {
     let prev_used = existing.map(|e| e.used_in_window).unwrap_or(0);
     if reported.source == "dom_clean" {
-        let mut est = compute_estimated_quota(
-            prev_used,
-            existing
-                .and_then(|e| e.limit_requests)
-                .unwrap_or(default_limit),
-            existing,
-        );
+        let resolved_tier = reported
+            .plan_tier
+            .as_deref()
+            .or_else(|| existing.and_then(|e| e.plan_tier.as_deref()));
+        let resolved_model = reported
+            .active_model
+            .as_deref()
+            .or_else(|| existing.and_then(|e| e.active_model.as_deref()));
+        let real_limit = tier_aware_quota_limit(resolved_tier, resolved_model, default_limit);
+        let mut est = compute_estimated_quota(prev_used, real_limit, existing);
         if reported.plan_tier.is_some() {
             est.plan_tier = reported.plan_tier;
         }
         if reported.active_model.is_some() {
             est.active_model = reported.active_model;
         }
+        let tier_tag = est.plan_tier.as_deref().unwrap_or("Web OK");
+        est.raw_label = Some(format!(
+            "{tier_tag} • {prev_used}/{real_limit} used"
+        ));
         // Keep recent EXHAUSTED flag if alert triggered within last 30 minutes
         if let Some(prev) = existing {
             if prev.status == QuotaStatus::Exhausted

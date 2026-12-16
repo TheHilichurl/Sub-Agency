@@ -120,30 +120,32 @@ test("TabLifecycleController maintains anchor tab on hibernate and never leaks w
   const fakeTabs = createFakeTabs({ discardThrows: true });
   const lifecycle = new TabLifecycleController(client, fakeTabs.api);
 
-  await lifecycle.wakeTab("https://gemini.google.com/app");
-  assert.equal(lifecycle.getWorkerTabId(), 100);
-  assert.equal(client.getState(), "IDLE");
-  assert.ok(fakeTabs.calls.some((c) => c.op === "sendMessage" && c.msg.type === "CHECK_DOM_HEALTH"));
+  try {
+    await lifecycle.wakeTab("https://gemini.google.com/app");
+    assert.equal(lifecycle.getWorkerTabId(), 100);
+    assert.equal(client.getState(), "IDLE");
+    assert.ok(fakeTabs.calls.some((c) => c.op === "sendMessage" && c.msg.type === "CHECK_DOM_HEALTH"));
 
-  // Hibernate when worker tab was active -> creates anchor tab 101 and keeps workerTabId=100 even if discard throws!
-  await lifecycle.hibernateTab();
-  assert.equal(client.getState(), "HIBERNATED");
-  assert.equal(lifecycle.getWorkerTabId(), 100);
-  assert.equal(lifecycle.getAnchorTabId(), 101);
+    // Hibernate when worker tab was active -> creates anchor tab 101 and keeps workerTabId=100 even if discard throws!
+    await lifecycle.hibernateTab();
+    assert.equal(client.getState(), "HIBERNATED");
+    assert.equal(lifecycle.getWorkerTabId(), 100);
+    assert.equal(lifecycle.getAnchorTabId(), 101);
 
-  // Re-waking reuses existing workerTabId=100 instead of leaking a new tab
-  await lifecycle.wakeTab("https://gemini.google.com/app");
-  assert.equal(lifecycle.getWorkerTabId(), 100);
+    // Re-waking reuses existing workerTabId=100 instead of leaking a new tab
+    await lifecycle.wakeTab("https://gemini.google.com/app");
+    assert.equal(lifecycle.getWorkerTabId(), 100);
 
-  // Simulate mid-job tab close -> SLOT_ALERT
-  client.setState("BUSY", "job_mid_99");
-  lifecycle.handleTabRemoved(100);
-  const alert = sent.find((m) => m.type === "SLOT_ALERT");
-  assert.ok(alert);
-  assert.equal(alert.slot_id, "slot_worker_01");
-  assert.equal(alert.job_id, "job_mid_99");
-  assert.equal(alert.reason, "DOM_ERROR");
-  assert.equal(client.getState(), "QUARANTINED");
-
-  client.stop();
+    // Simulate mid-job tab close -> SLOT_ALERT (recovers cleanly to HIBERNATED instead of permanent QUARANTINED)
+    client.setState("BUSY", "job_mid_99");
+    lifecycle.handleTabRemoved(100);
+    const alert = sent.find((m) => m.type === "SLOT_ALERT");
+    assert.ok(alert);
+    assert.equal(alert.slot_id, "slot_worker_01");
+    assert.equal(alert.job_id, "job_mid_99");
+    assert.equal(alert.reason, "DOM_ERROR");
+    assert.equal(client.getState(), "HIBERNATED");
+  } finally {
+    client.stop();
+  }
 });

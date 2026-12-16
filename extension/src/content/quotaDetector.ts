@@ -171,19 +171,34 @@ export function detectPlanTier(
   doc: Document,
   cfg: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS
 ): string | null {
-  const selectors = cfg.tierBadgeSelectors ?? DEFAULT_EXTERNAL_SELECTORS.tierBadgeSelectors ?? [];
+  const selectors = [
+    ...(cfg.tierBadgeSelectors ?? DEFAULT_EXTERNAL_SELECTORS.tierBadgeSelectors ?? []),
+    "bard-sidenav footer",
+    "side-navigation-content",
+    ".sidenav-footer",
+    ".account-badge",
+    "[data-test-id*='tier' i]",
+    "[data-test-id*='plan' i]",
+    "nav",
+    "aside",
+  ];
   for (const sel of selectors) {
     try {
       const els = doc.querySelectorAll<HTMLElement>(sel);
       for (const el of els) {
+        if (el.closest("model-response, message-content, [data-blindbox-responses]")) continue;
         const txt = ((el.textContent ?? "") + " " + (el.getAttribute("aria-label") ?? ""))
           .trim()
           .toLowerCase();
-        if (!txt) continue;
-        if (txt.includes("ultra")) return "Gemini Ultra";
-        if (txt.includes("advanced")) return "Gemini Advanced";
-        if (txt.includes("pro")) return "Gemini Pro";
-        if (txt.includes("free") || txt.includes("miễn phí")) return "Gemini Free";
+        if (!txt || txt.length > 260) continue;
+        if (/\bultra\b/.test(txt)) return "Gemini Ultra";
+        if (/\badvanced\b/.test(txt)) return "Gemini Advanced";
+        if (/\bpro\b/.test(txt) && !txt.includes("upgrade to pro") && !txt.includes("nâng cấp")) {
+          return "Gemini Pro";
+        }
+        if (txt.includes("upgrade to") || txt.includes("nâng cấp") || /\bfree\b/.test(txt)) {
+          return "Gemini Free";
+        }
       }
     } catch {
       // ignore invalid selector

@@ -1163,7 +1163,11 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     }
   };
 
-  const walk = (node: Node, listCtx?: { ordered: boolean; index: number }): void => {
+  const walk = (
+    node: Node,
+    listCtx?: { ordered: boolean; index: number },
+    inListItem = false
+  ): void => {
     if (node.nodeType === TEXT_NODE) {
       const raw = node.textContent ?? "";
       // Preserve intentional newlines in raw text nodes (used by plain-text/jsdom tests) while collapsing pure indentation noise
@@ -1252,7 +1256,21 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       ensureNewline(1);
       const prefix = listCtx?.ordered ? `${listCtx.index}. ` : "- ";
       out += prefix;
-      for (const child of Array.from(el.childNodes)) walk(child);
+      let firstP = true;
+      for (const child of Array.from(el.childNodes)) {
+        if (
+          child.nodeType === ELEMENT_NODE &&
+          (child as HTMLElement).tagName?.toUpperCase() === "P"
+        ) {
+          if (!firstP) ensureNewline(1);
+          firstP = false;
+          for (const grand of Array.from(child.childNodes)) {
+            walk(grand, undefined, true);
+          }
+        } else {
+          walk(child, undefined, true);
+        }
+      }
       ensureNewline(1);
       return;
     }
@@ -1277,10 +1295,10 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     }
 
     if (tag === "P" || tag === "BLOCKQUOTE") {
-      ensureNewline(2);
+      if (!inListItem) ensureNewline(2);
       if (tag === "BLOCKQUOTE") out += "> ";
-      for (const child of Array.from(el.childNodes)) walk(child);
-      ensureNewline(2);
+      for (const child of Array.from(el.childNodes)) walk(child, undefined, inListItem);
+      ensureNewline(inListItem ? 1 : 2);
       return;
     }
 
