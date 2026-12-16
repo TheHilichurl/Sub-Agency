@@ -215,6 +215,18 @@ pub struct ModelQuotaStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionContextStats {
+    pub session_key: String,
+    pub turns: u32,
+    pub est_tokens: usize,
+    pub soft_budget_tokens: usize,
+    pub context_percent: f32,
+    pub compacted_count: u32,
+    #[serde(default)]
+    pub auto_compacted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesReport {
     #[serde(default)]
     pub app_version: String,
@@ -224,6 +236,8 @@ pub struct CapabilitiesReport {
     pub master_switch: bool,
     #[serde(default)]
     pub auto_mcp_delegation: bool,
+    #[serde(default)]
+    pub smart_quota_routing: bool,
     #[serde(default)]
     pub load_balancing_mode: LoadBalancingMode,
     #[serde(default)]

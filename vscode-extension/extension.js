@@ -505,6 +505,28 @@ class OrbitChatSession {
     });
   }
 
+  async compactConversation() {
+    const recent = this._messages
+      .slice(-8)
+      .map((m) => {
+        if (m.kind === "user") return `- User: ${String(m.text || "").slice(0, 180)}`;
+        const files = (m.changeStats?.files || []).map((f) => f.rel).join(", ");
+        const md = String(m.markdown || "").replace(/\s+/g, " ").slice(0, 220);
+        return `- Assistant${files ? ` [${files}]` : ""}: ${md}`;
+      })
+      .join("\n");
+    try {
+      const stats = await callOrbitPipe(
+        "compact_session",
+        { session_key: this._sessionKey, summary: recent || undefined },
+        15000
+      );
+      this._post({ type: "contextCompacted", stats });
+    } catch (err) {
+      this._post({ type: "assistantError", error: `Compact failed: ${err.message}` });
+    }
+  }
+
   async resetConversation() {
     const oldKey = this._sessionKey;
     await this._saveCurrentConversation();
@@ -971,6 +993,7 @@ class OrbitChatSession {
         markdown: combinedMarkdown,
         changeStats,
         stagedPendingJobs,
+        sessionContext: runRes.session_context || null,
       };
 
       if (enrichedCompleted.length > 0) {
@@ -998,6 +1021,10 @@ class OrbitChatSession {
         await this._manager.spawnChatWindow();
       } else if (msg.type === "newChat") {
         await this.resetConversation();
+      } else if (msg.type === "compactSession") {
+        await this.compactConversation();
+      } else if (msg.type === "toggleSmartQuota") {
+        await this._manager.applyDirectModelConfig({ smart_quota_routing: Boolean(msg.enabled) });
       } else if (msg.type === "openHistory") {
         await this.openHistoryConversation(msg.sessionKey);
       } else if (msg.type === "clearHistory") {
@@ -1204,12 +1231,16 @@ class OrbitChatManager {
           selected_model: payload.selected_model || undefined,
           thinking_level: payload.thinking_level || undefined,
           gemini_mode: payload.gemini_mode || undefined,
+          smart_quota_routing:
+            typeof payload.smart_quota_routing === "boolean"
+              ? payload.smart_quota_routing
+              : undefined,
         },
         8000
       );
       await this.pushStatusAll();
     } catch (err) {
-      vscode.window.showErrorMessage(`Model switch failed: ${err.message}`);
+      vscode.window.showErrorMessage(`Config update failed: ${err.message}`);
     }
   }
 
@@ -1439,9 +1470,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .top-left {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     min-width: 0;
     flex: 1;
+    overflow: hidden;
   }
   .dot {
     width: 7px;
@@ -2165,6 +2197,28 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .action-btn.stop { background: #dc2626; border-radius: 7px; }
   .action-btn.stop:hover { background: #b91c1c; }
   .action-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Responsive Narrow-Sidebar Safeguards (zero overlap down to 180px!) */
+  @media (max-width: 310px) {
+    .topbar { padding: 6px 6px; gap: 4px; }
+    .top-left { gap: 5px; }
+    .conv-title { display: none; }
+    .icon-btn { width: 23px; height: 23px; }
+    .icon-btn svg { width: 13.5px; height: 13.5px; }
+    .quota-pill { min-width: 44px; height: 19px; }
+    .qp-text { font-size: 10px; padding: 0 5px; }
+    .ver-tag { font-size: 9.8px; padding: 1px 4px; }
+    .composer-wrap { padding: 6px 7px 8px; }
+    .composer-box { padding: 8px 8px 6px; border-radius: 12px; }
+    .composer-left { gap: 2px 3px; }
+    .tool-btn { width: 22px; height: 22px; }
+    .pill-trigger { height: 23px; padding: 0 5px; font-size: 11px; gap: 2.5px; }
+    .sparkle-svg { width: 11.5px; height: 11.5px; }
+    .action-btn { width: 25px; height: 25px; }
+  }
+  @media (max-width: 245px) {
+    .ver-tag { display: none; }
+  }
 </style>
 </head>
 <body>
@@ -2185,7 +2239,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.3.14${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.3.15${winBadge}</span>
       <span id="convTitle" class="conv-title"></span>
     </div>
     <div class="top-actions">
@@ -2205,14 +2259,18 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   </div>
 
   <div id="moreMenu" class="more-menu">
-    <button id="menuSearch"><span>Search in Chat</span></button>
+    <button id="menuCompact"><span>Compact Context</span><span id="menuCtxPct" class="menu-pill">0%</span></button>
+    <button id="menuSmartQuota"><span>Smart Quota</span><span id="menuSmartQuotaPill" class="menu-pill">ON</span></button>
     <button id="menuSafety"><span>Write Mode</span><span id="menuSafetyPill" class="menu-pill">Turbo</span></button>
     <button id="menuVerify"><span>Verify Command</span></button>
-    <button id="menuFix"><span>Fix Diagnostics</span></button>
     <div class="more-sep"></div>
+    <button id="menuSearch"><span>Search in Chat</span></button>
+    <button id="menuFix"><span>Fix Diagnostics</span></button>
     <button id="menuExport"><span>Export Markdown</span></button>
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
+    <div class="more-sep"></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.3.15</span></div>
   </div>
 
   <div id="searchBar" class="search-bar">
@@ -2388,6 +2446,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const moreBtn = document.getElementById("moreBtn");
   const moreMenu = document.getElementById("moreMenu");
   const menuSafetyPill = document.getElementById("menuSafetyPill");
+  const menuCtxPct = document.getElementById("menuCtxPct");
+  const menuSmartQuotaPill = document.getElementById("menuSmartQuotaPill");
+  const menuVerNote = document.getElementById("menuVerNote");
   const quotaPill = document.getElementById("quotaPill");
   const qpFill = document.getElementById("qpFill");
   const qpText = document.getElementById("qpText");
@@ -2399,6 +2460,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let selectedModel = "4 Neon";   // "4 Neon" | "4 Hydrogen" | "4 Carbon"
   let selectedEffort = "Medium";  // "Low" | "Medium" | "High"
   let safetyMode = "turbo";       // "turbo" | "safe"
+  let smartQuotaEnabled = true;
+  let contextPct = 0;
   let lastCaps = null;
   let isBusy = false;
   let liveTimelineEl = null;
@@ -2544,7 +2607,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   function renderActiveFlags() {
     activeFlags.innerHTML = "";
     const hasSafe = safetyMode === "safe";
-    activeFlags.classList.toggle("show", hasSafe);
+    const showCompactChip = contextPct >= 75;
+    activeFlags.classList.toggle("show", hasSafe || showCompactChip);
     if (hasSafe) {
       const chip = document.createElement("span");
       chip.className = "flag-chip";
@@ -2556,6 +2620,27 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       };
       activeFlags.appendChild(chip);
     }
+    if (showCompactChip) {
+      const cchip = document.createElement("span");
+      cchip.className = "flag-chip";
+      cchip.textContent = "Compact " + Math.round(contextPct) + "%";
+      cchip.title = "Context nearly full — click to compact & open fresh Chrome session (0 extra quota)";
+      cchip.onclick = () => vscode.postMessage({ type: "compactSession" });
+      activeFlags.appendChild(cchip);
+    }
+  }
+
+  function syncContextUi(pct) {
+    contextPct = Math.max(0, Math.min(100, Number(pct) || 0));
+    menuCtxPct.textContent = Math.round(contextPct) + "%";
+    menuCtxPct.classList.toggle("safe", contextPct >= 70);
+    renderActiveFlags();
+  }
+
+  function syncSmartQuotaUi(on) {
+    smartQuotaEnabled = Boolean(on);
+    menuSmartQuotaPill.textContent = smartQuotaEnabled ? "ON" : "OFF";
+    menuSmartQuotaPill.classList.toggle("safe", !smartQuotaEnabled);
   }
 
   function syncSafetyUi() {
@@ -2624,6 +2709,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   };
   searchInput.addEventListener("input", () => applySearchFilter(searchInput.value));
 
+  document.getElementById("menuCompact").onclick = () => {
+    vscode.postMessage({ type: "compactSession" });
+  };
+  document.getElementById("menuSmartQuota").onclick = () => {
+    syncSmartQuotaUi(!smartQuotaEnabled);
+    vscode.postMessage({ type: "toggleSmartQuota", enabled: smartQuotaEnabled });
+  };
   document.getElementById("menuSafety").onclick = () => {
     safetyMode = safetyMode === "turbo" ? "safe" : "turbo";
     syncSafetyUi();
@@ -3156,6 +3248,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
         if (msg.caps.app_version) {
           verTag.textContent = "v" + msg.caps.app_version + "${winBadge}";
+          menuVerNote.textContent = "OrbitAgents v" + msg.caps.app_version;
+        }
+        if (typeof msg.caps.smart_quota_routing === "boolean") {
+          syncSmartQuotaUi(msg.caps.smart_quota_routing);
         }
         syncControlLabels();
         renderModelQuota(msg.caps);
@@ -3226,6 +3322,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           '<div class="welcome-title">OrbitAgents</div>' +
         "</div>";
       setBusy(false);
+      syncContextUi(0);
     } else if (msg.type === "userMessage") {
       renderUserMessage(msg);
       scrollBottom();
@@ -3245,6 +3342,23 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     } else if (msg.type === "assistantResult") {
       setBusy(false);
       renderAssistantTurn(msg);
+      if (msg.sessionContext && typeof msg.sessionContext.context_percent === "number") {
+        syncContextUi(msg.sessionContext.context_percent);
+        if (msg.sessionContext.auto_compacted) {
+          const note = document.createElement("div");
+          note.className = "worked-details open";
+          note.textContent = "⚡ Context auto-compacted — fresh Chrome session ready for next turn.";
+          messagesEl.appendChild(note);
+        }
+      }
+      scrollBottom();
+    } else if (msg.type === "contextCompacted") {
+      const pct = msg.stats && typeof msg.stats.context_percent === "number" ? msg.stats.context_percent : 0;
+      syncContextUi(pct);
+      const note = document.createElement("div");
+      note.className = "worked-details open";
+      note.textContent = "⚡ Context compacted (" + Math.round(pct) + "%) — Chrome tab recycled with summary preserved.";
+      messagesEl.appendChild(note);
       scrollBottom();
     } else if (msg.type === "stagedActionResult") {
       const box = document.createElement("div");

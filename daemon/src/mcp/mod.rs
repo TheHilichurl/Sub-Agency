@@ -104,6 +104,13 @@ struct ResetSessionArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct CompactSessionArgs {
+    session_key: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct PrewarmWorkersArgs {
     #[serde(default = "default_prewarm_count")]
     max_count: usize,
@@ -123,6 +130,8 @@ struct SetRuntimeConfigArgs {
     gemini_mode: Option<String>,
     #[serde(default)]
     hide_chrome_windows: Option<bool>,
+    #[serde(default)]
+    smart_quota_routing: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +346,18 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "compact_session",
+            "description": "Compact a long chat session into a rolling context summary, recycle its Chrome tab to a clean New Chat, and inject the summary on the next turn (zero extra quota).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_key"],
+                "properties": {
+                    "session_key": { "type": "string" },
+                    "summary": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "prewarm_workers",
             "description": "Wake up idle/offline Chrome worker profiles in the background so parallel sub-workers start immediately.",
             "inputSchema": {
@@ -355,7 +376,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "selected_model": { "type": "string" },
                     "thinking_level": { "type": "string" },
                     "gemini_mode": { "type": "string", "enum": ["chat", "task"] },
-                    "hide_chrome_windows": { "type": "boolean" }
+                    "hide_chrome_windows": { "type": "boolean" },
+                    "smart_quota_routing": { "type": "boolean" }
                 }
             }
         }
@@ -889,6 +911,14 @@ async fn dispatch_tool_call(
             let recycled = broker.reset_session(&args.session_key).await;
             Ok(json!({ "session_key": args.session_key, "recycled": recycled }))
         }
+        "compact_session" => {
+            let args: CompactSessionArgs = serde_json::from_value(arguments)
+                .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
+            let stats = broker
+                .compact_session(&args.session_key, args.summary, session_workspace)
+                .await;
+            Ok(serde_json::to_value(stats).map_err(|e| (-32603, e.to_string()))?)
+        }
         "prewarm_workers" => {
             let args: PrewarmWorkersArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
@@ -904,6 +934,7 @@ async fn dispatch_tool_call(
                     args.thinking_level,
                     args.gemini_mode,
                     args.hide_chrome_windows,
+                    args.smart_quota_routing,
                 )
                 .await
                 .map_err(|e| (-32000, e))?;
@@ -958,6 +989,13 @@ async fn dispatch_tool_call(
                     is_orchestrator: a.is_orchestrator,
                 })
                 .collect();
+
+            let primary_session_key = tasks
+                .first()
+                .and_then(|t| t.session_key.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             let resp = broker
                 .dispatch_blindbox_specs(
@@ -1022,6 +1060,11 @@ async fn dispatch_tool_call(
                         })
                     })
                     .collect();
+                let session_context = if let Some(ref skey) = primary_session_key {
+                    Some(broker.get_session_context(skey).await)
+                } else {
+                    None
+                };
                 Ok(json!({
                     "batch_id": resp.batch_id,
                     "spawned_count": spawned_agents.len(),
@@ -1029,6 +1072,7 @@ async fn dispatch_tool_call(
                     "completed": compact_completed,
                     "pending": awaited.pending,
                     "failed": compact_failed,
+                    "session_context": session_context,
                 }))
             } else {
                 Ok(json!({

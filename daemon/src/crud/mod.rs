@@ -1668,6 +1668,84 @@ pub async fn fulfill_worker_requests_async(
     out
 }
 
+fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
+    match req {
+        WorkerContextRequest::ReadFile {
+            path,
+            start_line,
+            end_line,
+        } => Some(format!(
+            "READ_FILE:{}:{}:{}",
+            path.trim(),
+            start_line.unwrap_or(0),
+            end_line.unwrap_or(0)
+        )),
+        WorkerContextRequest::FileOutline { path } => Some(format!("FILE_OUTLINE:{}", path.trim())),
+        WorkerContextRequest::ListDir { path } => Some(format!("LIST_DIR:{}", path.trim())),
+        WorkerContextRequest::FindFiles { glob } => Some(format!("FIND_FILES:{}", glob.trim())),
+        _ => None,
+    }
+}
+
+/// Runs worker tool requests with per-session read deduplication: if a read-only request
+/// produces the exact same SHA-256 content as an earlier turn, returns a 1-line dedup marker
+/// instead of burning thousands of duplicate context tokens.
+pub async fn fulfill_worker_requests_with_cache(
+    workspace_root: &Path,
+    requests: &[WorkerContextRequest],
+    allow_shell: bool,
+    max_total_bytes: usize,
+    seen_reads: &mut std::collections::HashMap<String, (u32, String)>,
+    current_turn: u32,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut out = String::from("[REQUESTED CONTEXT]\n");
+    let mut non_cacheable = Vec::new();
+    let mut remaining = max_total_bytes;
+
+    for req in requests {
+        if let Some(key) = cache_key_for_request(req) {
+            let chunk = fulfill_worker_requests(workspace_root, std::slice::from_ref(req), remaining.max(4096));
+            let body = chunk
+                .strip_prefix("[REQUESTED CONTEXT]\n")
+                .unwrap_or(&chunk)
+                .trim_start_matches('\n');
+            let mut hasher = Sha256::new();
+            hasher.update(body.as_bytes());
+            let hash_short = hex::encode(hasher.finalize())[..16].to_string();
+
+            if let Some((prev_turn, prev_hash)) = seen_reads.get(&key) {
+                if prev_hash == &hash_short && body.len() > 240 {
+                    out.push_str(&format!(
+                        "\n--- {key}: UNCHANGED since Turn {prev_turn} (reuse earlier output above) ---\n"
+                    ));
+                    continue;
+                }
+            }
+            seen_reads.insert(key, (current_turn, hash_short));
+            remaining = remaining.saturating_sub(body.len());
+            out.push('\n');
+            out.push_str(body);
+        } else {
+            non_cacheable.push(req.clone());
+        }
+    }
+
+    if !non_cacheable.is_empty() {
+        let rest = fulfill_worker_requests_async(
+            workspace_root,
+            &non_cacheable,
+            allow_shell,
+            remaining.max(8192),
+        )
+        .await;
+        let rest_body = rest.strip_prefix("[REQUESTED CONTEXT]\n").unwrap_or(&rest);
+        out.push_str(rest_body);
+    }
+    out
+}
+
 fn should_skip_scan_dir(name: &str) -> bool {
     matches!(
         name,
@@ -2016,5 +2094,36 @@ const a = 2;
 
         let fail = run_verify_command(ws, "exit 3", 10).await;
         assert!(!fail.passed);
+    }
+
+    #[tokio::test]
+    async fn test_tool_result_dedup_cache_and_invalidation() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path();
+        let big_body = "const line = 'hello world from OrbitAgents';\n".repeat(20);
+        std::fs::write(ws.join("sample.ts"), &big_body).unwrap();
+
+        let reqs = vec![WorkerContextRequest::ReadFile {
+            path: "sample.ts".into(),
+            start_line: Some(1),
+            end_line: Some(25),
+        }];
+        let mut cache = std::collections::HashMap::new();
+
+        // Turn 1: full content
+        let t1 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 1).await;
+        assert!(t1.contains("hello world from OrbitAgents"));
+        assert!(!t1.contains("UNCHANGED"));
+
+        // Turn 2: exact same file -> deduped to 1 line
+        let t2 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 2).await;
+        assert!(t2.contains("UNCHANGED since Turn 1"));
+        assert!(t2.len() < t1.len() / 2);
+
+        // Turn 3: file edited -> cache automatically invalidated, fresh content returned!
+        std::fs::write(ws.join("sample.ts"), format!("// UPDATED_V2\n{big_body}")).unwrap();
+        let t3 = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 3).await;
+        assert!(t3.contains("UPDATED_V2"));
+        assert!(!t3.contains("UNCHANGED"));
     }
 }

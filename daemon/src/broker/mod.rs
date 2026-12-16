@@ -6,7 +6,8 @@ use crate::broker::lifecycle::{new_slot_runtime, select_fair_slot};
 use crate::broker::models::{
     ApplyMode, AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
     DispatchTaskSpec, DispatchedJobInfo, Envelope, JobStatus, QuotaInfo, QuotaStatus,
-    ReadSummaryResponse, RoleCapabilitySummary, SlotRuntime, SlotState, TargetFiles,
+    ReadSummaryResponse, RoleCapabilitySummary, SessionContextStats, SlotRuntime, SlotState,
+    TargetFiles,
 };
 use crate::config::{ConfigManager, RuntimeConfig, StorageMode};
 use crate::crud::{self, CrudApplyReport};
@@ -210,6 +211,57 @@ struct QueuedJobMeta {
     sub_applied_files: Vec<String>,
 }
 
+const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
+const AUTO_COMPACT_PERCENT: f32 = 82.0;
+const AUTO_COMPACT_MAX_TURNS: u32 = 14;
+
+#[derive(Debug, Clone, Default)]
+struct SessionContextState {
+    turns: u32,
+    est_chars: usize,
+    compacted_count: u32,
+    auto_compacted: bool,
+    pending_handoff: Option<String>,
+    recent_notes: Vec<String>,
+    seen_tool_reads: HashMap<String, (u32, String)>,
+}
+
+impl SessionContextState {
+    fn to_stats(&self, session_key: &str) -> SessionContextStats {
+        let est_tokens = self.est_chars / 4;
+        let char_pct = (est_tokens as f32 / SOFT_CONTEXT_TOKEN_BUDGET as f32) * 100.0;
+        let turn_pct = (self.turns as f32 / AUTO_COMPACT_MAX_TURNS as f32) * 100.0;
+        let context_percent = char_pct.max(turn_pct).clamp(0.0, 100.0);
+        SessionContextStats {
+            session_key: session_key.to_string(),
+            turns: self.turns,
+            est_tokens,
+            soft_budget_tokens: SOFT_CONTEXT_TOKEN_BUDGET,
+            context_percent,
+            compacted_count: self.compacted_count,
+            auto_compacted: self.auto_compacted,
+        }
+    }
+
+    fn build_rolling_summary(&self, extra_summary: Option<&str>) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(prev) = self.pending_handoff.as_deref() {
+            let trimmed = prev.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.chars().take(900).collect());
+            }
+        }
+        if let Some(custom) = extra_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(custom.chars().take(1200).collect());
+        }
+        if !self.recent_notes.is_empty() {
+            parts.push(self.recent_notes.join("\n"));
+        }
+        let joined = parts.join("\n");
+        joined.chars().take(2400).collect()
+    }
+}
+
 struct BrokerState {
     jobs: HashMap<String, Envelope>,
     job_meta: HashMap<String, QueuedJobMeta>,
@@ -218,8 +270,10 @@ struct BrokerState {
     /// Jobs waiting on file locks (status == LockWait)
     lock_wait_queue: VecDeque<String>,
     slots: BTreeMap<String, SlotRuntime>,
-    /// Persistent Lead Orchestrator sessions: session_key -> (pinned_slot_id, has_started_chat)
+    /// Persistent Lead Orchestrator / Single chat sessions: session_key -> (pinned_slot_id, has_started_chat)
     pinned_sessions: HashMap<String, (String, bool)>,
+    /// Per-session rolling context budget, auto-compact handoff, and tool-result dedup cache
+    session_contexts: HashMap<String, SessionContextState>,
     next_seq: u64,
 }
 
@@ -277,6 +331,7 @@ impl Broker {
                 lock_wait_queue: VecDeque::new(),
                 slots,
                 pinned_sessions: HashMap::new(),
+                session_contexts: HashMap::new(),
                 next_seq: 1,
             })),
             events_tx,
@@ -620,6 +675,7 @@ impl Broker {
             app_active: true,
             master_switch: sys.master_switch,
             auto_mcp_delegation: sys.auto_mcp_delegation,
+            smart_quota_routing: sys.smart_quota_routing,
             load_balancing_mode: sys.load_balancing_mode,
             worker_write_mode: sys.worker_write_mode,
             hide_chrome_windows: sys.hide_chrome_windows,
@@ -830,15 +886,52 @@ impl Broker {
                 write_intent: task.write_files,
             };
 
-            let effective_instruction = if spec.is_orchestrator {
-                let mem = crud::load_project_memory_context(&canon_ws);
-                if mem.is_empty() {
-                    task.instruction
-                } else {
-                    format!("{mem}{}", task.instruction)
-                }
+            let session_key_clean = spec
+                .session_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // Turn-1 Auto-Memory + Compacted Session Context handoff (injected ONCE per fresh tab, never duplicated on Turn 2+!)
+            let (is_fresh_session_turn, pending_handoff) = if let Some(ref skey) = session_key_clean {
+                let mut guard = self.state.lock().await;
+                let has_started = guard
+                    .pinned_sessions
+                    .get(skey)
+                    .map(|(_, started)| *started)
+                    .unwrap_or(false);
+                let handoff = guard
+                    .session_contexts
+                    .get_mut(skey)
+                    .and_then(|ctx| {
+                        ctx.auto_compacted = false;
+                        ctx.pending_handoff.take()
+                    });
+                (!has_started, handoff)
             } else {
+                (spec.is_orchestrator, None)
+            };
+
+            let mut prefix_blocks = String::new();
+            if let Some(handoff) = pending_handoff {
+                let trimmed = handoff.trim();
+                if !trimmed.is_empty() {
+                    prefix_blocks.push_str("[COMPACTED SESSION CONTEXT]\n");
+                    prefix_blocks.push_str(trimmed);
+                    prefix_blocks.push_str("\n\n");
+                }
+            }
+            if is_fresh_session_turn && (spec.is_orchestrator || session_key_clean.is_some()) {
+                let mem = crud::load_project_memory_context(&canon_ws);
+                if !mem.is_empty() {
+                    prefix_blocks.push_str(&mem);
+                }
+            }
+            let effective_instruction = if prefix_blocks.is_empty() {
                 task.instruction
+            } else {
+                format!("{prefix_blocks}{}", task.instruction)
             };
 
             let job_dir = match self.packager.package_job_in_dir(
@@ -1304,6 +1397,7 @@ impl Broker {
         thinking_level: Option<String>,
         gemini_mode: Option<String>,
         hide_chrome_windows: Option<bool>,
+        smart_quota_routing: Option<bool>,
     ) -> Result<serde_json::Value, String> {
         let mut updated_model = false;
         let mut updated_hide: Option<(bool, i32, i32)> = None;
@@ -1331,6 +1425,9 @@ impl Broker {
                     sys.hide_chrome_windows = h;
                     updated_hide = Some((h, sys.window_width, sys.window_height));
                 }
+                if let Some(sqr) = smart_quota_routing {
+                    sys.smart_quota_routing = sqr;
+                }
             })
             .map_err(|e| e.to_string())?;
 
@@ -1347,10 +1444,70 @@ impl Broker {
             "selected_model": snapshot.system.effective_global_model(),
             "gemini_mode": snapshot.system.gemini_session_mode.as_str(),
             "hide_chrome_windows": snapshot.system.hide_chrome_windows,
+            "smart_quota_routing": snapshot.system.smart_quota_routing,
         }))
     }
 
-    pub async fn reset_session(self: &Arc<Self>, session_key: &str) -> bool {
+    pub async fn get_session_context(&self, session_key: &str) -> SessionContextStats {
+        let guard = self.state.lock().await;
+        guard
+            .session_contexts
+            .get(session_key)
+            .map(|c| c.to_stats(session_key))
+            .unwrap_or_else(|| SessionContextState::default().to_stats(session_key))
+    }
+
+    /// Compacts a long-running persistent chat session with ZERO extra Gemini quota cost:
+    /// synthesizes a rolling `<CONTEXT_SUMMARY>`, persists a snapshot inside `agent-workspace/sessions/`,
+    /// recycles the bloated Chrome tab to a clean `New chat`, and queues the summary for Turn 1!
+    pub async fn compact_session(
+        self: &Arc<Self>,
+        session_key: &str,
+        custom_summary: Option<String>,
+        workspace_root: Option<PathBuf>,
+    ) -> SessionContextStats {
+        let (summary_text, stats) = {
+            let mut guard = self.state.lock().await;
+            let ctx = guard
+                .session_contexts
+                .entry(session_key.to_string())
+                .or_default();
+            let summary = ctx.build_rolling_summary(custom_summary.as_deref());
+            ctx.turns = 0;
+            ctx.est_chars = summary.len();
+            ctx.compacted_count = ctx.compacted_count.saturating_add(1);
+            ctx.auto_compacted = false;
+            ctx.seen_tool_reads.clear();
+            ctx.recent_notes.clear();
+            ctx.pending_handoff = if summary.trim().is_empty() {
+                None
+            } else {
+                Some(summary.clone())
+            };
+            (summary, ctx.to_stats(session_key))
+        };
+
+        if let Some(ws) = workspace_root {
+            if !summary_text.trim().is_empty() {
+                let _ = BlindboxPackager::ensure_hidden_agent_workspace(&ws);
+                let sessions_dir = ws.join("agent-workspace").join("sessions");
+                let _ = std::fs::create_dir_all(&sessions_dir);
+                let safe_name: String = session_key
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let _ = std::fs::write(
+                    sessions_dir.join(format!("{safe_name}.summary.md")),
+                    summary_text.as_bytes(),
+                );
+            }
+        }
+
+        let _ = self.reset_session_keep_handoff(session_key).await;
+        stats
+    }
+
+    async fn reset_session_keep_handoff(self: &Arc<Self>, session_key: &str) -> bool {
         let removed = {
             let mut guard = self.state.lock().await;
             guard.pinned_sessions.remove(session_key)
@@ -1378,6 +1535,14 @@ impl Broker {
         } else {
             false
         }
+    }
+
+    pub async fn reset_session(self: &Arc<Self>, session_key: &str) -> bool {
+        {
+            let mut guard = self.state.lock().await;
+            guard.session_contexts.remove(session_key);
+        }
+        self.reset_session_keep_handoff(session_key).await
     }
 
     /// Core scheduler: pairs ready QUEUED jobs with IDLE slots, or wakes HIBERNATED slots (lazy scaling).
@@ -1509,7 +1674,63 @@ impl Broker {
 
                 match chosen_state {
                     SlotState::Idle => {
-                        let eff_model = cfg.system.effective_model_for_slot(&chosen_id);
+                        let mut eff_model = cfg.system.effective_model_for_slot(&chosen_id);
+                        if cfg.system.smart_quota_routing {
+                            let lower_m = eff_model.to_ascii_lowercase();
+                            let is_premium = lower_m.contains("neon") || lower_m.contains("carbon");
+                            // Rule A: Tiered Quota Routing — read-only parallel sub-workers spawned by Lead
+                            // use 4 Hydrogen (Medium) to stretch Neon/Carbon quota 3-5x with zero planning loss!
+                            let is_readonly_subworker = !meta.is_orchestrator
+                                && meta.session_key.is_none()
+                                && meta.write_patterns.is_empty();
+                            if is_readonly_subworker
+                                && is_premium
+                                && cfg.system.gemini_session_mode
+                                    == crate::config::GeminiSessionMode::Chat
+                            {
+                                eff_model = "4 Hydrogen (Medium)".to_string();
+                            } else if is_premium {
+                                // Rule B: Automatic Model Quota Fallback — if ALL enabled slots reporting
+                                // this premium model family are at 0% / Exhausted, seamlessly fall back to 4 Hydrogen!
+                                let target_fam = normalize_model_family(&eff_model);
+                                let mut family_reported = 0usize;
+                                let mut family_exhausted = 0usize;
+                                for s in guard.slots.values().filter(|s| s.enabled) {
+                                    if let Some(q) = s.quota.as_ref() {
+                                        let fam = q
+                                            .active_model
+                                            .as_deref()
+                                            .map(normalize_model_family)
+                                            .unwrap_or_default();
+                                        if fam == target_fam {
+                                            family_reported += 1;
+                                            let is_zero = q.status == QuotaStatus::Exhausted
+                                                || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false);
+                                            if is_zero {
+                                                family_exhausted += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                if family_reported > 0 && family_exhausted == family_reported {
+                                    eff_model = if cfg.system.gemini_session_mode
+                                        == crate::config::GeminiSessionMode::Task
+                                    {
+                                        "4 Hydrogen".to_string()
+                                    } else {
+                                        "4 Hydrogen (Medium)".to_string()
+                                    };
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: jid.clone(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "quota_fallback".into(),
+                                        detail: format!(
+                                            "{target_fam} pool exhausted (0%) — auto-switching to {eff_model}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
                         let selected_model = (!eff_model.trim().is_empty()
                             && !eff_model.trim().eq_ignore_ascii_case("auto"))
                         .then_some(eff_model);
@@ -1929,13 +2150,31 @@ impl Broker {
                                     ),
                                 });
                             }
-                            let mut context_block = crud::fulfill_worker_requests_async(
+                            let mut dedup_cache = if let Some(ref skey) = meta.session_key {
+                                let guard = self.state.lock().await;
+                                guard
+                                    .session_contexts
+                                    .get(skey)
+                                    .map(|c| c.seen_tool_reads.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                HashMap::new()
+                            };
+                            let mut context_block = crud::fulfill_worker_requests_with_cache(
                                 &meta.workspace_root,
                                 &reqs,
                                 sys_cfg.allow_worker_shell,
                                 96 * 1024,
+                                &mut dedup_cache,
+                                meta.tool_turns + 1,
                             )
                             .await;
+                            if let Some(ref skey) = meta.session_key {
+                                let mut guard = self.state.lock().await;
+                                let ctx = guard.session_contexts.entry(skey.clone()).or_default();
+                                ctx.seen_tool_reads = dedup_cache;
+                                ctx.est_chars = ctx.est_chars.saturating_add(context_block.len());
+                            }
 
                             // Execute any <spawn_worker> sub-tasks in parallel across OTHER Chrome accounts!
                             let spawn_reqs: Vec<(String, Vec<String>, Vec<String>, Option<String>, String)> =
@@ -2331,6 +2570,8 @@ impl Broker {
             Ok(out) => {
                 let preview: String = summary.trim().chars().take(400).collect();
                 let persistent_session_key: Option<String>;
+                let mut should_auto_compact_now = false;
+                let mut auto_compact_ws: Option<PathBuf> = None;
                 {
                     let mut guard = self.state.lock().await;
                     let sub_files = guard
@@ -2342,6 +2583,16 @@ impl Broker {
                         .job_meta
                         .get(job_id)
                         .and_then(|m| m.session_key.clone());
+                    let job_ws = guard
+                        .job_meta
+                        .get(job_id)
+                        .map(|m| m.workspace_root.clone());
+                    let instr_bytes = guard
+                        .job_meta
+                        .get(job_id)
+                        .and_then(|m| std::fs::metadata(&m.instruction_path).ok())
+                        .map(|md| md.len() as usize)
+                        .unwrap_or(0);
                     for sf in sub_files {
                         if !applied_badges.contains(&sf) {
                             applied_badges.push(sf);
@@ -2352,6 +2603,51 @@ impl Broker {
                             if entry.0 == slot_id {
                                 entry.1 = true;
                             }
+                        }
+                        // Update per-session rolling context budget & invalidate read cache if files were modified
+                        let ctx = guard.session_contexts.entry(skey.clone()).or_default();
+                        ctx.turns = ctx.turns.saturating_add(1);
+                        ctx.est_chars = ctx
+                            .est_chars
+                            .saturating_add(instr_bytes)
+                            .saturating_add(artifact_str.len().min(32_000))
+                            .saturating_add(summary.len());
+                        if !applied_badges.is_empty() {
+                            ctx.seen_tool_reads.clear();
+                        }
+                        let mut note = String::new();
+                        if !applied_badges.is_empty() {
+                            note.push_str(&format!("[files: {}] ", applied_badges.join(", ")));
+                        }
+                        if !preview.is_empty() {
+                            note.push_str(&preview.chars().take(240).collect::<String>());
+                        }
+                        if !note.trim().is_empty() {
+                            ctx.recent_notes.push(format!("- {note}"));
+                            if ctx.recent_notes.len() > 12 {
+                                let drain = ctx.recent_notes.len() - 12;
+                                ctx.recent_notes.drain(0..drain);
+                            }
+                        }
+                        let stats = ctx.to_stats(skey);
+                        if stats.context_percent >= AUTO_COMPACT_PERCENT
+                            || ctx.turns >= AUTO_COMPACT_MAX_TURNS
+                        {
+                            let rolling = ctx.build_rolling_summary(None);
+                            ctx.turns = 0;
+                            ctx.est_chars = rolling.len();
+                            ctx.compacted_count = ctx.compacted_count.saturating_add(1);
+                            ctx.auto_compacted = true;
+                            ctx.seen_tool_reads.clear();
+                            ctx.recent_notes.clear();
+                            ctx.pending_handoff = if rolling.trim().is_empty() {
+                                None
+                            } else {
+                                Some(rolling)
+                            };
+                            guard.pinned_sessions.remove(skey);
+                            should_auto_compact_now = true;
+                            auto_compact_ws = job_ws;
                         }
                     }
                     if let Some(job) = guard.jobs.get_mut(job_id) {
@@ -2371,7 +2667,7 @@ impl Broker {
                     if let Some(slot) = guard.slots.get_mut(slot_id) {
                         slot.active_job_id = None;
                         if slot.state != SlotState::Quarantined {
-                            if persistent_session_key.is_some() {
+                            if persistent_session_key.is_some() && !should_auto_compact_now {
                                 // Persistent Lead Orchestrator: keep Gemini conversation ALIVE!
                                 slot.state = SlotState::Idle;
                                 slot.idle_since = Some(Utc::now());
@@ -2401,13 +2697,34 @@ impl Broker {
                     job_id: job_id.to_string(),
                     status: JobStatus::Completed,
                 });
-                if persistent_session_key.is_some() {
+                if persistent_session_key.is_some() && !should_auto_compact_now {
                     let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                         slot_id: slot_id.to_string(),
                         state: SlotState::Idle,
                     });
                     self.schedule_ready_jobs().await;
                 } else {
+                    if should_auto_compact_now {
+                        if let (Some(ref skey), Some(ws)) = (&persistent_session_key, auto_compact_ws) {
+                            let summary_copy = {
+                                let g = self.state.lock().await;
+                                g.session_contexts
+                                    .get(skey)
+                                    .and_then(|c| c.pending_handoff.clone())
+                                    .unwrap_or_default()
+                            };
+                            if !summary_copy.trim().is_empty() {
+                                let _ = BlindboxPackager::ensure_hidden_agent_workspace(&ws);
+                                let sdir = ws.join("agent-workspace").join("sessions");
+                                let _ = std::fs::create_dir_all(&sdir);
+                                let safe: String = skey
+                                    .chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                                    .collect();
+                                let _ = std::fs::write(sdir.join(format!("{safe}.summary.md")), summary_copy.as_bytes());
+                            }
+                        }
+                    }
                     self.recycle_and_cooldown_slot(slot_id, should_recycle).await;
                 }
                 let _ = self.transport.send_probe_quota(slot_id).await;
