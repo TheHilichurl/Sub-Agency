@@ -84,7 +84,7 @@ export class TabLifecycleController {
   public async waitForTabComplete(
     tabId: number,
     expectedOrigin?: string,
-    timeoutMs = 30_000
+    timeoutMs = 90_000
   ): Promise<void> {
     const matchesUrl = (url?: string): boolean => {
       if (!expectedOrigin) return true;
@@ -210,8 +210,8 @@ export class TabLifecycleController {
           return;
         }
 
-        // Wait briefly for SPA (Angular rich-textarea) hydration if content script is reachable
-        await this.waitForDomHydration(6_000);
+        // Wait for SPA (Angular rich-textarea) hydration (up to 30s on slow networks)
+        await this.waitForDomHydration(30_000);
 
         if (preserveBusyJobId) {
           this.client.setState("BUSY", preserveBusyJobId);

@@ -242,8 +242,8 @@ export async function injectAndSubmitPrompt(
     input.dispatchEvent(new win.KeyboardEvent("keyup", { bubbles: true, key: " " }));
   }
 
-  // Wait up to 2500ms for Angular/React change detection to mount & enable the Send button
-  const deadline = Date.now() + 2500;
+  // Wait up to 8000ms for Angular/React change detection to mount & enable the Send button (weak-network safe)
+  const deadline = Date.now() + 8000;
   let submitBtn = adapter.getSubmitButton();
   while ((!submitBtn || isButtonDisabled(submitBtn)) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 40));
@@ -270,7 +270,7 @@ export async function injectAndSubmitPrompt(
     input.dispatchEvent(new win.KeyboardEvent("keypress", enterInit));
     input.dispatchEvent(new win.KeyboardEvent("keyup", enterInit));
 
-    const enterDeadline = Date.now() + 1500;
+    const enterDeadline = Date.now() + 3500;
     while (Date.now() < enterDeadline) {
       if (adapter.isStreaming()) {
         return;

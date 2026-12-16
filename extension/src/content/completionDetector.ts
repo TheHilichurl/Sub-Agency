@@ -24,8 +24,8 @@ export async function waitForCompletion(
   opts: CompletionDetectorOptions
 ): Promise<CompletionOutcome> {
   const debounceMs = opts.debounceMs ?? 800;
-  const malformedGraceMs = opts.malformedGraceMs ?? 5000;
-  const timeoutMs = opts.timeoutMs ?? 300_000;
+  const malformedGraceMs = opts.malformedGraceMs ?? 18_000;
+  const timeoutMs = opts.timeoutMs ?? 600_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 300;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
@@ -46,6 +46,13 @@ export async function waitForCompletion(
     const observer = new ObserverCtor(() => {
       dirty = true;
     });
+
+    const resetInactivityTimeout = () => {
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer);
+      timeoutTimer = setTimeout(() => {
+        finish({ kind: "timeout" });
+      }, timeoutMs);
+    };
 
     const finish = (outcome: CompletionOutcome) => {
       if (settled) return;
@@ -91,6 +98,7 @@ export async function waitForCompletion(
           if (streamingText !== lastObservedText) {
             lastObservedText = streamingText;
             lastMutationAt = now;
+            resetInactivityTimeout();
           }
         }
         return;
@@ -107,6 +115,7 @@ export async function waitForCompletion(
         if (currentText !== lastObservedText) {
           lastObservedText = currentText;
           lastMutationAt = now;
+          resetInactivityTimeout();
           return;
         }
       }
@@ -132,10 +141,17 @@ export async function waitForCompletion(
         return;
       }
 
-      // Fail-fast if stream settled with non-empty text but malformed/missing closing tags
+      // Fail-fast if stream settled with non-empty text but malformed/missing closing tags.
+      // On weak networks, if an opening <blindbox_*> tag is already present, grant extra stall grace before failing.
+      const hasOpenedBlindboxTag =
+        /<blindbox_(?:out|ops|request|error)\b/i.test(lastObservedText);
+      const effectiveGraceMs =
+        hasOpenedBlindboxTag && opts.malformedGraceMs === undefined
+          ? 45_000
+          : malformedGraceMs;
       if (
         lastObservedText.trim().length > 0 &&
-        quietElapsed >= debounceMs + malformedGraceMs
+        quietElapsed >= debounceMs + effectiveGraceMs
       ) {
         finish({
           kind: "malformed",
@@ -156,9 +172,7 @@ export async function waitForCompletion(
         }
       }, 10_000);
     }
-    timeoutTimer = setTimeout(() => {
-      finish({ kind: "timeout" });
-    }, timeoutMs);
+    resetInactivityTimeout();
 
     evaluate();
   });

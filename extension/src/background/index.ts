@@ -133,7 +133,7 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
 
     lifecycle?.adoptOpenTab(tabId);
 
-    const deadline = Date.now() + 12_000;
+    const deadline = Date.now() + 45_000;
     let contentReady = false;
     let injectedOnce = false;
     while (Date.now() < deadline) {

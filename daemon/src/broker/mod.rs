@@ -1924,20 +1924,25 @@ impl Broker {
                                             .collect();
                                         let hb_broker = Arc::clone(&broker_sub);
                                         let hb_slot = parent_slot.clone();
+                                        let hb_job = job_id.to_string();
                                         let hb_task = tokio::spawn(async move {
                                             let mut tick = tokio::time::interval(
                                                 tokio::time::Duration::from_secs(15),
                                             );
                                             loop {
                                                 tick.tick().await;
+                                                let now = Utc::now();
                                                 let mut g = hb_broker.state.lock().await;
                                                 if let Some(s) = g.slots.get_mut(&hb_slot) {
-                                                    s.last_heartbeat = Some(Utc::now());
+                                                    s.last_heartbeat = Some(now);
+                                                }
+                                                if let Some(j) = g.jobs.get_mut(&hb_job) {
+                                                    j.updated_at = now;
                                                 }
                                             }
                                         });
                                         let awaited = broker_sub
-                                            .await_blindbox(sub_ids.clone(), AwaitMode::All, 240)
+                                            .await_blindbox(sub_ids.clone(), AwaitMode::All, 540)
                                             .await;
                                         hb_task.abort();
 

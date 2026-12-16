@@ -19,25 +19,30 @@ function makeSessionKey() {
   return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, opts = {}) {
+function callOrbitPipe(toolName, argsObj, timeoutMs = 910000, opts = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(PIPE_PATH);
     if (typeof opts.onSocket === "function") opts.onSocket(socket);
     let buffer = "";
     let settled = false;
+    let timer = null;
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-        reject(new Error("Timed out waiting for OrbitAgents response"));
-      }
-    }, timeoutMs);
+    const resetTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          socket.destroy();
+          reject(new Error("Timed out waiting for OrbitAgents response"));
+        }
+      }, timeoutMs);
+    };
+    resetTimer();
 
     const finish = (err, val) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       socket.end();
       if (err) reject(err);
       else resolve(val);
@@ -83,6 +88,7 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 420000, opts = {}) {
         try {
           const msg = JSON.parse(line);
           if (msg.method === "blindbox/progress" && typeof opts.onProgress === "function") {
+            resetTimer();
             opts.onProgress(msg.params || {});
             continue;
           }
@@ -888,7 +894,7 @@ class OrbitChatController {
 
   async pushStatus() {
     try {
-      const caps = await callOrbitPipe("list_capabilities", {}, 4000);
+      const caps = await callOrbitPipe("list_capabilities", {}, 8000);
       this._broadcast({
         type: "status",
         online: true,
@@ -953,7 +959,7 @@ class OrbitChatController {
     this._broadcast({ type: "busyStart", label: "Connecting to Lead Orchestrator..." });
 
     try {
-      const caps = await callOrbitPipe("list_capabilities", {}, 5000);
+      const caps = await callOrbitPipe("list_capabilities", {}, 8000);
       const totalSlots = caps.total_slots || 0;
       if (!caps.master_switch || totalSlots === 0) {
         this._broadcast({
@@ -977,7 +983,7 @@ class OrbitChatController {
           const scan = await callOrbitPipe(
             "scan_workspace",
             { max_depth: 4, max_entries: 250 },
-            12000
+            30000
           );
           if (scan && scan.tree_text) {
             fullTask = `[WORKSPACE FILE TREE]\n${scan.tree_text}\n\n[USER REQUEST]\n${prompt}`;
@@ -1014,10 +1020,10 @@ class OrbitChatController {
         "spawn_agents",
         {
           wait: true,
-          timeout_sec: 420,
+          timeout_sec: 900,
           agents: [agentSpec],
         },
-        430000,
+        910000,
         {
           streamProgress: true,
           onSocket: (sock) => {
