@@ -310,3 +310,35 @@ test("ZeroDomClient v1.1.0 exposes Gemini ProviderAdapter spec and preserves ful
   assert.ok(res.artifact.includes("<list_dir"), `expected list_dir in ${res.artifact}`);
   assert.deepEqual(res.conversationCtx, ["c_early", "r_early", "rc_early"]);
 });
+
+test("ZeroDomClient v1.1.2 uses daemon-shared modelHeaderHint on Turn 1 without hidden tab cold-start", async () => {
+  let capturedModelHdr = null;
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_HINT","cfb2h":"bl_hint","FdrFJe":"88"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    capturedModelHdr = init?.headers?.["x-goog-ext-525001261-jspb"] ?? null;
+    const inner = JSON.stringify([
+      null,
+      ["c_hint", "r_hint"],
+      null,
+      null,
+      [["rc_hint", ['<blindbox_out job_id="job_hint" nonce="bbx_h1">Fast Turn 1!</blindbox_out><blindbox_summary nonce="bbx_h1">- ok</blindbox_summary>']]],
+    ]);
+    return new Response(")]}'\n\n140\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n", { status: 200 });
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  const res = await zc.executePrompt({
+    jobId: "job_hint",
+    promptText: "Hello Hydrogen High",
+    delimiterNonce: "bbx_h1",
+    requestedModel: "4 Hydrogen (High)",
+    modelHeaderHint: "[1,null,null,null,\"hydrogen_high_shared_token\"]",
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.artifact, "Fast Turn 1!");
+  assert.equal(capturedModelHdr, "[1,null,null,null,\"hydrogen_high_shared_token\"]");
+});

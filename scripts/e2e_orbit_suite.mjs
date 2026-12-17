@@ -106,17 +106,17 @@ function readOutput(job) {
 
 async function runSuite() {
   const report = {
-    version: "1.1.1",
+    version: "1.1.2",
     timestamp: new Date().toISOString(),
     cases: [],
   };
 
-  console.log("=== OrbitAgents v1.1.1 Tier-3 Live Chrome E2E Suite ===");
+  console.log("=== OrbitAgents v1.1.2 Tier-3 Live Chrome E2E Suite ===");
   const capsBefore = await callOrbitPipe("list_capabilities", {}, 10000);
   console.log(
     `Daemon v${capsBefore.app_version} | slots=${capsBefore.total_slots} | idle=${capsBefore.idle} | auto_verify=${capsBefore.auto_verify_edits} | safe_gate=${capsBefore.safe_cmd_gate}`
   );
-  assert.equal(capsBefore.app_version, "1.1.1", `Expected daemon 1.1.1, got ${capsBefore.app_version}`);
+  assert.equal(capsBefore.app_version, "1.1.2", `Expected daemon 1.1.2, got ${capsBefore.app_version}`);
   assert.equal(capsBefore.zero_dom_mode, true, `Expected zero_dom_mode default ON, got ${capsBefore.zero_dom_mode}`);
   assert.ok(capsBefore.total_slots >= 2, `Need >= 2 Chrome slots for E2E, found ${capsBefore.total_slots}`);
 
@@ -190,7 +190,7 @@ async function runSuite() {
     const c1Sec = Number(((Date.now() - t1) / 1000).toFixed(2));
     const c1Out = readOutput(res1.completed?.[0]);
     assert.equal(res1.completed?.length, 1, `Case 1 failed: ${JSON.stringify(res1.failed)}`);
-    assert.ok(c1Out.includes("1.1.1"), `Case 1 expected 1.1.1 in output, got: ${c1Out.slice(0, 200)}`);
+    assert.ok(c1Out.includes("1.1.2"), `Case 1 expected 1.1.2 in output, got: ${c1Out.slice(0, 200)}`);
     assert.equal(c1XmlLeaks, 0, `Case 1 detected ${c1XmlLeaks} XML stream leak(s)!`);
     console.log(`  PASS Case 1: ${c1Sec}s | 0 XML leaks | activities=${c1Activities} | out="${c1Out.trim().slice(0, 90)}"`);
     report.cases.push({ name: "Single Fast Read (4 Hydrogen Low)", status: "PASS", sec: c1Sec, xmlLeaks: c1XmlLeaks, activities: c1Activities });
@@ -316,7 +316,7 @@ async function runSuite() {
   const benchDir = path.join(WS_ROOT, "agent-workspace", "benchmarks");
   fs.mkdirSync(benchDir, { recursive: true });
   const mdLines = [
-    `# OrbitAgents v1.1.1 Automated E2E Benchmark`,
+    `# OrbitAgents v1.1.2 Automated E2E Benchmark`,
     `- **Timestamp:** ${report.timestamp}`,
     ``,
     `| Scenario | Status | Time | Notes |`,
@@ -329,9 +329,9 @@ async function runSuite() {
     ),
     ``,
   ];
-  fs.writeFileSync(path.join(benchDir, "v1.1.1.md"), mdLines.join("\n"), "utf8");
-  fs.writeFileSync(path.join(benchDir, "v1.1.1.json"), JSON.stringify(report, null, 2), "utf8");
-  console.log(`\nALL 4 LIVE E2E CASES PASSED! Report saved to agent-workspace/benchmarks/v1.1.1.md`);
+  fs.writeFileSync(path.join(benchDir, "v1.1.2.md"), mdLines.join("\n"), "utf8");
+  fs.writeFileSync(path.join(benchDir, "v1.1.2.json"), JSON.stringify(report, null, 2), "utf8");
+  console.log(`\nALL 4 LIVE E2E CASES PASSED! Report saved to agent-workspace/benchmarks/v1.1.2.md`);
 }
 
 runSuite().catch((err) => {

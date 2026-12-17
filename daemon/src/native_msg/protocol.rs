@@ -140,6 +140,10 @@ pub enum DaemonToExtMessage {
         is_orchestrator: bool,
         #[serde(default)]
         available_sub_workers: usize,
+        #[serde(default)]
+        model_header_hint: Option<String>,
+        #[serde(default)]
+        model_endpoint_hint: Option<String>,
     },
     #[serde(rename = "FOLLOWUP_PROMPT")]
     FollowupPrompt {

@@ -52,6 +52,9 @@ export interface ZeroDomPromptParams {
   promptText: string;
   delimiterNonce: string;
   requestedModel?: string | null;
+  forceRefreshTokens?: boolean;
+  modelHeaderHint?: string | null;
+  modelEndpointHint?: string | null;
   timeoutMs?: number;
   onStream?: (preview: string, thinkingChars: number, totalChars: number, thinkingText: string, thinkingSec: number) => void;
   onStatus?: (label: string) => void;
@@ -324,6 +327,19 @@ export class ZeroDomClient implements ProviderAdapter {
     await this.ensureLoadedHeaders();
     const effectiveModel = params.requestedModel ?? this.lastRequestedModel;
     const modelKey = normalizeModelKey(effectiveModel);
+    if (
+      modelKey !== "default" &&
+      modelKey !== "auto" &&
+      !this.learnedHeaders.has(modelKey) &&
+      params.modelHeaderHint &&
+      params.modelHeaderHint.trim().length > 0
+    ) {
+      await this.recordLearnedModelHeader(
+        effectiveModel || modelKey,
+        params.modelHeaderHint,
+        params.modelEndpointHint || undefined
+      );
+    }
     const learned = this.learnedHeaders.get(modelKey);
     if (modelKey !== "default" && modelKey !== "auto" && !learned) {
       return {
@@ -354,7 +370,7 @@ export class ZeroDomClient implements ProviderAdapter {
 
     try {
       params.onStatus?.("⚡ Zero-DOM connecting…");
-      let tokens = await this.refreshSessionTokens(false, controller.signal);
+      let tokens = await this.refreshSessionTokens(Boolean(params.forceRefreshTokens), controller.signal);
       if (isUserAborted()) {
         return {
           ok: false,
@@ -398,13 +414,31 @@ export class ZeroDomClient implements ProviderAdapter {
           headers["x-goog-ext-525001261-jspb"] = learned.header;
         }
 
-        return await this.fetchImpl(`${baseEndpoint}?${qs.toString()}`, {
-          method: "POST",
-          credentials: "include",
-          headers,
-          body,
-          signal: controller.signal,
-        });
+        const fetchWithFirstByteTimeout = async (): Promise<Response> => {
+          const firstByteMs = Math.min(45_000, Math.max(5_000, overallDeadline - Date.now()));
+          let fbTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            return await Promise.race([
+              this.fetchImpl(`${baseEndpoint}?${qs.toString()}`, {
+                method: "POST",
+                credentials: "include",
+                headers,
+                body,
+                signal: controller.signal,
+              }),
+              new Promise<never>((_, reject) => {
+                fbTimer = setTimeout(() => {
+                  if (!controller.signal.aborted) controller.abort("ORBIT_FIRST_BYTE_TIMEOUT");
+                  reject(new Error(`Zero-DOM headers timeout (${Math.round(firstByteMs / 1000)}s)`));
+                }, firstByteMs);
+              }),
+            ]);
+          } finally {
+            if (fbTimer !== null) clearTimeout(fbTimer);
+          }
+        };
+
+        return await fetchWithFirstByteTimeout();
       };
 
       let resp: Response;
@@ -494,7 +528,16 @@ export class ZeroDomClient implements ProviderAdapter {
               void reader.cancel().catch(() => {});
               throw new Error(`Zero-DOM overall timeout (${Math.round(totalTimeoutMs / 1000)}s)`);
             }
-            const chunkTimeoutMs = Math.min(remainingOverall, 65_000);
+            // Fast-fail if 55s elapsed with ZERO candidate text and ZERO thinking chars (never hang 180s empty!)
+            if (
+              st.bestText.length === 0 &&
+              st.thinkingChars === 0 &&
+              Date.now() - startedAt >= 55_000
+            ) {
+              void reader.cancel("ORBIT_ZERO_CONTENT_TIMEOUT").catch(() => {});
+              break;
+            }
+            const chunkTimeoutMs = Math.min(remainingOverall, 55_000);
             let readTimer: ReturnType<typeof setTimeout> | null = null;
             let onSigAbort: (() => void) | null = null;
             const chunk = await Promise.race([

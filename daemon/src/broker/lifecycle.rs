@@ -231,6 +231,8 @@ mod tests {
                 active_model: Some("4 Hydrogen".to_string()),
                 raw_label: None,
                 source: "test".to_string(),
+                learned_model_header: None,
+                learned_model_endpoint: None,
                 updated_at: Utc::now(),
             }),
         }

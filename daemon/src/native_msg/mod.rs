@@ -660,6 +660,8 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 write_files: payload.write_files,
                 is_orchestrator: payload.is_orchestrator,
                 available_sub_workers: payload.available_sub_workers,
+                model_header_hint: payload.model_header_hint,
+                model_endpoint_hint: payload.model_endpoint_hint,
             };
 
             let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;

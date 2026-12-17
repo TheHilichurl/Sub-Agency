@@ -167,6 +167,10 @@ pub struct QuotaInfo {
     pub source: String,
     #[serde(default)]
     pub raw_label: Option<String>,
+    #[serde(default)]
+    pub learned_model_header: Option<String>,
+    #[serde(default)]
+    pub learned_model_endpoint: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 

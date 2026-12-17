@@ -102,6 +102,7 @@ export async function waitForCompletion(
 
   const startedAt = Date.now();
   let lastMutationAt = startedAt;
+  let lastTextChangeAt = startedAt;
   let lastAnyDomMutationAt = startedAt;
   let lastObservedText = adapter.getLatestResponseText(opts.delimiterNonce);
   let dirty = true;
@@ -293,6 +294,15 @@ export async function waitForCompletion(
       if (typeof data.startedAt === "number" && data.startedAt < startedAt - 5_000) {
         return; // Ignore older turn's stream
       }
+      // v1.1.2: Ignore background Gemini `batchexecute` RPCs (sidebar/quota/telemetry) that carry
+      // 0 candidate text and 0 thinking chars — they must NEVER mark `hasEverStreamed` or `streamEndedAt`!
+      const isEmptyBatchRpc =
+        data.endpoint === "batchexecute" &&
+        !(typeof data.text === "string" && data.text.length > 0) &&
+        !(typeof data.thinkingChars === "number" && data.thinkingChars > 0);
+      if (isEmptyBatchRpc) {
+        return;
+      }
       if (netReqId !== null && data.reqId !== netReqId && data.kind !== "start") {
         // Accept newer stream if a retry fired
         if (typeof data.reqId === "number" && data.reqId < netReqId) return;
@@ -322,14 +332,14 @@ export async function waitForCompletion(
         if (data.text !== netText) {
           netText = data.text;
           lastMutationAt = now;
+          lastTextChangeAt = now;
         }
       }
 
       if (data.kind === "start" || data.kind === "chunk") {
         netActive = true;
-        // Only mark hasEverStreamed once real payload bytes or text/thoughts arrive,
-        // so an unrelated 0-byte background POST NEVER suppresses the 8s/22s unsent-prompt failover!
-        if (netText.length > 0 || netThinkingChars > 0 || netBytes > 256) {
+        // Only mark hasEverStreamed once real candidate text or thinking chars arrive!
+        if (netText.length > 0 || netThinkingChars > 0) {
           hasEverStreamed = true;
         }
         if (!tryResolveFromNetTap(false)) {
@@ -337,17 +347,18 @@ export async function waitForCompletion(
         }
       } else if (data.kind === "done") {
         netActive = false;
-        netDone = true;
-        if (netText.length > 0 || netThinkingChars > 0 || netBytes > 256) {
+        if (netText.length > 0 || netThinkingChars > 0) {
+          netDone = true;
           hasEverStreamed = true;
+          streamEndedAt = now;
         }
-        streamEndedAt = now;
         if (tryResolveFromNetTap(true)) return;
         // If stream finished with text that couldn't be parsed immediately (e.g. strict unit test),
         // feed it into lastObservedText so DOM-path settlement handles it cleanly.
         if (netText.trim().length > 0 && lastObservedText.trim().length === 0) {
           lastObservedText = netText;
           lastMutationAt = now;
+          lastTextChangeAt = now;
         }
       } else if (data.kind === "error") {
         netActive = false;
@@ -470,19 +481,21 @@ export async function waitForCompletion(
           if (!isOldTurn && streamingText !== lastObservedText) {
             lastObservedText = streamingText;
             lastMutationAt = now;
+            lastTextChangeAt = now;
             resetInactivityTimeout();
             emitLiveStreamPreview(lastObservedText, netThinkingChars);
           } else if (hadDomMutation && !isOldTurn && lastObservedText.length > 0) {
-            // Live DOM mutations occurring inside response container while streaming: keep alive!
+            // Live DOM mutations occurring inside response container while streaming: keep inactivity alive,
+            // but DO NOT reset lastTextChangeAt so a spinning cursor/button never freezes a finished response!
             lastMutationAt = now;
             resetInactivityTimeout();
           }
         }
         // Fast-path: if exact strict closing tags matching job_id & nonce are already fully rendered
-        // and quiet for 150ms (tool requests) or 250ms (final output), resolve immediately!
+        // and text has been quiet for 150ms (tool requests) or 250ms (final output), resolve immediately!
         const isOldObserved = opts.ignoreText !== undefined && lastObservedText === opts.ignoreText;
         const fastThreshold = lastObservedText.includes("</blindbox_request>") ? 150 : 250;
-        if (!isOldObserved && lastObservedText.length > 0 && now - lastMutationAt >= fastThreshold) {
+        if (!isOldObserved && lastObservedText.length > 0 && now - lastTextChangeAt >= fastThreshold) {
           const strictDone = parseWorkerResponse(
             lastObservedText,
             opts.jobId,
@@ -494,10 +507,10 @@ export async function waitForCompletion(
             return;
           }
         }
-        // Fast Large-Response Rescue: if Gemini already rendered >= 400 chars and stopped mutating text
-        // for 12s while isStreaming() stays stuck true (e.g. lingering stop button on a 90KB report),
-        // try relaxed parse at 12s and clean-unwrap rescue at 18s instead of discarding 90KB at 90s!
-        if (!isOldObserved && lastObservedText.length >= 400 && now - lastMutationAt >= 12_000) {
+        // Fast Large-Response Rescue: if Gemini already rendered >= 200 chars and text stopped changing
+        // for 10s while isStreaming() stays stuck true (e.g. lingering/false-positive mdc-button),
+        // try relaxed parse at 10s and clean-unwrap rescue at 16s instead of hanging!
+        if (!isOldObserved && lastObservedText.length >= 200 && now - lastTextChangeAt >= 10_000) {
           const relaxedStuck = parseWorkerResponse(
             lastObservedText,
             opts.jobId,
@@ -510,7 +523,7 @@ export async function waitForCompletion(
           }
           if (
             opts.malformedGraceMs === undefined &&
-            now - lastMutationAt >= 18_000 &&
+            now - lastTextChangeAt >= 16_000 &&
             !/<blindbox_(?:ops|request)\b/i.test(lastObservedText)
           ) {
             const rescued = lastObservedText

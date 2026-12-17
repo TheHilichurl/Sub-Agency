@@ -137,7 +137,6 @@ async fn connect_or_autostart_pipe(
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PIPE_BUSY: i32 = 231;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     let mut spawned = false;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);

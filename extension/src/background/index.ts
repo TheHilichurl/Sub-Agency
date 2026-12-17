@@ -547,6 +547,21 @@ async function bootstrap(): Promise<void> {
         ) {
           lastSyncDiag = `zero_dom_learned:${msg.model}`;
           void lifecycle?.recordLearnedModelHeader(msg.model, msg.header, msg.endpoint_url);
+          client?.sendQuotaUpdate({
+            status: "OK",
+            remaining_percent: null,
+            remaining_requests: null,
+            limit_requests: null,
+            used_in_window: 0,
+            reset_at: null,
+            plan_tier: null,
+            active_model: msg.model,
+            source: "zero_dom_header",
+            raw_label: `zero_dom_learned:${msg.model}`,
+            learned_model_header: msg.header,
+            learned_model_endpoint: msg.endpoint_url ?? null,
+            updated_at: new Date().toISOString(),
+          });
         } else if (msg?.type === "STREAM_PROGRESS" && typeof msg.job_id === "string") {
           client?.sendStreamProgress(
             msg.job_id,

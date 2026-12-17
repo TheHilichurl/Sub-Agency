@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "1.1.1";
+export const EXTENSION_VERSION = "1.1.2";
 
 export type SlotState =
   | "OFFLINE"
@@ -35,6 +35,8 @@ export interface QuotaInfo {
   active_model?: string | null;
   source: string;
   raw_label: string | null;
+  learned_model_header?: string | null;
+  learned_model_endpoint?: string | null;
   updated_at: string;
 }
 
@@ -189,6 +191,8 @@ export interface DispatchJobCommand {
   write_files?: string[];
   is_orchestrator?: boolean;
   available_sub_workers?: number;
+  model_header_hint?: string | null;
+  model_endpoint_hint?: string | null;
 }
 
 export interface FollowupPromptCommand {

@@ -68,6 +68,10 @@ pub struct DispatchPayload {
     pub is_orchestrator: bool,
     #[serde(default)]
     pub available_sub_workers: usize,
+    #[serde(default)]
+    pub model_header_hint: Option<String>,
+    #[serde(default)]
+    pub model_endpoint_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +303,8 @@ struct BrokerState {
     pinned_sessions: HashMap<String, (String, bool)>,
     /// Per-session rolling context budget, auto-compact handoff, and tool-result dedup cache
     session_contexts: HashMap<String, SessionContextState>,
+    /// v1.1.2 Cross-profile shared Zero-DOM model headers (`neon_high` -> (x-goog-ext header, endpoint))
+    learned_model_headers: HashMap<String, (String, Option<String>)>,
     next_seq: u64,
 }
 
@@ -357,6 +363,7 @@ impl Broker {
                 slots,
                 pinned_sessions: HashMap::new(),
                 session_contexts: HashMap::new(),
+                learned_model_headers: HashMap::new(),
                 next_seq: 1,
             })),
             events_tx,
@@ -369,6 +376,18 @@ impl Broker {
 
     pub async fn attach_quota_store(&self, path: PathBuf) {
         *self.quota_store_path.lock().expect("quota_store_path lock poisoned") = Some(path.clone());
+        // Load persisted cross-profile Zero-DOM model headers alongside quota store
+        if let Some(parent) = path.parent() {
+            let hdr_path = parent.join("learned_model_headers.json");
+            if let Ok(raw_h) = std::fs::read_to_string(&hdr_path) {
+                if let Ok(map) =
+                    serde_json::from_str::<HashMap<String, (String, Option<String>)>>(&raw_h)
+                {
+                    let mut guard = self.state.lock().await;
+                    guard.learned_model_headers.extend(map);
+                }
+            }
+        }
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(saved_v2) = serde_json::from_str::<HashMap<String, PersistedSlotStats>>(&raw) {
                 let mut guard = self.state.lock().await;
@@ -2315,6 +2334,14 @@ impl Broker {
                             } else {
                                 0
                             };
+                            let (model_header_hint, model_endpoint_hint) = selected_model
+                                .as_deref()
+                                .and_then(|m| {
+                                    let k = normalize_model_header_key(m);
+                                    guard.learned_model_headers.get(&k).cloned()
+                                })
+                                .map(|(h, ep)| (Some(h), ep))
+                                .unwrap_or((None, None));
                             dispatches.push((
                                 DispatchPayload {
                                     slot_id: chosen_id,
@@ -2334,6 +2361,8 @@ impl Broker {
                                     write_files: meta.write_patterns.clone(),
                                     is_orchestrator: meta.is_orchestrator,
                                     available_sub_workers: avail_subs,
+                                    model_header_hint,
+                                    model_endpoint_hint,
                                 },
                                 jid,
                             ));
@@ -4573,6 +4602,37 @@ impl Broker {
     ) -> Result<QuotaInfo, BrokerError> {
         let default_limit = self.config.get().system.default_slot_quota_limit;
         let mut guard = self.state.lock().await;
+        // v1.1.2: Share learned Zero-DOM model header across ALL Chrome profiles & persist to disk!
+        if let (Some(hdr), Some(m_label)) = (
+            reported.learned_model_header.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            reported.active_model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let key = normalize_model_header_key(m_label);
+            if key != "default" && key != "auto" {
+                let ep = reported
+                    .learned_model_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://"))
+                    .map(str::to_string);
+                guard
+                    .learned_model_headers
+                    .insert(key, (hdr.to_string(), ep));
+                if let Some(qpath) = self
+                    .quota_store_path
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                {
+                    if let Some(parent) = qpath.parent() {
+                        if let Ok(json) = serde_json::to_string_pretty(&guard.learned_model_headers)
+                        {
+                            let _ = std::fs::write(parent.join("learned_model_headers.json"), json);
+                        }
+                    }
+                }
+            }
+        }
         let slot = guard
             .slots
             .get_mut(slot_id)
@@ -5153,7 +5213,37 @@ pub fn compute_estimated_quota(
         active_model: existing.and_then(|e| e.active_model.clone()),
         source: "usage_estimate".to_string(),
         raw_label: Some(format!("{remaining}/{limit} est. remaining")),
+        learned_model_header: None,
+        learned_model_endpoint: None,
         updated_at: Utc::now(),
+    }
+}
+
+fn normalize_model_header_key(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "follow" || s == "global" {
+        return "default".to_string();
+    }
+    if s == "auto" || s == "gemini auto" || s == "tự động" {
+        return "auto".to_string();
+    }
+    let effort = if s.contains("(low)") || s.split_whitespace().any(|w| w == "low") || s.contains("thấp") {
+        "low"
+    } else if s.contains("(medium)") || s.contains("(med)") || s.split_whitespace().any(|w| w == "medium") || s.contains("trung bình") {
+        "medium"
+    } else if s.contains("(high)") || s.split_whitespace().any(|w| w == "high" || w == "cao") {
+        "high"
+    } else {
+        "default"
+    };
+    if s.contains("neon") {
+        format!("4_neon_{effort}")
+    } else if s.contains("hydrogen") {
+        format!("4_hydrogen_{effort}")
+    } else if s.contains("carbon") {
+        "4_carbon".to_string()
+    } else {
+        s
     }
 }
 
@@ -5185,7 +5275,10 @@ fn merge_quota_report(
     default_limit: u32,
 ) -> QuotaInfo {
     let prev_used = existing.map(|e| e.used_in_window).unwrap_or(0);
-    if reported.source == "dom_clean" || reported.source == "zero_dom_probe" {
+    if reported.source == "dom_clean"
+        || reported.source == "zero_dom_probe"
+        || reported.source == "zero_dom_header"
+    {
         let resolved_tier = reported
             .plan_tier
             .as_deref()

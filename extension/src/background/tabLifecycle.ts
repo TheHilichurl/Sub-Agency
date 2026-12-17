@@ -618,6 +618,8 @@ export class TabLifecycleController {
         promptText: wrappedPrompt,
         delimiterNonce: cmd.delimiter_nonce,
         requestedModel: cmd.selected_model,
+        modelHeaderHint: cmd.model_header_hint,
+        modelEndpointHint: cmd.model_endpoint_hint,
         timeoutMs: 180_000,
         onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
         onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
@@ -807,7 +809,7 @@ export class TabLifecycleController {
   public async sendFollowupPrompt(cmd: FollowupPromptCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
     if (this.zeroDom.hasConversation(cmd.job_id) && !hasBinaryMediaPayloads(cmd.context_payloads)) {
-      const zRes = await this.zeroDom.executePrompt({
+      let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
         promptText: cmd.prompt_text,
         delimiterNonce: cmd.delimiter_nonce,
@@ -827,6 +829,40 @@ export class TabLifecycleController {
       });
       if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
         return;
+      }
+      // v1.1.2 Self-Healing Turn-2+ Retry: if Zero-DOM returned empty or transient stream error on a
+      // follow-up turn, refresh SNlM0e/f.sid tokens and retry ONCE on the same conversation instead of
+      // throwing away all Turn-1 work and failing over from scratch!
+      if (
+        !zRes.ok &&
+        (zRes.error_code === "ZERO_DOM_EMPTY" ||
+          zRes.error_code === "ZERO_DOM_STREAM_ERROR" ||
+          zRes.error_code === "ZERO_DOM_FETCH_ERROR" ||
+          zRes.error_code === "GEMINI_TRANSIENT_ERROR")
+      ) {
+        this.client.sendLoadingStatus(cmd.job_id, "⚡ Refreshing Gemini session & retrying turn…");
+        zRes = await this.zeroDom.executePrompt({
+          jobId: cmd.job_id,
+          promptText: cmd.prompt_text,
+          delimiterNonce: cmd.delimiter_nonce,
+          requestedModel: this.zeroDom.getLastRequestedModel(),
+          forceRefreshTokens: true,
+          timeoutMs: 180_000,
+          onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
+          onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
+            this.client.sendStreamProgress(
+              cmd.job_id,
+              preview,
+              thinkingChars,
+              totalChars,
+              thinkingText,
+              thinkingSec
+            );
+          },
+        });
+        if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
+          return;
+        }
       }
       if (zRes.ok) {
         await this.client.sendJobResult(
