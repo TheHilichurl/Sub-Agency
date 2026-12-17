@@ -832,6 +832,21 @@ class OrbitChatSession {
     try {
       const rep = await callOrbitPipe("apply_blindbox", { job_id: jobId, dry_run: false }, 15000);
       await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000).catch(() => {});
+      const appliedBid = (rep && rep.backup_id) || jobId;
+      for (let i = this._messages.length - 1; i >= 0; i--) {
+        const m = this._messages[i];
+        if (m.kind !== "assistant") continue;
+        const ownsJob =
+          (Array.isArray(m.stagedPendingJobs) && m.stagedPendingJobs.includes(jobId)) ||
+          (Array.isArray(m.completed) && m.completed.some((j) => j && j.job_id === jobId));
+        if (ownsJob) {
+          if (!Array.isArray(m.backupIds)) m.backupIds = [];
+          if (appliedBid && !m.backupIds.includes(appliedBid)) m.backupIds.push(appliedBid);
+          if (jobId && !m.backupIds.includes(jobId)) m.backupIds.push(jobId);
+          await this._saveCurrentConversation();
+          break;
+        }
+      }
       this._post({
         type: "stagedActionResult",
         ok: true,
@@ -907,30 +922,102 @@ class OrbitChatSession {
     if (idx < 0) return;
     const targetMsg = this._messages[idx];
     const tail = this._messages.slice(idx);
-    const backupChain = [];
+    const candidateSet = new Set();
+    const pushBid = (bid) => {
+      const s = String(bid || "").trim();
+      if (s) candidateSet.add(s);
+    };
     for (const m of tail) {
+      if (m.kind === "user") {
+        for (const jid of m.jobIds || []) pushBid(jid);
+        continue;
+      }
       if (m.kind !== "assistant") continue;
-      for (const bid of m.backupIds || []) {
-        if (bid && !backupChain.includes(bid)) backupChain.push(bid);
+      for (const bid of m.backupIds || []) pushBid(bid);
+      for (const jid of m.stagedPendingJobs || []) pushBid(jid);
+      for (const d of m.fileDiffs || []) {
+        if (d && d.backup_id) pushBid(d.backup_id);
       }
       for (const j of m.completed || []) {
-        for (const bid of j.backup_ids || []) {
-          if (bid && !backupChain.includes(bid)) backupChain.push(bid);
-        }
-        if (j.backup_id && !backupChain.includes(j.backup_id)) {
-          backupChain.push(j.backup_id);
-        }
+        for (const bid of j.backup_ids || []) pushBid(bid);
+        if (j.backup_id) pushBid(j.backup_id);
+        if (j.job_id) pushBid(j.job_id);
       }
     }
 
+    // v1.1.5 Robust Backup Discovery & Exact Chronological Ordering:
+    // Scan `<workspace>/agent-workspace/backups/*/manifest.json` so backups from stopped/errored/
+    // sub-worker/staged-applied jobs created at or after `targetMsg.timestamp` are NEVER missed,
+    // and sort the full chain strictly oldest -> newest so LIFO rollback unwinds edits cleanly!
+    const wsRoot = getWorkspaceRoot();
+    const backupsRoot = path.join(wsRoot, "agent-workspace", "backups");
+    const mtimeById = new Map();
+    const minTs = Number(targetMsg.timestamp || 0);
+    try {
+      if (fs.existsSync(backupsRoot)) {
+        const dirs = fs.readdirSync(backupsRoot, { withFileTypes: true });
+        for (const ent of dirs) {
+          if (!ent.isDirectory() || ent.name.startsWith("_")) continue;
+          const mPath = path.join(backupsRoot, ent.name, "manifest.json");
+          try {
+            if (!fs.existsSync(mPath)) continue;
+            const st = fs.statSync(mPath);
+            mtimeById.set(ent.name, st.mtimeMs);
+            if (minTs > 0 && st.mtimeMs >= minTs - 1500) {
+              candidateSet.add(ent.name);
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+
+    const backupChain = Array.from(candidateSet)
+      .filter((bid) => mtimeById.size === 0 || mtimeById.has(bid))
+      .sort((a, b) => (mtimeById.get(a) || 0) - (mtimeById.get(b) || 0));
+
     let restored = [];
+    let rollbackFailed = false;
     if (backupChain.length > 0) {
       try {
         const res = await callOrbitPipe("rollback_blindbox", { backup_ids: backupChain }, 25000);
         restored = res.restored_files || [];
+        // Archive consumed backups into `_reverted/` so they are never double-applied on later Undos
+        const revRoot = path.join(backupsRoot, "_reverted");
+        try {
+          fs.mkdirSync(revRoot, { recursive: true });
+          for (const bid of backupChain) {
+            const srcDir = path.join(backupsRoot, bid);
+            const dstDir = path.join(revRoot, `${bid}_${Date.now()}`);
+            if (fs.existsSync(srcDir)) {
+              try { fs.renameSync(srcDir, dstDir); } catch {}
+            }
+          }
+        } catch {}
       } catch (err) {
+        rollbackFailed = true;
         vscode.window.showWarningMessage(`Rollback warning: ${err.message}`);
       }
+    }
+
+    // Refresh any open dirty VS Code editor tabs whose underlying files were just reverted on disk
+    if (restored.length > 0) {
+      const revertedRelSet = new Set(
+        restored
+          .map((r) => String(r || "").replace(/^[~+-]\s*/, "").replace(/\\/g, "/").toLowerCase())
+          .filter(Boolean)
+      );
+      try {
+        for (const doc of vscode.workspace.textDocuments) {
+          if (!doc || doc.uri.scheme !== "file") continue;
+          const rel = path.relative(wsRoot, doc.uri.fsPath).replace(/\\/g, "/").toLowerCase();
+          if (revertedRelSet.has(rel) && doc.isDirty) {
+            try {
+              await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: true });
+              await vscode.commands.executeCommand("workbench.action.files.revert");
+            } catch {}
+          }
+        }
+      } catch {}
     }
 
     const oldKey = this._sessionKey;
@@ -949,7 +1036,9 @@ class OrbitChatSession {
     const note =
       restored.length > 0
         ? `Undone to checkpoint (${restored.length} file change(s) reverted)`
-        : "Undone conversation to checkpoint";
+        : backupChain.length > 0
+          ? "Undone conversation to checkpoint (no disk changes needed)"
+          : "Undone conversation to checkpoint";
     vscode.window.setStatusBarMessage(note, 3500);
   }
 
@@ -1167,6 +1256,7 @@ class OrbitChatSession {
       text: prompt,
       files: attachedNow.map((f) => f.label),
       timestamp: startedAt,
+      jobIds: [],
     };
     this._messages.push(userMsg);
     this._post({ type: "userMessage", ...userMsg });
@@ -1373,7 +1463,11 @@ class OrbitChatSession {
           onProgress: (ev) => {
             if (myRunId !== this._runSeq || this._disposed) return;
             if (ev && ev.job_id) {
-              this._activeJobIds.add(String(ev.job_id));
+              const jidStr = String(ev.job_id);
+              this._activeJobIds.add(jidStr);
+              if (Array.isArray(userMsg.jobIds) && !userMsg.jobIds.includes(jidStr)) {
+                userMsg.jobIds.push(jidStr);
+              }
             }
             if (ev && ev.detail) {
               const st = ev.stage || "step";
@@ -5766,6 +5860,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         no.onclick = () => {
           acts.classList.remove("confirming");
           acts.innerHTML = "";
+          acts.appendChild(forkBtn);
           acts.appendChild(undoBtn);
         };
         box.appendChild(yes);
