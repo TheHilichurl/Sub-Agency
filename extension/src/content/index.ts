@@ -7,6 +7,7 @@ import {
   JobResultKind,
 } from "../shared/protocol";
 import { createNetTapHandle, waitForCompletion } from "./completionDetector";
+export { waitForCompletion } from "./completionDetector";
 import { detectQuotaFromDocument } from "./quotaDetector";
 import {
   DEFAULT_EXTERNAL_SELECTORS,
@@ -16,10 +17,36 @@ import {
 } from "./domAdapter";
 import {
   attachContextFiles,
+  attachTextAsFile,
   formatContextFilesForPrompt,
   injectAndSubmitPrompt,
   waitForUploadReady,
 } from "./injector";
+
+const LARGE_DOM_PROMPT_THRESHOLD = 28_000;
+
+/**
+ * v1.1.3 Large-Payload Auto-Attachment:
+ * When a DOM prompt or Turn-2+ tool output exceeds 28KB, attaches the body as a clean `.txt` file
+ * via DataTransfer so Gemini's Quill `.ql-editor` never silently drops huge payloads on Send.
+ */
+async function submitPromptWithAutoAttach(
+  adapter: WorkerDomAdapter,
+  fullText: string,
+  attachName: string,
+  shortDirective: string,
+  win: Window & typeof globalThis
+): Promise<void> {
+  if (fullText.length > LARGE_DOM_PROMPT_THRESHOLD) {
+    const res = attachTextAsFile(adapter, attachName, fullText, win);
+    if (res.attached) {
+      await waitForUploadReady(adapter, 1, 20_000);
+      await injectAndSubmitPrompt(adapter, shortDirective, win);
+      return;
+    }
+  }
+  await injectAndSubmitPrompt(adapter, fullText, win);
+}
 
 export type ContentJobResponse =
   | {
@@ -156,6 +183,7 @@ export async function executeWorkerJob(
 
   const previousText = adapter.getLatestResponseText();
   const netTap = createNetTapHandle(win);
+  let wrappedPrompt = "";
   try {
     // Defensive slow-network hydration guard: wait up to 25s for Gemini's composer input to mount
     // before attempting model selection or prompt injection!
@@ -222,7 +250,7 @@ export async function executeWorkerJob(
     const fullInstruction = contextBlock
       ? `${contextBlock}${cmd.instruction_text ?? ""}`
       : cmd.instruction_text ?? "";
-    const wrappedPrompt = buildWorkerPrompt(
+    wrappedPrompt = buildWorkerPrompt(
       cmd.job_id,
       cmd.delimiter_nonce,
       fullInstruction,
@@ -251,7 +279,14 @@ export async function executeWorkerJob(
         }
       }
     });
-    await injectAndSubmitPrompt(adapter, wrappedPrompt, win);
+    const jobAttachDirective = `Read the full task prompt & context attached in \`job_${cmd.job_id.slice(-6)}_prompt.txt\` and execute it immediately following the exact <blindbox_*> protocol tags (job_id="${cmd.job_id}", nonce="${cmd.delimiter_nonce}").`;
+    await submitPromptWithAutoAttach(
+      adapter,
+      wrappedPrompt,
+      `job_${cmd.job_id.slice(-6)}_prompt.txt`,
+      jobAttachDirective,
+      win
+    );
     setTimeout(() => learnedHeaderUnsub(), 15_000);
   } catch (err) {
     netTap.dispose();
@@ -282,6 +317,14 @@ export async function executeWorkerJob(
       ignoreText: previousText.trim().length > 0 ? previousText : undefined,
       autoApproveTask: cmd.gemini_mode === "task",
       onRetryUnsent: () => retrySubmitClick(adapter, win),
+      onSilentDropRetry: () =>
+        submitPromptWithAutoAttach(
+          adapter,
+          wrappedPrompt,
+          `job_${cmd.job_id.slice(-6)}_retry.txt`,
+          `Read the attached prompt file and respond now using job_id="${cmd.job_id}" nonce="${cmd.delimiter_nonce}".`,
+          win
+        ),
       getDiag: () => describeSubmitBtn(adapter),
       abortSignal,
       win,
@@ -387,6 +430,7 @@ export async function executeFollowupTurn(
 
   const previousText = adapter.getLatestResponseText();
   const netTap = createNetTapHandle(win);
+  let followupShortDirective = "";
   try {
     // Defensive slow-network hydration guard: wait up to 25s for Gemini's composer input to mount
     // before attempting model selection or prompt injection!
@@ -434,7 +478,23 @@ export async function executeFollowupTurn(
         }
       }
     }
-    await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);
+    const followupAttachName = `tool_results_turn${cmd.turn_index}.txt`;
+    const tailAnchorIdx = cmd.prompt_text.lastIndexOf("\n[USER GOAL]:");
+    const tailTagIdx = cmd.prompt_text.lastIndexOf("\n\n[T");
+    const footerStart =
+      tailAnchorIdx >= 0
+        ? tailAnchorIdx
+        : tailTagIdx >= 0
+          ? tailTagIdx
+          : Math.max(0, cmd.prompt_text.length - 600);
+    followupShortDirective = `Full tool results for Turn ${cmd.turn_index} are attached in \`${followupAttachName}\`. Read the attached file carefully and continue now:\n${cmd.prompt_text.slice(footerStart).trim()}`;
+    await submitPromptWithAutoAttach(
+      adapter,
+      cmd.prompt_text,
+      followupAttachName,
+      followupShortDirective,
+      win
+    );
   } catch (err) {
     netTap.dispose();
     return {
@@ -462,6 +522,14 @@ export async function executeFollowupTurn(
       pollIntervalMs: opts.pollIntervalMs,
       ignoreText: previousText,
       onRetryUnsent: () => retrySubmitClick(adapter, win),
+      onSilentDropRetry: () =>
+        submitPromptWithAutoAttach(
+          adapter,
+          cmd.prompt_text,
+          `tool_results_turn${cmd.turn_index}_retry.txt`,
+          followupShortDirective,
+          win
+        ),
       getDiag: () => describeSubmitBtn(adapter),
       abortSignal,
       win,

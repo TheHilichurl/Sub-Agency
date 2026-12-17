@@ -76,6 +76,8 @@ export interface CompletionDetectorOptions {
   ignoreText?: string;
   autoApproveTask?: boolean;
   onRetryUnsent?: () => void;
+  onSilentDropRetry?: () => void | Promise<void>;
+  silentDropDetectMs?: number;
   getDiag?: () => string;
   abortSignal?: { aborted: boolean };
   win?: Window & typeof globalThis;
@@ -111,7 +113,11 @@ export async function waitForCompletion(
   let hasEverStreamed = false;
   let streamEndedAt = 0;
   let retriedUnsent = false;
+  let silentDropRetried = false;
+  let silentDropRetryAt = 0;
   let tickCount = 0;
+  const silentDropMs = opts.silentDropDetectMs ?? 15_000;
+  const silentDropPostRetryMs = Math.min(18_000, Math.max(silentDropMs, 200));
 
   // Dual-Channel Zero-Render Network Stream Tap state (from MV3 MAIN-world netTap.ts)
   const targetWin = opts.win ?? (typeof window !== "undefined" ? window : undefined);
@@ -607,6 +613,53 @@ export async function waitForCompletion(
       if (now - lastRenderNudgeAt >= 2_200 && (hasEverStreamed || netDone || lastObservedText.trim().length === 0)) {
         lastRenderNudgeAt = now;
         nudgeHiddenTabRender();
+      }
+
+      // v1.1.3 Fast-Fail Silent Submit Drop Detector (15s + 1-shot re-submit instead of 90s blind wait!):
+      // Only fires when NetTap is active (or silentDropDetectMs explicitly set) AND ZERO network request
+      // was ever sent (netActive=false, netDone=false, hasEverStreamed=false) AND composer is already empty.
+      const silentDropCheckEnabled =
+        opts.netTap !== undefined || opts.silentDropDetectMs !== undefined;
+      if (
+        silentDropCheckEnabled &&
+        !wasStreaming &&
+        !hasEverStreamed &&
+        !netActive &&
+        !netDone &&
+        now - startedAt >= silentDropMs
+      ) {
+        const noNewOutputYet =
+          lastObservedText.trim().length === 0 ||
+          (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText);
+        if (noNewOutputYet) {
+          const inpNow = adapter.getInputElement();
+          const curInLen = inpNow
+            ? ((inpNow as HTMLTextAreaElement).value ?? inpNow.textContent ?? "").trim().length
+            : 0;
+          if (curInLen === 0) {
+            if (!silentDropRetried && opts.onSilentDropRetry) {
+              silentDropRetried = true;
+              silentDropRetryAt = now;
+              try {
+                void Promise.resolve(opts.onSilentDropRetry()).catch(() => {});
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            if (!opts.onSilentDropRetry || now - silentDropRetryAt >= silentDropPostRetryMs) {
+              const sec = Math.max(1, Math.round((now - startedAt) / 1000));
+              finish({
+                kind: "alert",
+                alert: {
+                  reason: "DOM_ERROR",
+                  detail: `Silent submit drop: no network request or response after ${sec}s (retried=${silentDropRetried}); ${opts.getDiag?.() ?? ""}`,
+                },
+              });
+              return;
+            }
+          }
+        }
       }
 
       // Not streaming: read DOM when dirty or periodically until settled

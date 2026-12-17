@@ -81,10 +81,25 @@ fn quota_band_10pct(s: &SlotRuntime) -> i32 {
     (remaining_pct(s) / 10.0).floor() as i32
 }
 
+fn health_penalty_tier(s: &SlotRuntime, now: DateTime<Utc>) -> u8 {
+    let in_cooldown = s.health_cooldown_until.map(|ts| ts > now).unwrap_or(false);
+    if in_cooldown || s.consecutive_failures >= 2 {
+        2
+    } else if s.consecutive_failures == 1 {
+        1
+    } else {
+        0
+    }
+}
+
 fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
+    let now = Utc::now();
     is_exhausted(a)
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
+        // v1.1.3 Slot Health Scoring: strongly prefer healthy profiles over recently-failing/cooling-down ones!
+        .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
+        .then_with(|| a.consecutive_failures.cmp(&b.consecutive_failures))
         // Always prioritize highest remaining quota tier (10% bands) BEFORE jobs_dispatched,
         // so top-quota accounts (e.g. 88-90%) round-robin evenly without prematurely burning 52% accounts!
         .then_with(|| quota_band_10pct(b).cmp(&quota_band_10pct(a)))
@@ -179,6 +194,10 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
         quarantine_reason: None,
         jobs_dispatched: 0,
         last_dispatched_at: None,
+        consecutive_failures: 0,
+        total_failures: 0,
+        total_successes: 0,
+        health_cooldown_until: None,
         quota: None,
     }
 }
@@ -220,6 +239,10 @@ mod tests {
             quarantine_reason: None,
             jobs_dispatched: dispatched,
             last_dispatched_at: None,
+            consecutive_failures: 0,
+            total_failures: 0,
+            total_successes: 0,
+            health_cooldown_until: None,
             quota: Some(QuotaInfo {
                 status: QuotaStatus::Ok,
                 remaining_percent: Some(pct),
@@ -250,5 +273,23 @@ mod tests {
         let slots2 = [s_low, s_high_a, make_slot("profile_3", 88.0, 1)];
         let picked2 = select_fair_slot(slots2.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
         assert_eq!(picked2.slot_id, "profile_4", "89.3% (band 8) must still beat 52.0% (band 5) even with more dispatched jobs");
+    }
+
+    #[test]
+    fn flaky_slot_in_cooldown_is_deprioritized_below_healthy_slot() {
+        let mut s_flaky = make_slot("profile_2", 95.0, 0);
+        s_flaky.consecutive_failures = 1;
+        s_flaky.health_cooldown_until = Some(Utc::now() + chrono::Duration::seconds(45));
+        let s_healthy = make_slot("profile_1", 70.0, 2);
+        let slots = [s_flaky.clone(), s_healthy.clone()];
+        let picked = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(picked.slot_id, "profile_1", "healthy slot must beat flaky cooling-down slot even with lower quota");
+
+        // Once recovered (consecutive_failures == 0 and cooldown cleared), high-quota slot wins again
+        s_flaky.consecutive_failures = 0;
+        s_flaky.health_cooldown_until = None;
+        let slots2 = [s_flaky, s_healthy];
+        let picked2 = select_fair_slot(slots2.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(picked2.slot_id, "profile_2", "recovered slot returns to top quota priority");
     }
 }

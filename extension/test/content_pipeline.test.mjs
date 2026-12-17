@@ -260,3 +260,44 @@ export const v = 2;
   assert.ok(res.artifact.includes('path="a.ts"'));
   assert.equal(res.summary, "- Updated a.ts cleanly");
 });
+
+test("v1.1.3: waitForCompletion fast-fails silent submit drop (net=idle, inLen=0) after 1 retry instead of waiting 90s", async () => {
+  const { waitForCompletion } = await import("../dist/lib/contentPipeline.mjs");
+  const dom = new JSDOM(`<!doctype html><html><body><div class="ql-editor"></div></body></html>`, {
+    url: "https://gemini.google.com/app",
+  });
+  const doc = dom.window.document;
+  let retryCalls = 0;
+  const mockAdapter = {
+    getInputElement: () => doc.querySelector(".ql-editor"),
+    getSubmitButton: () => null,
+    getStopButton: () => null,
+    getFileInput: () => null,
+    getDropZone: () => null,
+    getResponseContainer: () => doc.body,
+    getLatestResponseText: () => "",
+    isStreaming: () => false,
+    detectAlertCondition: () => null,
+    getNewChatButton: () => null,
+  };
+  const started = Date.now();
+  const outcome = await waitForCompletion(mockAdapter, {
+    jobId: "job_silent_drop",
+    delimiterNonce: "bbx_sd1",
+    debounceMs: 60,
+    pollIntervalMs: 25,
+    timeoutMs: 5000,
+    silentDropDetectMs: 120,
+    onSilentDropRetry: () => {
+      retryCalls++;
+    },
+    win: dom.window,
+    MutationObserverCtor: dom.window.MutationObserver,
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(retryCalls, 1, "should retry submit exactly once on silent drop");
+  assert.equal(outcome.kind, "alert");
+  assert.equal(outcome.alert.reason, "DOM_ERROR");
+  assert.ok(outcome.alert.detail.includes("Silent submit drop"), outcome.alert.detail);
+  assert.ok(elapsed < 1500, `expected fast-fail < 1500ms, got ${elapsed}ms`);
+});

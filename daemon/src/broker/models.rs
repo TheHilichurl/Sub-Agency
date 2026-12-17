@@ -200,6 +200,14 @@ pub struct SlotRuntime {
     #[serde(default)]
     pub last_dispatched_at: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub total_failures: u64,
+    #[serde(default)]
+    pub total_successes: u64,
+    #[serde(default)]
+    pub health_cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub quota: Option<QuotaInfo>,
 }
 

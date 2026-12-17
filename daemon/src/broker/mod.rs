@@ -213,6 +213,7 @@ struct QueuedJobMeta {
     seq: u64,
     workspace_root: PathBuf,
     job_dir: PathBuf,
+    base_instruction_path: PathBuf,
     instruction_path: PathBuf,
     context_dir: PathBuf,
     session_id: Option<String>,
@@ -238,6 +239,8 @@ struct QueuedJobMeta {
     original_request_short: String,
     reply_language: String,
     recovery_nudged: bool,
+    tool_checkpoints: Vec<String>,
+    tool_checkpoint_count: u32,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
@@ -1103,6 +1106,7 @@ impl Broker {
                         seq,
                         workspace_root: canon_ws.clone(),
                         job_dir: job_dir.clone(),
+                        base_instruction_path: job_dir.join("instruction.md"),
                         instruction_path: job_dir.join("instruction.md"),
                         context_dir: job_dir.join("context"),
                         session_id: session_id.clone(),
@@ -1146,6 +1150,8 @@ impl Broker {
                         original_request_short: orig_goal,
                         reply_language: reply_lang,
                         recovery_nudged: false,
+                        tool_checkpoints: Vec::new(),
+                        tool_checkpoint_count: 0,
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -3360,6 +3366,20 @@ impl Broker {
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
+                            // v1.1.3 Stateful Failover Checkpoint: store bounded tool output from this turn
+                            // so if this slot fails on Turn 2+, the replacement profile inherits these tool results
+                            // directly instead of re-reading all files from Turn 0!
+                            let turn_checkpoint = {
+                                const MAX_TURN_CKPT_CHARS: usize = 14_000;
+                                let trimmed = context_block.trim();
+                                let body: String = if trimmed.chars().count() > MAX_TURN_CKPT_CHARS {
+                                    let head: String = trimmed.chars().take(MAX_TURN_CKPT_CHARS - 200).collect();
+                                    format!("{head}\n... [checkpoint truncated; original turn output was {} chars]", trimmed.len())
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                format!("### Turn {next_turn} ({} tool call(s))\n{body}", reqs.len())
+                            };
                             // Goal-Anchored & Language-Locked Turn-2+ continuation prompt:
                             // prevents context amnesia ("Context ingested successfully") and English drift after large tool outputs!
                             let goal_anchor = if meta.original_request_short.is_empty() {
@@ -3381,6 +3401,17 @@ impl Broker {
                                 let mut guard = self.state.lock().await;
                                 if let Some(m) = guard.job_meta.get_mut(job_id) {
                                     m.tool_turns = next_turn;
+                                    m.tool_checkpoint_count = m
+                                        .tool_checkpoint_count
+                                        .saturating_add(reqs.len() as u32);
+                                    m.tool_checkpoints.push(turn_checkpoint);
+                                    const MAX_TOTAL_CKPT_CHARS: usize = 28_000;
+                                    while m.tool_checkpoints.len() > 1
+                                        && m.tool_checkpoints.iter().map(|s| s.len()).sum::<usize>()
+                                            > MAX_TOTAL_CKPT_CHARS
+                                    {
+                                        m.tool_checkpoints.remove(0);
+                                    }
                                 }
                                 if let Some(job) = guard.jobs.get_mut(job_id) {
                                     job.tool_turns = next_turn;
@@ -3613,6 +3644,12 @@ impl Broker {
                                                     m.sub_backup_ids.push(bid.clone());
                                                 }
                                             }
+                                            let err_short: String = fail_output.chars().take(2000).collect();
+                                            m.tool_checkpoint_count = m.tool_checkpoint_count.saturating_add(1);
+                                            m.tool_checkpoints.push(format!(
+                                                "### Already Applied Edits ({}) — Verify Failed ({fail_label})\n```\n{err_short}\n```",
+                                                applied_badges.join(", ")
+                                            ));
                                         }
                                         if let Some(job) = guard.jobs.get_mut(job_id) {
                                             job.tool_turns = job.tool_turns.saturating_add(1);
@@ -3987,6 +4024,9 @@ impl Broker {
                         slot.active_job_id = None;
                         slot.active_role_label = None;
                         slot.active_job_started_at = None;
+                        slot.consecutive_failures = 0;
+                        slot.health_cooldown_until = None;
+                        slot.total_successes = slot.total_successes.saturating_add(1);
                         if slot.state != SlotState::Quarantined {
                             if persistent_session_key.is_some() && !should_auto_compact_now {
                                 // Persistent Lead Orchestrator: keep Gemini conversation ALIVE!
@@ -4213,6 +4253,17 @@ impl Broker {
                 slot.active_job_id = None;
                 slot.active_role_label = None;
                 slot.active_job_started_at = None;
+                if error_code != "MISSING_CONTEXT" {
+                    slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+                    slot.total_failures = slot.total_failures.saturating_add(1);
+                    let backoff_sec: i64 = match slot.consecutive_failures {
+                        1 => 45,
+                        2 => 180,
+                        _ => 600,
+                    };
+                    slot.health_cooldown_until =
+                        Some(Utc::now() + chrono::Duration::seconds(backoff_sec));
+                }
                 if slot.state != SlotState::Quarantined {
                     slot.state = SlotState::Recycling;
                 }
@@ -4397,8 +4448,33 @@ impl Broker {
             quarantine = needs_quarantine,
             "slot alert received"
         );
-        let (affected_job, new_slot_state) = {
+        let (affected_job, new_slot_state, stale_ignored) = {
             let mut guard = self.state.lock().await;
+            // v1.1.3 Stale Alert Guard: ignore late DOM_ERROR/disconnect alerts for jobs that were
+            // already cancelled, completed, or reassigned to another slot so we don't falsely penalize healthy profiles.
+            if !needs_quarantine && reason != "RATE_LIMITED" {
+                if let Some(jid) = job_id {
+                    let is_terminal = guard
+                        .jobs
+                        .get(jid)
+                        .map(|j| j.status.is_terminal())
+                        .unwrap_or(true);
+                    let slot_owns_job = guard
+                        .slots
+                        .get(slot_id)
+                        .and_then(|s| s.active_job_id.as_deref())
+                        == Some(jid);
+                    if is_terminal || !slot_owns_job {
+                        tracing::info!(
+                            slot_id = %slot_id,
+                            job_id = %jid,
+                            reason = %reason,
+                            "ignoring stale slot alert for terminal or non-active job"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             let slot = guard
                 .slots
                 .get_mut(slot_id)
@@ -4411,6 +4487,14 @@ impl Broker {
                 SlotState::Hibernated
             };
             slot.state = next_state;
+            slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+            slot.total_failures = slot.total_failures.saturating_add(1);
+            let backoff_sec: i64 = match slot.consecutive_failures {
+                1 => 45,
+                2 => 180,
+                _ => 600,
+            };
+            slot.health_cooldown_until = Some(Utc::now() + chrono::Duration::seconds(backoff_sec));
             slot.quarantine_reason = if needs_quarantine {
                 Some(format!("{reason}: {detail}"))
             } else {
@@ -4438,8 +4522,11 @@ impl Broker {
             if reason == "RATE_LIMITED" {
                 self.persist_quota_snapshot(&guard.slots);
             }
-            (jid_out, next_state)
+            (jid_out, next_state, false)
         };
+        if stale_ignored {
+            return Ok(());
+        }
 
         if needs_quarantine {
             let _ = self.events_tx.send(BrokerEvent::SlotQuarantined {
@@ -4473,6 +4560,8 @@ impl Broker {
                 let state = &mut *guard;
                 let prev_slot = job.assigned_slot_id.clone();
                 let mut sess_for_event: Option<String> = None;
+                let mut carried_tools: u32 = 0;
+                let next_attempt = job.attempt + 1;
                 let jd = state
                     .job_meta
                     .get_mut(job_id)
@@ -4482,19 +4571,42 @@ impl Broker {
                         if let Some(ref ps) = prev_slot {
                             m.failed_slots.insert(ps.clone());
                         }
+                        // v1.1.3 Stateful Failover: preserve already-executed tool results in a fresh
+                        // instruction_failover_aN.md so the new healthy profile continues from Turn N+1
+                        // instead of re-reading all files from Turn 0!
+                        if !m.tool_checkpoints.is_empty() {
+                            carried_tools = m.tool_checkpoint_count;
+                            let base_inst = std::fs::read_to_string(&m.base_instruction_path)
+                                .unwrap_or_default();
+                            let ckpt_body = m.tool_checkpoints.join("\n\n");
+                            let failover_text = format!(
+                                "{base_inst}\n\n---\n[FAILOVER CHECKPOINT — ALREADY EXECUTED TOOLS ON PREVIOUS WORKER ({carried_tools} tool call(s))]\nThe previous worker already ran the tool calls below. Do NOT re-read the exact same line ranges or re-run completed writes; continue directly from these results and fulfill the user's request now:\n\n{ckpt_body}\n"
+                            );
+                            let failover_path = m
+                                .job_dir
+                                .join(format!("instruction_failover_a{next_attempt}.md"));
+                            if std::fs::write(&failover_path, failover_text).is_ok() {
+                                m.instruction_path = failover_path;
+                            }
+                            m.tool_turns = m.tool_turns.min(2);
+                        }
                         sess_for_event = m.session_id.clone();
                         m.job_dir.clone()
                     })
                     .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(ref ps) = prev_slot {
+                    let carried_suffix = if carried_tools > 0 {
+                        format!(" with {carried_tools} cached tool result(s)")
+                    } else {
+                        String::new()
+                    };
                     let _ = self.events_tx.send(BrokerEvent::JobProgress {
                         job_id: job_id.to_string(),
                         session_id: sess_for_event,
                         stage: "failover".into(),
                         detail: format!(
-                            "Auto-failover: slot {ps} failed ({}) — re-routing to another healthy profile (attempt {}/{})",
+                            "Auto-failover: slot {ps} failed ({}) — re-routing to healthy profile{carried_suffix} (attempt {next_attempt}/{})",
                             error_code.as_deref().unwrap_or("TRANSIENT"),
-                            job.attempt + 1,
                             job.max_retries
                         ),
                     });
@@ -4542,6 +4654,8 @@ impl Broker {
             if slot.state == SlotState::Quarantined {
                 slot.state = SlotState::Idle;
                 slot.quarantine_reason = None;
+                slot.consecutive_failures = 0;
+                slot.health_cooldown_until = None;
                 slot.idle_since = Some(Utc::now());
             }
         }

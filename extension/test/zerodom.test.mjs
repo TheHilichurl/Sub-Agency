@@ -331,6 +331,12 @@ test("ZeroDomClient v1.1.2 uses daemon-shared modelHeaderHint on Turn 1 without 
     return new Response(")]}'\n\n140\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n", { status: 200 });
   };
   const zc = new ZeroDomClient(fakeFetch);
+  assert.equal(await zc.canHandleModel("4 Hydrogen (High)"), false, "without local cache or hint, returns false");
+  assert.equal(
+    await zc.canHandleModel("4 Hydrogen (High)", "[1,null,null,null,\"hydrogen_high_shared_token\"]"),
+    true,
+    "v1.1.3: daemon-shared modelHeaderHint must unlock Zero-DOM on Turn 1!"
+  );
   const res = await zc.executePrompt({
     jobId: "job_hint",
     promptText: "Hello Hydrogen High",

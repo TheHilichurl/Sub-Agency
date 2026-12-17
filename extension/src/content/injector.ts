@@ -261,6 +261,74 @@ export function attachContextFiles(
 }
 
 /**
+ * v1.1.3 Large-Payload Auto-Attachment:
+ * Packages oversized DOM tool outputs (>28KB) as a clean .txt file attachment via DataTransfer
+ * so Gemini's Quill .ql-editor never silently drops huge follow-up payloads.
+ */
+export function attachTextAsFile(
+  adapter: WorkerDomAdapter,
+  fileName: string,
+  textContent: string,
+  win: Window & typeof globalThis = globalThis as unknown as Window & typeof globalThis
+): { attached: boolean; method: "file_input" | "paste_event" | "drop_event" | "none" } {
+  const FileCtor = win.File;
+  const DataTransferCtor = win.DataTransfer;
+  if (!FileCtor || !DataTransferCtor || !textContent) {
+    return { attached: false, method: "none" };
+  }
+
+  let dt: DataTransfer;
+  try {
+    dt = new DataTransferCtor();
+    const file = new FileCtor([textContent], fileName, { type: "text/plain" });
+    dt.items.add(file);
+  } catch {
+    return { attached: false, method: "none" };
+  }
+
+  const fileInput = adapter.getFileInput();
+  if (fileInput) {
+    try {
+      fileInput.files = dt.files;
+    } catch {
+      Object.defineProperty(fileInput, "files", {
+        value: dt.files,
+        configurable: true,
+      });
+    }
+    fileInput.dispatchEvent(new win.Event("change", { bubbles: true }));
+    return { attached: true, method: "file_input" };
+  }
+
+  const inputEl = adapter.getInputElement();
+  if (inputEl && typeof win.ClipboardEvent === "function") {
+    inputEl.focus();
+    const pasteEvt = new win.ClipboardEvent("paste", {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    inputEl.dispatchEvent(pasteEvt);
+    return { attached: true, method: "paste_event" };
+  }
+
+  const dropZone = adapter.getDropZone();
+  if (dropZone && typeof win.DragEvent === "function") {
+    for (const type of ["dragenter", "dragover", "drop"] as const) {
+      const evt = new win.DragEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: dt,
+      });
+      dropZone.dispatchEvent(evt);
+    }
+    return { attached: true, method: "drop_event" };
+  }
+
+  return { attached: false, method: "none" };
+}
+
+/**
  * Wait for Gemini's upload UI to finish processing attached binary/media files
  * before submitting the prompt (supports up to 180s on slow networks for heavy PDFs/media).
  * Reports live progress so VS Code displays "Uploading N file(s)… (Xs)" instead of hanging silently.

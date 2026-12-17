@@ -597,7 +597,9 @@ export class TabLifecycleController {
       cmd.gemini_mode !== "task" &&
       !hasBinaryMediaPayloads(cmd.context_payloads);
 
-    if (useZeroDom && (await this.zeroDom.canHandleModel(cmd.selected_model))) {
+    let triedZeroDom = false;
+    if (useZeroDom && (await this.zeroDom.canHandleModel(cmd.selected_model, cmd.model_header_hint))) {
+      triedZeroDom = true;
       const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
       const fullInstruction = contextBlock
         ? `${contextBlock}${cmd.instruction_text ?? ""}`
@@ -759,6 +761,10 @@ export class TabLifecycleController {
         }
       }
 
+      if (this.client.getActiveJobId() !== cmd.job_id) {
+        return;
+      }
+
       if (res.ok) {
         await this.client.sendJobResult(
           cmd.job_id,
@@ -770,6 +776,67 @@ export class TabLifecycleController {
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
       } else if (res.alert_reason) {
+        // v1.1.3 Same-Slot Zero-DOM Upgrade: if DOM failed with transient DOM_ERROR on Turn 1
+        // and we didn't try Zero-DOM yet (e.g. header was just learned/shared), try Zero-DOM
+        // directly on this slot before triggering a cross-profile failover!
+        if (
+          res.alert_reason === "DOM_ERROR" &&
+          useZeroDom &&
+          !triedZeroDom &&
+          (await this.zeroDom.canHandleModel(cmd.selected_model, cmd.model_header_hint))
+        ) {
+          this.client.sendLoadingStatus(cmd.job_id, "⚡ Upgrading to Zero-DOM after DOM hiccup…");
+          const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
+          const fullInstruction = contextBlock
+            ? `${contextBlock}${cmd.instruction_text ?? ""}`
+            : cmd.instruction_text ?? "";
+          const wrappedPrompt = buildWorkerPrompt(
+            cmd.job_id,
+            cmd.delimiter_nonce,
+            fullInstruction,
+            {
+              crudEnabled: cmd.crud_enabled,
+              writeFiles: cmd.write_files,
+              isOrchestrator: cmd.is_orchestrator,
+              availableSubWorkers: cmd.available_sub_workers,
+            }
+          );
+          const zUpgrade = await this.zeroDom.executePrompt({
+            jobId: cmd.job_id,
+            promptText: wrappedPrompt,
+            delimiterNonce: cmd.delimiter_nonce,
+            requestedModel: cmd.selected_model,
+            modelHeaderHint: cmd.model_header_hint,
+            modelEndpointHint: cmd.model_endpoint_hint,
+            timeoutMs: 180_000,
+            onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
+            onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
+              this.client.sendStreamProgress(
+                cmd.job_id,
+                preview,
+                thinkingChars,
+                totalChars,
+                thinkingText,
+                thinkingSec
+              );
+            },
+          });
+          if (this.client.getActiveJobId() !== cmd.job_id) {
+            return;
+          }
+          if (zUpgrade.ok) {
+            await this.client.sendJobResult(
+              cmd.job_id,
+              zUpgrade.artifact,
+              zUpgrade.summary,
+              zUpgrade.checksum_sha256,
+              zUpgrade.result_kind
+            );
+            this.client.setState("IDLE", null);
+            void this.client.emitHeartbeat();
+            return;
+          }
+        }
         const isHardQuarantine =
           res.alert_reason === "NEEDS_HUMAN" || res.alert_reason === "SESSION_EXPIRED";
         this.client.setState(isHardQuarantine ? "QUARANTINED" : "HIBERNATED", null);
@@ -795,6 +862,9 @@ export class TabLifecycleController {
         void this.client.emitHeartbeat();
       }
     } catch (err) {
+      if (this.client.getActiveJobId() !== cmd.job_id) {
+        return;
+      }
       this.client.setState("HIBERNATED", null);
       this.client.send({
         type: "SLOT_ALERT",
@@ -942,6 +1012,10 @@ export class TabLifecycleController {
         payload: cmd,
       })) as typeof res;
 
+      if (this.client.getActiveJobId() !== cmd.job_id) {
+        return;
+      }
+
       if (res.ok) {
         await this.client.sendJobResult(
           cmd.job_id,
@@ -978,6 +1052,9 @@ export class TabLifecycleController {
         void this.client.emitHeartbeat();
       }
     } catch (err) {
+      if (this.client.getActiveJobId() !== cmd.job_id) {
+        return;
+      }
       this.client.setState("HIBERNATED", null);
       this.client.send({
         type: "SLOT_ALERT",

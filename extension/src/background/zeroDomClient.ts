@@ -207,12 +207,17 @@ export class ZeroDomClient implements ProviderAdapter {
     }
   }
 
-  public async canHandleModel(requestedModel?: string | null): Promise<boolean> {
+  public async canHandleModel(
+    requestedModel?: string | null,
+    modelHeaderHint?: string | null
+  ): Promise<boolean> {
     await this.ensureLoadedHeaders();
     const key = normalizeModelKey(requestedModel);
     // Default/Auto works without a specific model header; specific Gemini 4 models require
-    // a live-learned x-goog-ext-525001261-jspb header so we NEVER silently run the wrong model!
+    // a live-learned x-goog-ext-525001261-jspb header (local OR daemon-shared hint) so we NEVER
+    // silently run the wrong model!
     if (key === "default" || key === "auto") return true;
+    if (modelHeaderHint && modelHeaderHint.trim().length > 0) return true;
     return this.learnedHeaders.has(key);
   }
 
