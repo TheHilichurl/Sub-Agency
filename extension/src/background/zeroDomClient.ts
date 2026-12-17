@@ -21,7 +21,7 @@ import {
   parseWorkerResponse,
   sanitizeLiveStreamPreview,
 } from "../shared/delimiter";
-import { JobResultKind } from "../shared/protocol";
+import { JobResultKind, QuotaInfo } from "../shared/protocol";
 import {
   createWrbParseState,
   feedWrbStreamChunk,
@@ -205,6 +205,51 @@ export class ZeroDomClient {
     // a live-learned x-goog-ext-525001261-jspb header so we NEVER silently run the wrong model!
     if (key === "default" || key === "auto") return true;
     return this.learnedHeaders.has(key);
+  }
+
+  public async probeQuotaZeroDom(): Promise<QuotaInfo | null> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      if (!ctrl.signal.aborted) ctrl.abort("QUOTA_PROBE_TIMEOUT");
+    }, 12_000);
+    try {
+      const resp = await this.fetchImpl("https://gemini.google.com/app", {
+        method: "GET",
+        credentials: "include",
+        redirect: "follow",
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || (resp.url && resp.url.includes("accounts.google.com"))) {
+        return null;
+      }
+      const html = await resp.text();
+      const parsed = extractSessionTokensFromHtml(html);
+      if (parsed) {
+        this.tokens = parsed;
+      }
+      const tier = /gemini\s+ultra/i.test(html)
+        ? "Gemini Ultra"
+        : /gemini\s+(?:pro|advanced)/i.test(html) || /"AI Pro"|"Google AI Pro"/i.test(html)
+          ? "Gemini Pro"
+          : null;
+      return {
+        status: "OK",
+        remaining_percent: null,
+        remaining_requests: null,
+        limit_requests: null,
+        used_in_window: 0,
+        reset_at: null,
+        plan_tier: tier,
+        active_model: this.lastRequestedModel ?? null,
+        raw_label: "zero_dom_live_probe",
+        source: "zero_dom_probe",
+        updated_at: new Date().toISOString(),
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   public async refreshSessionTokens(

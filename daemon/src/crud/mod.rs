@@ -153,7 +153,9 @@ pub enum WorkerContextRequest {
         content: String,
         request_approval: bool,
     },
-    PoolStatus,
+    PoolStatus {
+        refresh: bool,
+    },
     SpawnWorker {
         name: String,
         role: Option<String>,
@@ -1071,7 +1073,12 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 }
             }
             "<pool_status" => {
-                requests.push(WorkerContextRequest::PoolStatus);
+                let refresh = attrs
+                    .get("refresh")
+                    .or_else(|| attrs.get("wake"))
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                    .unwrap_or(false);
+                requests.push(WorkerContextRequest::PoolStatus { refresh });
             }
             "<spawn_worker" => {
                 let name = attrs
@@ -2689,7 +2696,7 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::AskUser { .. }
             | WorkerContextRequest::RollbackLast
             | WorkerContextRequest::WriteArtifact { .. }
-            | WorkerContextRequest::PoolStatus
+            | WorkerContextRequest::PoolStatus { .. }
             | WorkerContextRequest::SpawnWorker { .. } => {}
         }
     }
@@ -3823,7 +3830,7 @@ pub async fn fulfill_worker_requests_async(
             | WorkerContextRequest::BgLogs { .. }
             | WorkerContextRequest::BgStop { .. } => bg_ops.push(r.clone()),
             WorkerContextRequest::SpawnWorker { .. }
-            | WorkerContextRequest::PoolStatus
+            | WorkerContextRequest::PoolStatus { .. }
             | WorkerContextRequest::RollbackLast
             | WorkerContextRequest::WriteArtifact { .. }
             | WorkerContextRequest::UpdatePlan { .. }

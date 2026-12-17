@@ -363,7 +363,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       await lifecycle.hibernateTab();
       break;
     case "PROBE_QUOTA": {
-      const quota = await queryTabQuota(lifecycle.getWorkerTabId());
+      const quota =
+        (await queryTabQuota(lifecycle.getWorkerTabId())) ??
+        (await lifecycle.probeQuotaZeroDom());
       if (quota) {
         client?.sendQuotaUpdate(quota);
       }

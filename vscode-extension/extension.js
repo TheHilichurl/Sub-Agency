@@ -1014,29 +1014,74 @@ class OrbitChatSession {
     }
   }
 
+  _ensureEmptyDiffPath(ws) {
+    const emptyAbs = path.join(ws, "agent-workspace", "backups", "_empty_diff.txt");
+    try {
+      if (!fs.existsSync(emptyAbs)) {
+        fs.mkdirSync(path.dirname(emptyAbs), { recursive: true });
+        fs.writeFileSync(emptyAbs, "", "utf8");
+      }
+    } catch {}
+    return emptyAbs;
+  }
+
   async handleOpenNativeDiff(diffItem) {
     if (!diffItem || !diffItem.path) return;
     const ws = getWorkspaceRoot();
     const stripWinPrefix = (p) => String(p || "").replace(/^\\\\\?\\/, "");
     const rightPath = stripWinPrefix(diffItem.current_file_abs || path.join(ws, diffItem.path));
     const leftPath = stripWinPrefix(diffItem.backup_file_abs || "");
+    const hasLeft = Boolean(leftPath && fs.existsSync(leftPath));
+    const hasRight = Boolean(rightPath && fs.existsSync(rightPath));
     try {
-      if (leftPath && fs.existsSync(leftPath) && fs.existsSync(rightPath)) {
+      const emptyAbs = this._ensureEmptyDiffPath(ws);
+      if (hasLeft && hasRight) {
         await vscode.commands.executeCommand(
           "vscode.diff",
           vscode.Uri.file(leftPath),
           vscode.Uri.file(rightPath),
-          `${diffItem.path} (Before ↔ OrbitAgents)`
+          `${diffItem.path} (Before ↔ OrbitAgents)`,
+          { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
         );
-      } else if (fs.existsSync(rightPath)) {
-        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(rightPath));
-        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
-      } else if (leftPath && fs.existsSync(leftPath)) {
-        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(leftPath));
-        await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+      } else if (hasLeft && !hasRight) {
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          vscode.Uri.file(leftPath),
+          vscode.Uri.file(emptyAbs),
+          `${diffItem.path} (Deleted by OrbitAgents)`,
+          { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
+        );
+      } else if (!hasLeft && hasRight) {
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          vscode.Uri.file(emptyAbs),
+          vscode.Uri.file(rightPath),
+          `${diffItem.path} (Created by OrbitAgents)`,
+          { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
+        );
       }
     } catch (err) {
       vscode.window.showWarningMessage(`Diff failed: ${err.message}`);
+    }
+  }
+
+  async handleRevertAllFiles(diffs) {
+    if (!Array.isArray(diffs) || diffs.length === 0) return;
+    const backupIds = Array.from(new Set(diffs.map((d) => d && d.backup_id).filter(Boolean)));
+    if (backupIds.length === 0) return;
+    try {
+      const res = await callOrbitPipe("rollback_blindbox", { backup_ids: backupIds }, 20000);
+      this._post({
+        type: "allFilesReverted",
+        ok: true,
+        restored: res.restored_files || [],
+      });
+      vscode.window.setStatusBarMessage(
+        `Reverted ${(res.restored_files || []).length} file(s)`,
+        2800
+      );
+    } catch (err) {
+      vscode.window.showErrorMessage(`Undo All failed: ${err.message}`);
     }
   }
 
@@ -1443,6 +1488,10 @@ class OrbitChatSession {
       if (msg.type === "refreshStatus") {
         await ensureOrbitBackgroundRunning();
         await this._manager.pushStatusAll();
+      } else if (msg.type === "refreshQuota") {
+        await ensureOrbitBackgroundRunning();
+        await callOrbitPipe("set_runtime_config", { refresh_quota: true }, 25000).catch(() => {});
+        await this._manager.pushStatusAll();
       } else if (msg.type === "spawnWindow") {
         await this._manager.spawnChatWindow();
       } else if (msg.type === "newChat") {
@@ -1532,6 +1581,8 @@ class OrbitChatSession {
         await this.handleOpenNativeDiff(msg.diff);
       } else if (msg.type === "revertSingleFile") {
         await this.handleRevertSingleFile(msg.backupId, msg.path);
+      } else if (msg.type === "revertAllFiles") {
+        await this.handleRevertAllFiles(msg.diffs || []);
       } else if (msg.type === "applyCodeToEditor") {
         await this.handleApplyCodeToEditor(msg.code || "");
       } else if (msg.type === "runCodeInTerminal") {
@@ -1896,30 +1947,69 @@ class OrbitChatManager {
     const ws = getWorkspaceRoot();
     if (!Array.isArray(files) || files.length === 0) return;
 
-    let target = files[0];
-    if (files.length > 1) {
-      const picked = await vscode.window.showQuickPick(
-        files.map((f) => ({ label: f.rel, description: `+${f.added} -${f.removed}`, file: f })),
-        { placeHolder: "Select file to review diff" }
-      );
-      if (!picked) return;
-      target = picked.file;
+    const stripWinPrefix = (p) => String(p || "").replace(/^\\\\\?\\/, "");
+    const emptyAbs = path.join(ws, "agent-workspace", "backups", "_empty_diff.txt");
+    try {
+      if (!fs.existsSync(emptyAbs)) {
+        fs.mkdirSync(path.dirname(emptyAbs), { recursive: true });
+        fs.writeFileSync(emptyAbs, "", "utf8");
+      }
+    } catch {}
+    const emptyUri = vscode.Uri.file(emptyAbs);
+
+    const resolvePair = (f) => {
+      const rel = f.rel || f.path || "";
+      if (!rel) return null;
+      const curAbs = stripWinPrefix(f.current_file_abs || path.join(ws, rel));
+      const bakAbs = stripWinPrefix(f.backupPath || f.backup_file_abs || "");
+      const hasBak = Boolean(bakAbs && fs.existsSync(bakAbs));
+      const hasCur = Boolean(curAbs && fs.existsSync(curAbs));
+      if (!hasBak && !hasCur) return null;
+      const leftUri = hasBak ? vscode.Uri.file(bakAbs) : emptyUri;
+      const rightUri = hasCur ? vscode.Uri.file(curAbs) : emptyUri;
+      const label = hasBak && !hasCur
+        ? `${path.basename(rel)} (Deleted by OrbitAgents)`
+        : !hasBak && hasCur
+          ? `${path.basename(rel)} (Created by OrbitAgents)`
+          : `${path.basename(rel)} (Before ↔ OrbitAgents)`;
+      return { rel, leftUri, rightUri, label, resourceUri: vscode.Uri.file(curAbs) };
+    };
+
+    const pairs = files.map(resolvePair).filter(Boolean);
+    if (pairs.length === 0) {
+      vscode.window.showWarningMessage("No diffable file snapshots found.");
+      return;
     }
 
-    const curAbs = path.join(ws, target.rel);
-    if (target.backupPath && fs.existsSync(target.backupPath) && fs.existsSync(curAbs)) {
+    if (pairs.length === 1) {
+      const p = pairs[0];
       await vscode.commands.executeCommand(
         "vscode.diff",
-        vscode.Uri.file(target.backupPath),
-        vscode.Uri.file(curAbs),
-        `${path.basename(target.rel)} (Before ↔ OrbitAgents)`,
+        p.leftUri,
+        p.rightUri,
+        p.label,
         { viewColumn: vscode.ViewColumn.One, preserveFocus: false }
       );
-    } else if (fs.existsSync(curAbs)) {
-      const doc = await vscode.workspace.openTextDocument(curAbs);
-      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
-    } else {
-      vscode.window.showWarningMessage(`File no longer exists: ${target.rel}`);
+      return;
+    }
+
+    try {
+      const changeEntries = pairs.map((p) => [p.resourceUri, p.leftUri, p.rightUri]);
+      await vscode.commands.executeCommand(
+        "vscode.changes",
+        `OrbitAgents Review (${pairs.length} files)`,
+        changeEntries
+      );
+    } catch {
+      for (const p of pairs.slice(0, 4)) {
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          p.leftUri,
+          p.rightUri,
+          p.label,
+          { viewColumn: vscode.ViewColumn.One, preserveFocus: true }
+        );
+      }
     }
   }
 
@@ -2889,6 +2979,18 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     border-radius: 5px; padding: 1px 6px; font-size: 10.4px; cursor: pointer;
   }
   .rf-btn:hover { border-color: var(--accent); color: #fff; }
+  .rf-btn.primary { background: rgba(139,92,246,.22); border-color: rgba(139,92,246,.55); color: #e9d5ff; font-weight: 500; }
+  .rf-btn.primary:hover { background: rgba(139,92,246,.36); color: #fff; }
+  .rf-btn.keep { color: #86efac; border-color: rgba(74,222,128,.35); }
+  .rf-btn.keep:hover { background: rgba(74,222,128,.18); color: #bbf7d0; }
+  .rf-status {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 4px; font-size: 9.8px; font-weight: 700;
+    font-family: "Cascadia Code", Consolas, monospace; flex-shrink: 0;
+  }
+  .rf-status.add { background: rgba(74,222,128,.16); color: #4ade80; }
+  .rf-status.del { background: rgba(248,113,113,.16); color: #f87171; }
+  .rf-status.mod { background: rgba(167,139,250,.18); color: #c4b5fd; }
   .rf-btn.revert:hover { border-color: var(--err); color: #fecaca; }
 
   /* A2: Color-coded Role Chips */
@@ -3454,7 +3556,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v1.0.4${winBadge}</span>
+      <span id="verTag" class="ver-tag">v1.0.5${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3490,7 +3592,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.4</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.5</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3967,6 +4069,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
   }
 
+  let reviewListExpanded = true;
   function renderReviewChangesBar() {
     if (!reviewChangesBar) return;
     const diffs = Array.from(sessionDiffsMap.values());
@@ -3982,27 +4085,52 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const left = document.createElement("div");
     left.className = "review-bar-left";
     left.innerHTML =
-      "<span>" + diffs.length + (diffs.length === 1 ? " file modified" : " files modified") + "</span>" +
+      "<span>" + diffs.length + (diffs.length === 1 ? " file changed" : " files changed") + "</span>" +
       '<span class="diff-add">+' + totalAdd + "</span>" +
       '<span class="diff-del">-' + totalDel + "</span>" +
-      '<span class="chev">▸</span>';
+      '<span class="chev">' + (reviewListExpanded ? "▾" : "▸") + "</span>";
     const hdrRight = document.createElement("div");
     hdrRight.style.display = "inline-flex";
-    hdrRight.style.gap = "5px";
-    const commitToggleB = document.createElement("button");
-    commitToggleB.className = "rf-btn";
-    commitToggleB.textContent = "Commit";
-    commitToggleB.title = "Quick Git Commit all current changes";
-    const clearB = document.createElement("button");
-    clearB.className = "rf-btn";
-    clearB.textContent = "Hide";
-    clearB.onclick = (e) => {
+    hdrRight.style.gap = "4px";
+    hdrRight.style.flexWrap = "wrap";
+
+    const reviewAllB = document.createElement("button");
+    reviewAllB.className = "rf-btn primary";
+    reviewAllB.textContent = "Review All";
+    reviewAllB.title = "Open all changed files in one scrollable VS Code Multi-File Diff tab";
+    reviewAllB.onclick = (e) => {
+      e.stopPropagation();
+      vscode.postMessage({ type: "reviewFiles", files: diffs });
+    };
+
+    const keepAllB = document.createElement("button");
+    keepAllB.className = "rf-btn keep";
+    keepAllB.textContent = "Keep All";
+    keepAllB.title = "Accept all changes and close review bar";
+    keepAllB.onclick = (e) => {
       e.stopPropagation();
       sessionDiffsMap.clear();
       renderReviewChangesBar();
     };
+
+    const undoAllB = document.createElement("button");
+    undoAllB.className = "rf-btn revert";
+    undoAllB.textContent = "Undo All";
+    undoAllB.title = "Revert all modified/created/deleted files back to before OrbitAgents edited them";
+    undoAllB.onclick = (e) => {
+      e.stopPropagation();
+      vscode.postMessage({ type: "revertAllFiles", diffs });
+    };
+
+    const commitToggleB = document.createElement("button");
+    commitToggleB.className = "rf-btn";
+    commitToggleB.textContent = "Commit";
+    commitToggleB.title = "Quick Git Commit all current changes";
+
+    hdrRight.appendChild(reviewAllB);
+    hdrRight.appendChild(keepAllB);
+    hdrRight.appendChild(undoAllB);
     hdrRight.appendChild(commitToggleB);
-    hdrRight.appendChild(clearB);
     hdr.appendChild(left);
     hdr.appendChild(hdrRight);
 
@@ -4013,7 +4141,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     commitIn.placeholder = "Commit message…";
     commitIn.value = "Update " + diffs.slice(0, 3).map((d) => d.path.split("/").pop()).join(", ");
     const commitGo = document.createElement("button");
-    commitGo.className = "rf-btn";
+    commitGo.className = "rf-btn primary";
     commitGo.textContent = "Commit ✓";
     commitGo.onclick = () => {
       commitGo.disabled = true;
@@ -4035,36 +4163,53 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     };
 
     const list = document.createElement("div");
-    list.className = "review-bar-list";
+    list.className = "review-bar-list" + (reviewListExpanded ? " open" : "");
     hdr.onclick = () => {
-      const open = list.classList.toggle("open");
+      reviewListExpanded = !reviewListExpanded;
+      list.classList.toggle("open", reviewListExpanded);
       const ch = left.querySelector(".chev");
-      if (ch) ch.textContent = open ? "▾" : "▸";
+      if (ch) ch.textContent = reviewListExpanded ? "▾" : "▸";
     };
 
     diffs.forEach((d) => {
       const row = document.createElement("div");
       row.className = "review-file-row";
+      const isDel = (d.removed_lines || 0) > 0 && (d.added_lines || 0) === 0 && !d.current_exists && d.op === "-";
+      const isAdd = (d.added_lines || 0) > 0 && (d.removed_lines || 0) === 0 && !d.backup_file_abs;
+      const stBadge = document.createElement("span");
+      stBadge.className = "rf-status " + (isDel || (d.removed_lines > 0 && d.added_lines === 0 && d.backup_file_abs && !d.current_file_abs) ? "del" : isAdd ? "add" : "mod");
+      stBadge.textContent = stBadge.classList.contains("del") ? "−" : stBadge.classList.contains("add") ? "+" : "M";
+
       const nm = document.createElement("span");
       nm.className = "review-file-name";
       nm.textContent = d.path;
-      nm.title = "Open VS Code Native Diff: " + d.path;
+      nm.title = "Open Diff: " + d.path;
       nm.onclick = () => vscode.postMessage({ type: "openNativeDiff", diff: d });
 
       const acts = document.createElement("div");
       acts.className = "review-file-acts";
       acts.innerHTML = '<span class="diff-add">+' + (d.added_lines || 0) + '</span><span class="diff-del">-' + (d.removed_lines || 0) + "</span>";
-      const diffB = document.createElement("button");
-      diffB.className = "rf-btn";
-      diffB.textContent = "Diff";
-      diffB.onclick = () => vscode.postMessage({ type: "openNativeDiff", diff: d });
+      const keepB = document.createElement("button");
+      keepB.className = "rf-btn keep";
+      keepB.textContent = "✓";
+      keepB.title = "Keep " + d.path;
+      keepB.onclick = (e) => {
+        e.stopPropagation();
+        sessionDiffsMap.delete(d.path);
+        renderReviewChangesBar();
+      };
       const revB = document.createElement("button");
       revB.className = "rf-btn revert";
-      revB.textContent = "Revert";
-      revB.onclick = () => vscode.postMessage({ type: "revertSingleFile", backupId: d.backup_id, path: d.path });
-      acts.appendChild(diffB);
+      revB.textContent = "↩";
+      revB.title = "Undo changes to " + d.path;
+      revB.onclick = (e) => {
+        e.stopPropagation();
+        vscode.postMessage({ type: "revertSingleFile", backupId: d.backup_id, path: d.path });
+      };
+      acts.appendChild(keepB);
       acts.appendChild(revB);
 
+      row.appendChild(stBadge);
       row.appendChild(nm);
       row.appendChild(acts);
       list.appendChild(row);
@@ -4686,8 +4831,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   quotaPill.onclick = () => {
-    qpText.textContent = "...";
-    vscode.postMessage({ type: "refreshStatus" });
+    qpText.textContent = "↻";
+    quotaPill.title = "Refreshing live quota across all Chrome profiles…";
+    vscode.postMessage({ type: "refreshQuota" });
   };
   document.getElementById("newChatBtn").onclick = () => vscode.postMessage({ type: "newChat" });
   document.getElementById("spawnWinBtn").onclick = () => vscode.postMessage({ type: "spawnWindow" });
@@ -5876,7 +6022,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         '<span class="chev">▸</span>';
       const reviewBtn = document.createElement("button");
       reviewBtn.className = "review-btn";
-      reviewBtn.textContent = "Review";
+      reviewBtn.textContent = n > 1 ? "Review All" : "Review";
+      reviewBtn.title = n > 1 ? "Open all " + n + " files in one scrollable Multi-File Diff tab" : "Open side-by-side diff";
       reviewBtn.onclick = () => vscode.postMessage({ type: "reviewFiles", files: stats.files });
       bar.appendChild(left);
       bar.appendChild(reviewBtn);
@@ -6159,6 +6306,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     } else if (msg.type === "singleFileReverted") {
       if (msg.ok && msg.path) {
         sessionDiffsMap.delete(msg.path);
+        renderReviewChangesBar();
+      }
+    } else if (msg.type === "allFilesReverted") {
+      if (msg.ok) {
+        sessionDiffsMap.clear();
         renderReviewChangesBar();
       }
     } else if (msg.type === "hydrateConversation") {

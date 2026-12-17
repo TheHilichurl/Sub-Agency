@@ -84,6 +84,10 @@ export class TabLifecycleController {
     return this.zeroDom.recordLearnedModelHeader(modelLabel, header, endpointUrl);
   }
 
+  public probeQuotaZeroDom() {
+    return this.zeroDom.probeQuotaZeroDom();
+  }
+
   public getWorkerTabId(): number | null {
     return this.workerTabId;
   }

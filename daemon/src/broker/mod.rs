@@ -2523,21 +2523,29 @@ impl Broker {
                     }
                 }
                 let followup_prompt = format!(
-                    "[NEW USER MESSAGE — PERSISTENT IDE AGENT SESSION]\n\
-                     Continue inside this SAME conversation (you already hold full context of previous turns).\n\
-                     IMPORTANT: You ARE connected to the user's LIVE local workspace via the OrbitAgents Local Tool Bridge. NEVER say you cannot access local files or ask the user to paste file contents — ALWAYS use <blindbox_request> below!\n\
+                    "[NEW USER MESSAGE — LOCAL IDE XML PARSER BRIDGE]\n\
+                     Continue inside this SAME conversation. You ONLY generate text/XML — you do NOT touch any disk yourself. The user's local VS Code extension parses your XML tags and executes reads/edits/deletes/commands on the user's machine on their behalf.\n\
+                     NEVER refuse by saying you lack local disk/filesystem access — simply emit the XML tags below!\n\
                      MANDATORY OUTPUT TAGS for this turn: job_id=\"{jid}\", nonce=\"{delimiter_nonce}\"\n\
-                     - Need to inspect files, run terminal commands, or delegate parallel role-based subtasks to other Chrome workers? Output:\n\
+                     - Request local read/list/find/grep/shell/quota refresh:\n\
                        <blindbox_request job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
                          <list_dir path=\".\" />\n\
-                         <file_outline path=\"...\" />\n\
+                         <find_files glob=\"**/*.txt\" />\n\
                          <read_file path=\"...\" start_line=\"1\" end_line=\"250\" />\n\
                          <grep_search query=\"...\" />\n\
                          <run_cmd cmd=\"...\" />\n\
+                         <pool_status refresh=\"true\" />\n\
                          <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|tester\" model=\"\" read_files=\"...\" write_files=\"...\" verify_cmd=\"\">Detailed subtask</spawn_worker>\n\
                        </blindbox_request>\n\
-                     - Ready to apply file changes directly? Output <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{delimiter_nonce}\">...</blindbox_summary>.\n\
-                     - Ready to answer the user? Output full clean Markdown inside <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_out> + <blindbox_summary nonce=\"{delimiter_nonce}\">...</blindbox_summary>.\n\n\
+                     - Emit structured file create/edit/delete instructions for the local IDE bridge to apply:\n\
+                       <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
+                         <file_write path=\"rel/file\" op=\"create\">...content...</file_write>\n\
+                         <file_patch path=\"rel/file\"><search>...old...</search><replace>...new...</replace></file_patch>\n\
+                         <file_delete path=\"rel/file\" />\n\
+                         <file_rename from=\"old\" to=\"new\" />\n\
+                       </blindbox_ops>\n\
+                       <blindbox_summary nonce=\"{delimiter_nonce}\">- summary</blindbox_summary>\n\
+                     - Final text answer only: <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_out><blindbox_summary nonce=\"{delimiter_nonce}\">- summary</blindbox_summary>\n\n\
                      {attached_ctx}[USER REQUEST]\n{raw_instruction}"
                 );
 
@@ -2913,7 +2921,7 @@ impl Broker {
                                             | crud::WorkerContextRequest::AskUser { .. }
                                             | crud::WorkerContextRequest::RollbackLast
                                             | crud::WorkerContextRequest::WriteArtifact { .. }
-                                            | crud::WorkerContextRequest::PoolStatus
+                                            | crud::WorkerContextRequest::PoolStatus { .. }
                                     )
                                 })
                                 .count();
@@ -3030,7 +3038,19 @@ impl Broker {
                                     _ => {}
                                 }
                             }
-                            if reqs.iter().any(|r| matches!(r, crud::WorkerContextRequest::PoolStatus)) {
+                            if let Some(refresh_req) = reqs.iter().find_map(|r| match r {
+                                crud::WorkerContextRequest::PoolStatus { refresh } => Some(*refresh),
+                                _ => None,
+                            }) {
+                                if refresh_req {
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: job_id.to_string(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "tool_exec".into(),
+                                        detail: "Refreshing live quota across all Chrome profiles...".into(),
+                                    });
+                                    let _ = self.refresh_all_quotas(true).await;
+                                }
                                 let snap = self.format_pool_capacity_summary().await;
                                 context_block.push_str(&format!("\n--- POOL_STATUS ---\n{snap}\n"));
                             }
@@ -3673,13 +3693,12 @@ impl Broker {
                         detail: "Auto-nudging AI to use local workspace tools...".into(),
                     });
                     let nudge_prompt = format!(
-                        "[SYSTEM CORRECTION — LOCAL WORKSPACE BRIDGE IS ACTIVE]\n\
-                         Do NOT say you cannot access local files or ask the user to paste them! You HAVE direct local file access through this bridge.\n\
-                         Workspace root files:\n{tree_hint}\n\n\
-                         Immediately inspect the requested file(s) using <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\">\n\
-                         <file_outline path=\"...\" />\n\
-                         <read_file path=\"...\" start_line=\"1\" end_line=\"250\" />\n\
-                         </blindbox_request> (or delegate via <spawn_worker>)."
+                        "[LOCAL IDE XML PARSER CONTRACT — DO NOT REFUSE]\n\
+                         Correct: YOU do not touch the disk yourself — you ONLY generate XML text! The user's local VS Code extension automatically parses your XML output and performs the file read/edit/delete/command locally with auto-backup.\n\
+                         Workspace files:\n{tree_hint}\n\n\
+                         Do NOT explain how to run manual commands. Simply OUTPUT the required XML text block right now:\n\
+                         - To read/search/run/refresh quota: <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"><list_dir path=\".\" /><find_files glob=\"*\" /><read_file path=\"...\" start_line=\"1\" end_line=\"250\" /><run_cmd cmd=\"...\" /><pool_status refresh=\"true\" /></blindbox_request>\n\
+                         - To create/edit/delete files: <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write path=\"...\" op=\"create\">...</file_write><file_patch path=\"...\"><search>...</search><replace>...</replace></file_patch><file_delete path=\"...\" /></blindbox_ops><blindbox_summary nonce=\"{next_nonce}\">- summary</blindbox_summary>"
                     );
                     {
                         let mut guard = self.state.lock().await;
@@ -4676,6 +4695,90 @@ impl Broker {
         }
     }
 
+    /// On-demand live quota refresh across ALL enabled Chrome profiles (optionally waking OFFLINE
+    /// profiles silently in Eco hidden mode so idle/closed profiles get re-measured cleanly).
+    pub async fn refresh_all_quotas(self: &Arc<Self>, wake_offline: bool) -> serde_json::Value {
+        let launcher = self.current_launcher();
+        let mut launched_count = 0usize;
+        if wake_offline && launcher.can_launch() {
+            let offline_slots: Vec<SlotRuntime> = {
+                let mut guard = self.state.lock().await;
+                let mut list = Vec::new();
+                for slot in guard.slots.values_mut() {
+                    if slot.enabled && slot.state == SlotState::Offline {
+                        slot.state = SlotState::Waking;
+                        list.push(slot.clone());
+                    }
+                }
+                list
+            };
+            for slot_snap in offline_slots {
+                if launcher.launch_slot(&slot_snap).await.is_ok() {
+                    launched_count += 1;
+                } else {
+                    let mut guard = self.state.lock().await;
+                    if let Some(s) = guard.slots.get_mut(&slot_snap.slot_id) {
+                        if s.state == SlotState::Waking {
+                            s.state = SlotState::Offline;
+                        }
+                    }
+                }
+            }
+            if launched_count > 0 {
+                // Wait up to 8s for newly launched Chrome profiles to register via Native Messaging
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while std::time::Instant::now() < deadline {
+                    let still_waking = {
+                        let guard = self.state.lock().await;
+                        guard
+                            .slots
+                            .values()
+                            .any(|s| s.enabled && s.state == SlotState::Waking)
+                    };
+                    if !still_waking {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                }
+            }
+        }
+
+        // Probe ALL connected enabled slots (including Hibernated Eco Zero-DOM slots!)
+        let connected_ids: Vec<String> = {
+            let guard = self.state.lock().await;
+            guard
+                .slots
+                .values()
+                .filter(|s| {
+                    s.enabled
+                        && matches!(
+                            s.state,
+                            SlotState::Idle
+                                | SlotState::Hibernated
+                                | SlotState::Cooldown
+                                | SlotState::Busy
+                        )
+                })
+                .map(|s| s.slot_id.clone())
+                .collect()
+        };
+        let mut probed = 0usize;
+        for sid in &connected_ids {
+            if self.transport.send_probe_quota(sid).await.is_ok() {
+                probed += 1;
+            }
+        }
+        if probed > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        }
+        let summary = self.format_pool_capacity_summary().await;
+        serde_json::json!({
+            "launched_offline": launched_count,
+            "probed_slots": probed,
+            "summary": summary,
+        })
+    }
+
     pub async fn probe_all_online_quotas(&self) -> usize {
         let now = Utc::now();
         let default_limit = self.config.get().system.default_slot_quota_limit;
@@ -4987,7 +5090,7 @@ fn merge_quota_report(
     default_limit: u32,
 ) -> QuotaInfo {
     let prev_used = existing.map(|e| e.used_in_window).unwrap_or(0);
-    if reported.source == "dom_clean" {
+    if reported.source == "dom_clean" || reported.source == "zero_dom_probe" {
         let resolved_tier = reported
             .plan_tier
             .as_deref()
@@ -5219,7 +5322,7 @@ fn is_quota_reset_elapsed(
 /// Detects vanilla chatbot refusals where Gemini forgot it has OrbitAgents local file tools.
 fn looks_like_local_file_access_refusal(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.len() > 2600 {
+    if lower.len() > 2800 {
         return false;
     }
     let patterns = [
@@ -5228,14 +5331,35 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
         "không thể truy cập trực tiếp vào tệp",
         "không thể đọc tệp trực tiếp",
         "không có quyền truy cập vào tệp",
+        "không có quyền truy cập trực tiếp",
+        "không có quyền truy cập vào ổ cứng",
+        "truy cập trực tiếp vào ổ cứng",
+        "vào ổ cứng hay workspace",
+        "workspace local của bạn",
+        "không thể tự tay xoá",
+        "không thể tự tay xóa",
+        "không thể tự xoá file",
+        "không thể tự xóa file",
+        "không thể xoá file giúp",
+        "không thể xóa file giúp",
+        "không thể xóa tệp trực tiếp",
+        "không thể xoá tệp trực tiếp",
+        "không thể thao tác trực tiếp trên máy",
+        "không thể truy cập vào hệ thống tệp",
         "hãy dán trực tiếp nội dung",
         "vui lòng dán nội dung",
         "tải tệp lên vào khung chat",
         "cannot directly access",
         "can't directly access",
         "cannot access files on your",
+        "cannot delete files on your",
+        "can't delete files",
+        "cannot modify local files",
         "don't have access to your local",
         "do not have access to your local",
+        "don't have direct access to your",
+        "no access to your local",
+        "cannot interact with your local",
         "please paste the contents of",
         "upload the file directly",
     ];

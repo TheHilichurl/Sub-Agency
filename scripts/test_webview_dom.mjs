@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v1.0.4"), "Expected v1.0.4 badge in rendered Webview HTML");
+assert.ok(html.includes("v1.0.5"), "Expected v1.0.5 badge in rendered Webview HTML");
 assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -190,6 +190,8 @@ const planSteps = Array.from(window.document.querySelectorAll(".plan-step"));
 assert.ok(planSteps.length === 2 && planSteps.every((el) => el.classList.contains("done")), "Expected all TASK PLAN steps finalized as done");
 // X6 Quick Commit button in Review Changes bar
 const reviewBarText = window.document.getElementById("reviewChangesBar").textContent;
+assert.ok(reviewBarText.includes("Review All"), "Missing Review All multi-diff button in Review Changes bar");
+assert.ok(reviewBarText.includes("Keep All") && reviewBarText.includes("Undo All"), "Missing Keep All / Undo All buttons in Review Changes bar");
 assert.ok(reviewBarText.includes("Commit"), "Missing Quick Commit button in Review Changes bar");
 
 // Test F: F3 Command Safety Gate interactive card

@@ -148,6 +148,8 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     stop_bg_process: Option<String>,
     #[serde(default)]
+    refresh_quota: Option<bool>,
+    #[serde(default)]
     orchestrator_model: Option<String>,
     #[serde(default)]
     orchestrator_effort: Option<String>,
@@ -419,7 +421,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "auto_verify_edits": { "type": "boolean" },
                     "safe_cmd_gate": { "type": "boolean" },
                     "quota_auto_reset_tracker": { "type": "boolean" },
-                    "stop_bg_process": { "type": "string" }
+                    "stop_bg_process": { "type": "string" },
+                    "refresh_quota": { "type": "boolean" }
                 }
             }
         }
@@ -1003,6 +1006,14 @@ async fn dispatch_tool_call(
                 )
                 .await
                 .map_err(|e| (-32000, e))?;
+            if args.refresh_quota.unwrap_or(false) {
+                let q = broker.refresh_all_quotas(true).await;
+                let mut merged = res;
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("quota_refresh".into(), q);
+                }
+                return Ok(merged);
+            }
             Ok(res)
         }
         "spawn_agents" => {
