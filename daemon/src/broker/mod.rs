@@ -59,6 +59,8 @@ pub struct DispatchPayload {
     #[serde(default)]
     pub gemini_mode: Option<String>,
     #[serde(default)]
+    pub zero_dom_mode: bool,
+    #[serde(default)]
     pub crud_enabled: bool,
     #[serde(default)]
     pub write_files: Vec<String>,
@@ -714,6 +716,7 @@ impl Broker {
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             auto_verify_edits: sys.auto_verify_edits,
             safe_cmd_gate: sys.safe_cmd_gate,
+            zero_dom_mode: sys.zero_dom_mode,
             bg_processes: crate::crud::list_active_bg_processes(),
             load_balancing_mode: sys.load_balancing_mode,
             worker_write_mode: sys.worker_write_mode,
@@ -1642,6 +1645,7 @@ impl Broker {
         quota_auto_reset_tracker: Option<bool>,
         auto_verify_edits: Option<bool>,
         safe_cmd_gate: Option<bool>,
+        zero_dom_mode: Option<bool>,
         stop_bg_process: Option<String>,
         orchestrator_model: Option<String>,
         orchestrator_effort: Option<String>,
@@ -1718,6 +1722,10 @@ impl Broker {
         if let Some(scg) = safe_cmd_gate {
             sys.safe_cmd_gate = scg;
         }
+        if let Some(zdm) = zero_dom_mode {
+            sys.zero_dom_mode = zdm;
+            updated_model = true;
+        }
         if let Some(bg_id) = stop_bg_process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = crate::crud::stop_bg_process_by_id(bg_id);
         }
@@ -1746,6 +1754,7 @@ impl Broker {
             "quota_auto_reset_tracker": snapshot.system.quota_auto_reset_tracker,
             "auto_verify_edits": snapshot.system.auto_verify_edits,
             "safe_cmd_gate": snapshot.system.safe_cmd_gate,
+            "zero_dom_mode": snapshot.system.zero_dom_mode,
             "bg_processes": crate::crud::list_active_bg_processes(),
         }))
     }
@@ -2010,7 +2019,9 @@ impl Broker {
                     .unwrap_or(SlotState::Offline);
 
                 match chosen_state {
-                    SlotState::Idle => {
+                    SlotState::Idle | SlotState::Hibernated
+                        if chosen_state == SlotState::Idle || cfg.system.zero_dom_mode =>
+                    {
                         // Deterministic, Conflict-Free Model Resolution:
                         // 1) Manual Per-Profile Override (when manual_slot_models == true & slot has explicit model)
                         // 2) Orchestrator Job -> effective_orchestrator_model()
@@ -2221,6 +2232,7 @@ impl Broker {
                                     gemini_mode: Some(
                                         cfg.system.gemini_session_mode.as_str().to_string(),
                                     ),
+                                    zero_dom_mode: cfg.system.zero_dom_mode,
                                     crud_enabled: !meta.write_patterns.is_empty(),
                                     write_files: meta.write_patterns.clone(),
                                     is_orchestrator: meta.is_orchestrator,

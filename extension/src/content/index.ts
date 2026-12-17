@@ -188,7 +188,35 @@ export async function executeWorkerJob(
     adapter.tryDismissOnboardingOrConsentDialog?.();
     const attachRes = attachContextFiles(adapter, cmd.context_payloads ?? [], win);
     if (attachRes.attachedCount > 0) {
-      await waitForUploadReady(adapter, attachRes.attachedCount);
+      const uploadedOk = await waitForUploadReady(
+        adapter,
+        attachRes.attachedCount,
+        180_000,
+        (statusLabel) => {
+          try {
+            if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+              void chrome.runtime.sendMessage({
+                type: "STREAM_PROGRESS",
+                job_id: cmd.job_id,
+                text_preview: "",
+                thinking_chars: 0,
+                total_chars: 0,
+                status_label: statusLabel,
+              });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      );
+      if (!uploadedOk) {
+        netTap.dispose();
+        return {
+          ok: false,
+          error_code: "UPLOAD_TIMEOUT",
+          detail: `Timed out (180s) waiting for ${attachRes.attachedCount} attached file(s) to finish uploading on Gemini`,
+        };
+      }
     }
     const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
     const fullInstruction = contextBlock
@@ -205,7 +233,26 @@ export async function executeWorkerJob(
         availableSubWorkers: cmd.available_sub_workers,
       }
     );
+    // Learn live Gemini 4 model header from real StreamGenerate traffic for Zero-DOM Fast Lane
+    const learnedHeaderUnsub = netTap.subscribe((ev) => {
+      if (ev.modelHeader && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        const activeLabel = requestedModel || detectQuotaFromDocument(win.document)?.active_model || "";
+        if (activeLabel) {
+          try {
+            void chrome.runtime.sendMessage({
+              type: "LEARNED_MODEL_HEADER",
+              model: activeLabel,
+              header: ev.modelHeader,
+              endpoint_url: ev.requestUrl || "",
+            });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    });
     await injectAndSubmitPrompt(adapter, wrappedPrompt, win);
+    setTimeout(() => learnedHeaderUnsub(), 15_000);
   } catch (err) {
     netTap.dispose();
     return {
@@ -356,7 +403,35 @@ export async function executeFollowupTurn(
     if (cmd.context_payloads && cmd.context_payloads.length > 0) {
       const attachRes = attachContextFiles(adapter, cmd.context_payloads, win);
       if (attachRes.attachedCount > 0) {
-        await waitForUploadReady(adapter, attachRes.attachedCount);
+        const uploadedOk = await waitForUploadReady(
+          adapter,
+          attachRes.attachedCount,
+          180_000,
+          (statusLabel) => {
+            try {
+              if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+                void chrome.runtime.sendMessage({
+                  type: "STREAM_PROGRESS",
+                  job_id: cmd.job_id,
+                  text_preview: "",
+                  thinking_chars: 0,
+                  total_chars: 0,
+                  status_label: statusLabel,
+                });
+              }
+            } catch {
+              // ignore
+            }
+          }
+        );
+        if (!uploadedOk) {
+          netTap.dispose();
+          return {
+            ok: false,
+            error_code: "UPLOAD_TIMEOUT",
+            detail: `Timed out (180s) waiting for ${attachRes.attachedCount} attached file(s) to finish uploading on Gemini`,
+          };
+        }
       }
     }
     await injectAndSubmitPrompt(adapter, cmd.prompt_text, win);

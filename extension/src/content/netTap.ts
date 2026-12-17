@@ -20,6 +20,9 @@ export interface NetTapEvent {
   thinkingText?: string;
   bytes: number;
   endpoint?: string;
+  requestUrl?: string;
+  modelHeader?: string;
+  conversationCtx?: [string, string, string];
   detail?: string;
 }
 
@@ -28,6 +31,7 @@ export interface WrbParseState {
   bestText: string;
   thinkingChars: number;
   thinkingText: string;
+  conversationCtx: [string, string, string] | null;
   framesParsed: number;
 }
 
@@ -37,6 +41,7 @@ export function createWrbParseState(): WrbParseState {
     bestText: "",
     thinkingChars: 0,
     thinkingText: "",
+    conversationCtx: null,
     framesParsed: 0,
   };
 }
@@ -50,19 +55,33 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
   text: string;
   thinkingChars: number;
   thinkingText: string;
+  conversationCtx: [string, string, string] | null;
 } {
   let text = "";
   let thinkingChars = 0;
   let thinkingText = "";
+  let conversationCtx: [string, string, string] | null = null;
 
   if (!Array.isArray(inner)) {
-    return { text, thinkingChars, thinkingText };
+    return { text, thinkingChars, thinkingText, conversationCtx };
+  }
+
+  // Extract [conversationId, responseId] from inner[1] = ["c_...", "r_..."]
+  let cid = "";
+  let rid = "";
+  if (Array.isArray(inner[1])) {
+    if (typeof inner[1][0] === "string") cid = inner[1][0];
+    if (typeof inner[1][1] === "string") rid = inner[1][1];
   }
 
   // Canonical Gemini Web structure: inner[4] = candidates array, candidates[0] = ["rc_...", [text, ...], ...]
   const candidates = inner[4];
   if (Array.isArray(candidates) && candidates.length > 0 && Array.isArray(candidates[0])) {
     const primary = candidates[0] as unknown[];
+    const rcid = typeof primary[0] === "string" ? primary[0] : "";
+    if (cid && rid && rcid) {
+      conversationCtx = [cid, rid, rcid];
+    }
     const parts = primary[1];
     if (Array.isArray(parts) && typeof parts[0] === "string") {
       text = parts[0];
@@ -74,7 +93,7 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
       thinkingChars = thinkingText.length || measureNestedTextChars(thoughtSlot, 0);
     }
     if (text.length > 0 || thinkingChars > 0) {
-      return { text, thinkingChars, thinkingText };
+      return { text, thinkingChars, thinkingText, conversationCtx };
     }
   }
 
@@ -111,11 +130,12 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
       typeof node[1][0] === "string"
     ) {
       text = node[1][0];
+      if (cid && rid) conversationCtx = [cid, rid, node[0]];
       if (node.length > 37 && node[37] != null) {
         thinkingText = collectNestedThoughtText(node[37], 0);
         thinkingChars = thinkingText.length || measureNestedTextChars(node[37], 0);
       }
-      return { text, thinkingChars, thinkingText };
+      return { text, thinkingChars, thinkingText, conversationCtx };
     }
     for (let i = node.length - 1; i >= 0; i--) {
       if (Array.isArray(node[i]) || typeof node[i] === "string") {
@@ -124,7 +144,7 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
     }
   }
 
-  return { text, thinkingChars, thinkingText };
+  return { text, thinkingChars, thinkingText, conversationCtx };
 }
 
 function collectNestedThoughtText(node: unknown, depth: number): string {
@@ -204,6 +224,9 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
           }
           state.framesParsed++;
           const extracted = extractGeminiCandidateFromPayload(inner);
+          if (extracted.conversationCtx) {
+            state.conversationCtx = extracted.conversationCtx;
+          }
           if (extracted.thinkingText.length > state.thinkingText.length) {
             state.thinkingText = extracted.thinkingText;
             changed = true;
@@ -288,9 +311,14 @@ export function flushWrbStream(state: WrbParseState): boolean {
 function isGeminiStreamUrl(url: string, method?: string): boolean {
   if (!url) return false;
   const low = url.toLowerCase();
-  // Always skip telemetry, logging, beacons, and static assets
+  // Always skip telemetry, logging, beacons, session pings, and static assets
   if (
     low.includes("play.google.com/log") ||
+    low.includes("processsession") ||
+    low.includes("logimpressions") ||
+    low.includes("batchlog") ||
+    low.includes("checkconnection") ||
+    low.includes("telemetry") ||
     low.includes("cspreport") ||
     low.includes("generate_204") ||
     low.includes("analytics") ||
@@ -304,19 +332,10 @@ function isGeminiStreamUrl(url: string, method?: string): boolean {
     url.includes("StreamGenerate") ||
     url.includes("BardFrontendService/") ||
     url.includes("GenerateContent") ||
+    url.includes("executeGraphqlStream") ||
     url.includes("assistant.lamda") ||
     url.includes("batchexecute") ||
     url.includes("BardChatUi/data/")
-  ) {
-    return true;
-  }
-  // Catch newer Gemini 4 streaming RPC paths on POST requests without breaking GET assets
-  const isPost = (method ?? "").toUpperCase() === "POST";
-  if (
-    isPost &&
-    (low.includes("gemini.google.com/_/") ||
-      low.includes("clients6.google.com/") ||
-      low.includes("generativelanguage."))
   ) {
     return true;
   }
@@ -333,12 +352,20 @@ function shortEndpointTag(url: string): string {
   }
 }
 
+const NET_TAP_VERSION = "1.0.0";
+
 function installMainWorldNetTap(): void {
   const g = globalThis as unknown as Window & {
     __orbitNetTapInstalled?: boolean;
+    __orbitNetTapVersion?: string;
+    __orbitOrigFetch?: typeof window.fetch;
+    __orbitOrigXhrOpen?: typeof XMLHttpRequest.prototype.open;
+    __orbitOrigXhrSend?: typeof XMLHttpRequest.prototype.send;
+    __orbitOrigXhrSetHeader?: typeof XMLHttpRequest.prototype.setRequestHeader;
   };
-  if (typeof window === "undefined" || g.__orbitNetTapInstalled) return;
+  if (typeof window === "undefined" || g.__orbitNetTapVersion === NET_TAP_VERSION) return;
   g.__orbitNetTapInstalled = true;
+  g.__orbitNetTapVersion = NET_TAP_VERSION;
 
   let nextReqId = 1;
   const post = (ev: NetTapEvent) => {
@@ -351,7 +378,8 @@ function installMainWorldNetTap(): void {
 
   // 1. Read-only wrap of window.fetch using response.clone()
   if (typeof window.fetch === "function") {
-    const origFetch = window.fetch.bind(window);
+    const origFetch = g.__orbitOrigFetch ?? window.fetch.bind(window);
+    g.__orbitOrigFetch = origFetch;
     window.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
       const url =
         typeof input === "string"
@@ -369,6 +397,35 @@ function installMainWorldNetTap(): void {
       const reqId = nextReqId++;
       const startedAt = Date.now();
       const endpoint = shortEndpointTag(url);
+      let modelHeader: string | undefined;
+      try {
+        const hdrs = init?.headers ?? (input && typeof input === "object" && "headers" in input ? (input as Request).headers : undefined);
+        const matchModelHdr = (k: string): boolean => {
+          const lk = k.toLowerCase();
+          return lk === "x-goog-ext-525001261-jspb" || (lk.startsWith("x-goog-ext-") && lk.endsWith("-jspb"));
+        };
+        if (hdrs instanceof Headers) {
+          modelHeader = hdrs.get("x-goog-ext-525001261-jspb") ?? undefined;
+          if (!modelHeader) {
+            hdrs.forEach((v, k) => {
+              if (!modelHeader && matchModelHdr(k) && v) modelHeader = v;
+            });
+          }
+        } else if (Array.isArray(hdrs)) {
+          const exact = hdrs.find(([k]) => String(k).toLowerCase() === "x-goog-ext-525001261-jspb");
+          const anyExt = exact ?? hdrs.find(([k]) => matchModelHdr(String(k)));
+          if (anyExt) modelHeader = String(anyExt[1]);
+        } else if (hdrs && typeof hdrs === "object") {
+          for (const [k, v] of Object.entries(hdrs)) {
+            if (typeof v === "string" && matchModelHdr(k)) {
+              modelHeader = v;
+              if (k.toLowerCase() === "x-goog-ext-525001261-jspb") break;
+            }
+          }
+        }
+      } catch {
+        // ignore header inspect errors
+      }
       post({
         __orbitNetTap: true,
         kind: "start",
@@ -378,6 +435,8 @@ function installMainWorldNetTap(): void {
         thinkingChars: 0,
         bytes: 0,
         endpoint,
+        requestUrl: url.includes("StreamGenerate") ? url.split("?")[0] : undefined,
+        modelHeader,
       });
 
       promise
@@ -468,8 +527,12 @@ function installMainWorldNetTap(): void {
 
   // 2. Read-only wrap of XMLHttpRequest (Gemini uses XHR on several BardChatUi builds!)
   if (typeof XMLHttpRequest === "function") {
-    const origOpen = XMLHttpRequest.prototype.open;
-    const origSend = XMLHttpRequest.prototype.send;
+    const origOpen = g.__orbitOrigXhrOpen ?? XMLHttpRequest.prototype.open;
+    const origSend = g.__orbitOrigXhrSend ?? XMLHttpRequest.prototype.send;
+    const origSetHeader = g.__orbitOrigXhrSetHeader ?? XMLHttpRequest.prototype.setRequestHeader;
+    g.__orbitOrigXhrOpen = origOpen;
+    g.__orbitOrigXhrSend = origSend;
+    g.__orbitOrigXhrSetHeader = origSetHeader;
 
     XMLHttpRequest.prototype.open = function (
       method: string,
@@ -477,14 +540,26 @@ function installMainWorldNetTap(): void {
       ...rest: unknown[]
     ): void {
       const urlStr = typeof url === "string" ? url : url.href;
-      (this as unknown as { __orbitStreamUrl?: string }).__orbitStreamUrl = isGeminiStreamUrl(urlStr, method)
-        ? urlStr
-        : undefined;
+      const self = this as unknown as { __orbitStreamUrl?: string; __orbitModelHeader?: string };
+      self.__orbitStreamUrl = isGeminiStreamUrl(urlStr, method) ? urlStr : undefined;
+      self.__orbitModelHeader = undefined;
       return (origOpen as (...args: unknown[]) => void).apply(this, [method, url, ...rest]);
     };
 
+    XMLHttpRequest.prototype.setRequestHeader = function (name: string, value: string): void {
+      const lk = String(name).toLowerCase();
+      if (lk === "x-goog-ext-525001261-jspb" || (lk.startsWith("x-goog-ext-") && lk.endsWith("-jspb"))) {
+        const self = this as unknown as { __orbitModelHeader?: string };
+        if (lk === "x-goog-ext-525001261-jspb" || !self.__orbitModelHeader) {
+          self.__orbitModelHeader = String(value);
+        }
+      }
+      return origSetHeader.call(this, name, value);
+    };
+
     XMLHttpRequest.prototype.send = function (body?: Document | XMLHttpRequestBodyInit | null): void {
-      const tracked = (this as unknown as { __orbitStreamUrl?: string }).__orbitStreamUrl;
+      const self = this as unknown as { __orbitStreamUrl?: string; __orbitModelHeader?: string };
+      const tracked = self.__orbitStreamUrl;
       if (tracked) {
         const reqId = nextReqId++;
         const startedAt = Date.now();
@@ -502,6 +577,8 @@ function installMainWorldNetTap(): void {
           thinkingChars: 0,
           bytes: 0,
           endpoint,
+          requestUrl: tracked.includes("StreamGenerate") ? tracked.split("?")[0] : undefined,
+          modelHeader: self.__orbitModelHeader,
         });
 
         const ingest = (isFinal: boolean) => {

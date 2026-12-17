@@ -144,6 +144,8 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     safe_cmd_gate: Option<bool>,
     #[serde(default)]
+    zero_dom_mode: Option<bool>,
+    #[serde(default)]
     stop_bg_process: Option<String>,
     #[serde(default)]
     orchestrator_model: Option<String>,
@@ -979,6 +981,7 @@ async fn dispatch_tool_call(
                     args.quota_auto_reset_tracker,
                     args.auto_verify_edits,
                     args.safe_cmd_gate,
+                    args.zero_dom_mode,
                     args.stop_bg_process,
                     args.orchestrator_model,
                     args.orchestrator_effort,

@@ -121,6 +121,7 @@ pub struct BridgeSnapshot {
     pub smart_quota_routing: bool,
     pub quota_auto_reset_tracker: bool,
     pub hide_chrome_windows: bool,
+    pub zero_dom_mode: bool,
     pub start_with_windows: bool,
     pub chrome_detected: bool,
     pub gemini_session_mode: GeminiSessionMode,
@@ -181,6 +182,7 @@ impl BridgeUiService {
             smart_quota_routing: sys.smart_quota_routing,
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             hide_chrome_windows: sys.hide_chrome_windows,
+            zero_dom_mode: sys.zero_dom_mode,
             start_with_windows: sys.start_with_windows,
             chrome_detected,
             gemini_session_mode: sys.gemini_session_mode,
@@ -523,6 +525,19 @@ impl BridgeUiService {
         let height = sys.window_height;
         self.config.save_system(sys).map_err(|e| e.to_string())?;
         VirtualDesktopManager::set_all_gemini_windows_hidden(next, width, height);
+        Ok(next)
+    }
+
+    pub fn toggle_zero_dom_mode(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.zero_dom_mode = !sys.zero_dom_mode;
+        let next = sys.zero_dom_mode;
+        let eff = sys.effective_global_model();
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        let ctrl = Arc::clone(&self.controller);
+        self.runtime.spawn(async move {
+            let _ = ctrl.broker().broadcast_selected_model(&eff).await;
+        });
         Ok(next)
     }
 
@@ -1924,6 +1939,41 @@ impl RunningState {
                                                     Err(e) => self.toast = format!("Window toggle error: {e}"),
                                                 }
                                             }
+
+                                            let zdom_on = self.snapshot.zero_dom_mode;
+                                            let zdom_btn = egui::Button::new(if zdom_on {
+                                                "Zero-DOM Turbo: ON"
+                                            } else {
+                                                "Zero-DOM Turbo: OFF"
+                                            })
+                                            .fill(if zdom_on {
+                                                BTN_ACTIVE
+                                            } else {
+                                                BTN_IDLE
+                                            });
+                                            if ui
+                                                .add_sized([half_w, 28.0], zdom_btn)
+                                                .on_hover_text(
+                                                    "Ultra-low RAM direct Chrome fetch() engine (parks tabs on about:blank; auto-falls back to hidden tab for PDF/media uploads)",
+                                                )
+                                                .clicked()
+                                            {
+                                                match self.svc.toggle_zero_dom_mode() {
+                                                    Ok(v) => {
+                                                        self.toast = if v {
+                                                            "Zero-DOM Turbo ON (Ultra-Low RAM + Auto-Fallback)".into()
+                                                        } else {
+                                                            "Zero-DOM Turbo OFF (Native Hidden Tab Mode)".into()
+                                                        };
+                                                        self.reload_now();
+                                                    }
+                                                    Err(e) => self.toast = format!("Zero-DOM toggle error: {e}"),
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
 
                                             let (wmode_lbl, wmode_tip, wmode_fill) =
                                                 match self.snapshot.worker_write_mode {

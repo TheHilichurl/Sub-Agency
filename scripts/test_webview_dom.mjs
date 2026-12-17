@@ -24,7 +24,8 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v0.9.1"), "Expected v0.9.1 badge in rendered Webview HTML");
+assert.ok(html.includes("v1.0.0"), "Expected v1.0.0 badge in rendered Webview HTML");
+assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
 assert.ok(scriptMatch && scriptMatch[1], "Could not extract inline <script> from Webview HTML");

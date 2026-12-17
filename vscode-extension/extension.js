@@ -1700,6 +1700,10 @@ class OrbitChatManager {
             typeof payload.safe_cmd_gate === "boolean"
               ? payload.safe_cmd_gate
               : undefined,
+          zero_dom_mode:
+            typeof payload.zero_dom_mode === "boolean"
+              ? payload.zero_dom_mode
+              : undefined,
           stop_bg_process: payload.stop_bg_process || undefined,
         },
         8000
@@ -3394,7 +3398,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.9.1${winBadge}</span>
+      <span id="verTag" class="ver-tag">v1.0.0${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3430,7 +3434,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.9.1</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3522,6 +3526,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <div class="cfg-row">
           <span>Quota Auto-Reset Tracker (Optional)</span>
           <button id="cfgQuotaResetBtn" class="toggle-pill">OFF</button>
+        </div>
+        <div class="cfg-row">
+          <span>Zero-DOM Turbo (Ultra-Low RAM)</span>
+          <button id="cfgZeroDomBtn" class="toggle-pill on">ON</button>
         </div>
         <div class="cfg-row">
           <span>Auto-Verify &amp; Self-Heal After Edits</span>
@@ -3849,6 +3857,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const popFallbackPill = document.getElementById("popFallbackPill");
   const reviewChangesBar = document.getElementById("reviewChangesBar");
   const cfgQuotaResetBtn = document.getElementById("cfgQuotaResetBtn");
+  const cfgZeroDomBtn = document.getElementById("cfgZeroDomBtn");
   const cfgAutoVerifyBtn = document.getElementById("cfgAutoVerifyBtn");
   const cfgSafeGateBtn = document.getElementById("cfgSafeGateBtn");
   const bgPill = document.getElementById("bgPill");
@@ -3866,6 +3875,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let draftQuotaReset = false;
   let autoVerifyEnabled = true;
   let draftAutoVerify = true;
+  let zeroDomEnabled = true;
+  let draftZeroDom = true;
   let safeCmdGateEnabled = false;
   let draftSafeCmdGate = false;
   let customSlashCommands = [];
@@ -4323,6 +4334,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     draftFallback = smartQuotaEnabled;
     draftQuotaReset = quotaAutoResetEnabled;
     draftAutoVerify = autoVerifyEnabled;
+    draftZeroDom = zeroDomEnabled;
     draftSafeCmdGate = safeCmdGateEnabled;
     cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
     cfgManualToggle.classList.toggle("on", draftManualMode);
@@ -4335,6 +4347,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgAutoVerifyBtn) {
       cfgAutoVerifyBtn.textContent = draftAutoVerify ? "ON" : "OFF";
       cfgAutoVerifyBtn.classList.toggle("on", draftAutoVerify);
+    }
+    if (cfgZeroDomBtn) {
+      cfgZeroDomBtn.textContent = draftZeroDom ? "ON" : "OFF";
+      cfgZeroDomBtn.classList.toggle("on", draftZeroDom);
     }
     if (cfgSafeGateBtn) {
       cfgSafeGateBtn.textContent = draftSafeCmdGate ? "ON" : "OFF";
@@ -4370,6 +4386,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       draftAutoVerify = !draftAutoVerify;
       cfgAutoVerifyBtn.textContent = draftAutoVerify ? "ON" : "OFF";
       cfgAutoVerifyBtn.classList.toggle("on", draftAutoVerify);
+    };
+  }
+  if (cfgZeroDomBtn) {
+    cfgZeroDomBtn.onclick = () => {
+      draftZeroDom = !draftZeroDom;
+      cfgZeroDomBtn.textContent = draftZeroDom ? "ON" : "OFF";
+      cfgZeroDomBtn.classList.toggle("on", draftZeroDom);
     };
   }
   if (cfgSafeGateBtn) {
@@ -4428,6 +4451,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     smartQuotaEnabled = draftFallback;
     quotaAutoResetEnabled = draftQuotaReset;
     autoVerifyEnabled = draftAutoVerify;
+    zeroDomEnabled = draftZeroDom;
     safeCmdGateEnabled = draftSafeCmdGate;
     const nextPrefs = {
       theme: cfgTheme ? cfgTheme.value : uiPrefs.theme,
@@ -4479,6 +4503,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       smart_quota_routing: smartQuotaEnabled,
       quota_auto_reset_tracker: quotaAutoResetEnabled,
       auto_verify_edits: autoVerifyEnabled,
+      zero_dom_mode: zeroDomEnabled,
       safe_cmd_gate: safeCmdGateEnabled,
     });
     orchModal.classList.remove("show");
@@ -6010,6 +6035,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           }
           if (typeof msg.caps.auto_verify_edits === "boolean") {
             autoVerifyEnabled = msg.caps.auto_verify_edits;
+          }
+          if (typeof msg.caps.zero_dom_mode === "boolean") {
+            zeroDomEnabled = msg.caps.zero_dom_mode;
           }
           if (typeof msg.caps.safe_cmd_gate === "boolean") {
             safeCmdGateEnabled = msg.caps.safe_cmd_gate;

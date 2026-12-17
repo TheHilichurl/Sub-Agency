@@ -42,6 +42,7 @@ async function resolveProfileDir(): Promise<string> {
 
 let activeSelectedModel: string | null = null;
 let activeGeminiMode: "chat" | "task" = "chat";
+let activeZeroDomMode = true;
 let lastSyncDiag = "init";
 const syncingModelTabs = new Set<number>();
 const syncedTabModel = new Map<number, string>();
@@ -312,6 +313,12 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       if (!cmd.selected_model && activeSelectedModel) {
         cmd.selected_model = activeSelectedModel;
       }
+      if (typeof cmd.zero_dom_mode === "boolean") {
+        activeZeroDomMode = cmd.zero_dom_mode;
+        lifecycle.setZeroDomMode(cmd.zero_dom_mode);
+      } else {
+        cmd.zero_dom_mode = activeZeroDomMode;
+      }
       if (cmd.selected_model && lifecycle.getWorkerTabId() !== null) {
         syncedTabModel.set(lifecycle.getWorkerTabId()!, cmd.selected_model);
       }
@@ -328,15 +335,21 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
         activeGeminiMode = cmd.gemini_mode;
       }
+      if (typeof cmd.zero_dom_mode === "boolean") {
+        activeZeroDomMode = cmd.zero_dom_mode;
+        lifecycle.setZeroDomMode(cmd.zero_dom_mode);
+      }
       syncedTabModel.clear();
       autoSyncAttempts.clear();
-      await ensureGeminiTabSynced(true);
+      if (!activeZeroDomMode) {
+        await ensureGeminiTabSynced(true);
+      }
       break;
     }
     case "RECYCLE_TAB":
       await lifecycle.recycleTab(cmd.mode);
-      // Async background pre-warm so standby tab stays ready on its target model (~0s cold start)
-      if (activeSelectedModel && client?.getState() !== "BUSY") {
+      // Async background pre-warm ONLY in Native Tab mode; in Zero-DOM mode the tab stays parked on about:blank (~0 MB RAM)
+      if (!activeZeroDomMode && activeSelectedModel && client?.getState() !== "BUSY") {
         setTimeout(() => {
           if (client?.getState() !== "BUSY") {
             void ensureGeminiTabSynced(false);
@@ -407,6 +420,10 @@ async function bootstrap(): Promise<void> {
       }
       if (ack.gemini_mode === "chat" || ack.gemini_mode === "task") {
         activeGeminiMode = ack.gemini_mode;
+      }
+      if (typeof ack.zero_dom_mode === "boolean") {
+        activeZeroDomMode = ack.zero_dom_mode;
+        lifecycle?.setZeroDomMode(ack.zero_dom_mode);
       }
       try {
         await applyProfileProxy(ack.proxy_url);
@@ -508,6 +525,10 @@ async function bootstrap(): Promise<void> {
         total_chars?: number;
         thinking_text?: string;
         thinking_sec?: number;
+        status_label?: string;
+        model?: string;
+        header?: string;
+        endpoint_url?: string;
       }) => {
         if (msg?.type === "CONTENT_KEEPALIVE") {
           if (typeof msg.diag === "string" && msg.diag.trim()) {
@@ -515,6 +536,13 @@ async function bootstrap(): Promise<void> {
           }
           client?.ensureConnected();
           void client?.emitHeartbeat();
+        } else if (
+          msg?.type === "LEARNED_MODEL_HEADER" &&
+          typeof msg.model === "string" &&
+          typeof msg.header === "string"
+        ) {
+          lastSyncDiag = `zero_dom_learned:${msg.model}`;
+          void lifecycle?.recordLearnedModelHeader(msg.model, msg.header, msg.endpoint_url);
         } else if (msg?.type === "STREAM_PROGRESS" && typeof msg.job_id === "string") {
           client?.sendStreamProgress(
             msg.job_id,
@@ -522,7 +550,8 @@ async function bootstrap(): Promise<void> {
             typeof msg.thinking_chars === "number" ? msg.thinking_chars : 0,
             typeof msg.total_chars === "number" ? msg.total_chars : 0,
             typeof msg.thinking_text === "string" ? msg.thinking_text.slice(0, 1200) : undefined,
-            typeof msg.thinking_sec === "number" ? msg.thinking_sec : undefined
+            typeof msg.thinking_sec === "number" ? msg.thinking_sec : undefined,
+            typeof msg.status_label === "string" ? msg.status_label.slice(0, 120) : undefined
           );
         }
         return false;

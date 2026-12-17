@@ -266,6 +266,8 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub safe_cmd_gate: bool,
     #[serde(default)]
+    pub zero_dom_mode: bool,
+    #[serde(default)]
     pub bg_processes: Vec<serde_json::Value>,
     #[serde(default)]
     pub load_balancing_mode: LoadBalancingMode,

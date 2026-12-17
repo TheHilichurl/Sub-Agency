@@ -108,6 +108,8 @@ pub enum DaemonToExtMessage {
         selected_model: Option<String>,
         #[serde(default)]
         gemini_mode: Option<String>,
+        #[serde(default)]
+        zero_dom_mode: Option<bool>,
     },
     #[serde(rename = "WAKE_TAB")]
     WakeTab { slot_id: String, target_url: String },
@@ -128,6 +130,8 @@ pub enum DaemonToExtMessage {
         selected_model: Option<String>,
         #[serde(default)]
         gemini_mode: Option<String>,
+        #[serde(default)]
+        zero_dom_mode: Option<bool>,
         #[serde(default)]
         crud_enabled: bool,
         #[serde(default)]
@@ -169,6 +173,8 @@ pub enum DaemonToExtMessage {
         model: String,
         #[serde(default)]
         gemini_mode: Option<String>,
+        #[serde(default)]
+        zero_dom_mode: Option<bool>,
     },
     #[serde(rename = "CLOSE_SETUP_WINDOW")]
     CloseSetupWindow { slot_id: String },

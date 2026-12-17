@@ -56,6 +56,14 @@ await Promise.all([
     target: "es2022",
   }),
   build({
+    entryPoints: ["src/background/zeroDomClient.ts"],
+    outfile: "dist/lib/zeroDomClient.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
+  build({
     entryPoints: ["src/shared/delimiter.ts"],
     outfile: "dist/lib/delimiter.mjs",
     bundle: true,

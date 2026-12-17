@@ -115,11 +115,23 @@ impl BrowserLauncher {
             "--hide-crash-restore-bubble".to_string(),
             "--disable-backgrounding-occluded-windows".to_string(),
             "--disable-renderer-backgrounding".to_string(),
+            "--disable-background-timer-throttling".to_string(),
+            "--disable-background-networking".to_string(),
+            "--disable-features=Translate,MediaRouter,OptimizationHints".to_string(),
         ];
+        if sys.zero_dom_mode {
+            // Eco RAM flags for Zero-DOM mode: eliminate ~110 MB GPU process & cap V8 heap bloat!
+            args.push("--disable-gpu".to_string());
+            args.push("--js-flags=--max-old-space-size=256".to_string());
+        }
         if sys.use_load_extension_flag {
             args.push(format!("--load-extension={}", extension_dir.display()));
         }
-        if let Some(url) = &slot.target_url {
+        if sys.zero_dom_mode {
+            // Start parked on about:blank (~0 MB Renderer RAM); Zero-DOM uses direct fetch()
+            // and opens Gemini only on-demand for binary media upload or fallback!
+            args.push("about:blank".to_string());
+        } else if let Some(url) = &slot.target_url {
             if !url.trim().is_empty() {
                 args.push(url.clone());
             }

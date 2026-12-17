@@ -146,6 +146,27 @@ function guessMimeType(filePath: string): string {
   return map[ext] ?? "text/plain";
 }
 
+export function isBinaryOrMediaPayload(item: ContextFilePayload): boolean {
+  if (
+    /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
+      item.path
+    )
+  ) {
+    return true;
+  }
+  const bytes = base64ToBytes(item.content_base64);
+  const probeLen = Math.min(bytes.length, 256);
+  for (let i = 0; i < probeLen; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+export function hasBinaryMediaPayloads(payloads?: ContextFilePayload[]): boolean {
+  if (!payloads || payloads.length === 0) return false;
+  return payloads.some(isBinaryOrMediaPayload);
+}
+
 export function attachContextFiles(
   adapter: WorkerDomAdapter,
   payloads: ContextFilePayload[],
@@ -162,25 +183,27 @@ export function attachContextFiles(
   }
 
   // Only browser-upload genuine binary/media files (images, PDF, Office, audio, video — max 3 per turn).
-  // Text/source files (.ts, .rs, .js, .md, .json, .lua, etc.) are already inlined cleanly by
-  // formatContextFilesForPrompt(): uploading them a second time wastes 2x tokens, adds upload latency,
-  // hits Gemini's 10-file limit, and enables Send prematurely before Quill syncs the prompt text!
-  const isMediaOrBinary = (item: ContextFilePayload): boolean => {
-    if (
-      /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
-        item.path
-      )
-    ) {
-      return true;
+  // Deduplicate by filename AND skip any file already mounted in Gemini's composer preview chips
+  // so retries NEVER double-attach 2 PDFs into 4 spinning placeholders!
+  const doc = adapter.getInputElement()?.ownerDocument ?? win.document;
+  const existingPreviewText = (
+    doc?.querySelector("input-area-v2, .input-area-container, uploader-file-preview, .file-preview-container")?.textContent ?? ""
+  ).toLowerCase();
+  const seenNames = new Set<string>();
+  const uploadCandidates: ContextFilePayload[] = [];
+  for (const item of payloads) {
+    if (!isBinaryOrMediaPayload(item)) continue;
+    const fileName = (item.path.split("/").pop() || item.path.replace(/\//g, "__")).trim();
+    const key = fileName.toLowerCase();
+    if (seenNames.has(key)) continue;
+    if (existingPreviewText && fileName.length >= 3 && existingPreviewText.includes(key)) {
+      seenNames.add(key);
+      continue;
     }
-    const bytes = base64ToBytes(item.content_base64);
-    const probeLen = Math.min(bytes.length, 256);
-    for (let i = 0; i < probeLen; i++) {
-      if (bytes[i] === 0) return true;
-    }
-    return false;
-  };
-  const uploadCandidates = payloads.filter(isMediaOrBinary).slice(0, 3);
+    seenNames.add(key);
+    uploadCandidates.push(item);
+    if (uploadCandidates.length >= 3) break;
+  }
   if (uploadCandidates.length === 0) {
     return { attachedCount: 0, method: "none" };
   }
@@ -238,31 +261,45 @@ export function attachContextFiles(
 }
 
 /**
- * Wait briefly for Gemini's upload UI to finish processing attached binary/media files
- * before submitting the prompt (prevents sending before images/PDFs finish uploading).
+ * Wait for Gemini's upload UI to finish processing attached binary/media files
+ * before submitting the prompt (supports up to 180s on slow networks for heavy PDFs/media).
+ * Reports live progress so VS Code displays "Uploading N file(s)… (Xs)" instead of hanging silently.
  */
 export async function waitForUploadReady(
   adapter: WorkerDomAdapter,
   attachedCount: number,
-  maxWaitMs = 4500
-): Promise<void> {
-  if (attachedCount <= 0) return;
-  const deadline = Date.now() + Math.min(maxWaitMs, 1200 + attachedCount * 900);
+  maxWaitMs = 180_000,
+  onProgress?: (label: string) => void
+): Promise<boolean> {
+  if (attachedCount <= 0) return true;
+  const startedAt = Date.now();
+  const deadline = startedAt + maxWaitMs;
+  let lastReportAt = 0;
+  onProgress?.(`Uploading ${attachedCount} file(s)…`);
   // Give Gemini's React/Angular upload handler an initial tick to mount progress spinners
-  await new Promise((r) => setTimeout(r, 350));
+  await new Promise((r) => setTimeout(r, 450));
   while (Date.now() < deadline) {
     adapter.tryDismissOnboardingOrConsentDialog?.();
-    const doc = adapter.getResponseContainer()?.ownerDocument;
-    const uploading = doc?.querySelector(
-      '[aria-label*="Uploading" i], [aria-label*="Đang tải lên" i], mat-progress-spinner, [role="progressbar"]'
+    const doc = adapter.getResponseContainer()?.ownerDocument ?? adapter.getInputElement()?.ownerDocument;
+    const composerRoot =
+      doc?.querySelector("input-area-v2, .input-area-container, form") ?? doc;
+    // NOTE: Before prompt text is typed, Gemini's Send button may still be disabled solely due
+    // to empty input — so upload completion is determined by upload progress indicators clearing!
+    const uploading = composerRoot?.querySelector(
+      '[aria-label*="Uploading" i], [aria-label*="Đang tải lên" i], [aria-label*="Loading" i], [aria-busy="true"], mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading-spinner, .upload-spinner'
     );
-    const btn = adapter.getSubmitButton();
-    const btnReady = !btn || !isButtonDisabled(btn);
-    if (!uploading && btnReady) {
-      return;
+    if (!uploading) {
+      return true;
     }
-    await new Promise((r) => setTimeout(r, 200));
+    const now = Date.now();
+    if (onProgress && now - lastReportAt >= 2_500) {
+      lastReportAt = now;
+      const sec = Math.max(1, Math.round((now - startedAt) / 1000));
+      onProgress(`Uploading ${attachedCount} file(s)… (${sec}s)`);
+    }
+    await new Promise((r) => setTimeout(r, 250));
   }
+  return false;
 }
 
 function isButtonDisabled(btn: HTMLButtonElement): boolean {
@@ -424,18 +461,27 @@ export async function injectAndSubmitPrompt(
   };
 
   if (submitBtn && !isButtonDisabled(submitBtn)) {
+    // Clear any stray menu backdrop that could swallow pointer clicks on the Send button
+    const strayBackdrop = submitBtn.ownerDocument?.querySelector<HTMLElement>(".cdk-overlay-backdrop");
+    if (strayBackdrop) {
+      try {
+        strayBackdrop.click();
+      } catch {
+        // ignore
+      }
+    }
     // Attempt 1: realistic pointer/mouse + click sequence
     triggerRealisticClick(submitBtn);
     const verify1 = Date.now() + 360;
     while (Date.now() < verify1) {
       if (promptSubmitted()) return;
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 90));
     }
 
     // Attempt 2: dismiss any late consent dialog, re-sync Angular form state & click refreshed submit button
     if (!promptSubmitted()) {
       if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 200));
       }
       input.dispatchEvent(new win.Event("input", { bubbles: true }));
       const retryBtn = adapter.getSubmitButton() ?? submitBtn;
@@ -446,7 +492,7 @@ export async function injectAndSubmitPrompt(
       const verify2 = Date.now() + 360;
       while (Date.now() < verify2) {
         if (promptSubmitted()) return;
-        await new Promise((r) => setTimeout(r, 15));
+        await new Promise((r) => setTimeout(r, 90));
       }
     }
 

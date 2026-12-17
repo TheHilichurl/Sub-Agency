@@ -309,6 +309,7 @@ impl NativeMessagingMultiplexer {
                     asset_diet_enabled: Some(sys.asset_diet_enabled),
                     selected_model: slot_model.clone(),
                     gemini_mode: Some(sys.gemini_session_mode.as_str().to_string()),
+                    zero_dom_mode: Some(sys.zero_dom_mode),
                 });
                 tracing::info!(
                     slot_id = %runtime.slot_id,
@@ -622,6 +623,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 target_url: payload.target_url,
                 selected_model: payload.selected_model,
                 gemini_mode: payload.gemini_mode,
+                zero_dom_mode: Some(payload.zero_dom_mode),
                 crud_enabled: payload.crud_enabled,
                 write_files: payload.write_files,
                 is_orchestrator: payload.is_orchestrator,
@@ -694,6 +696,9 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         let sid = slot_id.to_string();
         let mdl = model.to_string();
         let gmode = gemini_mode.map(str::to_string);
+        let zdom = self
+            .broker()
+            .map(|b| b.config_manager().get().system.zero_dom_mode);
         Box::pin(async move {
             self.send_to_slot(
                 &sid,
@@ -701,6 +706,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                     slot_id: sid.clone(),
                     model: mdl,
                     gemini_mode: gmode,
+                    zero_dom_mode: zdom,
                 },
             )
             .await

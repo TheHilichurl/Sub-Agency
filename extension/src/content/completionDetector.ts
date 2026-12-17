@@ -314,14 +314,20 @@ export async function waitForCompletion(
 
       if (data.kind === "start" || data.kind === "chunk") {
         netActive = true;
-        hasEverStreamed = true;
+        // Only mark hasEverStreamed once real payload bytes or text/thoughts arrive,
+        // so an unrelated 0-byte background POST NEVER suppresses the 8s/22s unsent-prompt failover!
+        if (netText.length > 0 || netThinkingChars > 0 || netBytes > 256) {
+          hasEverStreamed = true;
+        }
         if (!tryResolveFromNetTap(false)) {
           emitLiveStreamPreview(netText, netThinkingChars);
         }
       } else if (data.kind === "done") {
         netActive = false;
         netDone = true;
-        hasEverStreamed = true;
+        if (netText.length > 0 || netThinkingChars > 0 || netBytes > 256) {
+          hasEverStreamed = true;
+        }
         streamEndedAt = now;
         if (tryResolveFromNetTap(true)) return;
         // If stream finished with text that couldn't be parsed immediately (e.g. strict unit test),

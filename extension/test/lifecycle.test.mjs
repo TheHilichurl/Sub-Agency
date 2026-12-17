@@ -248,6 +248,7 @@ test("TabLifecycleController waits for slow-loading Gemini tab & DOM hydration b
       drive_refs: [],
       delimiter_nonce: "bbx_slow1",
       target_url: "https://gemini.google.com/app",
+      zero_dom_mode: false,
     });
 
     assert.equal(executeJobCalledWhileNotReady, false, "EXECUTE_JOB must NOT fire before page load & DOM hydration!");

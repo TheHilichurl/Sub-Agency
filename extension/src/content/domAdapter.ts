@@ -565,7 +565,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác)/i.test(
         meta
       );
     };
@@ -1434,6 +1434,11 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
+    // Ensure no lingering CDK menu backdrop blocks subsequent composer/Send clicks
+    if (this.doc.querySelector(".cdk-overlay-backdrop")) {
+      this.closeOpenMenuOverlays();
+    }
+
     const afterModel = this.getActiveModelName();
     diagParts.push(`after=${afterModel}`);
 
@@ -1505,8 +1510,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     const missing_anchors: string[] = [];
     for (const [key, ok] of Object.entries(checked_anchors)) {
-      // new_chat and submit_or_stop are advisory on fresh empty Gemini chats (Send mounts after text input)
-      if (!ok && key !== "new_chat" && key !== "submit_or_stop") {
+      // new_chat, submit_or_stop, and response_container are advisory on fresh empty Gemini 4 chats
+      // (Send mounts after text input; chat-history/main mounts after first message). Only `input` is mandatory!
+      if (!ok && key !== "new_chat" && key !== "submit_or_stop" && key !== "response_container") {
         missing_anchors.push(key);
       }
     }

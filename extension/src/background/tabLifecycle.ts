@@ -5,7 +5,10 @@ import {
   JobResultKind,
   RecycleMode,
 } from "../shared/protocol";
+import { buildWorkerPrompt } from "../shared/delimiter";
+import { formatContextFilesForPrompt, hasBinaryMediaPayloads } from "../content/injector";
 import { NativeClient } from "./nativeClient";
+import { ZeroDomClient } from "./zeroDomClient";
 
 export interface TabLike {
   id?: number;
@@ -57,12 +60,29 @@ function expectedOriginOf(targetUrl: string): string | undefined {
 export class TabLifecycleController {
   private workerTabId: number | null = null;
   private anchorTabId: number | null = null;
+  private zeroDomMode = true;
+  private readonly zeroDom: ZeroDomClient;
 
   constructor(
     private readonly client: NativeClient,
     private readonly tabs: TabsApiLike,
-    private readonly windows?: WindowsApiLike
-  ) {}
+    private readonly windows?: WindowsApiLike,
+    zeroDom?: ZeroDomClient
+  ) {
+    this.zeroDom = zeroDom ?? new ZeroDomClient();
+  }
+
+  public setZeroDomMode(enabled: boolean): void {
+    this.zeroDomMode = enabled;
+  }
+
+  public isZeroDomMode(): boolean {
+    return this.zeroDomMode;
+  }
+
+  public recordLearnedModelHeader(modelLabel: string, header: string, endpointUrl?: string): Promise<void> {
+    return this.zeroDom.recordLearnedModelHeader(modelLabel, header, endpointUrl);
+  }
 
   public getWorkerTabId(): number | null {
     return this.workerTabId;
@@ -102,7 +122,7 @@ export class TabLifecycleController {
   public async waitForTabComplete(
     tabId: number,
     expectedOrigin?: string,
-    timeoutMs = 120_000,
+    timeoutMs = 180_000,
     jobIdForStatus?: string | null
   ): Promise<void> {
     const matchesUrl = (url?: string): boolean => {
@@ -281,7 +301,7 @@ export class TabLifecycleController {
 
       if (this.workerTabId !== null) {
         await this.closeDuplicateWorkerTabs(this.workerTabId, origin);
-        await this.waitForTabComplete(this.workerTabId, origin, 120_000, preserveBusyJobId);
+        await this.waitForTabComplete(this.workerTabId, origin, 180_000, preserveBusyJobId);
 
         const loaded = await this.tabs.get(this.workerTabId);
         // Clean up any anchor blank tab & bring conversation window to normal visible state
@@ -317,8 +337,8 @@ export class TabLifecycleController {
           return;
         }
 
-        // Wait for SPA (Angular/React composer) hydration (up to 60s on slow networks)
-        const hydrated = await this.waitForDomHydration(60_000, preserveBusyJobId);
+        // Wait for SPA (Angular/React composer) hydration (up to 180s on slow networks)
+        const hydrated = await this.waitForDomHydration(180_000, preserveBusyJobId);
 
         if (preserveBusyJobId) {
           this.client.setState("BUSY", preserveBusyJobId);
@@ -442,11 +462,22 @@ export class TabLifecycleController {
 
   public async hibernateTab(): Promise<void> {
     if (this.workerTabId !== null) {
+      const oldTabId = this.workerTabId;
       try {
-        // Strictly keep ONLY 1 tab per profile: park on about:blank (frees Gemini SPA V8 heap)
-        // WITHOUT spawning a 2nd anchor tab!
-        await this.tabs.update(this.workerTabId, { url: "about:blank" });
-        await this.closeDuplicateWorkerTabs(this.workerTabId, "https://gemini.google.com");
+        // Strictly keep ONLY 1 tab per profile AND destroy the old Gemini renderer process
+        // (tabs.update to about:blank retains ~350 MB in Chrome BFCache; create+remove frees it immediately!)
+        if (this.tabs.remove) {
+          const blank = await this.tabs.create({ url: "about:blank", active: false });
+          this.workerTabId = blank.id ?? null;
+          if (this.workerTabId !== null && this.workerTabId !== oldTabId) {
+            await this.tabs.remove(oldTabId);
+          }
+        } else {
+          await this.tabs.update(oldTabId, { url: "about:blank" });
+        }
+        if (this.workerTabId !== null) {
+          await this.closeDuplicateWorkerTabs(this.workerTabId, "https://gemini.google.com");
+        }
       } catch {
         this.workerTabId = null;
       }
@@ -464,8 +495,34 @@ export class TabLifecycleController {
   }
 
   public async recycleTab(mode: RecycleMode): Promise<void> {
-    if (this.workerTabId === null) return;
+    this.zeroDom.clearConversation();
+    if (this.workerTabId === null) {
+      this.client.setState("IDLE", null);
+      await this.client.emitHeartbeat();
+      return;
+    }
     this.client.setState("RECYCLING", null);
+    if (this.zeroDomMode) {
+      // Eco RAM: destroy the old Gemini renderer tab (bypassing Chrome's ~350 MB BFCache)
+      // while keeping 1 tiny about:blank anchor tab (~15 MB) so the profile window stays alive!
+      const oldTabId = this.workerTabId;
+      try {
+        if (this.tabs.remove) {
+          const blank = await this.tabs.create({ url: "about:blank", active: false });
+          this.workerTabId = blank.id ?? null;
+          if (this.workerTabId !== null && this.workerTabId !== oldTabId) {
+            await this.tabs.remove(oldTabId);
+          }
+        } else {
+          await this.tabs.update(oldTabId, { url: "about:blank" });
+        }
+      } catch {
+        this.workerTabId = null;
+      }
+      this.client.setState("IDLE", null);
+      await this.client.emitHeartbeat();
+      return;
+    }
     if (mode === "reload") {
       await this.tabs.reload(this.workerTabId);
       await this.waitForTabComplete(this.workerTabId);
@@ -521,6 +578,80 @@ export class TabLifecycleController {
 
   public async dispatchJob(cmd: DispatchJobCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
+    this.zeroDom.clearConversation(cmd.job_id);
+
+    // Zero-DOM Fast Lane: execute directly via authenticated Chrome fetch() with ~0 MB Renderer RAM!
+    // Automatically skips to hidden Native Tab whenever binary/media upload (PDF/images/video) is needed,
+    // Task mode is selected, or model header isn't learned yet — and ALWAYS falls back to Native Tab on any error!
+    const useZeroDom =
+      (cmd.zero_dom_mode ?? this.zeroDomMode) &&
+      cmd.gemini_mode !== "task" &&
+      !hasBinaryMediaPayloads(cmd.context_payloads);
+
+    if (useZeroDom && (await this.zeroDom.canHandleModel(cmd.selected_model))) {
+      const contextBlock = formatContextFilesForPrompt(cmd.context_payloads ?? []);
+      const fullInstruction = contextBlock
+        ? `${contextBlock}${cmd.instruction_text ?? ""}`
+        : cmd.instruction_text ?? "";
+      const wrappedPrompt = buildWorkerPrompt(
+        cmd.job_id,
+        cmd.delimiter_nonce,
+        fullInstruction,
+        {
+          crudEnabled: cmd.crud_enabled,
+          writeFiles: cmd.write_files,
+          isOrchestrator: cmd.is_orchestrator,
+          availableSubWorkers: cmd.available_sub_workers,
+        }
+      );
+      const zRes = await this.zeroDom.executePrompt({
+        jobId: cmd.job_id,
+        promptText: wrappedPrompt,
+        delimiterNonce: cmd.delimiter_nonce,
+        requestedModel: cmd.selected_model,
+        timeoutMs: 180_000,
+        onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
+        onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
+          this.client.sendStreamProgress(
+            cmd.job_id,
+            preview,
+            thinkingChars,
+            totalChars,
+            thinkingText,
+            thinkingSec
+          );
+        },
+      });
+      if (zRes.ok) {
+        await this.client.sendJobResult(
+          cmd.job_id,
+          zRes.artifact,
+          zRes.summary,
+          zRes.checksum_sha256,
+          zRes.result_kind
+        );
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
+        return;
+      }
+      if (!zRes.fallbackToTab) {
+        this.client.send({
+          type: "JOB_RESULT",
+          slot_id: cmd.slot_id,
+          job_id: cmd.job_id,
+          status: "error",
+          output_path: null,
+          summary_path: null,
+          checksum_sha256: null,
+          error_code: zRes.error_code,
+        });
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
+        return;
+      }
+      this.client.sendLoadingStatus(cmd.job_id, "Loading Gemini tab (fallback)…");
+    }
+
     const targetOrigin = expectedOriginOf(cmd.target_url);
     if (this.workerTabId === null) {
       await this.wakeTab(cmd.target_url, cmd.job_id);
@@ -533,10 +664,10 @@ export class TabLifecycleController {
         if (!targetOrigin || !curUrl.startsWith(targetOrigin)) {
           this.client.sendLoadingStatus(cmd.job_id, "Loading Gemini page…");
           await this.tabs.update(this.workerTabId, { url: cmd.target_url, active: true });
-          await this.waitForTabComplete(this.workerTabId, targetOrigin, 120_000, cmd.job_id);
+          await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
         } else if (curTab.status !== "complete") {
           // Slow network: tab is STILL spinning on gemini.google.com — wait cleanly instead of failing!
-          await this.waitForTabComplete(this.workerTabId, targetOrigin, 120_000, cmd.job_id);
+          await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
         } else if (/\/app\/[a-zA-Z0-9_-]{4,}/.test(curUrl)) {
           await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" }).catch(() => {});
           await new Promise((r) => setTimeout(r, 250));
@@ -562,8 +693,8 @@ export class TabLifecycleController {
     // Guarantee MAIN-world Zero-Render NetTap is installed even on pre-existing Chrome tabs
     void this.ensureMainWorldNetTap(this.workerTabId);
 
-    // Strict Readiness Gate: NEVER inject/send prompt data until Gemini's composer UI is genuinely mounted!
-    const ready = await this.waitForDomHydration(90_000, cmd.job_id);
+    // Strict Readiness Gate: NEVER inject/send prompt data until Gemini's composer UI is genuinely mounted (up to 180s)!
+    const ready = await this.waitForDomHydration(180_000, cmd.job_id);
     if (!ready) {
       this.client.setState("HIBERNATED", null);
       this.client.send({
@@ -571,7 +702,7 @@ export class TabLifecycleController {
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
         reason: "DOM_ERROR",
-        detail: "Timed out waiting for Gemini page & composer UI to finish loading (slow network)",
+        detail: "SLOW_NETWORK_LOAD: Timed out (180s) waiting for Gemini page & composer UI to finish loading",
       });
       return;
     }
@@ -663,6 +794,52 @@ export class TabLifecycleController {
 
   public async sendFollowupPrompt(cmd: FollowupPromptCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
+    if (this.zeroDom.hasConversation(cmd.job_id) && !hasBinaryMediaPayloads(cmd.context_payloads)) {
+      const zRes = await this.zeroDom.executePrompt({
+        jobId: cmd.job_id,
+        promptText: cmd.prompt_text,
+        delimiterNonce: cmd.delimiter_nonce,
+        timeoutMs: 180_000,
+        onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
+        onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
+          this.client.sendStreamProgress(
+            cmd.job_id,
+            preview,
+            thinkingChars,
+            totalChars,
+            thinkingText,
+            thinkingSec
+          );
+        },
+      });
+      if (zRes.ok) {
+        await this.client.sendJobResult(
+          cmd.job_id,
+          zRes.artifact,
+          zRes.summary,
+          zRes.checksum_sha256,
+          zRes.result_kind
+        );
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
+        return;
+      }
+      if (!zRes.fallbackToTab || this.workerTabId === null) {
+        this.client.send({
+          type: "JOB_RESULT",
+          slot_id: cmd.slot_id,
+          job_id: cmd.job_id,
+          status: "error",
+          output_path: null,
+          summary_path: null,
+          checksum_sha256: null,
+          error_code: zRes.error_code,
+        });
+        this.client.setState("IDLE", null);
+        void this.client.emitHeartbeat();
+        return;
+      }
+    }
     if (this.workerTabId === null) {
       this.client.setState("HIBERNATED", null);
       this.client.send({

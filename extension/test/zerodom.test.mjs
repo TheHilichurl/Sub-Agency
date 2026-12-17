@@ -1,0 +1,204 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  ZeroDomClient,
+  extractSessionTokensFromHtml,
+  normalizeModelKey,
+} from "../dist/lib/zeroDomClient.mjs";
+import { NativeClient } from "../dist/lib/nativeClient.mjs";
+import { TabLifecycleController } from "../dist/lib/tabLifecycle.mjs";
+
+test("extractSessionTokensFromHtml parses SNlM0e, cfb2h, FdrFJe and rejects login HTML", () => {
+  const html = `<html><script>window.WIZ_global_data = {"SNlM0e":"AJ_test_token_123","cfb2h":"boq_bard_2026","FdrFJe":"-99887766"};</script>${" ".repeat(220)}</html>`;
+  const tok = extractSessionTokensFromHtml(html);
+  assert.ok(tok);
+  assert.equal(tok.at, "AJ_test_token_123");
+  assert.equal(tok.bl, "boq_bard_2026");
+  assert.equal(tok.fsid, "-99887766");
+  assert.equal(extractSessionTokensFromHtml("<html>Sign in to Google</html>"), null);
+  assert.equal(normalizeModelKey("4 Hydrogen (High)"), "4_hydrogen_high");
+  assert.equal(normalizeModelKey("Neon Cao (High)"), "4_neon_high");
+  assert.equal(normalizeModelKey("Tự động"), "auto");
+});
+
+test("ZeroDomClient streams wrb.fr response, preserves [cid,rid,rcid] across turns, and falls back on HTTP 500", async () => {
+  const seenBodies = [];
+  const fakeFetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_LIVE_99","cfb2h":"bl_test","FdrFJe":"12345"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    seenBodies.push(String(init?.body ?? ""));
+    const turnNum = seenBodies.length;
+    const replyText =
+      turnNum === 1
+        ? '<blindbox_out job_id="job_z1" nonce="bbx_z1">Turn 1 Zero-DOM reply!</blindbox_out><blindbox_summary nonce="bbx_z1">- ok1</blindbox_summary>'
+        : '<blindbox_out job_id="job_z1" nonce="bbx_z2">Turn 2 continuation reply!</blindbox_out><blindbox_summary nonce="bbx_z2">- ok2</blindbox_summary>';
+    const inner = JSON.stringify([
+      null,
+      ["c_conv_abc", `r_resp_${turnNum}`],
+      null,
+      null,
+      [[`rc_choice_${turnNum}`, [replyText]]],
+    ]);
+    const bodyText =
+      ")]}'\n\n120\n" +
+      JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) +
+      "\n";
+    return new Response(bodyText, { status: 200 });
+  };
+
+  const zc = new ZeroDomClient(fakeFetch);
+  await zc.recordLearnedModelHeader("4 Hydrogen (High)", '[1,null,null,null,"hydro_hash"]');
+
+  const r1 = await zc.executePrompt({
+    jobId: "job_z1",
+    promptText: "Hello turn 1",
+    delimiterNonce: "bbx_z1",
+    requestedModel: "4 Hydrogen (High)",
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.artifact, "Turn 1 Zero-DOM reply!");
+  assert.deepEqual(r1.conversationCtx, ["c_conv_abc", "r_resp_1", "rc_choice_1"]);
+  assert.equal(zc.hasConversation("job_z1"), true);
+
+  // Turn 2 must automatically carry ["c_conv_abc", "r_resp_1", "rc_choice_1"] in f.req!
+  const r2 = await zc.executePrompt({
+    jobId: "job_z1",
+    promptText: "Followup turn 2",
+    delimiterNonce: "bbx_z2",
+    requestedModel: "4 Hydrogen (High)",
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.artifact, "Turn 2 continuation reply!");
+  assert.ok(seenBodies[1].includes("c_conv_abc"), "Expected Turn 2 f.req to preserve conversationId");
+  assert.ok(seenBodies[1].includes("rc_choice_1"), "Expected Turn 2 f.req to preserve choiceId");
+
+  // Unlearned model must cleanly request Native Tab fallback (never silently run wrong model!)
+  const rUnlearned = await zc.executePrompt({
+    jobId: "job_z2",
+    promptText: "Use carbon",
+    delimiterNonce: "bbx_z3",
+    requestedModel: "4 Carbon",
+  });
+  assert.equal(rUnlearned.ok, false);
+  assert.equal(rUnlearned.fallbackToTab, true);
+});
+
+test("TabLifecycleController uses Zero-DOM for text jobs (0 tabs opened) and auto-falls back to hidden tab for PDF uploads", async () => {
+  const sent = [];
+  let msgCb = null;
+  const client = new NativeClient({
+    profileDir: "Profile Eco",
+    connectNative: () => ({
+      postMessage(m) {
+        sent.push(m);
+      },
+      disconnect() {},
+      onMessage: { addListener(cb) { msgCb = cb; } },
+      onDisconnect: { addListener() {} },
+    }),
+    onCommand: async () => {},
+  });
+  client.start();
+  try {
+    msgCb({
+      type: "REGISTER_ACK",
+      slot_id: "slot_eco_01",
+      role: "coder",
+      proxy_url: null,
+      target_url: "https://gemini.google.com/app",
+      heartbeat_interval_sec: 60,
+      zero_dom_mode: true,
+    });
+
+    let tabsCreated = 0;
+    let tabExecCalls = 0;
+    const fakeTabs = {
+      async get(id) {
+        return { id, url: "https://gemini.google.com/app", status: "complete", active: true };
+      },
+      async create(props) {
+        tabsCreated++;
+        return { id: 700 + tabsCreated, url: props.url, status: "complete", active: true };
+      },
+      async update(id, props) {
+        return { id, url: props.url ?? "https://gemini.google.com/app", status: "complete", active: true };
+      },
+      async reload() {},
+      async discard() {},
+      async sendMessage(_id, msg) {
+        if (msg?.type === "CHECK_DOM_HEALTH") return { ok: true, missing_anchors: [], checked_anchors: {} };
+        if (msg?.type === "EXECUTE_JOB") {
+          tabExecCalls++;
+          return { ok: true, artifact: "PDF analyzed via hidden tab!", summary: "- pdf", checksum_sha256: "pdf123" };
+        }
+        return { ok: true };
+      },
+      onUpdated: { addListener() {}, removeListener() {} },
+    };
+
+    const fakeFetch = async (url) => {
+      if (String(url).endsWith("/app")) {
+        return new Response(
+          `<html><script>{"SNlM0e":"AT_ECO","cfb2h":"bl_eco","FdrFJe":"11"}</script>${" ".repeat(220)}</html>`,
+          { status: 200 }
+        );
+      }
+      const inner = JSON.stringify([
+        null,
+        ["c_eco", "r_eco"],
+        null,
+        null,
+        [["rc_eco", ['<blindbox_out job_id="job_txt" nonce="bbx_t1">Zero-DOM instant!</blindbox_out><blindbox_summary nonce="bbx_t1">- fast</blindbox_summary>']]],
+      ]);
+      return new Response(")]}'\n\n120\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n", { status: 200 });
+    };
+
+    const zc = new ZeroDomClient(fakeFetch);
+    const controller = new TabLifecycleController(client, fakeTabs, undefined, zc);
+    controller.setZeroDomMode(true);
+
+    // 1. Pure text job -> executes via Zero-DOM with ZERO tabs created!
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_eco_01",
+      job_id: "job_txt",
+      instruction_path: "instruction.md",
+      instruction_text: "Hello",
+      context_files: [],
+      context_payloads: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_t1",
+      target_url: "https://gemini.google.com/app",
+      selected_model: "Auto",
+      zero_dom_mode: true,
+    });
+    assert.equal(tabsCreated, 0, "Zero-DOM text job should open 0 Chrome tabs!");
+    assert.equal(tabExecCalls, 0);
+    assert.ok(sent.some((m) => m.type === "JOB_RESULT" && m.job_id === "job_txt" && m.artifact_text === "Zero-DOM instant!"));
+
+    // 2. Job with PDF attachment -> MUST automatically route to hidden Native Tab!
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_eco_01",
+      job_id: "job_pdf",
+      instruction_path: "instruction.md",
+      instruction_text: "Summarize PDF",
+      context_files: ["Bai 2.pdf"],
+      context_payloads: [{ path: "Bai 2.pdf", content_base64: Buffer.from("%PDF-1.4\0binary").toString("base64") }],
+      drive_refs: [],
+      delimiter_nonce: "bbx_p1",
+      target_url: "https://gemini.google.com/app",
+      selected_model: "Auto",
+      zero_dom_mode: true,
+    });
+    assert.equal(tabExecCalls, 1, "PDF upload job must route to hidden Native Tab!");
+    assert.ok(sent.some((m) => m.type === "JOB_RESULT" && m.job_id === "job_pdf" && m.artifact_text === "PDF analyzed via hidden tab!"));
+  } finally {
+    client.stop();
+  }
+});
