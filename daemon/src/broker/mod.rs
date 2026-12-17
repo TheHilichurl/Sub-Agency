@@ -241,6 +241,9 @@ struct QueuedJobMeta {
     recovery_nudged: bool,
     tool_checkpoints: Vec<String>,
     tool_checkpoint_count: u32,
+    queried_paths: HashSet<String>,
+    large_data_files: Vec<String>,
+    completion_audit_nudged: bool,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
@@ -392,10 +395,14 @@ impl Broker {
             }
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
+            let default_limit = self.config.get().system.default_slot_quota_limit;
             if let Ok(saved_v2) = serde_json::from_str::<HashMap<String, PersistedSlotStats>>(&raw) {
                 let mut guard = self.state.lock().await;
-                for (sid, st) in saved_v2 {
+                for (sid, mut st) in saved_v2 {
                     if let Some(slot) = guard.slots.get_mut(&sid) {
+                        if let Some(ref mut q) = st.quota {
+                            normalize_persisted_quota(q, default_limit);
+                        }
                         if st.quota.is_some() {
                             slot.quota = st.quota;
                         }
@@ -403,13 +410,16 @@ impl Broker {
                         slot.last_dispatched_at = st.last_dispatched_at;
                     }
                 }
+                self.persist_quota_snapshot(&guard.slots);
             } else if let Ok(saved) = serde_json::from_str::<HashMap<String, QuotaInfo>>(&raw) {
                 let mut guard = self.state.lock().await;
-                for (sid, q) in saved {
+                for (sid, mut q) in saved {
                     if let Some(slot) = guard.slots.get_mut(&sid) {
+                        normalize_persisted_quota(&mut q, default_limit);
                         slot.quota = Some(q);
                     }
                 }
+                self.persist_quota_snapshot(&guard.slots);
             }
         }
     }
@@ -1018,16 +1028,19 @@ impl Broker {
                     prefix_blocks.push_str("\n\n");
                 }
             }
+            let prune_repo_ctx = crud::should_prune_repo_map_for_targets(&raw_target_files.read_only);
             if is_fresh_session_turn && (spec.is_orchestrator || session_key_clean.is_some()) {
-                let mem = crud::load_project_memory_context(&canon_ws);
-                if !mem.is_empty() {
-                    prefix_blocks.push_str(&mem);
-                }
-                // X2: Inject compact mtime-cached Semantic Repo Map on Turn 0 so Lead/Agent knows
-                // where symbols live without burning Turn 1 grep calls!
-                let repo_map = crud::build_semantic_repo_map(&canon_ws, 14, 3000);
-                if !repo_map.is_empty() {
-                    prefix_blocks.push_str(&repo_map);
+                if !prune_repo_ctx {
+                    let mem = crud::load_project_memory_context(&canon_ws);
+                    if !mem.is_empty() {
+                        prefix_blocks.push_str(&mem);
+                    }
+                    // X2: Inject compact mtime-cached Semantic Repo Map on Turn 0 so Lead/Agent knows
+                    // where symbols live without burning Turn 1 grep calls!
+                    let repo_map = crud::build_semantic_repo_map(&canon_ws, 14, 3000);
+                    if !repo_map.is_empty() {
+                        prefix_blocks.push_str(&repo_map);
+                    }
                 }
                 let mcp_names = crate::mcp_client::list_configured_server_names(&canon_ws);
                 if !mcp_names.is_empty() {
@@ -1044,6 +1057,30 @@ impl Broker {
                     }
                 }
             }
+            // v1.2.0 Antigravity Dynamic Behavioral Playbook (task-matched engineering loop + learned lessons)
+            let playbook_block = crud::select_antigravity_playbooks(
+                &canon_ws,
+                &task.instruction,
+                &raw_target_files.read_only,
+            );
+            if !playbook_block.is_empty() {
+                prefix_blocks.push_str(&playbook_block);
+            }
+            // Track large data files (> 200 KB JSON/CSV) for v1.2.0 Completion Audit
+            let large_data_files: Vec<String> = raw_target_files
+                .read_only
+                .iter()
+                .filter(|rel| {
+                    let low = rel.to_ascii_lowercase();
+                    if !(low.ends_with(".json") || low.ends_with(".csv")) {
+                        return false;
+                    }
+                    std::fs::metadata(canon_ws.join(rel))
+                        .map(|m| m.len() >= 200 * 1024)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
             // P2 Zero-Turn Context Bundle: pre-inject cached outlines for large read_files (> 8 KB)
             // right into Turn 1 of both Lead & Sub-Workers so they skip <file_outline> Turn 1 completely!
             if !raw_target_files.read_only.is_empty() {
@@ -1152,6 +1189,9 @@ impl Broker {
                         recovery_nudged: false,
                         tool_checkpoints: Vec::new(),
                         tool_checkpoint_count: 0,
+                        queried_paths: HashSet::new(),
+                        large_data_files,
+                        completion_audit_nudged: false,
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -1583,8 +1623,9 @@ impl Broker {
                 return ready;
             }
             let mut need = max_count.saturating_sub(ready);
-            // Sort candidates: HIBERNATED (already-running Chrome) before OFFLINE, highest remaining quota first!
-            let mut candidate_ids: Vec<(String, u8, i32)> = guard
+            // v1.2.0 Fair Demand Wake: sort by quota band (10%) desc, then Hibernated before Offline,
+            // then least-recently-dispatched first so Offline high-quota profiles wake fairly instead of starving!
+            let mut candidate_ids: Vec<(String, i32, u8, Option<chrono::DateTime<Utc>>, i32)> = guard
                 .slots
                 .values()
                 .filter(|s| s.enabled && matches!(s.state, SlotState::Hibernated | SlotState::Offline))
@@ -1596,11 +1637,17 @@ impl Broker {
                         .and_then(|q| q.remaining_percent)
                         .unwrap_or(50.0)
                         .round() as i32;
-                    (s.slot_id.clone(), tier, pct)
+                    let band = pct / 10;
+                    (s.slot_id.clone(), band, tier, s.last_dispatched_at, pct)
                 })
                 .collect();
-            candidate_ids.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
-            for (sid, _, _) in candidate_ids {
+            candidate_ids.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| b.4.cmp(&a.4))
+            });
+            for (sid, _, _, _, _) in candidate_ids {
                 if need == 0 {
                     break;
                 }
@@ -2730,10 +2777,19 @@ impl Broker {
                 || artifact_str.contains("<write_artifact")
                 || artifact_str.contains("<pool_status")
                 || artifact_str.contains("<spawn_worker")
+                || artifact_str.contains("<query_data")
+                || artifact_str.contains("<syntax_check")
+                || artifact_str.contains("<audit_file")
+                || artifact_str.contains("<run_script")
+                || artifact_str.contains("<system_info")
+                || artifact_str.contains("<process_list")
+                || artifact_str.contains("<read_playbooks")
+                || artifact_str.contains("<save_playbook")
             {
                 "request"
             } else if artifact_str.contains("<file_write path=")
                 || artifact_str.contains("<file_patch path=")
+                || artifact_str.contains("<replace_lines ")
                 || artifact_str.contains("<file_delete path=")
                 || artifact_str.contains("<file_rename from=")
             {
@@ -2905,6 +2961,7 @@ impl Broker {
                             let mut combined_ops_note = String::new();
                             let has_inline_file_ops = artifact_str.contains("<file_write path=")
                                 || artifact_str.contains("<file_patch path=")
+                                || artifact_str.contains("<replace_lines ")
                                 || artifact_str.contains("<file_delete path=")
                                 || artifact_str.contains("<file_rename from=");
                             if has_inline_file_ops && meta.apply_mode == ApplyMode::Auto {
@@ -2992,6 +3049,55 @@ impl Broker {
                             } else {
                                 HashMap::new()
                             };
+                            // Track explored files for v1.2.0 Completion Audit
+                            {
+                                let mut touched_queries: Vec<String> = Vec::new();
+                                for r in &reqs {
+                                    match r {
+                                        crud::WorkerContextRequest::QueryData { path, .. }
+                                        | crud::WorkerContextRequest::ReadFile { path, .. }
+                                        | crud::WorkerContextRequest::FileOutline { path }
+                                        | crud::WorkerContextRequest::AuditFile { path, .. }
+                                        | crud::WorkerContextRequest::SyntaxCheck { path } => {
+                                            touched_queries.push(path.trim().replace('\\', "/"));
+                                        }
+                                        crud::WorkerContextRequest::GrepSearch { path: Some(p), .. } => {
+                                            touched_queries.push(p.trim().replace('\\', "/"));
+                                        }
+                                        crud::WorkerContextRequest::RunScript { code, .. } => {
+                                            for df in &meta.large_data_files {
+                                                let base = std::path::Path::new(df)
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or(df);
+                                                if code.contains(df) || code.contains(base) {
+                                                    touched_queries.push(df.clone());
+                                                }
+                                            }
+                                        }
+                                        crud::WorkerContextRequest::RunCmd { cmd, .. } => {
+                                            for df in &meta.large_data_files {
+                                                let base = std::path::Path::new(df)
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or(df);
+                                                if cmd.contains(df) || cmd.contains(base) {
+                                                    touched_queries.push(df.clone());
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if !touched_queries.is_empty() {
+                                    let mut guard = self.state.lock().await;
+                                    if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                        for tq in touched_queries {
+                                            m.queried_paths.insert(tq);
+                                        }
+                                    }
+                                }
+                            }
                             let fulfilled = crud::fulfill_worker_requests_with_cache(
                                 &meta.workspace_root,
                                 &reqs,
@@ -3366,6 +3472,18 @@ impl Broker {
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
+                            // v1.2.0 Discovery-to-Implementation Transition Guard:
+                            // Keeps agent crisp like Antigravity (1-2 discovery turns -> batched edits),
+                            // preventing runaway 8-10 turn exploratory script loops!
+                            if next_turn >= 3
+                                && meta.sub_applied_files.is_empty()
+                                && !meta.write_patterns.is_empty()
+                                && !meta.is_orchestrator
+                            {
+                                context_block.push_str(&format!(
+                                    "\n[MANDATORY PHASE TRANSITION — Turn {next_turn}]: Discovery budget reached. Do NOT call any more <run_script> or exploratory reads! On your VERY NEXT reply, emit your complete batched code & UI upgrades onto disk via <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (using <file_patch> or <replace_lines>) + <blindbox_summary nonce=\"{next_nonce}\">. You may optionally append <blindbox_request><syntax_check path=\"...\" /><audit_file path=\"...\" /></blindbox_request> in the SAME turn.\n"
+                                ));
+                            }
                             // v1.1.3 Stateful Failover Checkpoint: store bounded tool output from this turn
                             // so if this slot fails on Turn 2+, the replacement profile inherits these tool results
                             // directly instead of re-reading all files from Turn 0!
@@ -3567,6 +3685,16 @@ impl Broker {
                             };
 
                             let mut verify_failure_report: Option<(String, String)> = None;
+                            // v1.2.0 Built-in zero-dependency syntax check (<2ms: Luau/Lua, JSON, CSS, HTML)
+                            if sys_cfg.auto_verify_edits && !applied_badges.is_empty() {
+                                if let Some(builtin_fail) = crud::run_builtin_syntax_verify(
+                                    &meta.workspace_root,
+                                    &applied_badges,
+                                ) {
+                                    verify_failure_report = Some(builtin_fail);
+                                }
+                            }
+                            if verify_failure_report.is_none() {
                             if let Some((ref vcmd, _is_explicit)) = effective_vcmd {
                                 let _ = self.events_tx.send(BrokerEvent::JobProgress {
                                     job_id: job_id.to_string(),
@@ -3594,6 +3722,154 @@ impl Broker {
                                             &meta.workspace_root,
                                             &format!("Verified command `{vcmd}` passes after auto-repair."),
                                         );
+                                        let _ = crud::record_learned_playbook(
+                                            &meta.workspace_root,
+                                            "debug",
+                                            "Auto-Verify Repair",
+                                            &format!("Always verify with `{vcmd}` after modifying code."),
+                                        );
+                                    }
+                                }
+                            }
+                            }
+
+                            // v1.2.0 Antigravity Completion Audit Gate (max 1 automatic self-critique nudge):
+                            // Prevents shallow Turn-1 exits when user explicitly provided a large data file
+                            // (e.g. data.json) that was NEVER queried, OR requested a full UI redesign while
+                            // leaving legacy hardcoded colors untouched across a large file!
+                            if verify_failure_report.is_none()
+                                && !meta.completion_audit_nudged
+                                && meta.tool_turns < sys_cfg.max_worker_tool_turns.saturating_sub(1)
+                            {
+                                let unqueried_data: Vec<String> = meta
+                                    .large_data_files
+                                    .iter()
+                                    .filter(|df| !meta.queried_paths.contains(*df))
+                                    .cloned()
+                                    .collect();
+                                let low_req = meta.original_request_short.to_ascii_lowercase();
+                                let asked_ui_redesign = low_req.contains("giao diện")
+                                    || low_req.contains("giao dien")
+                                    || low_req.contains("theme")
+                                    || low_req.contains("neon")
+                                    || low_req.contains("purple")
+                                    || low_req.contains("redesign")
+                                    || low_req.contains("ui");
+                                let mut leftover_ui_notes: Vec<String> = Vec::new();
+                                if asked_ui_redesign {
+                                    for b in &applied_badges {
+                                        let rel = b
+                                            .trim_start_matches(|c: char| matches!(c, '+' | '~' | 'P' | 'R' | '-' | ' '))
+                                            .trim()
+                                            .replace('\\', "/");
+                                        if !rel.is_empty() {
+                                            let rem = crud::count_legacy_slate_colors_in_file(
+                                                &meta.workspace_root,
+                                                &rel,
+                                            );
+                                            if rem >= 4 {
+                                                leftover_ui_notes.push(format!(
+                                                    "`{rel}` still has {rem} legacy slate-blue `Color3.fromRGB(...)` occurrences"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                let should_audit_nudge = !unqueried_data.is_empty()
+                                    || (!leftover_ui_notes.is_empty() && meta.tool_turns == 0);
+                                if should_audit_nudge {
+                                    let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+                                    let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+                                    let mut reasons = Vec::new();
+                                    if !unqueried_data.is_empty() {
+                                        reasons.push(format!(
+                                            "- You have NOT queried the large data file(s) [{}] yet! Use <query_data path=\"{}\" mode=\"json_search\" query=\"...\" /> or <run_script lang=\"node\"> to inspect its real modules/remotes/APIs and build concrete useful features from it.",
+                                            unqueried_data.join(", "),
+                                            unqueried_data[0]
+                                        ));
+                                    }
+                                    if !leftover_ui_notes.is_empty() {
+                                        reasons.push(format!(
+                                            "- Incomplete UI redesign: {}. Scan the remaining lines with <grep_search> / <audit_file> and upgrade ALL panels, buttons, inputs, tabs, and polish (gradients/strokes/hover) cleanly.",
+                                            leftover_ui_notes.join("; ")
+                                        ));
+                                    }
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: job_id.to_string(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "tool_activity".into(),
+                                        detail: serde_json::json!({
+                                            "role": meta.role_badge,
+                                            "is_subworker": !meta.is_orchestrator && meta.session_key.is_none(),
+                                            "turn": meta.tool_turns + 1,
+                                            "items": [{
+                                                "kind": "verify",
+                                                "label": "Self-auditing coverage & data exploration"
+                                            }],
+                                        })
+                                        .to_string(),
+                                    });
+                                    let audit_prompt = format!(
+                                        "[ANTIGRAVITY SELF-AUDIT CHECKPOINT — DO NOT STOP SHALLOW]\n\
+                                         Your first edit ({}) succeeded, but a quick quality audit flagged missing depth:\n{}\n\
+                                         Please perform the missing discovery now via <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (or apply the full remaining upgrades via <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> + <blindbox_summary nonce=\"{next_nonce}\">). Reply strictly in {}.",
+                                        applied_badges.join(", "),
+                                        reasons.join("\n"),
+                                        meta.reply_language
+                                    );
+                                    {
+                                        let mut guard = self.state.lock().await;
+                                        if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                            m.completion_audit_nudged = true;
+                                            m.tool_turns = m.tool_turns.saturating_add(1);
+                                            for af in &applied_badges {
+                                                if !m.sub_applied_files.contains(af) {
+                                                    m.sub_applied_files.push(af.clone());
+                                                }
+                                            }
+                                            if let Some(ref bid) = backup_id {
+                                                if !m.sub_backup_ids.contains(bid) {
+                                                    m.sub_backup_ids.push(bid.clone());
+                                                }
+                                            }
+                                            m.tool_checkpoint_count = m.tool_checkpoint_count.saturating_add(1);
+                                            m.tool_checkpoints.push(format!(
+                                                "### Already Applied Initial Edits ({})\nContinuing full coverage & data exploration.",
+                                                applied_badges.join(", ")
+                                            ));
+                                        }
+                                        if let Some(job) = guard.jobs.get_mut(job_id) {
+                                            job.tool_turns = job.tool_turns.saturating_add(1);
+                                            job.delimiter_nonce = next_nonce.clone();
+                                            for af in &applied_badges {
+                                                if !job.applied_files.contains(af) {
+                                                    job.applied_files.push(af.clone());
+                                                }
+                                            }
+                                            if let Some(ref bid) = backup_id {
+                                                job.backup_id = Some(bid.clone());
+                                                if !job.backup_ids.contains(bid) {
+                                                    job.backup_ids.push(bid.clone());
+                                                }
+                                            }
+                                            job.updated_at = Utc::now();
+                                            let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                        }
+                                    }
+                                    if let Err(err) = self
+                                        .transport
+                                        .send_followup_prompt(
+                                            slot_id,
+                                            job_id,
+                                            &audit_prompt,
+                                            &next_nonce,
+                                            meta.tool_turns + 1,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(job_id = %job_id, error = %err, "completion audit followup failed; proceeding with applied edits");
+                                    } else {
+                                        return Ok(());
                                     }
                                 }
                             }
@@ -3832,7 +4108,31 @@ impl Broker {
             if let Some(meta) = rec_meta {
                 let is_amnesia = looks_like_context_amnesia(&artifact_str);
                 let is_truncated = looks_like_truncated_code_dump(&artifact_str);
-                if (is_amnesia || is_truncated)
+                // v1.2.0 Text-Only Plan Dodge Guard: if the user explicitly asked to edit/upgrade/redesign
+                // files on disk (not just ask a question), and the model replied with a text-only plan
+                // in <blindbox_out> without running any tools or applying any <blindbox_ops>, nudge ONCE
+                // to actually execute discovery + disk edits!
+                let low_goal = meta.original_request_short.to_ascii_lowercase();
+                let asks_code_edit = [
+                    "nâng cấp", "nang cap", "thiết kế lại", "thiet ke lai", "viết lại", "viet lai",
+                    "thêm tính năng", "them tinh nang", "sửa file", "sửa code", "đổi chữ", "doi chu",
+                    "upgrade", "redesign", "refactor", "implement",
+                ]
+                .iter()
+                .any(|kw| low_goal.contains(kw));
+                let asks_discussion_only = [
+                    "chỉ phân tích", "trả lời thôi", "thảo luận", "trả lời ngắn gọn", "không cần sửa",
+                    "đề xuất thôi", "explain only", "do not edit", "don't edit",
+                ]
+                .iter()
+                .any(|kw| low_goal.contains(kw));
+                let is_plan_dodge = asks_code_edit
+                    && !asks_discussion_only
+                    && meta.sub_applied_files.is_empty()
+                    && !meta.write_patterns.is_empty()
+                    && !meta.completion_audit_nudged
+                    && meta.tool_turns == 0;
+                if (is_amnesia || is_truncated || is_plan_dodge)
                     && !meta.recovery_nudged
                     && meta.tool_turns < sys_cfg.max_worker_tool_turns
                 {
@@ -3845,6 +4145,8 @@ impl Broker {
                     };
                     let rec_stage_msg = if is_truncated {
                         "Detected mid-code truncation — switching to direct file write/patch..."
+                    } else if is_plan_dodge {
+                        "Detected text-only plan — executing real discovery & file edits..."
                     } else {
                         "Detected context amnesia — re-anchoring goal & language..."
                     };
@@ -3862,6 +4164,31 @@ impl Broker {
                              Instead of pasting thousands of lines into chat, write/patch the code DIRECTLY ON DISK using <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (use targeted <file_patch> hunks for existing large files, or a clean <file_write path=\"...\" op=\"create\"> for a new file) + a concise <blindbox_summary nonce=\"{next_nonce}\"> strictly in {lang_lock}.",
                             meta.original_request_short
                         )
+                    } else if is_plan_dodge {
+                        let unqueried_data: Vec<String> = meta
+                            .large_data_files
+                            .iter()
+                            .filter(|df| !meta.queried_paths.contains(*df))
+                            .cloned()
+                            .collect();
+                        let data_step = if !unqueried_data.is_empty() {
+                            format!(
+                                "Step 1 (THIS TURN): Emit ONLY <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> with ONE concise <run_script lang=\"node\"> that inspects ONLY the relevant domain modules/remotes inside `{}` (skip unrelated security/anti-cheat sections) and prints their key APIs in < 6 KB.\n\
+                                 Step 2 (NEXT TURN): Immediately apply ALL complete UI + feature upgrades directly onto disk via batched <blindbox_ops> + <blindbox_summary> (and verify syntax).",
+                                unqueried_data[0]
+                            )
+                        } else {
+                            format!(
+                                "Apply ALL complete upgrades directly onto disk RIGHT NOW via <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> + <blindbox_summary nonce=\"{next_nonce}\"> strictly in {lang_lock}."
+                            )
+                        };
+                        format!(
+                            "[EXECUTE ON DISK — DO NOT JUST PROPOSE A TEXT PLAN]\n\
+                             You only described a plan in chat without executing tools or writing the upgrades onto disk!\n\
+                             [USER GOAL]: {}\n\
+                             You have full tool execution access via XML tags. {data_step}",
+                            meta.original_request_short
+                        )
                     } else {
                         format!(
                             "[GOAL & LANGUAGE CORRECTION — DO NOT JUST SUMMARIZE CONTEXT]\n\
@@ -3875,7 +4202,11 @@ impl Broker {
                     {
                         let mut guard = self.state.lock().await;
                         if let Some(m) = guard.job_meta.get_mut(job_id) {
-                            m.recovery_nudged = true;
+                            if is_plan_dodge {
+                                m.completion_audit_nudged = true;
+                            } else {
+                                m.recovery_nudged = true;
+                            }
                             m.tool_turns = next_turn;
                         }
                         if let Some(job) = guard.jobs.get_mut(job_id) {
@@ -4049,11 +4380,15 @@ impl Broker {
                             }
                         }
                         let prev_used = slot.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0);
-                        let limit = slot
+                        let tier_ref = slot
                             .quota
                             .as_ref()
-                            .and_then(|q| q.limit_requests)
-                            .unwrap_or(default_limit);
+                            .and_then(|q| q.plan_tier.as_deref());
+                        let active_ref = slot
+                            .quota
+                            .as_ref()
+                            .and_then(|q| q.active_model.as_deref());
+                        let limit = tier_aware_quota_limit(tier_ref, active_ref, default_limit);
                         slot.quota = Some(compute_estimated_quota(
                             prev_used.saturating_add(1),
                             limit,
@@ -5373,25 +5708,48 @@ fn normalize_model_header_key(raw: &str) -> String {
     }
 }
 
-fn tier_aware_quota_limit(tier: Option<&str>, active_model: Option<&str>, fallback: u32) -> u32 {
+/// v1.2.0 Unified Tier-Based Shared Quota Pool:
+/// Neon and Hydrogen on the same Google account share ONE quota pool — NEVER inflate the denominator
+/// from 100 to 300 just because a slot's last active_model was Hydrogen (which previously caused fake
+/// 87% vs 51% skew and pinned all traffic onto 1-2 profiles!).
+fn tier_aware_quota_limit(tier: Option<&str>, _active_model: Option<&str>, fallback: u32) -> u32 {
     let t = tier.unwrap_or("").to_ascii_lowercase();
-    let m = active_model.unwrap_or("").to_ascii_lowercase();
     if t.contains("ultra") {
         500
     } else if t.contains("pro") || t.contains("advanced") {
-        if m.contains("hydrogen") || m.contains("flash") {
-            300
-        } else {
-            100
-        }
+        100
     } else if t.contains("free") {
-        if m.contains("neon") || m.contains("pro") {
-            15
-        } else {
-            50
-        }
+        30
     } else {
         fallback.max(1)
+    }
+}
+
+/// Heals legacy v1.1.x persisted quota snapshots where Hydrogen slots stored `limit_requests = 300`
+/// on a `Gemini Pro` account so all profiles immediately compare on the same unified denominator.
+fn normalize_persisted_quota(q: &mut QuotaInfo, default_limit: u32) {
+    if q.source == "usage_estimate" || q.source == "dom_clean" || q.source == "zero_dom_probe" {
+        let unified_limit =
+            tier_aware_quota_limit(q.plan_tier.as_deref(), q.active_model.as_deref(), default_limit);
+        if q.limit_requests != Some(unified_limit) {
+            let used = q.used_in_window;
+            let remaining = unified_limit.saturating_sub(used);
+            let pct = ((remaining as f64 / unified_limit.max(1) as f64) * 100.0 * 10.0).round() / 10.0;
+            q.limit_requests = Some(unified_limit);
+            q.remaining_requests = Some(remaining);
+            if q.status != QuotaStatus::Exhausted {
+                q.remaining_percent = Some(pct);
+                q.status = if remaining == 0 {
+                    QuotaStatus::Exhausted
+                } else if pct <= 15.0 {
+                    QuotaStatus::Low
+                } else {
+                    QuotaStatus::Ok
+                };
+            }
+            let tier_tag = q.plan_tier.as_deref().unwrap_or("Web OK");
+            q.raw_label = Some(format!("{tier_tag} • {used}/{unified_limit} used"));
+        }
     }
 }
 

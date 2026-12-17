@@ -2650,14 +2650,30 @@ impl RunningState {
                                                                                 .strong(),
                                                                         );
                                                                     }
-                                                                    ui.label(
-                                                                        egui::RichText::new(format!(
+                                                                    let last_mdl = s
+                                                                        .quota
+                                                                        .as_ref()
+                                                                        .and_then(|q| q.active_model.as_deref())
+                                                                        .map(|m| m.trim())
+                                                                        .filter(|m| !m.is_empty());
+                                                                    let sub_meta = if let Some(m) = last_mdl {
+                                                                        format!(
+                                                                            "{} • {} runs • {}",
+                                                                            s.profile_directory,
+                                                                            s.jobs_dispatched,
+                                                                            truncate_chars(m, 18)
+                                                                        )
+                                                                    } else {
+                                                                        format!(
                                                                             "{} • {} runs",
                                                                             s.profile_directory,
                                                                             s.jobs_dispatched
-                                                                        ))
-                                                                        .small()
-                                                                        .color(TEXT_MUTED),
+                                                                        )
+                                                                    };
+                                                                    ui.label(
+                                                                        egui::RichText::new(sub_meta)
+                                                                            .small()
+                                                                            .color(TEXT_MUTED),
                                                                     );
                                                                 });
                                                             });

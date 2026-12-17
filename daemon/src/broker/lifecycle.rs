@@ -100,9 +100,13 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         // v1.1.3 Slot Health Scoring: strongly prefer healthy profiles over recently-failing/cooling-down ones!
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
         .then_with(|| a.consecutive_failures.cmp(&b.consecutive_failures))
-        // Always prioritize highest remaining quota tier (10% bands) BEFORE jobs_dispatched,
-        // so top-quota accounts (e.g. 88-90%) round-robin evenly without prematurely burning 52% accounts!
+        // Always prioritize highest remaining quota tier (10% bands) BEFORE rotation,
+        // so top-quota accounts round-robin evenly without prematurely burning low-quota accounts!
         .then_with(|| quota_band_10pct(b).cmp(&quota_band_10pct(a)))
+        // v1.2.0 Anti-Stickiness LRU Rotation: within the same 10% quota band, rotate to the least-recently-used
+        // profile first (None < older < newer) so consecutive jobs alternate cleanly across profiles instead of
+        // hammering the same Idle profile repeatedly!
+        .then_with(|| a.last_dispatched_at.cmp(&b.last_dispatched_at))
         .then_with(|| a.jobs_dispatched.cmp(&b.jobs_dispatched))
         .then_with(|| {
             remaining_pct(b)
@@ -110,7 +114,6 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
                 .unwrap_or(Ordering::Equal)
         })
         .then_with(|| remaining_requests_count(b).cmp(&remaining_requests_count(a)))
-        .then_with(|| a.last_dispatched_at.cmp(&b.last_dispatched_at))
         .then_with(|| b.priority.cmp(&a.priority))
         .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| a.slot_id.cmp(&b.slot_id))
@@ -291,5 +294,23 @@ mod tests {
         let slots2 = [s_flaky, s_healthy];
         let picked2 = select_fair_slot(slots2.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
         assert_eq!(picked2.slot_id, "profile_2", "recovered slot returns to top quota priority");
+    }
+
+    #[test]
+    fn round_robin_rotates_via_lru_within_same_quota_band() {
+        let now = Utc::now();
+        let mut s_recent = make_slot("profile_2", 59.0, 78);
+        s_recent.last_dispatched_at = Some(now);
+        let mut s_older = make_slot("profile_4", 57.0, 78);
+        s_older.last_dispatched_at = Some(now - chrono::Duration::minutes(10));
+        let mut s_oldest = make_slot("profile_1", 53.0, 81);
+        s_oldest.last_dispatched_at = Some(now - chrono::Duration::minutes(30));
+
+        let slots = [s_recent, s_older, s_oldest];
+        let picked = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(
+            picked.slot_id, "profile_1",
+            "within same 50-59% band, least-recently-dispatched profile must win over recently used one"
+        );
     }
 }

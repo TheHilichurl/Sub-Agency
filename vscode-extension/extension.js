@@ -1374,7 +1374,12 @@ class OrbitChatSession {
               }
               return;
             }
-            if (this._turnCount === 0 && attachedNow.length === 0 && st.size > 0 && st.size <= 18 * 1024 && autoReadFiles.length < 3) {
+            // v1.2.0 Smart Natural-Language File Preload (synced with Daemon 3-tier reader!):
+            // - Files <= 80 KB -> loaded as [COMPLETE FILE] on Turn 0 (zero extra read round-trip!)
+            // - Large code/data files (80 KB..100 MB, e.g. data.json 21.5 MB or modskin.lua 283 KB) ->
+            //   also passed in read_files so Daemon compresses them into compact ~2.5 KB [JSON FULL TOP-LEVEL MAP]
+            //   or [SMART FILE MANIFEST] immediately on Turn 0!
+            if (st.size > 0 && st.size <= 100 * 1024 * 1024 && autoReadFiles.length < 4) {
               autoReadFiles.push(norm);
             } else if (largeMatchedHints.length < 6) {
               const kb = Math.max(1, Math.round(st.size / 1024));
@@ -1388,7 +1393,7 @@ class OrbitChatSession {
                 } catch {}
               }
               largeMatchedHints.push(
-                `- ${norm} (EXISTS in workspace: ${kb} KB${lineNote}) -> use <file_outline path="${norm}" /> or <read_file path="${norm}" start_line="1" end_line="250" />`
+                `- ${norm} (EXISTS in workspace: ${kb} KB${lineNote}) -> use <query_data path="${norm}" /> or <file_outline path="${norm}" />`
               );
             }
           } catch {}
@@ -1408,16 +1413,38 @@ class OrbitChatSession {
             if (hit) registerMatch(hit);
           }
         }
-        // 2) Case-insensitive root/basename fuzzy match (e.g. user writes "file modskin" or "JanusMonitorBot")
-        if (seenMatched.size < 4) {
-          for (const f of wsFiles) {
+        // 2) v1.2.0 Natural-Language Fuzzy Stem Resolver (handles normal user prompts WITHOUT @file!
+        //    e.g. "tôi vừa thêm file message và data đó" -> matches BOTH message.txt AND data.json!)
+        const hasFileKeywordInPrompt = /(file|tệp|tep|tài liệu|tai lieu|script|code|dữ liệu|du lieu|json|lua|txt|bảng|bang|vừa thêm|vua them|mới thêm|moi them)/i.test(prompt);
+        const stopStems = new Set([
+          "main", "test", "spec", "index", "readme", "build", "start", "check", "debug", "error",
+          "false", "true", "null", "void", "char", "byte", "line", "text", "code", "file", "plan",
+          "step", "mode", "auto", "high", "dark", "neon", "menu", "icon", "name", "type", "list",
+        ]);
+        if (seenMatched.size < 6) {
+          // Prefer root-level files first so "file data" matches root `data.json` over nested `foo/data.ts`
+          const sortedWsFiles = [...wsFiles].sort((a, b) => {
+            const da = a.split("/").length;
+            const db = b.split("/").length;
+            return da - db || a.length - b.length;
+          });
+          for (const f of sortedWsFiles) {
             if (seenMatched.size >= 6) break;
             const base = path.basename(f).toLowerCase();
             const stem = base.replace(/\.[^.]+$/, "");
             if (base.length >= 4 && promptLow.includes(base)) {
               registerMatch(f);
-            } else if (stem.length >= 5 && new RegExp(`\\b${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(prompt)) {
-              registerMatch(f);
+            } else {
+              const escStem = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const isRootFile = !f.includes("/");
+              const allowShortStem =
+                hasFileKeywordInPrompt && isRootFile && stem.length >= 3 && !stopStems.has(stem);
+              if (
+                (stem.length >= 5 || allowShortStem) &&
+                new RegExp(`\\b${escStem}\\b`, "i").test(prompt)
+              ) {
+                registerMatch(f);
+              }
             }
           }
         }

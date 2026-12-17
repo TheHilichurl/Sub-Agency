@@ -185,8 +185,18 @@ impl BlindboxPackager {
                 std::fs::create_dir_all(parent)?;
             }
             const MAX_FULL_SNAPSHOT_TEXT_BYTES: u64 = 2 * 1024 * 1024; // 2 MB
+            const LARGE_STRUCTURED_DATA_POINTER_BYTES: u64 = 256 * 1024; // 256 KB
             let file_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-            if file_len > MAX_FULL_SNAPSHOT_TEXT_BYTES && !is_binary_media_ext(&rel) {
+            let rel_low = rel.to_ascii_lowercase();
+            let is_large_structured_data = file_len > LARGE_STRUCTURED_DATA_POINTER_BYTES
+                && (rel_low.ends_with(".json") || rel_low.ends_with(".csv") || rel_low.ends_with(".log"));
+            if is_large_structured_data {
+                let mb = file_len as f64 / (1024.0 * 1024.0);
+                let ptr = format!(
+                    "[INDEXED LARGE DATA FILE: '{rel}' ({mb:.2} MB, {file_len} bytes). Full top-level map is already pre-loaded in your prompt. Do NOT read sequentially — inspect targeted keys/modules directly via <query_data path=\"{rel}\" mode=\"json_search\" query=\"...\" /> or a single concise <run_script lang=\"node\">.]\n"
+                );
+                std::fs::write(&dst, ptr.as_bytes())?;
+            } else if file_len > MAX_FULL_SNAPSHOT_TEXT_BYTES && !is_binary_media_ext(&rel) {
                 if let Ok(preview) = read_smart_text_preview(&src, &rel, file_len, 32 * 1024, 8 * 1024) {
                     std::fs::write(&dst, preview.as_bytes())?;
                 } else {

@@ -420,7 +420,9 @@ export class ZeroDomClient implements ProviderAdapter {
         }
 
         const fetchWithFirstByteTimeout = async (): Promise<Response> => {
-          const firstByteMs = Math.min(45_000, Math.max(5_000, overallDeadline - Date.now()));
+          // v1.2.0: High-effort thinking on 60-90 KB codebases legitimately takes 45-75s before first byte;
+          // 90s avoids premature aborts into slow hidden DOM tabs!
+          const firstByteMs = Math.min(90_000, Math.max(5_000, overallDeadline - Date.now()));
           let fbTimer: ReturnType<typeof setTimeout> | null = null;
           try {
             return await Promise.race([
@@ -533,16 +535,17 @@ export class ZeroDomClient implements ProviderAdapter {
               void reader.cancel().catch(() => {});
               throw new Error(`Zero-DOM overall timeout (${Math.round(totalTimeoutMs / 1000)}s)`);
             }
-            // Fast-fail if 55s elapsed with ZERO candidate text and ZERO thinking chars (never hang 180s empty!)
+            // Fast-fail if 90s elapsed with ZERO candidate text and ZERO thinking chars (never hang 180s empty,
+            // while giving High-effort models on 60-90 KB files enough room to finish thinking on Zero-DOM!)
             if (
               st.bestText.length === 0 &&
               st.thinkingChars === 0 &&
-              Date.now() - startedAt >= 55_000
+              Date.now() - startedAt >= 90_000
             ) {
               void reader.cancel("ORBIT_ZERO_CONTENT_TIMEOUT").catch(() => {});
               break;
             }
-            const chunkTimeoutMs = Math.min(remainingOverall, 55_000);
+            const chunkTimeoutMs = Math.min(remainingOverall, 90_000);
             let readTimer: ReturnType<typeof setTimeout> | null = null;
             let onSigAbort: (() => void) | null = null;
             const chunk = await Promise.race([
