@@ -3,13 +3,13 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/OrbitAgents/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.0.1.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.1.exe)
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.0.2.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.2.exe)
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
 
-## Highlights (`v1.0.1`)
+## Highlights (`v1.0.2`)
 
 - **Single Portable `.exe` (`8.88 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension.
 - **Hybrid Document & Media Format Engine:** Pure-Rust local Markdown extraction (`<50ms`, Zero-DOM compatible) for `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.epub`, and `.rtf` with automatic scanned/image-heavy PDF detection routing to Chrome Native Vision upload.
@@ -34,7 +34,7 @@
 
 ## Quick Start (End Users)
 
-1. Download **[OrbitAgents_v1.0.1.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.1.exe)** on Windows 10/11 (x64) with Google Chrome installed.
+1. Download **[OrbitAgents_v1.0.2.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.2.exe)** on Windows 10/11 (x64) with Google Chrome installed.
 2. Double-click to run → pick your data folder (default `C:\OrbitAgents`). OrbitAgents automatically installs the MV3 extension, Chrome Native Messaging registry entry, VS Code extension, and Antigravity MCP config.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -62,7 +62,7 @@ Push-Location daemon; cargo test --lib; Pop-Location
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`42` tests), compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.0.1.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`42` tests), compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.0.2.exe`.
 
 ---
 

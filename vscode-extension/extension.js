@@ -78,7 +78,7 @@ async function ensureOrbitBackgroundRunning(onStatus) {
     if (typeof onStatus === "function") {
       onStatus("Starting OrbitAgents background service...");
     }
-    const child = cp.spawn(found.exePath, [], {
+    const child = cp.spawn(found.exePath, ["--background"], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -123,15 +123,16 @@ function shutdownOrbitIfUnusedByAntigravity(sessionKeys) {
   }
   try {
     const found = resolveOrbitExePath();
-    if (found && found.dataDir) {
-      try {
-        fs.writeFileSync(path.join(found.dataDir, "manual_quit.flag"), "vscode_exit");
-      } catch {}
-    }
+    const quitFlagPath =
+      found && found.dataDir ? path.join(found.dataDir, "manual_quit.flag").replace(/'/g, "''") : "";
+    // Only stop OrbitAgents when NEITHER Antigravity (--mcp-shim) NOR any other VS Code window is running,
+    // and NEVER write manual_quit.flag when Antigravity MCP is active!
     const ps =
-      "$shims = Get-CimInstance Win32_Process -Filter \"Name LIKE 'OrbitAgents%.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*--mcp-shim*' }; " +
-      "if (-not $shims) { " +
-      "Get-CimInstance Win32_Process -Filter \"Name LIKE 'OrbitAgents%.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } " +
+      "$shims = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'OrbitAgents*.exe' -and $_.CommandLine -like '*--mcp-shim*' }; " +
+      "$codes = Get-Process Code -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }; " +
+      "if (-not $shims -and ($codes.Count -le 1)) { " +
+      (quitFlagPath ? `Set-Content -Path '${quitFlagPath}' -Value 'vscode_exit' -ErrorAction SilentlyContinue; ` : "") +
+      "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'OrbitAgents*.exe' -and $_.CommandLine -notlike '*--mcp-shim*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } " +
       "}";
     const child = cp.spawn("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
       detached: true,
@@ -445,6 +446,7 @@ class OrbitChatSession {
     this._conversationTitle = "";
     this._messages = [];
     this._activeSocket = null;
+    this._activeJobIds = new Set();
     this._cancelledRun = false;
     this._attachedFiles = [];
     this._disposed = false;
@@ -597,11 +599,23 @@ class OrbitChatSession {
 
   async cancelActiveRun() {
     this._cancelledRun = true;
+    const jobIds = Array.from(this._activeJobIds || []);
+    if (this._activeJobIds) this._activeJobIds.clear();
+    const oldSessionKey = this._sessionKey;
+    // Rotate session key immediately so the next prompt is NEVER blocked behind an aborting slot!
+    this._sessionKey = makeSessionKey();
     if (this._activeSocket) {
       try {
         this._activeSocket.destroy();
       } catch {}
       this._activeSocket = null;
+    }
+    // Notify daemon immediately on fresh pipe connections so locks & Chrome slots release in <50ms!
+    if (jobIds.length > 0) {
+      void callOrbitPipe("cancel_job", { job_ids: jobIds }, 3000).catch(() => {});
+    }
+    if (oldSessionKey) {
+      void callOrbitPipe("reset_session", { session_key: oldSessionKey }, 3000).catch(() => {});
     }
     this._post({ type: "assistantError", error: "Stopped by user." });
   }
@@ -869,8 +883,17 @@ class OrbitChatSession {
   }
 
   async handleUndoToPoint(msgId) {
-    if (!msgId) return;
-    const idx = this._messages.findIndex((m) => m.kind === "user" && m.msgId === msgId);
+    if (msgId === null || msgId === undefined || msgId === "") return;
+    let idx = -1;
+    if (typeof msgId === "number") {
+      const userIndices = [];
+      for (let i = 0; i < this._messages.length; i++) {
+        if (this._messages[i].kind === "user") userIndices.push(i);
+      }
+      if (msgId >= 0 && msgId < userIndices.length) idx = userIndices[msgId];
+    } else {
+      idx = this._messages.findIndex((m) => m.kind === "user" && m.msgId === msgId);
+    }
     if (idx < 0) return;
     const targetMsg = this._messages[idx];
     const tail = this._messages.slice(idx);
@@ -1289,6 +1312,9 @@ class OrbitChatSession {
             this._activeSocket = sock;
           },
           onProgress: (ev) => {
+            if (ev && ev.job_id) {
+              this._activeJobIds.add(String(ev.job_id));
+            }
             if (!this._cancelledRun && ev && ev.detail) {
               const st = ev.stage || "step";
               if (st === "stream_delta") {
@@ -3411,7 +3437,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v1.0.1${winBadge}</span>
+      <span id="verTag" class="ver-tag">v1.0.2${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3447,7 +3473,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.1</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.2</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -6445,6 +6471,7 @@ function activate(context) {
   statusItem.command = "orbitagents.openRightPanel";
   statusItem.show();
   context.subscriptions.push(statusItem);
+  return { getManager: () => manager };
 }
 
 function deactivate() {

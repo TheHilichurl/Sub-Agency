@@ -675,8 +675,13 @@ where
                                 });
                                 let mut bytes = serde_json::to_vec(&notif).unwrap_or_default();
                                 bytes.push(b'\n');
-                                let _ = writer.write_all(&bytes).await;
-                                let _ = writer.flush().await;
+                                if writer.write_all(&bytes).await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    // Client disconnected mid-flight (e.g. VS Code Stop button) -> exit loop immediately
+                                    // so cleanup_session_locks cancels in-flight jobs & releases slots in <50ms!
+                                    return Ok(());
+                                }
                             }
                         }
                     }

@@ -77,10 +77,17 @@ fn sort_slot_priority_first(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         .then_with(|| a.slot_id.cmp(&b.slot_id))
 }
 
+fn quota_band_10pct(s: &SlotRuntime) -> i32 {
+    (remaining_pct(s) / 10.0).floor() as i32
+}
+
 fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     is_exhausted(a)
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
+        // Always prioritize highest remaining quota tier (10% bands) BEFORE jobs_dispatched,
+        // so top-quota accounts (e.g. 88-90%) round-robin evenly without prematurely burning 52% accounts!
+        .then_with(|| quota_band_10pct(b).cmp(&quota_band_10pct(a)))
         .then_with(|| a.jobs_dispatched.cmp(&b.jobs_dispatched))
         .then_with(|| {
             remaining_pct(b)
@@ -184,5 +191,62 @@ pub fn is_heartbeat_expired(
     match last_heartbeat {
         Some(ts) => (now - ts).num_seconds() > timeout_sec as i64,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::models::QuotaInfo;
+
+    fn make_slot(id: &str, pct: f64, dispatched: u64) -> SlotRuntime {
+        SlotRuntime {
+            slot_id: id.to_string(),
+            profile_directory: id.to_string(),
+            role: "coder".to_string(),
+            priority: 100,
+            enabled: true,
+            proxy_url: None,
+            target_url: "https://gemini.google.com/app".to_string(),
+            state: SlotState::Idle,
+            active_job_id: None,
+            active_role_label: None,
+            active_job_started_at: None,
+            tab_id: None,
+            heap_mb: None,
+            browser_pid: None,
+            last_heartbeat: None,
+            idle_since: None,
+            quarantine_reason: None,
+            jobs_dispatched: dispatched,
+            last_dispatched_at: None,
+            quota: Some(QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: Some(pct),
+                remaining_requests: Some((pct * 3.0) as u32),
+                limit_requests: Some(300),
+                used_in_window: 0,
+                reset_at: None,
+                plan_tier: Some("Gemini Pro".to_string()),
+                active_model: Some("4 Hydrogen".to_string()),
+                raw_label: None,
+                source: "test".to_string(),
+                updated_at: Utc::now(),
+            }),
+        }
+    }
+
+    #[test]
+    fn round_robin_prioritizes_highest_quota_band_before_low_quota_slots() {
+        let s_high_a = make_slot("profile_4", 89.3, 1);
+        let s_high_b = make_slot("profile_3", 88.3, 0);
+        let s_low = make_slot("profile_2", 52.0, 0);
+        let slots = [s_low.clone(), s_high_a.clone(), s_high_b.clone()];
+        let picked1 = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(picked1.slot_id, "profile_3", "88.3% (0 dispatched) beats 89.3% (1 dispatched) in same 80-89% band");
+
+        let slots2 = [s_low, s_high_a, make_slot("profile_3", 88.0, 1)];
+        let picked2 = select_fair_slot(slots2.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(picked2.slot_id, "profile_4", "89.3% (band 8) must still beat 52.0% (band 5) even with more dispatched jobs");
     }
 }

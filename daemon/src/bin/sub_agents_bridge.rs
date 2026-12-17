@@ -151,8 +151,15 @@ async fn connect_or_autostart_pipe(
                 tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
             }
             Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
-                if resolve_app_data_dir().join("manual_quit.flag").exists() {
-                    return Err(e);
+                let flag_path = resolve_app_data_dir().join("manual_quit.flag");
+                if flag_path.exists() {
+                    let content = std::fs::read_to_string(&flag_path).unwrap_or_default();
+                    if content.trim() == "vscode_exit" {
+                        // Stale VS Code exit marker must NEVER block Antigravity MCP auto-start!
+                        let _ = std::fs::remove_file(&flag_path);
+                    } else {
+                        return Err(e);
+                    }
                 }
                 if !spawned {
                     spawned = true;
