@@ -22,6 +22,7 @@ import {
   sanitizeLiveStreamPreview,
 } from "../shared/delimiter";
 import { JobResultKind, QuotaInfo } from "../shared/protocol";
+import { PROVIDER_REGISTRY, ProviderAdapter, ProviderSpec } from "../shared/provider";
 import {
   createWrbParseState,
   feedWrbStreamChunk,
@@ -100,7 +101,8 @@ export function extractSessionTokensFromHtml(html: string): GeminiSessionTokens 
   };
 }
 
-export class ZeroDomClient {
+export class ZeroDomClient implements ProviderAdapter {
+  public readonly spec: ProviderSpec = PROVIDER_REGISTRY.gemini;
   private tokens: GeminiSessionTokens | null = null;
   private learnedHeaders = new Map<string, LearnedModelHeader>();
   private loadedStorage = false;
@@ -159,6 +161,10 @@ export class ZeroDomClient {
     } catch {
       // ignore storage write failures
     }
+  }
+
+  public matchesUrl(url: string): boolean {
+    return (url || "").toLowerCase().includes("gemini.google.com");
   }
 
   public hasConversation(jobId: string): boolean {

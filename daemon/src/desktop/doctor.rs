@@ -191,6 +191,7 @@ async fn probe_framing() -> Result<(), Box<dyn std::error::Error>> {
             slot_id: "slot_worker_01".into(),
             profile_directory: "Profile 1".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,

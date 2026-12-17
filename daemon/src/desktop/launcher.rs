@@ -117,7 +117,14 @@ impl BrowserLauncher {
             "--disable-renderer-backgrounding".to_string(),
             "--disable-background-timer-throttling".to_string(),
             "--disable-background-networking".to_string(),
-            "--disable-features=Translate,MediaRouter,OptimizationHints".to_string(),
+            "--disable-component-update".to_string(),
+            "--disable-default-apps".to_string(),
+            "--disable-domain-reliability".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-breakpad".to_string(),
+            "--metrics-recording-only".to_string(),
+            "--mute-audio".to_string(),
+            "--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache".to_string(),
         ];
         if sys.zero_dom_mode {
             // Eco RAM flags for Zero-DOM mode: eliminate ~110 MB GPU process & cap V8 heap bloat!

@@ -326,6 +326,8 @@ pub struct SlotDefinition {
     pub slot_id: String,
     pub profile_directory: String,
     pub role: String,
+    #[serde(default = "default_provider")]
+    pub provider: String,
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default = "default_priority")]
@@ -334,6 +336,23 @@ pub struct SlotDefinition {
     pub enabled: bool,
     #[serde(default)]
     pub target_url: Option<String>,
+}
+
+pub fn default_provider() -> String {
+    "gemini".to_string()
+}
+
+pub fn infer_provider_from_url(url: Option<&str>) -> String {
+    let lower = url.unwrap_or("").trim().to_ascii_lowercase();
+    if lower.contains("claude.ai") {
+        "claude".to_string()
+    } else if lower.contains("deepseek.com") {
+        "deepseek".to_string()
+    } else if lower.contains("chatgpt.com") || lower.contains("chat.openai.com") {
+        "chatgpt".to_string()
+    } else {
+        "gemini".to_string()
+    }
 }
 
 fn default_priority() -> i32 {
@@ -621,6 +640,7 @@ mod tests {
                         slot_id: "s1".into(),
                         profile_directory: "Profile 1".into(),
                         role: "coder".into(),
+                        provider: "gemini".into(),
                         proxy_url: None,
                         priority: 10,
                         enabled: true,
@@ -630,6 +650,7 @@ mod tests {
                         slot_id: "s1".into(),
                         profile_directory: "Profile 2".into(),
                         role: "coder".into(),
+                        provider: "gemini".into(),
                         proxy_url: None,
                         priority: 10,
                         enabled: true,

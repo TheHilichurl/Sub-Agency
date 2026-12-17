@@ -1517,26 +1517,110 @@ fn apply_patch_hunks_in_memory(
                 };
                 continue;
             }
+
+            // Tier-3 self-healing fuzzy match (v1.1.0): unique indentation-agnostic trimmed match!
+            // Re-indents replacement lines by the matched block's real leading whitespace delta.
+            let non_empty_srch = srch_lines.iter().filter(|l| !l.trim().is_empty()).count();
+            if non_empty_srch >= 2 {
+                let mut trim_starts: Vec<usize> = Vec::new();
+                for start in 0..=(cur_lines.len() - srch_lines.len()) {
+                    let ok = srch_lines
+                        .iter()
+                        .enumerate()
+                        .all(|(k, sl)| cur_lines[start + k].trim() == sl.trim());
+                    if ok {
+                        trim_starts.push(start);
+                    }
+                }
+                if trim_starts.len() == 1 {
+                    let start = trim_starts[0];
+                    // Compute leading whitespace of first non-empty line in file vs search
+                    let first_idx = srch_lines
+                        .iter()
+                        .position(|l| !l.trim().is_empty())
+                        .unwrap_or(0);
+                    let file_indent: String = cur_lines[start + first_idx]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let srch_indent: String = srch_lines[first_idx]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+
+                    let mut rebuilt: Vec<String> = Vec::with_capacity(cur_lines.len());
+                    for l in &cur_lines[..start] {
+                        rebuilt.push((*l).to_string());
+                    }
+                    for rl in rep_lf.lines() {
+                        if rl.trim().is_empty() {
+                            rebuilt.push(String::new());
+                        } else if !srch_indent.is_empty() && rl.starts_with(&srch_indent) {
+                            rebuilt.push(format!("{file_indent}{}", &rl[srch_indent.len()..]));
+                        } else if srch_indent.is_empty() && !file_indent.is_empty() {
+                            rebuilt.push(format!("{file_indent}{rl}"));
+                        } else {
+                            rebuilt.push(rl.to_string());
+                        }
+                    }
+                    for l in &cur_lines[start + srch_lines.len()..] {
+                        rebuilt.push((*l).to_string());
+                    }
+                    let mut next = rebuilt.join("\n");
+                    if cur_lf.ends_with('\n') && !next.ends_with('\n') {
+                        next.push('\n');
+                    }
+                    current = if use_crlf {
+                        next.replace('\n', "\r\n")
+                    } else {
+                        next
+                    };
+                    continue;
+                }
+            }
         }
 
-        // Contextual error hint: find closest lines in file so AI can fix the patch immediately!
-        let anchor = srch_lines
-            .iter()
-            .map(|s| s.trim())
-            .find(|s| s.len() >= 4)
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        // Contextual error hint (v1.1.0): multi-line similarity window scan (±10 lines) so AI fixes patch on next turn without extra <read_file>!
         let mut hints = Vec::new();
-        if !anchor.is_empty() {
-            let key_token: String = anchor.chars().take(28).collect();
-            for (li, line) in cur_lines.iter().enumerate() {
-                if line.to_ascii_lowercase().contains(&key_token) {
-                    let lo = li.saturating_sub(2);
-                    let hi = (li + 6).min(cur_lines.len());
-                    for k in lo..hi {
-                        hints.push(format!("L{}: {}", k + 1, cur_lines[k]));
+        let needle_set: Vec<String> = srch_lines
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() >= 4)
+            .collect();
+        if !needle_set.is_empty() && !cur_lines.is_empty() {
+            let mut best_line: Option<usize> = None;
+            let mut best_score = 0usize;
+            let win = srch_lines.len().max(1).min(24);
+            for li in 0..cur_lines.len() {
+                let end = (li + win).min(cur_lines.len());
+                let mut score = 0usize;
+                for needle in &needle_set {
+                    let key_tok: &str = if needle.len() > 32 {
+                        let mut cut = 32;
+                        while !needle.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        &needle[..cut]
+                    } else {
+                        needle.as_str()
+                    };
+                    if cur_lines[li..end]
+                        .iter()
+                        .any(|cl| cl.to_ascii_lowercase().contains(key_tok))
+                    {
+                        score += 1;
                     }
-                    break;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_line = Some(li);
+                }
+            }
+            if let Some(hit_li) = best_line {
+                let lo = hit_li.saturating_sub(4);
+                let hi = (hit_li + win.max(8) + 4).min(cur_lines.len());
+                for k in lo..hi {
+                    hints.push(format!("L{}: {}", k + 1, cur_lines[k]));
                 }
             }
         }
@@ -4412,11 +4496,12 @@ public class OrbitGui {{
 $win = {win_ps}
 if ($win -ne '') {{
     $proc = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$win*" -or $_.ProcessName -like "*$win*") }} | Select-Object -First 1
-    if ($proc) {{
-        [OrbitGui]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
-        [OrbitGui]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
-        Start-Sleep -Milliseconds 150
+    if (-not $proc) {{
+        throw "GUI_ACTION ABORTED: target window '$win' not found (refusing blind click/type on wrong app)"
     }}
+    [OrbitGui]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
+    [OrbitGui]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+    Start-Sleep -Milliseconds 150
 }}
 $act = {act_ps}
 $x = {x_val}; $y = {y_val}
@@ -6167,5 +6252,26 @@ pub fn extra() {}
         let act = describe_tool_activity(&reqs[1]).unwrap();
         assert_eq!(act["kind"], "pc");
         assert!(act["label"].as_str().unwrap().contains("Code"));
+    }
+
+    #[test]
+    fn test_v110_indent_fuzzy_patch_and_multiline_hint() {
+        let src = "function outer() {\n    const a = 1;\n    const b = 2;\n    return a + b;\n}\n";
+        // Search block has wrong indentation (0 spaces instead of 4), should auto-heal & preserve 4 spaces!
+        let hunks = vec![PatchHunk {
+            search: "const a = 1;\nconst b = 2;".to_string(),
+            replace: "const a = 10;\nconst b = 20;".to_string(),
+        }];
+        let patched = apply_patch_hunks_in_memory("demo.js", src, &hunks).unwrap();
+        assert!(patched.contains("    const a = 10;\n    const b = 20;"), "got: {patched}");
+
+        // When patch truly mismatches line 1, multi-line similarity hint should still point to line 2-4!
+        let bad = vec![PatchHunk {
+            search: "totally_missing_line();\nconst b = 2;\nreturn a + b;".to_string(),
+            replace: "const b = 99;".to_string(),
+        }];
+        let err = apply_patch_hunks_in_memory("demo.js", src, &bad).unwrap_err();
+        assert!(err.contains("Closest lines in 'demo.js':"), "err: {err}");
+        assert!(err.contains("const b = 2;"), "err: {err}");
     }
 }

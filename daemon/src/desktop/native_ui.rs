@@ -252,6 +252,11 @@ impl BridgeUiService {
             desired_id = format!("{}_{}", desired_id, current.len() + 1);
         }
 
+        let resolved_url = if params.target_url.trim().is_empty() {
+            "https://gemini.google.com/app".to_string()
+        } else {
+            params.target_url.trim().to_string()
+        };
         let new_slot = SlotDefinition {
             slot_id: desired_id.clone(),
             profile_directory: prof_dir,
@@ -260,6 +265,7 @@ impl BridgeUiService {
             } else {
                 params.role.trim().to_string()
             },
+            provider: crate::config::infer_provider_from_url(Some(&resolved_url)),
             proxy_url: params
                 .proxy_url
                 .as_deref()
@@ -268,11 +274,7 @@ impl BridgeUiService {
                 .map(str::to_string),
             priority: params.priority,
             enabled: true,
-            target_url: Some(if params.target_url.trim().is_empty() {
-                "https://gemini.google.com/app".into()
-            } else {
-                params.target_url.trim().to_string()
-            }),
+            target_url: Some(resolved_url),
         };
 
         current.push(new_slot.clone());

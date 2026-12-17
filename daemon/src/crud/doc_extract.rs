@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -8,6 +9,20 @@ use zip::ZipArchive;
 
 /// Maximum input file size we attempt to parse locally in RAM (32 MB).
 const MAX_LOCAL_DOC_BYTES: u64 = 32 * 1024 * 1024;
+const DOC_CACHE_MAX_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DocCacheKey {
+    path: String,
+    size: u64,
+    mtime_ms: u128,
+    max_chars: usize,
+}
+
+fn doc_extract_cache() -> &'static Mutex<Vec<(DocCacheKey, DocumentExtraction)>> {
+    static CACHE: OnceLock<Mutex<Vec<(DocCacheKey, DocumentExtraction)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentExtraction {
@@ -111,13 +126,38 @@ pub fn extract_document_from_path(
             ),
         };
     }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let cache_key = DocCacheKey {
+        path: abs_path.to_string_lossy().to_string(),
+        size: meta.len(),
+        mtime_ms,
+        max_chars,
+    };
+    if let Ok(guard) = doc_extract_cache().lock() {
+        if let Some((_, hit)) = guard.iter().find(|(k, _)| k == &cache_key) {
+            return hit.clone();
+        }
+    }
     let Ok(bytes) = std::fs::read(abs_path) else {
         return DocumentExtraction::NeedsVisualUpload {
             format: fmt,
             reason: "unable to read file bytes".to_string(),
         };
     };
-    extract_document_from_bytes(&bytes, rel_path, max_chars)
+    let extracted = extract_document_from_bytes(&bytes, rel_path, max_chars);
+    if let Ok(mut guard) = doc_extract_cache().lock() {
+        guard.retain(|(k, _)| k != &cache_key);
+        if guard.len() >= DOC_CACHE_MAX_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((cache_key, extracted.clone()));
+    }
+    extracted
 }
 
 pub fn extract_document_from_bytes(

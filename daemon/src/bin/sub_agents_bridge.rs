@@ -56,6 +56,7 @@ impl SlotLauncher for ChromeSlotLauncher {
             slot_id: slot.slot_id.clone(),
             profile_directory: slot.profile_directory.clone(),
             role: slot.role.clone(),
+            provider: blindbox_broker::config::infer_provider_from_url(Some(&slot.target_url)),
             proxy_url: slot.proxy_url.clone(),
             priority: slot.priority,
             enabled: slot.enabled,
