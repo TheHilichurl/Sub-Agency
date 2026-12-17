@@ -435,6 +435,21 @@ export class ZeroDomClient {
       };
     }
 
+    // Reject transient Gemini server errors ("I encountered an error doing what you asked. Could you try again?")
+    if (
+      rawText.length < 260 &&
+      /(i encountered an error doing what you asked|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|đã xảy ra lỗi|không thể xử lý yêu cầu)/i.test(
+        rawText
+      )
+    ) {
+      return {
+        ok: false,
+        fallbackToTab: true,
+        error_code: "GEMINI_TRANSIENT_ERROR",
+        detail: `Gemini returned transient error in Zero-DOM: "${rawText.slice(0, 120)}"`,
+      };
+    }
+
     // Clean Markdown fallback if HTTP EOF completed without XML wrapper (and not a partial tool call)
     if (!/<blindbox_(?:ops|request)\b/i.test(rawText)) {
       const rescued = sanitizeLiveStreamPreview(rawText);

@@ -840,6 +840,24 @@ export class TabLifecycleController {
         return;
       }
     }
+    // If Turn 1 ran via Zero-DOM (so no Gemini tab was open yet) and Turn 2 requires a binary media upload
+    // (e.g. scanned PDF or PNG screenshot), seamlessly wake & hydrate a hidden Gemini tab instead of failing!
+    let tabReady = false;
+    if (this.workerTabId !== null) {
+      try {
+        const cur = await this.tabs.get(this.workerTabId);
+        tabReady = (cur?.url || "").includes("gemini.google.com");
+      } catch {
+        this.workerTabId = null;
+      }
+    }
+    if (!tabReady) {
+      await this.wakeTab("https://gemini.google.com/app", cmd.job_id);
+      if (this.workerTabId !== null) {
+        void this.ensureMainWorldNetTap(this.workerTabId);
+        await this.waitForDomHydration(180_000, cmd.job_id);
+      }
+    }
     if (this.workerTabId === null) {
       this.client.setState("HIBERNATED", null);
       this.client.send({

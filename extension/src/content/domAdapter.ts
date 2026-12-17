@@ -565,7 +565,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
         meta
       );
     };
@@ -576,7 +576,10 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         ".input-area-container, input-container, .text-input-field, .input-area, fieldset, form"
       ) ?? null;
 
-    // 1. Prefer configured submit selectors INSIDE the composer container first (never click sidebar/footer buttons!)
+    // 1. Prefer configured submit selectors INSIDE the composer container first (never click sidebar/footer/Avatar buttons!)
+    //    If a real Send button exists inside composerRoot but is currently disabled (e.g. ProcessFile still uploading),
+    //    return it so injector.ts waits for it to enable instead of clicking an unrelated button!
+    let disabledComposerSend: HTMLButtonElement | null = null;
     const searchRoots: Array<Document | HTMLElement> = composerRoot
       ? [composerRoot, this.doc]
       : [this.doc];
@@ -593,8 +596,12 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         for (const btn of Array.from(list)) {
           if (isExcludedAction(btn) || !isVisible(btn)) continue;
           if (!isDisabled(btn)) return btn;
+          if (!disabledComposerSend && (root === composerRoot || !composerRoot)) {
+            disabledComposerSend = btn;
+          }
         }
       }
+      if (disabledComposerSend) return disabledComposerSend;
     }
 
     // 2. Smart Positional Fallback: locate the rightmost visible enabled action button inside/near the prompt box

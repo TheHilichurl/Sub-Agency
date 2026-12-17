@@ -1159,10 +1159,11 @@ class OrbitChatSession {
       const largeMatchedHints = [];
       {
         const wsRoot = getWorkspaceRoot();
+        const docExts = new Set([".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".rtf"]);
         const binExts = new Set([
-          ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".zip", ".tar", ".gz",
+          ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".zip", ".tar", ".gz",
           ".7z", ".exe", ".dll", ".pdb", ".so", ".dylib", ".wasm", ".mp3", ".mp4", ".wav", ".mov",
-          ".docx", ".xlsx", ".pptx", ".lock",
+          ".lock",
         ]);
         const ignoreDirs = new Set([".git", "node_modules", "target", "dist", "agent-workspace", ".blindbox", "build", ".next"]);
         const wsFiles = [];
@@ -1193,6 +1194,18 @@ class OrbitChatSession {
             const ext = path.extname(abs).toLowerCase();
             if (binExts.has(ext)) return;
             seenMatched.add(norm);
+            if (docExts.has(ext)) {
+              // Structured documents (.pdf, .docx, .xlsx, .pptx, etc.) are extracted locally in Rust on Turn 0!
+              if (st.size > 0 && st.size <= 15 * 1024 * 1024 && autoReadFiles.length < 4) {
+                autoReadFiles.push(norm);
+              } else if (largeMatchedHints.length < 6) {
+                const kb = Math.max(1, Math.round(st.size / 1024));
+                largeMatchedHints.push(
+                  `- ${norm} (EXISTS in workspace: ${kb} KB ${ext.slice(1).toUpperCase()} document) -> use <read_file path="${norm}" />`
+                );
+              }
+              return;
+            }
             if (this._turnCount === 0 && attachedNow.length === 0 && st.size > 0 && st.size <= 18 * 1024 && autoReadFiles.length < 3) {
               autoReadFiles.push(norm);
             } else if (largeMatchedHints.length < 6) {
@@ -1256,7 +1269,7 @@ class OrbitChatSession {
         name: isOrches ? "lead_orchestrator" : "single_agent",
         role: "coder",
         task: fullTask,
-        read_files: attachedNow.length > 0 ? attachedNow.map((f) => f.readPath) : autoReadFiles,
+        read_files: Array.from(new Set([...attachedNow.map((f) => f.readPath), ...autoReadFiles])),
         write_files: ["*"],
         apply_mode: applyMode,
         verify_cmd: verifyCmd.trim() || undefined,
@@ -3398,7 +3411,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v1.0.0${winBadge}</span>
+      <span id="verTag" class="ver-tag">v1.0.1${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3434,7 +3447,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.0</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.1</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->

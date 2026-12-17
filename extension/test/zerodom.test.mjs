@@ -202,3 +202,32 @@ test("TabLifecycleController uses Zero-DOM for text jobs (0 tabs opened) and aut
     client.stop();
   }
 });
+
+test("ZeroDomClient rejects Gemini transient error text instead of returning it as final answer", async () => {
+  const fakeFetch = async (url) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_ERR","cfb2h":"bl_err","FdrFJe":"99"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    const inner = JSON.stringify([
+      null,
+      ["c_err", "r_err"],
+      null,
+      null,
+      [["rc_err", ["I encountered an error doing what you asked. Could you try again?"]]],
+    ]);
+    return new Response(")]}'\n\n120\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n", { status: 200 });
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  const res = await zc.executePrompt({
+    jobId: "job_err",
+    promptText: "Summarize PDF",
+    delimiterNonce: "bbx_err",
+    requestedModel: "Auto",
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error_code, "GEMINI_TRANSIENT_ERROR");
+  assert.equal(res.fallbackToTab, true);
+});

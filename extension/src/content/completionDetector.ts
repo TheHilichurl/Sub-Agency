@@ -9,6 +9,9 @@ import type { NetTapEvent } from "./netTap";
 const GENERIC_REFUSAL_RE =
   /(tôi (?:chỉ )?là một mô hình ngôn ngữ|tôi không được lập trình để làm điều đó|nằm ngoài (?:khả năng|mục đích)|chỉ có thể tạo văn bản|công nghệ trí tuệ nhân tạo dựa trên văn bản|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|i'm having a hard time fulfilling your request|can i help you with something else instead|seem to be encountering an error|try something else for you|i(?:'m| am) not programmed to do that|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i;
 
+const GEMINI_TRANSIENT_ERROR_RE =
+  /(i encountered an error doing what you asked|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|đã xảy ra lỗi(?:\s+khi xử lý|\.|,)?|không thể xử lý yêu cầu|vui lòng thử lại sau)/i;
+
 export interface NetTapHandle {
   getLatest: () => NetTapEvent | null;
   subscribe: (fn: (ev: NetTapEvent) => void) => () => void;
@@ -240,7 +243,17 @@ export async function waitForCompletion(
 
       if (!isFinal) return false;
 
-      // 2. StreamGenerate HTTP EOF reached: reject refusals immediately or resolve relaxed/clean Markdown!
+      // 2. StreamGenerate HTTP EOF reached: reject transient server errors & refusals immediately!
+      if (trimmed.length < 260 && GEMINI_TRANSIENT_ERROR_RE.test(trimmed)) {
+        finish({
+          kind: "alert",
+          alert: {
+            reason: "DOM_ERROR",
+            detail: `Gemini returned transient server error (auto-retry): "${trimmed.slice(0, 120)}"`,
+          },
+        });
+        return true;
+      }
       if (trimmed.length < 260 && GENERIC_REFUSAL_RE.test(trimmed)) {
         finish({
           kind: "malformed",
@@ -705,6 +718,18 @@ export async function waitForCompletion(
           /<(?:blindbox_|file_write|file_patch|read_file|grep_search|run_cmd|mcp_call|spawn_worker)\b/i.test(
             plainCandidate
           );
+        const isTransientServerErr =
+          plainCandidate.length < 260 && GEMINI_TRANSIENT_ERROR_RE.test(plainCandidate);
+        if (isTransientServerErr && !isOld) {
+          finish({
+            kind: "alert",
+            alert: {
+              reason: "DOM_ERROR",
+              detail: `Gemini returned transient server error (auto-retry): "${plainCandidate.slice(0, 120)}"`,
+            },
+          });
+          return;
+        }
         const isGenericRefusal =
           plainCandidate.length < 260 && GENERIC_REFUSAL_RE.test(plainCandidate);
         if (plainCandidate.length > 0 && !isOld && !hasPartialXml && !isGenericRefusal) {

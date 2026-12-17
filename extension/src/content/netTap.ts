@@ -311,10 +311,12 @@ export function flushWrbStream(state: WrbParseState): boolean {
 function isGeminiStreamUrl(url: string, method?: string): boolean {
   if (!url) return false;
   const low = url.toLowerCase();
-  // Always skip telemetry, logging, beacons, session pings, and static assets
+  // Always skip telemetry, logging, beacons, session pings, file upload RPCs, and static assets
   if (
     low.includes("play.google.com/log") ||
     low.includes("processsession") ||
+    low.includes("processfile") ||
+    low.includes("uploadfile") ||
     low.includes("logimpressions") ||
     low.includes("batchlog") ||
     low.includes("checkconnection") ||
@@ -352,7 +354,7 @@ function shortEndpointTag(url: string): string {
   }
 }
 
-const NET_TAP_VERSION = "1.0.0";
+const NET_TAP_VERSION = "1.0.1";
 
 function installMainWorldNetTap(): void {
   const g = globalThis as unknown as Window & {

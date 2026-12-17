@@ -1,3 +1,5 @@
+pub mod doc_extract;
+
 use crate::blindbox::BlindboxPackager;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -2015,9 +2017,90 @@ fn read_workspace_file_smart(
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
 
-    // 1. Native Multimodal Media / Document Auto-Attachment (PNG/JPG/PDF/DOCX/XLSX/MP3/MP4 <= 15 MB)
+    // 1. Hybrid Structured Document & Multimodal Media Handler:
+    //    - Structured documents (.pdf, .docx, .xlsx, .pptx, .odt, .ods, .odp, .epub, .rtf) are
+    //      extracted locally in Rust (<50ms) into clean UTF-8 Markdown with page/sheet/slide headers,
+    //      enabling Zero-DOM Turbo with zero browser upload wait.
+    //    - If a PDF/Office file is scanned/image-only (low text density), it automatically falls back
+    //      to native Chrome multimodal upload for Gemini Vision inspection!
+    //    - Pure media (.png, .jpg, .mp3, .mp4, ...) always attaches natively for Vision/Audio/Video.
+    const MAX_MEDIA_BYTES: u64 = 15 * 1024 * 1024;
+    if doc_extract::is_extractable_document(&rel) {
+        let extract_budget = budget_bytes.max(32 * 1024);
+        match doc_extract::extract_document_from_path(&canon_file, &rel, extract_budget * 2) {
+            doc_extract::DocumentExtraction::ExtractedText {
+                format,
+                markdown,
+                sections,
+            } => {
+                let all_lines: Vec<&str> = markdown.lines().collect();
+                let total_lines = all_lines.len().max(1);
+                let s_line = start_line.unwrap_or(1).max(1);
+                let e_line = end_line
+                    .unwrap_or_else(|| total_lines.min(s_line.saturating_add(599)))
+                    .max(s_line)
+                    .min(total_lines);
+                let mut slice = String::new();
+                let mut truncated = false;
+                let mut last_included = s_line.saturating_sub(1);
+                for ln_idx in s_line..=e_line {
+                    if let Some(line) = all_lines.get(ln_idx - 1) {
+                        if !slice.is_empty() && slice.len() + line.len() + 1 > extract_budget {
+                            truncated = true;
+                            break;
+                        }
+                        if !slice.is_empty() {
+                            slice.push('\n');
+                        }
+                        slice.push_str(line);
+                        last_included = ln_idx;
+                    }
+                }
+                let sec_note = sections
+                    .map(|n| format!(", {n} page/section(s)"))
+                    .unwrap_or_default();
+                let range_note = if s_line > 1 || last_included < total_lines || truncated {
+                    format!(
+                        " [lines {s_line}-{last_included}/{total_lines}; use start_line=\"{}\" to continue]",
+                        last_included + 1
+                    )
+                } else {
+                    format!(" [complete, {total_lines} lines]")
+                };
+                return (
+                    format!(
+                        "\n--- READ_FILE '{rel}' ({format} extracted locally{sec_note}, {:.1} KB){range_note} ---\n{slice}\n",
+                        file_len as f64 / 1024.0
+                    ),
+                    None,
+                    Some((s_line, last_included)),
+                );
+            }
+            doc_extract::DocumentExtraction::NeedsVisualUpload { format, reason } => {
+                if file_len <= MAX_MEDIA_BYTES {
+                    return (
+                        format!(
+                            "\n--- READ_FILE '{rel}' ({format}): {reason} — natively attached ({:.1} KB) for Gemini Vision inspection in this turn ---\n",
+                            file_len as f64 / 1024.0
+                        ),
+                        Some((rel, canon_file)),
+                        None,
+                    );
+                }
+                return (
+                    format!(
+                        "\n--- READ_FILE '{rel}' ({format}): {reason}, and file size ({:.2} MB) exceeds 15 MB visual upload limit ---\n",
+                        file_len as f64 / (1024.0 * 1024.0)
+                    ),
+                    None,
+                    None,
+                );
+            }
+            doc_extract::DocumentExtraction::Unsupported => {}
+        }
+    }
+
     if is_gemini_attachable_media(&rel) {
-        const MAX_MEDIA_BYTES: u64 = 15 * 1024 * 1024;
         if file_len <= MAX_MEDIA_BYTES {
             return (
                 format!(
@@ -2776,6 +2859,11 @@ fn inspect_file_info(canon_ws: &Path, raw_path: &str) -> String {
         return format!("\n--- FILE_INFO '{rel}': directory ({count} entries) ---\n");
     }
     let size = meta.len();
+    if let Some(doc_fmt) = doc_extract::detect_format_label(&rel) {
+        return format!(
+            "\n--- FILE_INFO '{rel}': {doc_fmt} document, bytes={size}, extractable=true (call <read_file path=\"{rel}\" /> for instant local text extraction or automatic Vision fallback if scanned) ---\n"
+        );
+    }
     let mut is_binary = false;
     let mut lines_note = String::new();
     if let Ok(mut f) = std::fs::File::open(&abs) {
@@ -3823,8 +3911,8 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
             tail_lines,
             symbol,
         } => {
-            if is_gemini_attachable_media(path) {
-                return None; // Always pass through media auto-attachment
+            if doc_extract::is_pure_multimodal_media(path) {
+                return None; // Always pass through pure image/audio/video attachment
             }
             Some(format!(
                 "READ_FILE:{}:{}:{}:{}:{}:{}:{}",

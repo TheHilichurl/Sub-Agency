@@ -1,6 +1,6 @@
 [package]
 name = "blindbox-broker"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Actor-based Local Broker & MCP Server for Pass-by-Reference Multi-Agent Orchestration"
 
@@ -38,6 +38,9 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 rand = "0.8"
+pdf-extract = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
 eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -940,7 +940,7 @@ impl Broker {
             let mut staged_attached_media: Vec<String> = Vec::new();
             let mut staged_deferred_media: Vec<String> = Vec::new();
             for rf in task.read_files {
-                if crud::is_gemini_attachable_media(&rf) {
+                if crud::doc_extract::is_pure_multimodal_media(&rf) {
                     if staged_attached_media.len() < MAX_MEDIA_PER_TURN {
                         staged_attached_media.push(rf.clone());
                         immediate_read_files.push(rf);

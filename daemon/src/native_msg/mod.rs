@@ -580,6 +580,38 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                     continue;
                 };
                 let file_len = meta.len();
+                // Hybrid Document Extraction (Zero-DOM compatible!):
+                // Extract text-based PDF/DOCX/XLSX/PPTX/ODT/EPUB/RTF locally in Rust into UTF-8 Markdown
+                // BEFORE hitting Chrome — cutting latency 5-10x and avoiding ProcessFile upload failures.
+                // Scanned/image-only PDFs automatically fall through to native Chrome binary upload!
+                if crate::crud::doc_extract::is_extractable_document(rel) {
+                    match crate::crud::doc_extract::extract_document_from_path(
+                        &full_path,
+                        rel,
+                        64 * 1024,
+                    ) {
+                        crate::crud::doc_extract::DocumentExtraction::ExtractedText {
+                            format,
+                            markdown,
+                            sections,
+                        } => {
+                            let sec_note = sections
+                                .map(|n| format!(", {n} page/section(s)"))
+                                .unwrap_or_default();
+                            let body = format!(
+                                "[LOCALLY EXTRACTED {format} DOCUMENT: {rel}{sec_note} ({:.1} KB)]\n{markdown}",
+                                file_len as f64 / 1024.0
+                            );
+                            context_payloads.push(ContextFilePayload {
+                                path: format!("{rel}.extracted.md"),
+                                content_base64: encode_base64(body.as_bytes()),
+                            });
+                            continue;
+                        }
+                        crate::crud::doc_extract::DocumentExtraction::NeedsVisualUpload { .. }
+                        | crate::crud::doc_extract::DocumentExtraction::Unsupported => {}
+                    }
+                }
                 let is_media = is_binary_media_path(rel);
                 if !is_media && file_len > MAX_TEXT_INLINE_BYTES {
                     if let Ok(preview) = read_bounded_text_preview(&full_path, rel, file_len, 24 * 1024, 8 * 1024) {
