@@ -171,7 +171,7 @@ export async function waitForCompletion(
   const emitLiveStreamPreview = (rawCandidate: string, thinkingChars: number) => {
     if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
     const now = Date.now();
-    if (now - lastStreamEmitAt < 400) return;
+    if (lastStreamEmitAt > 0 && now - lastStreamEmitAt < 80) return;
 
     const preview = sanitizeLiveStreamPreview(rawCandidate);
     const thoughtText = (netThinkingText || extractDomThinkingText()).slice(0, 1200);
@@ -195,7 +195,7 @@ export async function waitForCompletion(
       void chrome.runtime.sendMessage({
         type: "STREAM_PROGRESS",
         job_id: opts.jobId,
-        text_preview: preview.slice(0, 4000),
+        text_preview: preview.slice(0, 60000),
         thinking_chars: effectiveThinkingChars,
         total_chars: preview.length,
         thinking_text: thoughtText,

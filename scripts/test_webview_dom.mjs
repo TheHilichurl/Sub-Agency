@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v1.0.6"), "Expected v1.0.6 badge in rendered Webview HTML");
+assert.ok(html.includes("v1.0.7"), "Expected v1.0.7 badge in rendered Webview HTML");
 assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -230,6 +230,45 @@ assert.equal(directMsgs[0].text, "Queued prompt A");
 assert.equal(directMsgs[0].interrupt, true);
 assert.equal(window.document.querySelectorAll(".queue-item").length, 1, "Queued prompt B should remain queued");
 
+// Test H (v1.0.7): Theme + Accent Color live preview, CSS variable sync (--accent-rgb/--accent-soft), Cancel revert, & live thinking headline
+const settingsTopBtn = window.document.getElementById("settingsTopBtn");
+settingsTopBtn.click();
+const cfgTheme = window.document.getElementById("cfgTheme");
+cfgTheme.value = "emerald-noir";
+cfgTheme.dispatchEvent(new window.Event("change"));
+assert.equal(window.document.documentElement.getAttribute("data-theme"), "emerald-noir", "Expected live preview data-theme on html");
+assert.equal(window.document.body.getAttribute("data-theme"), "emerald-noir", "Expected live preview data-theme on body");
+const emeraldSwatch = window.document.querySelector('.swatch-dot[data-accent="#10b981"]');
+emeraldSwatch.click();
+assert.equal(window.document.documentElement.style.getPropertyValue("--accent").trim(), "#10b981", "Expected --accent updated to #10b981");
+assert.equal(window.document.documentElement.style.getPropertyValue("--accent-rgb").trim(), "16, 185, 129", "Expected --accent-rgb computed for dynamic borders/bubbles");
+assert.ok(window.document.documentElement.style.getPropertyValue("--border").includes("16, 185, 129"), "Expected --border derived from chosen accent RGB");
+// Cancel must revert back to saved purple-onyx!
+window.document.getElementById("orchCancelBtn").click();
+assert.equal(window.document.documentElement.getAttribute("data-theme"), "purple-onyx", "Cancel should revert theme preview");
+assert.equal(window.document.documentElement.style.getPropertyValue("--accent-rgb").trim(), "139, 92, 246", "Cancel should revert accent RGB");
+// Save & Sync commits permanently!
+settingsTopBtn.click();
+cfgTheme.value = "obsidian-carbon";
+cfgTheme.dispatchEvent(new window.Event("change"));
+const cyanSwatch = window.document.querySelector('.swatch-dot[data-accent="#06b6d4"]');
+cyanSwatch.click();
+window.document.getElementById("orchSaveBtn").click();
+assert.equal(window.document.documentElement.getAttribute("data-theme"), "obsidian-carbon", "Save should persist obsidian-carbon theme");
+assert.equal(window.document.documentElement.style.getPropertyValue("--accent-rgb").trim(), "6, 182, 212", "Save should persist Cyan accent RGB");
+const savePrefMsg = postedMessages.find((m) => m.type === "saveUiPrefs");
+assert.ok(savePrefMsg && savePrefMsg.prefs.theme === "obsidian-carbon" && savePrefMsg.prefs.accent === "#06b6d4", "Expected saveUiPrefs posted to VS Code");
+
+// Live thinking headline in stream_delta updates accordion header cleanly
+sendMsg({ type: "busyStart", label: "Connecting..." });
+sendMsg({
+  type: "busyProgress",
+  stage: "stream_delta",
+  detail: JSON.stringify({ text: "", thinking_chars: 180, thinking_text: "**Checking Windows desktop layout**\nLooking at windows..." }),
+});
+const liveHdrNow = window.document.querySelector(".live-acc-hdr");
+assert.ok(liveHdrNow && liveHdrNow.textContent.includes("Checking Windows desktop layout"), `Expected live thinking headline, got: ${liveHdrNow?.textContent}`);
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 7/7 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 8/8 assertions OK, 0 runtime errors)`);
 process.exit(0);

@@ -528,7 +528,7 @@ export class ZeroDomClient {
               if (st.bestText.length > 0 && thinkingStartedAt > 0 && thinkingEndedAt === 0) {
                 thinkingEndedAt = now;
               }
-              if (changed && params.onStream && now - lastEmitAt >= 280) {
+              if (changed && params.onStream && (lastEmitAt === 0 || now - lastEmitAt >= 60)) {
                 lastEmitAt = now;
                 const preview = sanitizeLiveStreamPreview(st.bestText);
                 const tSec =
@@ -536,7 +536,7 @@ export class ZeroDomClient {
                     ? Math.max(1, Math.round(((thinkingEndedAt || now) - thinkingStartedAt) / 1000))
                     : 0;
                 params.onStream(
-                  preview.slice(0, 4000),
+                  preview.slice(0, 60000),
                   st.thinkingChars,
                   preview.length,
                   st.thinkingText.slice(0, 1200),
@@ -547,7 +547,21 @@ export class ZeroDomClient {
           }
           const tail = decoder.decode();
           if (tail) feedWrbStreamChunk(st, tail);
-          flushWrbStream(st);
+          const flushed = flushWrbStream(st);
+          if (flushed && params.onStream && st.bestText.length > 0) {
+            const preview = sanitizeLiveStreamPreview(st.bestText);
+            const tSec =
+              thinkingStartedAt > 0
+                ? Math.max(1, Math.round(((thinkingEndedAt || Date.now()) - thinkingStartedAt) / 1000))
+                : 0;
+            params.onStream(
+              preview.slice(0, 60000),
+              st.thinkingChars,
+              preview.length,
+              st.thinkingText.slice(0, 1200),
+              tSec
+            );
+          }
         }
       } catch (err) {
         if (isUserAborted()) {

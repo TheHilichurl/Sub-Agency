@@ -550,7 +550,7 @@ async function bootstrap(): Promise<void> {
         } else if (msg?.type === "STREAM_PROGRESS" && typeof msg.job_id === "string") {
           client?.sendStreamProgress(
             msg.job_id,
-            typeof msg.text_preview === "string" ? msg.text_preview.slice(0, 4000) : "",
+            typeof msg.text_preview === "string" ? msg.text_preview.slice(0, 60000) : "",
             typeof msg.thinking_chars === "number" ? msg.thinking_chars : 0,
             typeof msg.total_chars === "number" ? msg.total_chars : 0,
             typeof msg.thinking_text === "string" ? msg.thinking_text.slice(0, 1200) : undefined,

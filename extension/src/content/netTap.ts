@@ -609,7 +609,7 @@ function installMainWorldNetTap(): void {
               }
             } else {
               const now = Date.now();
-              if ((st.bestText.length > 0 || st.thinkingChars > 0) && now - lastEmitAt >= 320) {
+              if ((st.bestText.length > 0 || st.thinkingChars > 0) && (lastEmitAt === 0 || now - lastEmitAt >= 60)) {
                 lastEmitAt = now;
                 post({
                   __orbitNetTap: true,

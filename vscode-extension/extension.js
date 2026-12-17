@@ -2130,12 +2130,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     --surface: #171521;
     --surface-2: #201d2e;
     --surface-3: #2a2540;
-    --border: rgba(139, 92, 246, 0.16);
-    --border-strong: rgba(139, 92, 246, 0.34);
-    --border-soft: rgba(255, 255, 255, 0.06);
     --accent: #8b5cf6;
+    --accent-rgb: 139, 92, 246;
     --accent-hover: #7c3aed;
     --accent-soft: #c4b5fd;
+    --border: rgba(var(--accent-rgb), 0.18);
+    --border-strong: rgba(var(--accent-rgb), 0.38);
+    --border-soft: rgba(255, 255, 255, 0.06);
     --link: #7cc4ff;
     --amber: #e6be73;
     --text: #eeecf7;
@@ -2146,35 +2147,38 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     --chat-font-size: 13.5px;
     --msg-gap: 14px;
   }
-  body[data-theme="midnight-slate"] {
+  html[data-theme="midnight-slate"], body[data-theme="midnight-slate"] {
     --bg: #0d1117;
     --surface: #161b22;
     --surface-2: #1f2630;
     --surface-3: #2a3342;
-    --border: rgba(148, 163, 184, 0.18);
-    --border-strong: rgba(148, 163, 184, 0.36);
     --text: #e6edf3;
     --text-soft: #9fb0c4;
     --muted: #6e7f94;
   }
-  body[data-theme="emerald-noir"] {
-    --bg: #0a1210;
-    --surface: #111d19;
-    --surface-2: #182923;
-    --surface-3: #21372f;
-    --border: rgba(52, 211, 153, 0.18);
-    --border-strong: rgba(52, 211, 153, 0.36);
+  html[data-theme="emerald-noir"], body[data-theme="emerald-noir"] {
+    --bg: #09120f;
+    --surface: #101d19;
+    --surface-2: #172923;
+    --surface-3: #20372f;
     --text: #e8f7f1;
     --text-soft: #9ec8b8;
     --muted: #648c7d;
   }
-  body[data-theme="vscode-sync"] {
+  html[data-theme="obsidian-carbon"], body[data-theme="obsidian-carbon"] {
+    --bg: #0c0c0e;
+    --surface: #141417;
+    --surface-2: #1d1d22;
+    --surface-3: #27272e;
+    --text: #f1f1f4;
+    --text-soft: #a8a8b3;
+    --muted: #71717d;
+  }
+  html[data-theme="vscode-sync"], body[data-theme="vscode-sync"] {
     --bg: var(--vscode-sideBar-background, #1e1e1e);
     --surface: var(--vscode-editor-background, #252526);
     --surface-2: var(--vscode-input-background, #2d2d30);
     --surface-3: var(--vscode-list-hoverBackground, #37373d);
-    --border: var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
-    --border-strong: var(--vscode-focusBorder, rgba(139, 92, 246, 0.5));
     --text: var(--vscode-foreground, #cccccc);
     --text-soft: var(--vscode-descriptionForeground, #9d9d9d);
     --muted: var(--vscode-disabledForeground, #777777);
@@ -2215,7 +2219,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     gap: 8px;
     padding: 7px 10px;
     border-bottom: 1px solid var(--border-soft);
-    background: rgba(19, 17, 27, 0.94);
+    background: var(--surface);
     flex-shrink: 0;
     z-index: 20;
   }
@@ -2244,8 +2248,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     display: inline-flex;
     align-items: center;
     padding: 0;
-    border: 1px solid rgba(167, 139, 250, 0.3);
-    background: #100e18;
+    border: 1px solid rgba(var(--accent-rgb), 0.36);
+    background: var(--bg);
     border-radius: 999px;
     height: 20px;
     min-width: 54px;
@@ -2259,7 +2263,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .qp-fill {
     position: absolute;
     left: 0; top: 0; bottom: 0;
-    background: linear-gradient(90deg, #6d28d9, #9333ea, #a855f7);
+    background: linear-gradient(90deg, var(--accent-hover), var(--accent), var(--accent-soft));
     transition: width 0.3s ease;
     width: 0%;
   }
@@ -2319,7 +2323,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     transition: background 0.14s, color 0.14s, border-color 0.14s;
   }
   .icon-btn:hover { background: var(--surface-2); border-color: var(--border); color: #fff; }
-  .icon-btn.active { background: rgba(139, 92, 246, 0.18); border-color: var(--border-strong); color: var(--accent-soft); }
+  .icon-btn.active { background: rgba(var(--accent-rgb), 0.2); border-color: var(--border-strong); color: var(--accent-soft); }
   .icon-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
   /* Drawers & Top Popover Menu */
@@ -2328,7 +2332,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     position: absolute;
     top: 40px;
     right: 10px;
-    background: #1a1726;
+    background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 10px;
     padding: 5px;
@@ -2368,7 +2372,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .search-bar {
     display: none;
     padding: 6px 10px;
-    background: #151320;
+    background: var(--surface);
     border-bottom: 1px solid var(--border-soft);
     gap: 6px;
     align-items: center;
@@ -2376,7 +2380,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .search-bar.show { display: flex; }
   .search-bar input {
     flex: 1;
-    background: #0e0d15;
+    background: var(--bg);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 7px;
@@ -2395,7 +2399,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     width: min(290px, calc(100vw - 20px));
     max-height: 290px;
     overflow-y: auto;
-    background: #1a1726;
+    background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 12px;
     padding: 6px;
@@ -2458,7 +2462,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     width: min(370px, 100%);
     max-height: calc(100vh - 28px);
     overflow-y: auto;
-    background: #171523;
+    background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 14px;
     padding: 12px 13px;
@@ -2477,7 +2481,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   .modal-title { font-size: 13.5px; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 6px; }
   .modal-sec {
-    background: #12101b;
+    background: var(--bg);
     border: 1px solid var(--border-soft);
     border-radius: 10px;
     padding: 9px 10px;
@@ -2503,7 +2507,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   .cfg-controls { display: flex; align-items: center; gap: 5px; }
   .cfg-sel {
-    background: #1e1a2e;
+    background: var(--surface-2);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 7px;
@@ -2513,7 +2517,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     cursor: pointer;
   }
   .cfg-sel:focus { border-color: var(--accent); }
-  .cfg-sel option { background: #171523; color: #eeecf7; }
+  .cfg-sel option { background: var(--surface); color: var(--text); }
   .cfg-note { font-size: 10.8px; color: var(--muted); line-height: 1.4; }
   .manual-slot-list { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
   .manual-slot-row {
@@ -2527,7 +2531,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     border-radius: 7px;
   }
   .slot-lbl { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .slot-pct { font-size: 10px; color: var(--accent-soft); background: rgba(139, 92, 246, 0.16); padding: 1px 5px; border-radius: 99px; }
+  .slot-pct { font-size: 10px; color: var(--accent-soft); background: rgba(var(--accent-rgb), 0.16); padding: 1px 5px; border-radius: 99px; }
   .toggle-pill {
     border: 1px solid var(--border);
     background: var(--surface-2);
@@ -2585,8 +2589,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     gap: 18px;
   }
   .messages::-webkit-scrollbar { width: 5px; }
-  .messages::-webkit-scrollbar-thumb { background: rgba(139, 92, 246, 0.22); border-radius: 99px; }
-  .messages::-webkit-scrollbar-thumb:hover { background: rgba(139, 92, 246, 0.4); }
+  .messages::-webkit-scrollbar-thumb { background: rgba(var(--accent-rgb), 0.24); border-radius: 99px; }
+  .messages::-webkit-scrollbar-thumb:hover { background: rgba(var(--accent-rgb), 0.45); }
   .hidden-search { display: none !important; }
 
   /* Clean Minimal Welcome */
@@ -2606,9 +2610,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     align-items: center;
     justify-content: center;
     border-radius: 11px;
-    background: radial-gradient(circle at 30% 30%, rgba(167, 139, 250, 0.25), rgba(124, 58, 237, 0.08));
-    border: 1px solid rgba(167, 139, 250, 0.28);
-    box-shadow: 0 6px 20px rgba(124, 58, 237, 0.16);
+    background: radial-gradient(circle at 30% 30%, rgba(var(--accent-rgb), 0.28), rgba(var(--accent-rgb), 0.08));
+    border: 1px solid rgba(var(--accent-rgb), 0.34);
+    box-shadow: 0 6px 20px rgba(var(--accent-rgb), 0.18);
   }
   .welcome-title {
     display: flex;
@@ -2627,16 +2631,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .welcome-note code {
     font-family: var(--mono);
     font-size: 10.6px;
-    color: var(--purple-soft);
-    background: rgba(167, 139, 250, 0.1);
-    border: 1px solid rgba(167, 139, 250, 0.2);
+    color: var(--accent-soft);
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.24);
     border-radius: 5px;
     padding: 1px 5px;
   }
 
   /* Live Plan Checklist Card & Interactive Ask-User Card */
   .plan-card {
-    background: #141220;
+    background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 11px;
     padding: 9px 11px;
@@ -2659,15 +2663,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .plan-step.failed { color: var(--err); }
   .plan-step.pending { color: var(--muted); }
   .ask-card {
-    background: rgba(139, 92, 246, 0.1);
-    border: 1px solid rgba(167, 139, 250, 0.42);
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.42);
     border-radius: 11px;
     padding: 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
-  .ask-q { font-size: 13px; font-weight: 600; color: #f6f4ff; }
+  .ask-q { font-size: 13px; font-weight: 600; color: var(--text); }
   .ask-opts { display: flex; flex-wrap: wrap; gap: 6px; }
   .ask-opt-btn {
     background: var(--surface-2);
@@ -2686,8 +2690,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   /* User Bubble */
   .user-row { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
   .user-bubble {
-    background: linear-gradient(180deg, #25203a, #201c33);
-    border: 1px solid rgba(139, 92, 246, 0.28);
+    background: linear-gradient(180deg, rgba(var(--accent-rgb), 0.2), rgba(var(--accent-rgb), 0.12)), var(--surface-2);
+    border: 1px solid rgba(var(--accent-rgb), 0.34);
     color: var(--text);
     border-radius: 13px 13px 4px 13px;
     padding: 8px 13px;
@@ -2699,7 +2703,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .user-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
   .mini-chip {
     font-size: 10.6px;
-    background: #1b172b;
+    background: var(--surface-2);
     border: 1px solid var(--border);
     color: var(--accent-soft);
     border-radius: 5px;
@@ -2779,9 +2783,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     display: none;
     font-size: 11.4px;
     line-height: 1.48;
-    color: #9e97b8;
+    color: var(--text-soft);
     background: rgba(255, 255, 255, 0.025);
-    border-left: 2px solid rgba(167, 139, 250, 0.35);
+    border-left: 2px solid rgba(var(--accent-rgb), 0.42);
     padding: 5px 9px;
     margin: 2px 0 4px 4px;
     border-radius: 0 6px 6px 0;
@@ -2842,7 +2846,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .live-step.active { color: var(--accent-soft); font-weight: 500; }
   .spinner {
     width: 11px; height: 11px;
-    border: 1.8px solid rgba(196, 181, 253, 0.25);
+    border: 1.8px solid rgba(var(--accent-rgb), 0.28);
     border-top-color: var(--accent-soft);
     border-radius: 50%;
     animation: spin 0.75s linear infinite;
@@ -2890,14 +2894,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     margin: 8px 0;
     padding: 6px 12px;
     border-left: 2.5px solid var(--accent);
-    background: rgba(139, 92, 246, 0.08);
+    background: rgba(var(--accent-rgb), 0.09);
     border-radius: 0 7px 7px 0;
     color: var(--text-soft);
   }
   .md-body code.inline {
     font-family: "Cascadia Code", Consolas, monospace;
     font-size: 12px;
-    background: #201d2d;
+    background: var(--surface-2);
     color: var(--amber);
     border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 5px;
@@ -2916,10 +2920,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   .md-file-link:hover { text-decoration: underline; background: rgba(124, 196, 255, 0.11); }
 
-  .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #0b0a11; }
+  .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: rgba(0, 0, 0, 0.34); }
   .code-hdr {
     display: flex; justify-content: space-between; align-items: center;
-    padding: 4px 10px; background: #161420; border-bottom: 1px solid var(--border-soft);
+    padding: 4px 10px; background: var(--surface); border-bottom: 1px solid var(--border-soft);
     font-size: 11px; color: var(--muted);
   }
   .code-acts { display: flex; align-items: center; gap: 4px; }
@@ -2979,8 +2983,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     border-radius: 5px; padding: 1px 6px; font-size: 10.4px; cursor: pointer;
   }
   .rf-btn:hover { border-color: var(--accent); color: #fff; }
-  .rf-btn.primary { background: rgba(139,92,246,.22); border-color: rgba(139,92,246,.55); color: #e9d5ff; font-weight: 500; }
-  .rf-btn.primary:hover { background: rgba(139,92,246,.36); color: #fff; }
+  .rf-btn.primary { background: rgba(var(--accent-rgb), 0.24); border-color: rgba(var(--accent-rgb), 0.58); color: var(--accent-soft); font-weight: 500; }
+  .rf-btn.primary:hover { background: rgba(var(--accent-rgb), 0.38); color: #fff; }
   .rf-btn.keep { color: #86efac; border-color: rgba(74,222,128,.35); }
   .rf-btn.keep:hover { background: rgba(74,222,128,.18); color: #bbf7d0; }
   .rf-status {
@@ -2990,7 +2994,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   .rf-status.add { background: rgba(74,222,128,.16); color: #4ade80; }
   .rf-status.del { background: rgba(248,113,113,.16); color: #f87171; }
-  .rf-status.mod { background: rgba(167,139,250,.18); color: #c4b5fd; }
+  .rf-status.mod { background: rgba(var(--accent-rgb), 0.2); color: var(--accent-soft); }
   .rf-btn.revert:hover { border-color: var(--err); color: #fecaca; }
 
   /* A2: Color-coded Role Chips */
@@ -3013,7 +3017,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .swatch-dot {
     width: 17px; height: 17px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0;
   }
-  .swatch-dot.active { border-color: #fff; transform: scale(1.12); }
+  .swatch-dot.active { border-color: #fff; transform: scale(1.12); box-shadow: 0 0 0 1px rgba(255,255,255,0.4); }
+  .accent-picker {
+    width: 22px; height: 20px; border: 1px solid var(--border-strong); border-radius: 5px;
+    background: var(--surface-2); padding: 1px; cursor: pointer;
+  }
   .toolbar-checks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
   .tb-check {
     display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-soft);
@@ -3069,8 +3077,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   .approval-card {
-    background: rgba(139, 92, 246, 0.1);
-    border: 1px solid rgba(139, 92, 246, 0.38);
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.4);
     border-radius: 10px;
     padding: 8px 11px;
     display: flex;
@@ -3110,7 +3118,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   /* Antigravity-Class Composer */
   .composer-wrap {
     padding: 8px 11px 11px;
-    background: linear-gradient(180deg, rgba(15, 14, 21, 0), rgba(15, 14, 21, 0.96) 24%);
+    background: var(--bg);
     flex-shrink: 0;
     position: relative;
   }
@@ -3126,8 +3134,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     transition: border-color 0.16s, box-shadow 0.16s;
   }
   .composer-box:focus-within {
-    border-color: rgba(139, 92, 246, 0.55);
-    box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.18), 0 8px 26px rgba(0, 0, 0, 0.42);
+    border-color: rgba(var(--accent-rgb), 0.6);
+    box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.22), 0 8px 26px rgba(0, 0, 0, 0.42);
   }
   .attached-row { display: none; flex-wrap: wrap; align-items: center; gap: 5px; }
   .attached-row.show { display: flex; }
@@ -3147,7 +3155,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     flex-direction: column;
     gap: 4px;
     margin-bottom: 6px;
-    background: #141220;
+    background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 11px;
     padding: 7px 9px;
@@ -3217,7 +3225,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .verify-row.show { display: flex; }
   .verify-in {
     width: 100%;
-    background: #100f18;
+    background: var(--bg);
     color: var(--text-soft);
     border: 1px solid var(--border);
     border-radius: 7px;
@@ -3299,8 +3307,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     position: absolute;
     bottom: calc(100% + 8px);
     left: 0;
-    background: #1a1826;
-    border: 1px solid rgba(167, 139, 250, 0.25);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
     border-radius: 12px;
     padding: 5px;
     z-index: 70;
@@ -3353,8 +3361,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     width: 100%;
     transition: background 0.12s;
   }
-  .pop-item:hover { background: rgba(139, 92, 246, 0.15); }
-  .pop-item.selected { background: rgba(139, 92, 246, 0.2); }
+  .pop-item:hover { background: rgba(var(--accent-rgb), 0.16); }
+  .pop-item.selected { background: rgba(var(--accent-rgb), 0.24); }
   .pop-item-left {
     display: flex;
     align-items: center;
@@ -3367,8 +3375,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     font-size: 10px;
     font-weight: 600;
     color: var(--accent-soft);
-    background: rgba(139, 92, 246, 0.18);
-    border: 1px solid rgba(139, 92, 246, 0.28);
+    background: rgba(var(--accent-rgb), 0.18);
+    border: 1px solid rgba(var(--accent-rgb), 0.32);
     border-radius: 999px;
     padding: 1px 6px;
   }
@@ -3412,7 +3420,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .action-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
 
   .artifact-card {
-    background: linear-gradient(135deg, rgba(139, 92, 246, 0.12), rgba(20, 18, 32, 0.96));
+    background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.14), var(--surface));
     border: 1px solid var(--border-strong);
     border-radius: 10px;
     padding: 8px 11px;
@@ -3428,8 +3436,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   /* Live Streaming Markdown & Thinking Pulse */
   .live-stream-card {
-    background: rgba(23, 21, 33, 0.68);
-    border: 1px solid rgba(139, 92, 246, 0.22);
+    background: var(--surface);
+    border: 1px solid var(--border);
     border-radius: 11px;
     padding: 10px 12px;
     font-size: 13px;
@@ -3458,7 +3466,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   /* Plan Approval Gate Card */
   .plan-approval-card {
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.11), rgba(139, 92, 246, 0.12));
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.11), rgba(var(--accent-rgb), 0.14));
     border: 1px solid rgba(52, 211, 153, 0.36);
     border-radius: 11px;
     padding: 9px 11px;
@@ -3479,8 +3487,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     right: 11px;
     max-height: 210px;
     overflow-y: auto;
-    background: #1a1826;
-    border: 1px solid rgba(167, 139, 250, 0.32);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
     border-radius: 11px;
     padding: 4px;
     z-index: 80;
@@ -3503,7 +3511,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     justify-content: space-between;
     gap: 8px;
   }
-  .cmd-item:hover, .cmd-item.active { background: rgba(139, 92, 246, 0.22); color: #fff; }
+  .cmd-item:hover, .cmd-item.active { background: rgba(var(--accent-rgb), 0.24); color: #fff; }
   .cmd-item-main { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cmd-item-sub { font-size: 10.6px; color: var(--muted); flex-shrink: 0; max-width: 52%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -3556,7 +3564,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v1.0.6${winBadge}</span>
+      <span id="verTag" class="ver-tag">v1.0.7${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3592,7 +3600,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.6</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.7</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -3707,6 +3715,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <span>Theme</span>
           <select id="cfgTheme" class="cfg-sel">
             <option value="purple-onyx">Purple Onyx</option>
+            <option value="obsidian-carbon">Obsidian Carbon</option>
             <option value="midnight-slate">Midnight Slate</option>
             <option value="emerald-noir">Emerald Noir</option>
             <option value="vscode-sync">Sync with VS Code</option>
@@ -3721,6 +3730,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             <button type="button" class="swatch-dot" data-accent="#06b6d4" style="background:#06b6d4" title="Cyan"></button>
             <button type="button" class="swatch-dot" data-accent="#f59e0b" style="background:#f59e0b" title="Amber"></button>
             <button type="button" class="swatch-dot" data-accent="#f43f5e" style="background:#f43f5e" title="Rose"></button>
+            <input type="color" id="cfgAccentPicker" class="accent-picker" value="#8b5cf6" title="Custom Accent Color" />
           </div>
         </div>
         <div class="cfg-row">
@@ -4021,6 +4031,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const bgPill = document.getElementById("bgPill");
   const cfgTheme = document.getElementById("cfgTheme");
   const cfgAccentSwatches = document.getElementById("cfgAccentSwatches");
+  const cfgAccentPicker = document.getElementById("cfgAccentPicker");
   const cfgDensity = document.getElementById("cfgDensity");
   const cfgFontSize = document.getElementById("cfgFontSize");
   const cfgStreamMode = document.getElementById("cfgStreamMode");
@@ -4052,20 +4063,39 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let draftAccent = "#8b5cf6";
   let sessionDiffsMap = new Map();
 
-  function applyUiPrefs(next) {
-    uiPrefs = { ...uiPrefs, ...(next || {}) };
-    document.body.setAttribute("data-theme", uiPrefs.theme || "purple-onyx");
-    document.body.setAttribute("data-density", uiPrefs.density || "comfortable");
-    document.documentElement.style.setProperty("--chat-font-size", (uiPrefs.fontSize || 13.5) + "px");
-    if (uiPrefs.accent) {
-      document.documentElement.style.setProperty("--accent", uiPrefs.accent);
-      document.documentElement.style.setProperty("--accent-hover", uiPrefs.accent);
-    }
-    document.body.classList.toggle("hide-quota", uiPrefs.showQuota === false);
-    document.body.classList.toggle("hide-spawn", uiPrefs.showSpawn === false);
-    document.body.classList.toggle("hide-version", uiPrefs.showVersion === false);
+  function parseHexRgb(hex) {
+    const raw = String(hex || "").trim().replace(/^#/, "");
+    const full = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw;
+    if (!/^[0-9a-fA-F]{6}$/.test(full)) return [139, 92, 246];
+    return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
+  }
+  function rgbToHex(r, g, b) {
+    const c = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+    return "#" + c(r) + c(g) + c(b);
+  }
+  function applyUiPrefs(next, previewOnly) {
+    const target = { ...uiPrefs, ...(next || {}) };
+    if (!previewOnly) uiPrefs = target;
+    const theme = target.theme || "purple-onyx";
+    document.documentElement.setAttribute("data-theme", theme);
+    document.body.setAttribute("data-theme", theme);
+    document.body.setAttribute("data-density", target.density || "comfortable");
+    document.documentElement.style.setProperty("--chat-font-size", (target.fontSize || 13.5) + "px");
+    const accentHex = target.accent || "#8b5cf6";
+    const [r, g, b] = parseHexRgb(accentHex);
+    const hoverHex = rgbToHex(r * 0.84, g * 0.84, b * 0.84);
+    const softHex = rgbToHex(r + (255 - r) * 0.48, g + (255 - g) * 0.48, b + (255 - b) * 0.48);
+    document.documentElement.style.setProperty("--accent", accentHex);
+    document.documentElement.style.setProperty("--accent-rgb", r + ", " + g + ", " + b);
+    document.documentElement.style.setProperty("--accent-hover", hoverHex);
+    document.documentElement.style.setProperty("--accent-soft", softHex);
+    document.documentElement.style.setProperty("--border", "rgba(" + r + ", " + g + ", " + b + ", 0.22)");
+    document.documentElement.style.setProperty("--border-strong", "rgba(" + r + ", " + g + ", " + b + ", 0.44)");
+    document.body.classList.toggle("hide-quota", target.showQuota === false);
+    document.body.classList.toggle("hide-spawn", target.showSpawn === false);
+    document.body.classList.toggle("hide-version", target.showVersion === false);
     if (typeof verifyRow !== "undefined" && verifyRow) {
-      verifyRow.classList.toggle("show", Boolean(uiPrefs.showVerify));
+      verifyRow.classList.toggle("show", Boolean(target.showVerify));
     }
   }
 
@@ -4567,9 +4597,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgShowVersion) cfgShowVersion.checked = uiPrefs.showVersion !== false;
     if (cfgShowVerify) cfgShowVerify.checked = Boolean(uiPrefs.showVerify);
     draftAccent = uiPrefs.accent || "#8b5cf6";
+    if (cfgAccentPicker) cfgAccentPicker.value = draftAccent;
     if (cfgAccentSwatches) {
       cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((b) => {
-        b.classList.toggle("active", b.getAttribute("data-accent") === draftAccent);
+        b.classList.toggle("active", (b.getAttribute("data-accent") || "").toLowerCase() === draftAccent.toLowerCase());
       });
     }
     renderManualSlotEditor();
@@ -4610,13 +4641,42 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       bgPill.classList.remove("show");
     };
   }
+  function previewDraftAppearance() {
+    applyUiPrefs({
+      theme: cfgTheme ? cfgTheme.value : uiPrefs.theme,
+      accent: draftAccent || uiPrefs.accent,
+      density: cfgDensity ? cfgDensity.value : uiPrefs.density,
+      fontSize: cfgFontSize ? Number(cfgFontSize.value) || 13.5 : uiPrefs.fontSize,
+      streamMode: cfgStreamMode ? cfgStreamMode.value : uiPrefs.streamMode,
+      showQuota: cfgShowQuota ? cfgShowQuota.checked : true,
+      showSpawn: cfgShowSpawn ? cfgShowSpawn.checked : true,
+      showVersion: cfgShowVersion ? cfgShowVersion.checked : true,
+      showVerify: cfgShowVerify ? cfgShowVerify.checked : false,
+    }, true);
+  }
+  if (cfgTheme) cfgTheme.onchange = previewDraftAppearance;
+  if (cfgDensity) cfgDensity.onchange = previewDraftAppearance;
+  if (cfgFontSize) cfgFontSize.onchange = previewDraftAppearance;
+  if (cfgAccentPicker) {
+    cfgAccentPicker.oninput = () => {
+      draftAccent = cfgAccentPicker.value || "#8b5cf6";
+      if (cfgAccentSwatches) {
+        cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((x) => {
+          x.classList.toggle("active", (x.getAttribute("data-accent") || "").toLowerCase() === draftAccent.toLowerCase());
+        });
+      }
+      previewDraftAppearance();
+    };
+  }
   if (cfgAccentSwatches) {
     cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((b) => {
       b.onclick = () => {
         draftAccent = b.getAttribute("data-accent") || "#8b5cf6";
+        if (cfgAccentPicker) cfgAccentPicker.value = draftAccent;
         cfgAccentSwatches.querySelectorAll(".swatch-dot").forEach((x) => {
           x.classList.toggle("active", x === b);
         });
+        previewDraftAppearance();
       };
     });
   }
@@ -4634,9 +4694,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     cfgFallbackBtn.textContent = draftFallback ? "ON" : "OFF";
     cfgFallbackBtn.classList.toggle("on", draftFallback);
   };
-  document.getElementById("orchCloseBtn").onclick = () => orchModal.classList.remove("show");
-  document.getElementById("orchCancelBtn").onclick = () => orchModal.classList.remove("show");
-  orchModal.onclick = (e) => { if (e.target === orchModal) orchModal.classList.remove("show"); };
+  function cancelOrchModal() {
+    applyUiPrefs(uiPrefs, false);
+    orchModal.classList.remove("show");
+  }
+  document.getElementById("orchCloseBtn").onclick = cancelOrchModal;
+  document.getElementById("orchCancelBtn").onclick = cancelOrchModal;
+  orchModal.onclick = (e) => { if (e.target === orchModal) cancelOrchModal(); };
   document.getElementById("orchSaveBtn").onclick = () => {
     if (cfgQueueMode) queueMode = cfgQueueMode.value || "queue";
     if (cfgSafetyMode) {
@@ -5411,18 +5475,46 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
   }
 
+  function commonPrefixLen(a, b) {
+    const lim = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < lim && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    return i;
+  }
+
+  function advanceWordAligned(text, pos, step) {
+    let next = Math.min(text.length, pos + step);
+    if (next >= text.length) return text.length;
+    // Snap forward up to 8 chars to the nearest word boundary/punctuation for silky Antigravity-style flow
+    const maxSnap = Math.min(text.length, next + 8);
+    for (let i = next; i < maxSnap; i++) {
+      const ch = text[i];
+      if (ch === " " || ch === "\\n" || ch === "." || ch === "," || ch === ":" || ch === ";" || ch === ")") {
+        return i + 1;
+      }
+    }
+    return next;
+  }
+
   function paintLiveStreamFrame(ts) {
     streamRafId = null;
     if (!liveStreamEl) return;
     if (streamTargetText.length > 0) {
-      if (ts - streamLastPaintAt >= 36 || streamShownLen === 0) {
+      if (ts - streamLastPaintAt >= 16 || streamShownLen === 0) {
         streamLastPaintAt = ts;
         const remaining = streamTargetText.length - streamShownLen;
         if (uiPrefs.streamMode === "instant") {
           streamShownLen = streamTargetText.length;
         } else if (remaining > 0) {
-          const step = Math.max(10, Math.min(96, Math.ceil(remaining * 0.24)));
-          streamShownLen = Math.min(streamTargetText.length, streamShownLen + step);
+          let step;
+          if (remaining <= 60) {
+            step = Math.max(2, Math.min(4, Math.ceil(remaining * 0.16)));
+          } else if (remaining <= 600) {
+            step = Math.max(4, Math.min(16, Math.ceil(remaining * 0.08)));
+          } else {
+            step = Math.max(16, Math.min(42, Math.ceil(remaining * 0.12)));
+          }
+          streamShownLen = advanceWordAligned(streamTargetText, streamShownLen, step);
         }
         const slice = streamTargetText.slice(0, streamShownLen);
         liveStreamEl.innerHTML =
@@ -5433,7 +5525,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         streamRafId = requestAnimationFrame(paintLiveStreamFrame);
       }
     } else if (streamThinkingChars > 0) {
-      // Keep thinking compact inside the live accordion header instead of an extra bulky card!
       liveStreamEl.innerHTML = "";
     }
   }
@@ -5446,7 +5537,18 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const text = sanitizeStreamForUi(String(payload.text || ""));
     const thinkingChars = Number(payload.thinking_chars || 0);
     const thinkingSec = Number(payload.thinking_sec || 0);
-    if (thinkingSec > 0 && !text) {
+    const rawThinking = String(payload.thinking_text || "");
+    let thinkingHeadline = String(payload.thinking_headline || "").trim();
+    if (!thinkingHeadline && rawThinking) {
+      const boldMatches = Array.from(rawThinking.matchAll(/\\*\\*([^*\\n]{3,80})\\*\\*/g));
+      if (boldMatches.length > 0) {
+        thinkingHeadline = boldMatches[boldMatches.length - 1][1].trim();
+      }
+    }
+    if (thinkingHeadline && !text) {
+      const shortH = thinkingHeadline.length > 62 ? thinkingHeadline.slice(0, 60) + "…" : thinkingHeadline;
+      setLiveAccordionStatus("Thinking · " + shortH);
+    } else if (thinkingSec > 0 && !text) {
       setLiveAccordionStatus("Thought for " + formatDurationShort(thinkingSec) + "…");
     } else if (thinkingChars > 0 && !text) {
       const k = thinkingChars >= 1000 ? (thinkingChars / 1000).toFixed(1) + "k" : String(thinkingChars);
@@ -5459,8 +5561,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       liveStreamEl.className = "live-stream-card";
       messagesEl.appendChild(liveStreamEl);
     }
-    if (!text.startsWith(streamTargetText.slice(0, Math.min(24, streamTargetText.length)))) {
-      streamShownLen = 0;
+    // Never flash/reset live text to 0 when prefix shifts slightly — clamp cleanly to Longest Common Prefix!
+    if (streamTargetText.length > 0 && !text.startsWith(streamTargetText)) {
+      const lcp = commonPrefixLen(streamTargetText, text);
+      streamShownLen = Math.min(streamShownLen, lcp);
     }
     streamTargetText = text;
     if (thinkingChars > streamThinkingChars) {

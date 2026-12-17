@@ -3,21 +3,24 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/OrbitAgents/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.0.6.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.6.exe)
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.0.7.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.7.exe)
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
 
-## Highlights (`v1.0.6`)
+## Highlights (`v1.0.7`)
 
-- **Single Portable `.exe` (`8.95 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension.
+- **Single Portable `.exe` (`9.01 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension.
+- **Native Windows PC Automation & Desktop Vision (6 New Tools, Zero-CDP):** `<screenshot window="" />` (DPI-aware desktop/window PNG capture auto-attached to Gemini Vision), `<desktop_windows />`, `<open_app target="..." args="" />`, `<gui_action action="click|double_click|right_click|move|focus|type|hotkey|scroll" />`, `<clipboard_get />`, and `<clipboard_set text="..." />`.
+- **Ultra-Smooth 60fps Streaming & Instant First-Chunk Emit:** Slashed Chrome stream throttles (`280–400ms` → `60–80ms`, `0ms` first chunk), raised live preview cap from `4 KB` → `60 KB`, upgraded VS Code Webview to true `16ms` word-aligned pacing with Longest Common Prefix anti-flicker & live bold thinking headlines.
+- **Full Dynamic Theme & Accent Customization:** Fixed 25+ hardcoded purple selectors across the VS Code Sidebar, added live instant preview + Cancel revert, custom `<input type="color">` picker, and the new **Obsidian Carbon** theme (`Purple Onyx`, `Obsidian Carbon`, `Midnight Slate`, `Emerald Noir`, `Sync with VS Code`).
 - **Hybrid Document & Media Format Engine:** Pure-Rust local Markdown extraction (`<50ms`, Zero-DOM compatible) for `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.epub`, and `.rtf` with automatic scanned/image-heavy PDF detection routing to Chrome Native Vision upload.
 - **Zero-DOM Turbo Fast Lane & Eco RAM (`default: ON`):** Direct authenticated Chrome MV3 `fetch()` fast lane with 100% Zero-Loss auto-fallback to hidden Native Tabs for binary/media uploads (`PDF/Images/Office/Video`) or unlearned models, plus BFCache renderer destruction & `--disable-gpu` cutting Chrome RAM by ~57%.
 - **180s Slow-Network Load & Media Upload Gate:** Deduplicates attached workspace files, waits cleanly up to 180s for heavy PDF/media uploads and slow Gemini hydration with live progress labels in VS Code (`Loading Gemini…` / `Uploading N file(s)…`).
 - **Zero-CDP Native Chrome Architecture:** Strictly genuine Google Chrome profiles via Chrome Native Messaging (no Playwright/Puppeteer/Selenium/WebDriver), running cleanly in hidden background windows.
 - **Multi-Account Quota Pooling & Auto-Fallback:** Balances work across multiple Chrome accounts (Fair Round-Robin, highest remaining quota first) with automatic fallback to `4 Hydrogen` when primary quota reaches `0%`.
-- **31 Autonomous Local Tools + External MCP Client Hub:**
+- **37 Autonomous Local Tools + External MCP Client Hub:**
   - **Smart `<read_file>`:** Streaming line ranges, `byte_offset` paging for minified/huge JSON files, instant `symbol` jump, `O(1)` `tail_lines`, UTF-8/UTF-16 resilience, fair multi-file budget sharing, interval-aware dedup, and **native auto-attachment of workspace PNG/JPG/PDF/DOCX/XLSX/Audio/Video** directly to Gemini.
   - **Scoped CRUD + Auto-Backup + 1-Click Undo:** `<file_write>`, fuzzy self-healing `<file_patch>`, `<file_rename>`, `<file_delete>`, `<mkdir>`, `<copy_file>` with atomic locks and `.env`/`.git` protection.
   - **Parallel Shell & Background Daemons:** `<run_cmd>` (ANSI-stripped, Head+Tail compressed), `<bg_start>`, `<bg_logs>`, `<bg_stop>` (auto-terminated on exit).
@@ -34,7 +37,7 @@
 
 ## Quick Start (End Users)
 
-1. Download **[OrbitAgents_v1.0.6.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.6.exe)** on Windows 10/11 (x64) with Google Chrome installed.
+1. Download **[OrbitAgents_v1.0.7.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.0.7.exe)** on Windows 10/11 (x64) with Google Chrome installed.
 2. Double-click to run → pick your data folder (default `C:\OrbitAgents`). OrbitAgents automatically installs the MV3 extension, Chrome Native Messaging registry entry, VS Code extension, and Antigravity MCP config.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -62,7 +65,7 @@ Push-Location daemon; cargo test --lib; Pop-Location
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`44` tests), compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.0.6.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`44` tests), compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.0.7.exe`.
 
 ---
 

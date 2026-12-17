@@ -165,6 +165,28 @@ pub enum WorkerContextRequest {
         model: Option<String>,
         task: String,
     },
+    /// v1.0.7 Windows PC Automation & Desktop Vision tools (Zero-CDP native Win32/PowerShell)
+    Screenshot {
+        window: Option<String>,
+    },
+    DesktopWindows,
+    OpenApp {
+        target: String,
+        args: Option<String>,
+    },
+    GuiAction {
+        action: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        text: Option<String>,
+        keys: Option<String>,
+        window: Option<String>,
+        delta: Option<i32>,
+    },
+    ClipboardGet,
+    ClipboardSet {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -638,6 +660,12 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<write_artifact",
         "<pool_status",
         "<spawn_worker",
+        "<screenshot",
+        "<desktop_windows",
+        "<open_app",
+        "<gui_action",
+        "<clipboard_get",
+        "<clipboard_set",
     ];
 
     while cursor < text.len() {
@@ -1144,6 +1172,96 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         task,
                     });
                 }
+            }
+            "<screenshot" => {
+                let window = attrs
+                    .get("window")
+                    .or_else(|| attrs.get("title"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                requests.push(WorkerContextRequest::Screenshot { window });
+            }
+            "<desktop_windows" => {
+                requests.push(WorkerContextRequest::DesktopWindows);
+            }
+            "<open_app" => {
+                if let Some(target) = attrs
+                    .get("target")
+                    .or_else(|| attrs.get("app"))
+                    .or_else(|| attrs.get("path"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let args = attrs.get("args").cloned().filter(|s| !s.trim().is_empty());
+                    requests.push(WorkerContextRequest::OpenApp { target, args });
+                }
+            }
+            "<gui_action" => {
+                let action = attrs
+                    .get("action")
+                    .or_else(|| attrs.get("op"))
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if !action.is_empty() {
+                    let x = attrs.get("x").and_then(|v| v.trim().parse::<i32>().ok());
+                    let y = attrs.get("y").and_then(|v| v.trim().parse::<i32>().ok());
+                    let delta = attrs.get("delta").and_then(|v| v.trim().parse::<i32>().ok());
+                    let keys = attrs.get("keys").cloned().filter(|s| !s.trim().is_empty());
+                    let window = attrs
+                        .get("window")
+                        .or_else(|| attrs.get("title"))
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty());
+                    let mut text_val = attrs.get("text").cloned().filter(|s| !s.is_empty());
+                    if !is_self_closing {
+                        if let Some(close_rel) = text[gt_idx + 1..].find("</gui_action>") {
+                            let body = text[gt_idx + 1..gt_idx + 1 + close_rel].to_string();
+                            if !body.is_empty() && text_val.is_none() {
+                                text_val = Some(body);
+                            }
+                            cursor = gt_idx + 1 + close_rel + "</gui_action>".len();
+                            requests.push(WorkerContextRequest::GuiAction {
+                                action,
+                                x,
+                                y,
+                                text: text_val,
+                                keys,
+                                window,
+                                delta,
+                            });
+                            continue;
+                        }
+                    }
+                    requests.push(WorkerContextRequest::GuiAction {
+                        action,
+                        x,
+                        y,
+                        text: text_val,
+                        keys,
+                        window,
+                        delta,
+                    });
+                }
+            }
+            "<clipboard_get" => {
+                requests.push(WorkerContextRequest::ClipboardGet);
+            }
+            "<clipboard_set" => {
+                let mut text_val = attrs.get("text").cloned().unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</clipboard_set>") {
+                        let body = text[gt_idx + 1..gt_idx + 1 + close_rel].to_string();
+                        if !body.is_empty() {
+                            text_val = body;
+                        }
+                        cursor = gt_idx + 1 + close_rel + "</clipboard_set>".len();
+                        requests.push(WorkerContextRequest::ClipboardSet { text: text_val });
+                        continue;
+                    }
+                }
+                requests.push(WorkerContextRequest::ClipboardSet { text: text_val });
             }
             _ => {}
         }
@@ -2697,7 +2815,13 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::RollbackLast
             | WorkerContextRequest::WriteArtifact { .. }
             | WorkerContextRequest::PoolStatus { .. }
-            | WorkerContextRequest::SpawnWorker { .. } => {}
+            | WorkerContextRequest::SpawnWorker { .. }
+            | WorkerContextRequest::Screenshot { .. }
+            | WorkerContextRequest::DesktopWindows
+            | WorkerContextRequest::OpenApp { .. }
+            | WorkerContextRequest::GuiAction { .. }
+            | WorkerContextRequest::ClipboardGet
+            | WorkerContextRequest::ClipboardSet { .. } => {}
         }
     }
 
@@ -3795,6 +3919,7 @@ pub async fn fulfill_worker_requests_async(
     let mut mcp_calls: Vec<(String, String, String)> = Vec::new();
     let mut mcp_resources: Vec<(String, String)> = Vec::new();
     let mut bg_ops: Vec<WorkerContextRequest> = Vec::new();
+    let mut pc_ops: Vec<WorkerContextRequest> = Vec::new();
     let mut lsp_ops: Vec<(&'static str, String, usize, usize)> = Vec::new();
 
     for r in requests {
@@ -3829,6 +3954,12 @@ pub async fn fulfill_worker_requests_async(
             WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
             | WorkerContextRequest::BgStop { .. } => bg_ops.push(r.clone()),
+            WorkerContextRequest::Screenshot { .. }
+            | WorkerContextRequest::DesktopWindows
+            | WorkerContextRequest::OpenApp { .. }
+            | WorkerContextRequest::GuiAction { .. }
+            | WorkerContextRequest::ClipboardGet
+            | WorkerContextRequest::ClipboardSet { .. } => pc_ops.push(r.clone()),
             WorkerContextRequest::SpawnWorker { .. }
             | WorkerContextRequest::PoolStatus { .. }
             | WorkerContextRequest::RollbackLast
@@ -3847,7 +3978,7 @@ pub async fn fulfill_worker_requests_async(
         fulfill_worker_requests_sync_inner(workspace_root, &non_cmd, max_total_bytes)
     };
     let mut out = sync_res.text;
-    let media_attachments = sync_res.media_attachments;
+    let mut media_attachments = sync_res.media_attachments;
 
     for (kind, path, line, col) in lsp_ops {
         let res = query_vscode_lsp_bridge(workspace_root, kind, &path, line, col).await;
@@ -3899,6 +4030,13 @@ pub async fn fulfill_worker_requests_async(
                 out.push_str(&bg_stop_process(&id));
             }
             _ => {}
+        }
+    }
+    for pc in pc_ops {
+        let (chunk, maybe_media) = execute_pc_automation_op(workspace_root, &pc, allow_shell).await;
+        out.push_str(&chunk);
+        if let Some(m) = maybe_media {
+            media_attachments.push(m);
         }
     }
 
@@ -4017,6 +4155,346 @@ pub async fn fulfill_worker_requests_async(
     FulfillWithMedia {
         text: out,
         media_attachments,
+    }
+}
+
+fn b64_encode_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// v1.0.7 Windows PC Automation & Desktop Vision helper (Zero-CDP, pure native PowerShell + Win32).
+async fn run_hidden_powershell(script: &str, timeout_sec: u64) -> Result<String, String> {
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = b64_encode_std(&utf16);
+    let mut cmd = tokio::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        &encoded,
+    ]);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let fut = cmd.output();
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), fut).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if out.status.success() {
+                Ok(stdout)
+            } else {
+                Err(if !stderr.is_empty() { stderr } else { stdout })
+            }
+        }
+        Ok(Err(e)) => Err(format!("spawn powershell failed: {e}")),
+        Err(_) => Err(format!("powershell timed out after {timeout_sec}s")),
+    }
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+async fn execute_pc_automation_op(
+    workspace_root: &Path,
+    req: &WorkerContextRequest,
+    allow_shell: bool,
+) -> (String, Option<(String, PathBuf)>) {
+    match req {
+        WorkerContextRequest::DesktopWindows => {
+            let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public struct OrbitRect { public int Left; public int Top; public int Right; public int Bottom; }
+public class OrbitWin32 {
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out OrbitRect rect);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+"@
+$fg = [OrbitWin32]::GetForegroundWindow()
+$procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' } | Select-Object -First 40
+foreach ($p in $procs) {
+    $r = New-Object OrbitRect
+    [OrbitWin32]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+    $w = $r.Right - $r.Left
+    $h = $r.Bottom - $r.Top
+    $min = [OrbitWin32]::IsIconic($p.MainWindowHandle)
+    $act = if ($p.MainWindowHandle -eq $fg) { ' [FOREGROUND]' } else { '' }
+    $st = if ($min) { ' (minimized)' } else { " ($($r.Left),$($r.Top) ${w}x${h})" }
+    Write-Output ("PID={0} | {1} | {2}{3}{4}" -f $p.Id, $p.ProcessName, $p.MainWindowTitle, $st, $act)
+}
+"#;
+            match run_hidden_powershell(script, 15).await {
+                Ok(out) => (
+                    format!(
+                        "\n--- DESKTOP_WINDOWS ---\n{}\n",
+                        if out.is_empty() { "(no visible desktop windows)" } else { &out }
+                    ),
+                    None,
+                ),
+                Err(e) => (format!("\n--- DESKTOP_WINDOWS ERROR: {e} ---\n"), None),
+            }
+        }
+        WorkerContextRequest::Screenshot { window } => {
+            let canon_ws = std::fs::canonicalize(workspace_root)
+                .unwrap_or_else(|_| workspace_root.to_path_buf());
+            let dir = canon_ws.join("agent-workspace").join("screenshots");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return (format!("\n--- SCREENSHOT ERROR: {e} ---\n"), None);
+            }
+            let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f");
+            let fname = format!("screen_{ts}.png");
+            let abs_path = dir.join(&fname);
+            let rel_path = format!("agent-workspace/screenshots/{fname}");
+            let win_filter = ps_single_quote(window.as_deref().unwrap_or(""));
+            let out_clean = abs_path
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            let out_ps = ps_single_quote(&out_clean);
+            let script = format!(
+                r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public struct OrbitRectS {{ public int Left; public int Top; public int Right; public int Bottom; }}
+public class OrbitCap {{
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out OrbitRectS rect);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}}
+"@
+[OrbitCap]::SetProcessDPIAware() | Out-Null
+$filter = {win_filter}
+$left = 0; $top = 0; $width = 0; $height = 0; $targetLabel = 'PrimaryScreen'
+if ($filter -ne '') {{
+    $proc = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$filter*" -or $_.ProcessName -like "*$filter*") }} | Select-Object -First 1
+    if ($proc) {{
+        [OrbitCap]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
+        [OrbitCap]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 180
+        $r = New-Object OrbitRectS
+        if ([OrbitCap]::GetWindowRect($proc.MainWindowHandle, [ref]$r) -and ($r.Right - $r.Left) -gt 40 -and ($r.Bottom - $r.Top) -gt 40) {{
+            $left = $r.Left; $top = $r.Top; $width = $r.Right - $r.Left; $height = $r.Bottom - $r.Top
+            $targetLabel = "$($proc.ProcessName): $($proc.MainWindowTitle)"
+        }}
+    }}
+}}
+if ($width -le 0 -or $height -le 0) {{
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $left = $bounds.X; $top = $bounds.Y; $width = $bounds.Width; $height = $bounds.Height
+}}
+$bmp = New-Object System.Drawing.Bitmap($width, $height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($left, $top, 0, 0, $bmp.Size)
+$g.Dispose()
+if ($bmp.Width -gt 1600) {{
+    $newW = 1600
+    $newH = [int]([double]$bmp.Height * 1600.0 / [double]$bmp.Width)
+    $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
+    $gs = [System.Drawing.Graphics]::FromImage($scaled)
+    $gs.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $gs.DrawImage($bmp, 0, 0, $newW, $newH)
+    $gs.Dispose()
+    $bmp.Dispose()
+    $bmp = $scaled
+}}
+$bmp.Save({out_ps}, [System.Drawing.Imaging.ImageFormat]::Png)
+$outW = $bmp.Width; $outH = $bmp.Height
+$bmp.Dispose()
+Write-Output "OK|${{targetLabel}}|${{left}},${{top}}|${{width}}x${{height}}|saved=${{outW}}x${{outH}}"
+"#
+            );
+            match run_hidden_powershell(&script, 20).await {
+                Ok(info) if abs_path.is_file() => (
+                    format!(
+                        "\n--- SCREENSHOT CAPTURED & ATTACHED: `{rel_path}` ({info}) ---\nThe live desktop screenshot image has been attached natively to this turn for visual inspection.\n"
+                    ),
+                    Some((rel_path, abs_path)),
+                ),
+                Ok(info) => (
+                    format!("\n--- SCREENSHOT FAILED: file not written ({info}) ---\n"),
+                    None,
+                ),
+                Err(e) => (format!("\n--- SCREENSHOT ERROR: {e} ---\n"), None),
+            }
+        }
+        WorkerContextRequest::OpenApp { target, args } => {
+            if !allow_shell {
+                return (
+                    format!("\n--- OPEN_APP `{target}` BLOCKED: Worker Shell is OFF in OrbitAgents UI ---\n"),
+                    None,
+                );
+            }
+            if let Some(reason) = is_dangerous_shell_command(target) {
+                return (format!("\n--- OPEN_APP `{target}` BLOCKED: {reason} ---\n"), None);
+            }
+            let target_ps = ps_single_quote(target);
+            let script = if let Some(a) = args.as_deref().filter(|s| !s.trim().is_empty()) {
+                let args_ps = ps_single_quote(a);
+                format!(
+                    "$p = Start-Process -FilePath {target_ps} -ArgumentList {args_ps} -PassThru; Write-Output \"LAUNCHED PID=$($p.Id) target={target}\""
+                )
+            } else {
+                format!(
+                    "$p = Start-Process -FilePath {target_ps} -PassThru; Write-Output \"LAUNCHED PID=$($p.Id) target={target}\""
+                )
+            };
+            match run_hidden_powershell(&script, 15).await {
+                Ok(out) => (format!("\n--- OPEN_APP `{target}` ---\n{out}\n"), None),
+                Err(e) => (format!("\n--- OPEN_APP `{target}` ERROR: {e} ---\n"), None),
+            }
+        }
+        WorkerContextRequest::GuiAction {
+            action,
+            x,
+            y,
+            text,
+            keys,
+            window,
+            delta,
+        } => {
+            if !allow_shell {
+                return (
+                    format!("\n--- GUI_ACTION `{action}` BLOCKED: Worker Shell is OFF in OrbitAgents UI ---\n"),
+                    None,
+                );
+            }
+            let win_ps = ps_single_quote(window.as_deref().unwrap_or(""));
+            let act_ps = ps_single_quote(action);
+            let txt_ps = ps_single_quote(text.as_deref().unwrap_or(""));
+            let keys_ps = ps_single_quote(keys.as_deref().unwrap_or(""));
+            let x_val = x.unwrap_or(-1);
+            let y_val = y.unwrap_or(-1);
+            let d_val = delta.unwrap_or(-360);
+            let script = format!(
+                r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class OrbitGui {{
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}}
+"@
+[OrbitGui]::SetProcessDPIAware() | Out-Null
+$win = {win_ps}
+if ($win -ne '') {{
+    $proc = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$win*" -or $_.ProcessName -like "*$win*") }} | Select-Object -First 1
+    if ($proc) {{
+        [OrbitGui]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
+        [OrbitGui]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 150
+    }}
+}}
+$act = {act_ps}
+$x = {x_val}; $y = {y_val}
+if ($x -ge 0 -and $y -ge 0) {{
+    [OrbitGui]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 40
+}}
+switch ($act) {{
+    'focus' {{ Write-Output "FOCUSED window=$win" }}
+    'move' {{ Write-Output "MOVED cursor to ($x,$y)" }}
+    'click' {{
+        [OrbitGui]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [OrbitGui]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Write-Output "CLICKED ($x,$y)"
+    }}
+    'double_click' {{
+        [OrbitGui]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [OrbitGui]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 60
+        [OrbitGui]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [OrbitGui]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Write-Output "DOUBLE_CLICKED ($x,$y)"
+    }}
+    'right_click' {{
+        [OrbitGui]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
+        [OrbitGui]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
+        Write-Output "RIGHT_CLICKED ($x,$y)"
+    }}
+    'scroll' {{
+        [OrbitGui]::mouse_event(0x0800, 0, 0, {d_val}, [UIntPtr]::Zero)
+        Write-Output "SCROLLED delta={d_val} at ($x,$y)"
+    }}
+    'type' {{
+        $t = {txt_ps}
+        [System.Windows.Forms.Clipboard]::SetText($t)
+        Start-Sleep -Milliseconds 40
+        [System.Windows.Forms.SendKeys]::SendWait('^v')
+        Write-Output "TYPED $($t.Length) chars"
+    }}
+    'hotkey' {{
+        $k = {keys_ps}
+        [System.Windows.Forms.SendKeys]::SendWait($k)
+        Write-Output "SENT hotkey '$k'"
+    }}
+    default {{ throw "Unsupported gui_action '$act' (use click|double_click|right_click|move|focus|type|hotkey|scroll)" }}
+}}
+"#
+            );
+            match run_hidden_powershell(&script, 15).await {
+                Ok(out) => (format!("\n--- GUI_ACTION `{action}` ---\n{out}\n"), None),
+                Err(e) => (format!("\n--- GUI_ACTION `{action}` ERROR: {e} ---\n"), None),
+            }
+        }
+        WorkerContextRequest::ClipboardGet => {
+            let script = r#"
+$OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$v = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+if ($null -eq $v) { Write-Output '(clipboard is empty)' } else {
+    if ($v.Length -gt 8000) { Write-Output ($v.Substring(0, 8000) + "`n...[truncated]") } else { Write-Output $v }
+}
+"#;
+            match run_hidden_powershell(script, 10).await {
+                Ok(out) => (format!("\n--- CLIPBOARD_GET ---\n{out}\n"), None),
+                Err(e) => (format!("\n--- CLIPBOARD_GET ERROR: {e} ---\n"), None),
+            }
+        }
+        WorkerContextRequest::ClipboardSet { text } => {
+            let txt_ps = ps_single_quote(text);
+            let script = format!(
+                "Set-Clipboard -Value {txt_ps}; Write-Output \"CLIPBOARD_SET OK ($({txt_ps}.Length) chars)\""
+            );
+            match run_hidden_powershell(&script, 10).await {
+                Ok(out) => (format!("\n--- CLIPBOARD_SET ---\n{out}\n"), None),
+                Err(e) => (format!("\n--- CLIPBOARD_SET ERROR: {e} ---\n"), None),
+            }
+        }
+        _ => (String::new(), None),
     }
 }
 
@@ -5044,6 +5522,36 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
             "label": format!("Copied {from} → {to}"),
             "file": to,
         })),
+        WorkerContextRequest::Screenshot { window } => Some(serde_json::json!({
+            "kind": "pc",
+            "label": match window {
+                Some(w) => format!("Captured screenshot ({w})"),
+                None => "Captured desktop screenshot".to_string(),
+            },
+        })),
+        WorkerContextRequest::DesktopWindows => Some(serde_json::json!({
+            "kind": "pc",
+            "label": "Listed open Windows apps",
+        })),
+        WorkerContextRequest::OpenApp { target, .. } => Some(serde_json::json!({
+            "kind": "pc",
+            "label": format!("Opened app {target}"),
+        })),
+        WorkerContextRequest::GuiAction { action, window, .. } => Some(serde_json::json!({
+            "kind": "pc",
+            "label": match window {
+                Some(w) => format!("GUI {action} on {w}"),
+                None => format!("GUI {action}"),
+            },
+        })),
+        WorkerContextRequest::ClipboardGet => Some(serde_json::json!({
+            "kind": "pc",
+            "label": "Read Windows clipboard",
+        })),
+        WorkerContextRequest::ClipboardSet { .. } => Some(serde_json::json!({
+            "kind": "pc",
+            "label": "Copied text to Windows clipboard",
+        })),
         _ => None,
     }
 }
@@ -5633,5 +6141,31 @@ pub fn extra() {}
         assert!(is_risky_shell_command_for_gate("git reset --hard HEAD~1").is_some());
         assert!(is_risky_shell_command_for_gate("Remove-Item -Recurse ./build").is_some());
         assert!(is_risky_shell_command_for_gate("cargo test --quiet").is_none());
+    }
+
+    #[test]
+    fn test_v107_pc_automation_xml_parsing_and_activity() {
+        let xml = r#"
+<desktop_windows />
+<screenshot window="Code" />
+<open_app target="notepad.exe" args="notes.txt" />
+<gui_action action="click" x="420" y="310" window="Notepad" />
+<gui_action action="type" text="Xin chào Orbit" />
+<clipboard_get />
+<clipboard_set text="hello world" />
+"#;
+        let reqs = parse_blindbox_requests(xml).unwrap();
+        assert_eq!(reqs.len(), 7);
+        assert!(matches!(reqs[0], WorkerContextRequest::DesktopWindows));
+        assert!(matches!(&reqs[1], WorkerContextRequest::Screenshot { window: Some(w) } if w == "Code"));
+        assert!(matches!(&reqs[2], WorkerContextRequest::OpenApp { target, args: Some(a) } if target == "notepad.exe" && a == "notes.txt"));
+        assert!(matches!(&reqs[3], WorkerContextRequest::GuiAction { action, x: Some(420), y: Some(310), window: Some(w), .. } if action == "click" && w == "Notepad"));
+        assert!(matches!(&reqs[4], WorkerContextRequest::GuiAction { action, text: Some(t), .. } if action == "type" && t == "Xin chào Orbit"));
+        assert!(matches!(reqs[5], WorkerContextRequest::ClipboardGet));
+        assert!(matches!(&reqs[6], WorkerContextRequest::ClipboardSet { text } if text == "hello world"));
+
+        let act = describe_tool_activity(&reqs[1]).unwrap();
+        assert_eq!(act["kind"], "pc");
+        assert!(act["label"].as_str().unwrap().contains("Code"));
     }
 }
