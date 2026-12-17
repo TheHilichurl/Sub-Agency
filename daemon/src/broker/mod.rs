@@ -1358,17 +1358,54 @@ impl Broker {
 
     pub async fn cancel_job(self: &Arc<Self>, job_ids: Vec<String>) -> Result<Vec<String>, BrokerError> {
         let mut cancelled = Vec::new();
+        let mut all_ids_to_cancel: Vec<String> = Vec::new();
+        let mut slots_to_abort: Vec<String> = Vec::new();
         {
             let mut guard = self.state.lock().await;
             let state = &mut *guard;
+
+            // Expand to include any non-terminal child sub-worker jobs sharing the same session_id
+            let mut session_ids: Vec<String> = Vec::new();
             for jid in &job_ids {
+                if !state.jobs.contains_key(jid) {
+                    return Err(BrokerError::UnknownJob(jid.clone()));
+                }
+                if !all_ids_to_cancel.contains(jid) {
+                    all_ids_to_cancel.push(jid.clone());
+                }
+                if let Some(meta) = state.job_meta.get(jid) {
+                    if let Some(sid) = &meta.session_id {
+                        if !session_ids.contains(sid) {
+                            session_ids.push(sid.clone());
+                        }
+                    }
+                }
+            }
+            if !session_ids.is_empty() {
+                for (other_id, meta) in &state.job_meta {
+                    if let Some(sid) = &meta.session_id {
+                        if session_ids.contains(sid)
+                            && !all_ids_to_cancel.contains(other_id)
+                            && state
+                                .jobs
+                                .get(other_id)
+                                .map(|e| !e.status.is_terminal())
+                                .unwrap_or(false)
+                        {
+                            all_ids_to_cancel.push(other_id.clone());
+                        }
+                    }
+                }
+            }
+
+            for jid in &all_ids_to_cancel {
                 let job_dir = state
                     .job_meta
                     .get(jid)
                     .map(|m| m.job_dir.clone())
                     .unwrap_or_else(|| self.packager.job_dir(jid));
                 let Some(env) = state.jobs.get_mut(jid) else {
-                    return Err(BrokerError::UnknownJob(jid.clone()));
+                    continue;
                 };
                 if !env.status.is_terminal() {
                     env.status = JobStatus::Cancelled;
@@ -1385,6 +1422,12 @@ impl Broker {
                                     slot.state = SlotState::Idle;
                                     slot.idle_since = Some(Utc::now());
                                 }
+                                // Gently deprioritize the just-aborted Google account so an immediate
+                                // Direct Interrupt routes to another fresh account while Google winds down.
+                                slot.jobs_dispatched = slot.jobs_dispatched.saturating_add(3);
+                                if !slots_to_abort.contains(&slot_id) {
+                                    slots_to_abort.push(slot_id);
+                                }
                             }
                         }
                     }
@@ -1399,7 +1442,17 @@ impl Broker {
             }
         }
 
-        self.locks.release_jobs(&job_ids)?;
+        // Send RECYCLE_TAB BEFORE schedule_ready_jobs() so Native Messaging FIFO guarantees
+        // the Chrome worker immediately aborts its active Zero-DOM fetch / DOM stream
+        // strictly before any newly scheduled DISPATCH_JOB arrives on the same slot!
+        for sid in &slots_to_abort {
+            let _ = self
+                .transport
+                .send_recycle_tab(sid, RecycleMode::NewChat)
+                .await;
+        }
+
+        self.locks.release_jobs(&all_ids_to_cancel)?;
         self.promote_lock_wait_jobs().await;
         self.schedule_ready_jobs().await;
         Ok(cancelled)
@@ -1659,8 +1712,45 @@ impl Broker {
         let mut sys = self.config.get().system;
 
         if let Some(m) = selected_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            sys.selected_model = m.to_string();
-            updated_model = true;
+            // Auto-split combined "4 Hydrogen (Low)" when thinking_level wasn't passed separately
+            if thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                if let (Some(lp), Some(rp)) = (m.rfind('('), m.rfind(')')) {
+                    if rp > lp && rp + 1 == m.len() {
+                        let base = m[..lp].trim();
+                        let eff = m[lp + 1..rp].trim();
+                        if !base.is_empty()
+                            && matches!(
+                                eff.to_ascii_lowercase().as_str(),
+                                "low" | "medium" | "med" | "high"
+                            )
+                        {
+                            sys.selected_model = base.to_string();
+                            sys.thinking_level = if eff.eq_ignore_ascii_case("med") {
+                                "Medium".to_string()
+                            } else {
+                                let mut ch = eff.chars();
+                                match ch.next() {
+                                    Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str().to_ascii_lowercase()),
+                                    None => eff.to_string(),
+                                }
+                            };
+                            updated_model = true;
+                        } else {
+                            sys.selected_model = m.to_string();
+                            updated_model = true;
+                        }
+                    } else {
+                        sys.selected_model = m.to_string();
+                        updated_model = true;
+                    }
+                } else {
+                    sys.selected_model = m.to_string();
+                    updated_model = true;
+                }
+            } else {
+                sys.selected_model = m.to_string();
+                updated_model = true;
+            }
         }
         if let Some(t) = thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             sys.thinking_level = t.to_string();
@@ -3078,6 +3168,17 @@ impl Broker {
                                             .await_blindbox(sub_ids.clone(), AwaitMode::All, 540)
                                             .await;
                                         hb_task.abort();
+                                        // If the Lead Orchestrator was cancelled while sub-workers ran, bail cleanly!
+                                        let parent_cancelled = {
+                                            let g = broker_sub.state.lock().await;
+                                            g.jobs
+                                                .get(job_id)
+                                                .map(|j| j.status.is_terminal())
+                                                .unwrap_or(true)
+                                        };
+                                        if parent_cancelled {
+                                            return Ok(());
+                                        }
 
                                         match awaited {
                                             Ok(aw) => {
@@ -3277,6 +3378,35 @@ impl Broker {
                         }
                         Err(err) => {
                             tracing::warn!(job_id = %job_id, error = %err, "invalid blindbox_request");
+                            let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+                            let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+                            let next_turn = meta.tool_turns + 1;
+                            {
+                                let mut guard = self.state.lock().await;
+                                if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                    m.tool_turns = next_turn;
+                                }
+                                if let Some(j) = guard.jobs.get_mut(job_id) {
+                                    j.tool_turns = next_turn;
+                                    j.delimiter_nonce = next_nonce.clone();
+                                    j.updated_at = Utc::now();
+                                    let _ = self.packager.update_manifest_in_dir(&job_dir, j);
+                                }
+                            }
+                            let fix_prompt = format!(
+                                "[TOOL SYNTAX ERROR]: {err}.\nRe-emit using valid tags inside <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (e.g. <read_file>, <bg_start>, <bg_logs>, <run_cmd>, <file_write>) or finish with <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out>."
+                            );
+                            let _ = self
+                                .transport
+                                .send_followup_prompt(
+                                    slot_id,
+                                    job_id,
+                                    &fix_prompt,
+                                    &next_nonce,
+                                    next_turn,
+                                )
+                                .await;
+                            return Ok(());
                         }
                     }
                 }
@@ -3405,12 +3535,31 @@ impl Broker {
                                         if let Some(m) = guard.job_meta.get_mut(job_id) {
                                             m.verify_attempts = next_attempt;
                                             m.tool_turns = m.tool_turns.saturating_add(1);
+                                            for af in &applied_badges {
+                                                if !m.sub_applied_files.contains(af) {
+                                                    m.sub_applied_files.push(af.clone());
+                                                }
+                                            }
+                                            if let Some(ref bid) = backup_id {
+                                                if !m.sub_backup_ids.contains(bid) {
+                                                    m.sub_backup_ids.push(bid.clone());
+                                                }
+                                            }
                                         }
                                         if let Some(job) = guard.jobs.get_mut(job_id) {
                                             job.tool_turns = job.tool_turns.saturating_add(1);
                                             job.delimiter_nonce = next_nonce.clone();
-                                            job.applied_files = applied_badges.clone();
-                                            job.backup_id = backup_id.clone();
+                                            for af in &applied_badges {
+                                                if !job.applied_files.contains(af) {
+                                                    job.applied_files.push(af.clone());
+                                                }
+                                            }
+                                            if let Some(ref bid) = backup_id {
+                                                job.backup_id = Some(bid.clone());
+                                                if !job.backup_ids.contains(bid) {
+                                                    job.backup_ids.push(bid.clone());
+                                                }
+                                            }
                                             job.updated_at = Utc::now();
                                             let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                                         }
@@ -3664,9 +3813,25 @@ impl Broker {
                         job.status = JobStatus::Completed;
                         job.checksum_sha256 = Some(out.checksum_sha256);
                         job.error_code = None;
-                        job.applied_files = applied_badges;
-                        job.backup_id = backup_id.or_else(|| all_backup_ids.last().cloned());
-                        job.backup_ids = all_backup_ids;
+                        // Preserve & union all applied_files + backup_ids across multi-turn edits/self-heals!
+                        for af in applied_badges {
+                            if !job.applied_files.contains(&af) {
+                                job.applied_files.push(af);
+                            }
+                        }
+                        if let Some(ref bid) = backup_id {
+                            if !all_backup_ids.contains(bid) {
+                                all_backup_ids.push(bid.clone());
+                            }
+                        }
+                        for bid in &all_backup_ids {
+                            if !job.backup_ids.contains(bid) {
+                                job.backup_ids.push(bid.clone());
+                            }
+                        }
+                        job.backup_id = backup_id
+                            .or_else(|| job.backup_id.clone())
+                            .or_else(|| job.backup_ids.last().cloned());
                         job.verify_status = verify_status;
                         if !preview.is_empty() {
                             job.summary_preview = Some(preview);

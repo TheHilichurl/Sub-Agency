@@ -231,3 +231,39 @@ test("ZeroDomClient rejects Gemini transient error text instead of returning it 
   assert.equal(res.error_code, "GEMINI_TRANSIENT_ERROR");
   assert.equal(res.fallbackToTab, true);
 });
+
+test("ZeroDomClient.abortActive immediately aborts in-flight thinking request with fallbackToTab=false", async () => {
+  let seenSignal = null;
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_ABT","cfb2h":"bl_abt","FdrFJe":"77"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    seenSignal = init?.signal ?? null;
+    return await new Promise((_, reject) => {
+      if (init?.signal?.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      init?.signal?.addEventListener("abort", () => {
+        reject(new DOMException("Aborted", "AbortError"));
+      });
+    });
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  const p = zc.executePrompt({
+    jobId: "job_abort_104",
+    promptText: "Deep reasoning task...",
+    delimiterNonce: "bbx_abt",
+    requestedModel: "Auto",
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  zc.abortActive();
+  const res = await p;
+  assert.equal(res.ok, false);
+  assert.equal(res.error_code, "JOB_CANCELLED");
+  assert.equal(res.fallbackToTab, false);
+  assert.equal(seenSignal?.aborted, true);
+});

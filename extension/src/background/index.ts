@@ -347,6 +347,7 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       break;
     }
     case "RECYCLE_TAB":
+      lastSyncDiag = "";
       await lifecycle.recycleTab(cmd.mode);
       // Async background pre-warm ONLY in Native Tab mode; in Zero-DOM mode the tab stays parked on about:blank (~0 MB RAM)
       if (!activeZeroDomMode && activeSelectedModel && client?.getState() !== "BUSY") {
@@ -358,6 +359,7 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       }
       break;
     case "HIBERNATE_TAB":
+      lastSyncDiag = "";
       await lifecycle.hibernateTab();
       break;
     case "PROBE_QUOTA": {

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Blindbox Worker Sidecar",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Isolated-world worker adapter communicating with local Sub-Agents_Bridge via Native Messaging",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqXPeKPwwVCvis9in/OA9CYpua/GshlIsrjndVOMy1YJMiB3gaYWQ4IQURd2RY0KbAFOQDHgvk3mVoE0ZTqRbh+Y53Meais5f2nZ6povJZulcmwE7os8H+bya1aHUYFWsOzWzSUoSHRZWpFXJCi1caYQJBfhmOdOugBrfIXVdpxxEc/Dq7dZcFklJiQ1bwUtdKkqUL4QhF76AWUB+Iq/8cwWodqjHYyjJ+Ei1hKkJMzEYBYEYObbs3oeFjuCdDJMrAZENB6Btxxxb7GV9UMGjgTDpkZvLeJbr9pAn7b9DtjotIrhHEAHJHGuXgEO+fA5ax37zQQDbkVROr/mSz6qfIQIDAQAB",
   "permissions": [

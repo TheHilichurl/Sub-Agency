@@ -557,3 +557,11 @@ test("DefaultDomAdapter ignores v0.9.0 lean user prompt & slim Turn-2+ bubbles c
   const extracted = adapter.getLatestResponseText("bbx_v090");
   assert.equal(extracted, "", `Expected empty response before model replies, got: ${extracted.slice(0, 120)}`);
 });
+
+test("parseWorkerResponse relaxed rescue preserves '>' and '=>' inside quoted tool attributes", () => {
+  const raw = `Sure, running now:\n<bg_start id="hm_arrow" cmd="node -e &quot;setTimeout(() => process.exit(0), 500)&quot;" />\n<bg_output id="hm_arrow" />`;
+  const parsed = parseWorkerResponse(raw, "job_q1", "bbx_q1", true);
+  assert.equal(parsed.kind, "request");
+  assert.ok(parsed.requestXml.includes("setTimeout(() => process.exit(0), 500)"), `Truncated arrow in requestXml: ${parsed.requestXml}`);
+  assert.ok(parsed.requestXml.includes("<bg_output"), `Expected bg_output alias preserved: ${parsed.requestXml}`);
+});

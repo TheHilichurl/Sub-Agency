@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v1.0.3"), "Expected v1.0.3 badge in rendered Webview HTML");
+assert.ok(html.includes("v1.0.4"), "Expected v1.0.4 badge in rendered Webview HTML");
 assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -204,6 +204,30 @@ sendMsg({
 const allAskBtns = Array.from(window.document.querySelectorAll(".ask-opt-btn")).map((b) => b.textContent);
 assert.ok(allAskBtns.includes("Allow Once") && allAskBtns.includes("Deny"), "Missing Command Safety Gate Allow/Deny buttons");
 
+// Test G (v1.0.4): Queueing multiple prompts + Direct Interrupt atomic send (no double-dispatch!)
+postedMessages.length = 0;
+sendMsg({ type: "busyStart", label: "Thinking on Run 1..." });
+const promptEl = window.document.getElementById("prompt");
+const actionBtn = window.document.getElementById("actionBtn");
+promptEl.value = "Queued prompt A";
+actionBtn.click();
+promptEl.value = "Queued prompt B";
+actionBtn.click();
+const queueTray = window.document.getElementById("queueTray");
+assert.ok(queueTray.classList.contains("show"), "Expected queueTray visible with 2 queued prompts");
+assert.equal(window.document.querySelectorAll(".queue-item").length, 2, "Expected 2 items in queueTray");
+assert.equal(postedMessages.filter((m) => m.type === "sendPrompt").length, 0, "Queued prompts must wait while busy");
+
+// Click Direct on Queued prompt A -> MUST send ONE atomic { type: "sendPrompt", interrupt: true } and NO separate stopRun!
+const firstDirectBtn = window.document.querySelector(".queue-item .q-btn");
+firstDirectBtn.click();
+assert.equal(postedMessages.filter((m) => m.type === "stopRun").length, 0, "Direct interrupt must NOT fire separate stopRun");
+const directMsgs = postedMessages.filter((m) => m.type === "sendPrompt");
+assert.equal(directMsgs.length, 1, "Expected exactly 1 atomic interrupt sendPrompt");
+assert.equal(directMsgs[0].text, "Queued prompt A");
+assert.equal(directMsgs[0].interrupt, true);
+assert.equal(window.document.querySelectorAll(".queue-item").length, 1, "Queued prompt B should remain queued");
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 6/6 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 7/7 assertions OK, 0 runtime errors)`);
 process.exit(0);

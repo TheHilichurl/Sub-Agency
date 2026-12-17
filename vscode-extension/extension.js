@@ -447,7 +447,7 @@ class OrbitChatSession {
     this._messages = [];
     this._activeSocket = null;
     this._activeJobIds = new Set();
-    this._cancelledRun = false;
+    this._runSeq = 0;
     this._attachedFiles = [];
     this._disposed = false;
   }
@@ -471,7 +471,7 @@ class OrbitChatSession {
   disposeSession() {
     if (this._disposed) return;
     this._disposed = true;
-    this._cancelledRun = true;
+    this._runSeq += 1;
     if (this._activeSocket) {
       try {
         this._activeSocket.destroy();
@@ -597,8 +597,8 @@ class OrbitChatSession {
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
   }
 
-  async cancelActiveRun() {
-    this._cancelledRun = true;
+  async cancelActiveRun(opts = {}) {
+    this._runSeq += 1;
     const jobIds = Array.from(this._activeJobIds || []);
     if (this._activeJobIds) this._activeJobIds.clear();
     const oldSessionKey = this._sessionKey;
@@ -610,14 +610,24 @@ class OrbitChatSession {
       } catch {}
       this._activeSocket = null;
     }
-    // Notify daemon immediately on fresh pipe connections so locks & Chrome slots release in <50ms!
+    // Notify daemon immediately on fresh pipe connections and await briefly (<=250ms)
+    // so Direct Interrupt routes Run #2 strictly after locks release & the aborted slot recycles!
+    const cancelOps = [];
     if (jobIds.length > 0) {
-      void callOrbitPipe("cancel_job", { job_ids: jobIds }, 3000).catch(() => {});
+      cancelOps.push(callOrbitPipe("cancel_job", { job_ids: jobIds }, 2500).catch(() => {}));
     }
     if (oldSessionKey) {
-      void callOrbitPipe("reset_session", { session_key: oldSessionKey }, 3000).catch(() => {});
+      cancelOps.push(callOrbitPipe("reset_session", { session_key: oldSessionKey }, 2500).catch(() => {}));
     }
-    this._post({ type: "assistantError", error: "Stopped by user." });
+    if (cancelOps.length > 0) {
+      await Promise.race([
+        Promise.allSettled(cancelOps),
+        new Promise((r) => setTimeout(r, 250)),
+      ]);
+    }
+    if (!opts.silent) {
+      this._post({ type: "assistantError", error: "Stopped by user." });
+    }
   }
 
   _addAttachedItem(item) {
@@ -1092,7 +1102,7 @@ class OrbitChatSession {
     } catch {}
 
     this._manager.markActiveSession(this);
-    this._cancelledRun = false;
+    const myRunId = ++this._runSeq;
     const attachedNow = [...this._attachedFiles];
     this._attachedFiles = [];
     this._post({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
@@ -1309,13 +1319,18 @@ class OrbitChatSession {
         {
           streamProgress: true,
           onSocket: (sock) => {
+            if (myRunId !== this._runSeq || this._disposed) {
+              try { sock.destroy(); } catch {}
+              return;
+            }
             this._activeSocket = sock;
           },
           onProgress: (ev) => {
+            if (myRunId !== this._runSeq || this._disposed) return;
             if (ev && ev.job_id) {
               this._activeJobIds.add(String(ev.job_id));
             }
-            if (!this._cancelledRun && ev && ev.detail) {
+            if (ev && ev.detail) {
               const st = ev.stage || "step";
               if (st === "stream_delta") {
                 try {
@@ -1346,9 +1361,8 @@ class OrbitChatSession {
           },
         }
       );
+      if (myRunId !== this._runSeq || this._disposed) return;
       this._activeSocket = null;
-
-      if (this._cancelledRun || this._disposed) return;
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const enrichedCompleted = (runRes.completed || []).map((job, idx) => {
@@ -1417,8 +1431,8 @@ class OrbitChatSession {
       this._post({ type: "assistantResult", ...assistantPayload });
       await this._manager.pushStatusAll();
     } catch (err) {
+      if (myRunId !== this._runSeq || this._disposed) return;
       this._activeSocket = null;
-      if (this._cancelledRun || this._disposed) return;
       this._post({ type: "assistantError", error: err.message || String(err) });
     }
   }
@@ -1489,8 +1503,11 @@ class OrbitChatSession {
           max: MAX_ATTACHED_FILES,
         });
       } else if (msg.type === "stopRun") {
-        await this.cancelActiveRun();
+        await this.cancelActiveRun({ silent: Boolean(msg.silent) });
       } else if (msg.type === "sendPrompt") {
+        if (msg.interrupt) {
+          await this.cancelActiveRun({ silent: true });
+        }
         await this.handleUserPrompt(
           msg.text || "",
           msg.mode || "orchestrator",
@@ -3437,7 +3454,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v1.0.3${winBadge}</span>
+      <span id="verTag" class="ver-tag">v1.0.4${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3473,7 +3490,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.3</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.0.4</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -4331,22 +4348,23 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     });
   }
 
-  function dispatchPromptItem(item) {
+  function dispatchPromptItem(item, opts) {
     vscode.postMessage({
       type: "sendPrompt",
       text: item.text,
       mode: item.mode || agentMode,
       verifyCmd: item.verifyCmd ?? verifyEl.value,
       safetyMode: item.safetyMode || safetyMode,
+      interrupt: Boolean(opts && opts.interrupt),
     });
   }
 
   function dispatchDirectNow(item) {
     if (isBusy) {
-      vscode.postMessage({ type: "stopRun" });
-      setTimeout(() => dispatchPromptItem(item), 140);
+      clearLiveTimeline(true);
+      dispatchPromptItem(item, { interrupt: true });
     } else {
-      dispatchPromptItem(item);
+      dispatchPromptItem(item, { interrupt: false });
     }
   }
 

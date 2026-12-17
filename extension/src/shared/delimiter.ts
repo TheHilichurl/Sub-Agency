@@ -343,12 +343,12 @@ export function parseWorkerResponse(
     if (allowRelaxed) {
       const bareCrudMatches = Array.from(
         normalized.matchAll(
-          /<file_write\b[^>]*>[\s\S]*?<\/file_write>|<file_patch\b[^>]*>[\s\S]*?<\/file_patch>|<file_delete\b[^>]*\/>|<file_rename\b[^>]*\/>/gi
+          /<file_write\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/file_write>|<file_patch\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/file_patch>|<file_delete\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<file_rename\b(?:[^>"']|"[^"]*"|'[^']*')*\/>/gi
         )
       );
       const bareToolMatches = Array.from(
         normalized.matchAll(
-          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|lsp_definition|lsp_references|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_stop|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b[^>]*\/>|<spawn_worker\b[^>]*>[\s\S]*?<\/spawn_worker>|<mcp_call\b[^>]*>[\s\S]*?<\/mcp_call>|<http_request\b[^>]*>[\s\S]*?<\/http_request>|<write_artifact\b[^>]*>[\s\S]*?<\/write_artifact>/gi
+          /<(?:read_file|list_dir|grep_search|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|lsp_definition|lsp_references|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_output|bg_stop|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<spawn_worker\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/spawn_worker>|<mcp_call\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/mcp_call>|<http_request\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/http_request>|<write_artifact\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/write_artifact>/gi
         )
       );
       if (bareToolMatches.length > 0) {

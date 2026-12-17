@@ -45,6 +45,7 @@ pub enum WorkerContextRequest {
         max_bytes: Option<usize>,
         tail_lines: Option<usize>,
         symbol: Option<String>,
+        visual: bool,
     },
     ListDir {
         path: String,
@@ -274,6 +275,33 @@ fn sanitize_attr_value(raw: &str) -> String {
     strip_markdown_autolinks(&unescape_xml_entities(raw))
 }
 
+/// Quote-aware scan for the closing `>` of an XML opening/self-closing tag.
+/// Skips any `>` characters inside `"..."` or `'...'` attribute values (e.g. JS `=>` or shell `>` redirects).
+fn find_tag_close_quote_aware(text: &str, tag_start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = tag_start;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(q) => {
+                if b == q {
+                    in_quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i - tag_start);
+                }
+            }
+        }
+        i += 1;
+    }
+    text[tag_start..].find('>')
+}
+
 fn parse_attrs(attr_str: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let bytes = attr_str.as_bytes();
@@ -425,12 +453,20 @@ fn unescape_crud_tags(raw: &str) -> String {
 fn parse_patch_hunks(inner: &str) -> Result<Vec<PatchHunk>, String> {
     let mut hunks = Vec::new();
     let mut pos = 0;
-    while let Some(s_rel) = inner[pos..].find("<search>") {
-        let s_start = pos + s_rel + "<search>".len();
-        let Some(s_end_rel) = inner[s_start..].find("</search>") else {
-            return Err("unclosed <search> inside <file_patch>".into());
+    while pos < inner.len() {
+        let rest = &inner[pos..];
+        let (s_start, s_end) = if let Some(s_rel) = rest.find("<search>") {
+            let start = pos + s_rel + "<search>".len();
+            let Some(s_end_rel) = inner[start..].find("</search>") else {
+                return Err("unclosed <search> inside <file_patch>".into());
+            };
+            (start, start + s_end_rel)
+        } else if let Some(s_end_rel) = rest.find("</search>") {
+            // Rescue when model omits opening <search> tag right after <file_patch path="...">
+            (pos, pos + s_end_rel)
+        } else {
+            break;
         };
-        let s_end = s_start + s_end_rel;
         let after_search = s_end + "</search>".len();
 
         let Some(r_rel) = inner[after_search..].find("<replace>") else {
@@ -443,8 +479,8 @@ fn parse_patch_hunks(inner: &str) -> Result<Vec<PatchHunk>, String> {
         let r_end = r_start + r_end_rel;
 
         hunks.push(PatchHunk {
-            search: strip_edge_single_newline(&inner[s_start..s_end]),
-            replace: strip_edge_single_newline(&inner[r_start..r_end]),
+            search: strip_edge_single_newline(&strip_single_outer_fence(&inner[s_start..s_end])),
+            replace: strip_edge_single_newline(&strip_single_outer_fence(&inner[r_start..r_end])),
         });
         pos = r_end + "</replace>".len();
     }
@@ -470,7 +506,7 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
             break;
         };
 
-        let Some(gt_rel) = text[tag_start..].find('>') else {
+        let Some(gt_rel) = find_tag_close_quote_aware(&text, tag_start) else {
             return Err(format!("unclosed opening tag for {tag_name}"));
         };
         let gt_idx = tag_start + gt_rel;
@@ -588,6 +624,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<mcp_read_resource",
         "<bg_start",
         "<bg_logs",
+        "<bg_output",
         "<bg_stop",
         "<get_diagnostics",
         "<lsp_definition",
@@ -609,7 +646,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         let Some((tag_start, tag_name)) = next else {
             break;
         };
-        let Some(gt_rel) = text[tag_start..].find('>') else {
+        let Some(gt_rel) = find_tag_close_quote_aware(&text, tag_start) else {
             break;
         };
         let gt_idx = tag_start + gt_rel;
@@ -642,6 +679,10 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         .get("symbol")
                         .cloned()
                         .filter(|s| !s.trim().is_empty());
+                    let visual = attrs
+                        .get("visual")
+                        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                        .unwrap_or(false);
                     requests.push(WorkerContextRequest::ReadFile {
                         path,
                         start_line,
@@ -650,6 +691,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         max_bytes,
                         tail_lines,
                         symbol,
+                        visual,
                     });
                 }
             }
@@ -875,7 +917,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     }
                 }
             }
-            "<bg_logs" => {
+            "<bg_logs" | "<bg_output" => {
                 let id = attrs
                     .get("id")
                     .cloned()
@@ -2045,6 +2087,7 @@ fn read_workspace_file_smart(
     tail_lines: Option<usize>,
     symbol: Option<&str>,
     budget_bytes: usize,
+    force_visual: bool,
 ) -> (String, Option<(String, PathBuf)>, Option<(usize, usize)>) {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -2078,7 +2121,7 @@ fn read_workspace_file_smart(
     //      to native Chrome multimodal upload for Gemini Vision inspection!
     //    - Pure media (.png, .jpg, .mp3, .mp4, ...) always attaches natively for Vision/Audio/Video.
     const MAX_MEDIA_BYTES: u64 = 15 * 1024 * 1024;
-    if doc_extract::is_extractable_document(&rel) {
+    if !force_visual && doc_extract::is_extractable_document(&rel) {
         let extract_budget = budget_bytes.max(32 * 1024);
         match doc_extract::extract_document_from_path(&canon_file, &rel, extract_budget * 2) {
             doc_extract::DocumentExtraction::ExtractedText {
@@ -2112,6 +2155,19 @@ fn read_workspace_file_smart(
                 let sec_note = sections
                     .map(|n| format!(", {n} page/section(s)"))
                     .unwrap_or_default();
+                let visual_hint = if format == "PDF" {
+                    let pages = sections.unwrap_or(1).max(1) as u64;
+                    let kb_per_page = (file_len / 1024) / pages;
+                    if kb_per_page >= 120 {
+                        format!(
+                            " [Hybrid slide PDF ~{kb_per_page} KB/page — call <read_file path=\"{rel}\" visual=\"true\" /> if you need Gemini Vision to inspect embedded diagrams/charts]"
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 let range_note = if s_line > 1 || last_included < total_lines || truncated {
                     format!(
                         " [lines {s_line}-{last_included}/{total_lines}; use start_line=\"{}\" to continue]",
@@ -2122,7 +2178,7 @@ fn read_workspace_file_smart(
                 };
                 return (
                     format!(
-                        "\n--- READ_FILE '{rel}' ({format} extracted locally{sec_note}, {:.1} KB){range_note} ---\n{slice}\n",
+                        "\n--- READ_FILE '{rel}' ({format} extracted locally{sec_note}, {:.1} KB){range_note}{visual_hint} ---\n{slice}\n",
                         file_len as f64 / 1024.0
                     ),
                     None,
@@ -2491,6 +2547,7 @@ fn fulfill_worker_requests_sync_inner(
                 max_bytes,
                 tail_lines,
                 symbol,
+                visual,
             } => {
                 let rem_budget = max_total_bytes.saturating_sub(used_bytes);
                 let fair_cap = if remaining_reads > 1 {
@@ -2509,6 +2566,7 @@ fn fulfill_worker_requests_sync_inner(
                     *tail_lines,
                     symbol.as_deref(),
                     fair_cap,
+                    *visual,
                 );
                 used_bytes += chunk.len();
                 out.push_str(&chunk);
@@ -3386,6 +3444,7 @@ struct BgProcEntry {
     cmd: String,
     log_path: PathBuf,
     child: std::process::Child,
+    exited_at: Option<Instant>,
 }
 
 fn bg_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, BgProcEntry>> {
@@ -3507,6 +3566,7 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
                     cmd: cmd.to_string(),
                     log_path,
                     child,
+                    exited_at: None,
                 },
             );
             format!("\n--- BG_START '{safe_id}': running (pid={pid}) `{cmd}` ---\n")
@@ -3963,9 +4023,10 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
             max_bytes,
             tail_lines,
             symbol,
+            visual,
         } => {
-            if doc_extract::is_pure_multimodal_media(path) {
-                return None; // Always pass through pure image/audio/video attachment
+            if *visual || doc_extract::is_pure_multimodal_media(path) {
+                return None; // Always pass through pure image/audio/video or explicit visual=true attachment
             }
             Some(format!(
                 "READ_FILE:{}:{}:{}:{}:{}:{}:{}",
@@ -4780,18 +4841,32 @@ pub fn is_risky_shell_command_for_gate(cmd: &str) -> Option<&'static str> {
     None
 }
 
-/// X7 Background Process Pill: lists currently tracked background processes & live status.
+/// X7 Background Process Pill: lists currently running background processes and auto-prunes
+/// exited entries older than 20s so dead zombies never linger in capabilities or UI pills!
 pub fn list_active_bg_processes() -> Vec<serde_json::Value> {
     let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
     let mut out = Vec::new();
+    let mut to_remove = Vec::new();
     for (id, entry) in guard.iter_mut() {
         let running = matches!(entry.child.try_wait(), Ok(None));
-        out.push(serde_json::json!({
-            "id": id,
-            "pid": entry.pid,
-            "cmd": entry.cmd,
-            "running": running,
-        }));
+        if running {
+            entry.exited_at = None;
+            out.push(serde_json::json!({
+                "id": id,
+                "pid": entry.pid,
+                "cmd": entry.cmd,
+                "running": true,
+            }));
+        } else {
+            let exited_since = *entry.exited_at.get_or_insert(now);
+            if now.duration_since(exited_since).as_secs() >= 20 {
+                to_remove.push(id.clone());
+            }
+        }
+    }
+    for id in to_remove {
+        guard.remove(&id);
     }
     out
 }
@@ -5040,6 +5115,7 @@ const a = 2;
                 max_bytes: None,
                 tail_lines: None,
                 symbol: None,
+                visual: false,
             }
         );
         assert_eq!(
@@ -5152,6 +5228,7 @@ const a = 2;
             max_bytes: None,
             tail_lines: None,
             symbol: None,
+            visual: false,
         }];
         let mut cache = std::collections::HashMap::new();
 
@@ -5171,6 +5248,7 @@ const a = 2;
             max_bytes: None,
             tail_lines: None,
             symbol: None,
+            visual: false,
         }];
         let t2 = fulfill_worker_requests_with_cache(ws, &sub_req, false, 32768, &mut cache, 2)
             .await
@@ -5465,6 +5543,31 @@ pub fn extra() {}
                 assert_eq!(cmd, "node -e \"console.log('OK')\"");
             }
             other => panic!("expected BgStart, got {other:?}"),
+        }
+
+        // v1.0.4: Quote-aware `>` inside attribute values (JS arrow `=>` & shell redirect `>`)
+        let arrow_xml = r#"<blindbox_request job_id="j2" nonce="n2"><bg_start id="arrow" cmd="node -e &quot;console.log('HI'); setInterval(()=>{}, 5000)&quot;" /><run_cmd cmd="echo ok > out.txt" /><read_file path="slides.pdf" visual="true" /></blindbox_request>"#;
+        let arrow_reqs = parse_blindbox_requests(arrow_xml).unwrap();
+        assert_eq!(arrow_reqs.len(), 3);
+        match &arrow_reqs[0] {
+            WorkerContextRequest::BgStart { id, cmd, .. } => {
+                assert_eq!(id, "arrow");
+                assert_eq!(cmd, "node -e \"console.log('HI'); setInterval(()=>{}, 5000)\"");
+            }
+            other => panic!("expected BgStart with intact arrow fn, got {other:?}"),
+        }
+        match &arrow_reqs[1] {
+            WorkerContextRequest::RunCmd { cmd, .. } => {
+                assert_eq!(cmd, "echo ok > out.txt");
+            }
+            other => panic!("expected RunCmd with shell redirect, got {other:?}"),
+        }
+        match &arrow_reqs[2] {
+            WorkerContextRequest::ReadFile { path, visual, .. } => {
+                assert_eq!(path, "slides.pdf");
+                assert!(*visual, "expected visual=true");
+            }
+            other => panic!("expected ReadFile with visual=true, got {other:?}"),
         }
     }
 

@@ -461,6 +461,8 @@ export class TabLifecycleController {
   }
 
   public async hibernateTab(): Promise<void> {
+    this.zeroDom.abortActive();
+    this.zeroDom.clearConversation();
     if (this.workerTabId !== null) {
       const oldTabId = this.workerTabId;
       try {
@@ -495,6 +497,7 @@ export class TabLifecycleController {
   }
 
   public async recycleTab(mode: RecycleMode): Promise<void> {
+    this.zeroDom.abortActive();
     this.zeroDom.clearConversation();
     if (this.workerTabId === null) {
       this.client.setState("IDLE", null);
@@ -577,6 +580,7 @@ export class TabLifecycleController {
   }
 
   public async dispatchJob(cmd: DispatchJobCommand): Promise<void> {
+    this.zeroDom.abortActive();
     this.client.setState("BUSY", cmd.job_id);
     // Fresh job dispatch always starts a clean Zero-DOM conversation (follow-up turns use sendFollowupPrompt)
     this.zeroDom.clearConversation();
@@ -623,6 +627,9 @@ export class TabLifecycleController {
           );
         },
       });
+      if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
+        return;
+      }
       if (zRes.ok) {
         await this.client.sendJobResult(
           cmd.job_id,
@@ -814,6 +821,9 @@ export class TabLifecycleController {
           );
         },
       });
+      if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
+        return;
+      }
       if (zRes.ok) {
         await this.client.sendJobResult(
           cmd.job_id,
