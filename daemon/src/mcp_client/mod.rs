@@ -34,16 +34,19 @@ pub struct McpToolSpec {
 }
 
 pub fn default_global_mcp_config_path() -> PathBuf {
-    let bridge_cfg = PathBuf::from(r"C:\SubAgentsBridge\config\mcp_servers.json");
-    if bridge_cfg.parent().map(|p| p.exists()).unwrap_or(false) {
-        return bridge_cfg;
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            return dir.join("config").join("mcp_servers.json");
+            let candidate = dir.join("config").join("mcp_servers.json");
+            if candidate.exists() || dir.join("config").is_dir() {
+                return candidate;
+            }
         }
     }
-    bridge_cfg
+    let orbit_cfg = PathBuf::from(r"C:\OrbitAgents\config\mcp_servers.json");
+    if orbit_cfg.parent().map(|p| p.exists()).unwrap_or(false) {
+        return orbit_cfg;
+    }
+    PathBuf::from(r"C:\SubAgentsBridge\config\mcp_servers.json")
 }
 
 pub fn ensure_default_mcp_config_file() -> PathBuf {
@@ -106,6 +109,7 @@ struct LiveMcpProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
     next_id: u64,
     cached_tools: Vec<McpToolSpec>,
     config_sig: String,
@@ -122,12 +126,14 @@ impl LiveMcpProcess {
         let mut command = {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let lower = cmd_trim.to_ascii_lowercase();
+            // Only wrap .cmd/.bat script shims in cmd.exe /C; launch native .exe binaries (node, python)
+            // directly so paths with spaces/quotes never break and kill_on_drop terminates cleanly!
             let needs_cmd_wrapper = !lower.ends_with(".exe")
                 && !cmd_trim.contains('\\')
                 && !cmd_trim.contains('/')
                 && matches!(
                     lower.as_str(),
-                    "npx" | "npm" | "pnpm" | "yarn" | "uvx" | "python" | "node" | "bunx"
+                    "npx" | "npm" | "pnpm" | "yarn" | "uvx" | "bunx"
                 );
             let mut c = if needs_cmd_wrapper {
                 let mut w = Command::new("cmd.exe");
@@ -157,7 +163,7 @@ impl LiveMcpProcess {
             .current_dir(&work_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         for (k, v) in &cfg.env {
             command.env(k, v);
@@ -174,12 +180,41 @@ impl LiveMcpProcess {
             .stdout
             .take()
             .ok_or_else(|| format!("MCP server '{server_name}' missing stdout"))?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut g = tail_ref.lock().await;
+                    g.push_str(&line);
+                    if g.len() > 2048 {
+                        let trim_to = g.len() - 1536;
+                        let mut cut = trim_to;
+                        while cut < g.len() && !g.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        g.drain(..cut);
+                    }
+                    line.clear();
+                }
+            });
+        }
 
-        let sig = serde_json::to_string(cfg).unwrap_or_default();
+        let sig = format!(
+            "{}|{}",
+            work_dir.to_string_lossy(),
+            serde_json::to_string(cfg).unwrap_or_default()
+        );
         let mut proc = Self {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_tail,
             next_id: 1,
             cached_tools: Vec::new(),
             config_sig: sig,
@@ -275,7 +310,14 @@ impl LiveMcpProcess {
                     .await
                     .map_err(|e| format!("read error: {e}"))?;
                 if n == 0 {
-                    return Err("MCP server closed stdout unexpectedly".to_string());
+                    // Yield briefly so stderr reader finishes capturing the final crash line
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    let err_tail = self.stderr_tail.lock().await.trim().to_string();
+                    if err_tail.is_empty() {
+                        return Err("MCP server closed stdout unexpectedly".to_string());
+                    }
+                    let short: String = err_tail.chars().take(360).collect();
+                    return Err(format!("MCP server closed stdout unexpectedly — stderr: {short}"));
                 }
                 let trimmed = line.trim();
                 if trimmed.is_empty() || !trimmed.starts_with('{') {
@@ -339,16 +381,33 @@ impl McpClientHub {
         }
     }
 
+    fn session_key(workspace_root: &Path, server_name: &str) -> String {
+        let canon = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        format!("{}::{}", canon.to_string_lossy(), server_name)
+    }
+
     async fn get_or_spawn(
         &self,
         server_name: &str,
         cfg: &McpServerConfig,
         workspace_root: &Path,
     ) -> Result<Arc<Mutex<LiveMcpProcess>>, String> {
-        let sig = serde_json::to_string(cfg).unwrap_or_default();
+        let work_dir = cfg
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| workspace_root.to_path_buf());
+        let sig = format!(
+            "{}|{}",
+            work_dir.to_string_lossy(),
+            serde_json::to_string(cfg).unwrap_or_default()
+        );
+        let key = Self::session_key(workspace_root, server_name);
         let existing = {
             let guard = self.sessions.lock().await;
-            guard.get(server_name).cloned()
+            guard.get(&key).cloned()
         };
         if let Some(sess_arc) = existing {
             let mut proc = sess_arc.lock().await;
@@ -361,8 +420,20 @@ impl McpClientHub {
         let fresh = LiveMcpProcess::spawn_and_handshake(server_name, cfg, workspace_root).await?;
         let arc = Arc::new(Mutex::new(fresh));
         let mut guard = self.sessions.lock().await;
-        guard.insert(server_name.to_string(), Arc::clone(&arc));
+        guard.insert(key, Arc::clone(&arc));
         Ok(arc)
+    }
+
+    async fn invalidate_session(&self, workspace_root: &Path, server_name: &str) {
+        let key = Self::session_key(workspace_root, server_name);
+        let removed = {
+            let mut guard = self.sessions.lock().await;
+            guard.remove(&key)
+        };
+        if let Some(sess) = removed {
+            let mut proc = sess.lock().await;
+            proc.terminate().await;
+        }
     }
 
     pub async fn list_tools_formatted(
@@ -379,37 +450,69 @@ impl McpClientHub {
             );
         }
 
-        let mut out = String::from("\n--- MCP_LIST ---\n");
-        for (name, cfg) in servers {
-            if let Some(f) = server_filter {
-                if !f.trim().is_empty() && !name.eq_ignore_ascii_case(f.trim()) {
-                    continue;
-                }
-            }
-            match self.get_or_spawn(&name, &cfg, workspace_root).await {
-                Ok(sess) => {
-                    let proc = sess.lock().await;
-                    out.push_str(&format!("[server: {name}] ({} tool(s))\n", proc.cached_tools.len()));
-                    for t in proc.cached_tools.iter().take(40) {
-                        let req_keys: Vec<String> = t
-                            .input_schema
-                            .get("properties")
-                            .and_then(|v| v.as_object())
-                            .map(|obj| obj.keys().cloned().collect())
-                            .unwrap_or_default();
-                        let desc: String = t.description.chars().take(120).collect();
-                        out.push_str(&format!(
-                            "  - {}({}) : {}\n",
-                            t.name,
-                            req_keys.join(", "),
-                            desc
-                        ));
+        let filtered: Vec<(String, McpServerConfig)> = servers
+            .into_iter()
+            .filter(|(name, _)| match server_filter {
+                Some(f) if !f.trim().is_empty() => name.eq_ignore_ascii_case(f.trim()),
+                _ => true,
+            })
+            .collect();
+
+        // Query all matching external MCP servers in parallel so N servers initialize in 1x latency!
+        let mut futs = Vec::with_capacity(filtered.len());
+        for (name, cfg) in filtered {
+            let ws = workspace_root.to_path_buf();
+            futs.push(async move {
+                let mut block = String::new();
+                match self.get_or_spawn(&name, &cfg, &ws).await {
+                    Ok(sess) => {
+                        let proc = sess.lock().await;
+                        block.push_str(&format!("[server: {name}] ({} tool(s))\n", proc.cached_tools.len()));
+                        for t in proc.cached_tools.iter().take(40) {
+                            let required_set: std::collections::HashSet<&str> = t
+                                .input_schema
+                                .get("required")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                                .unwrap_or_default();
+                            let param_specs: Vec<String> = t
+                                .input_schema
+                                .get("properties")
+                                .and_then(|v| v.as_object())
+                                .map(|obj| {
+                                    obj.iter()
+                                        .map(|(k, schema)| {
+                                            let star = if required_set.contains(k.as_str()) { "*" } else { "" };
+                                            let ty = schema
+                                                .get("type")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("any");
+                                            format!("{k}{star}:{ty}")
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let desc: String = t.description.chars().take(120).collect();
+                            block.push_str(&format!(
+                                "  - {}({}) : {}\n",
+                                t.name,
+                                param_specs.join(", "),
+                                desc
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        block.push_str(&format!("[server: {name}] ERROR: {e}\n"));
                     }
                 }
-                Err(e) => {
-                    out.push_str(&format!("[server: {name}] ERROR: {e}\n"));
-                }
-            }
+                block
+            });
+        }
+
+        let mut out = String::from("\n--- MCP_LIST ---\n");
+        let blocks = futures_util_join_all(futs).await;
+        for b in blocks {
+            out.push_str(&b);
         }
         out
     }
@@ -429,10 +532,11 @@ impl McpClientHub {
                 avail
             );
         };
-        let args_val: Value = if args_json.trim().is_empty() {
+        let clean_json = crate::crud::strip_markdown_autolinks(args_json.trim());
+        let args_val: Value = if clean_json.is_empty() {
             json!({})
         } else {
-            match serde_json::from_str(args_json.trim()) {
+            match serde_json::from_str(&clean_json) {
                 Ok(v) => v,
                 Err(e) => {
                     return format!(
@@ -442,29 +546,41 @@ impl McpClientHub {
             }
         };
 
-        let sess = match self.get_or_spawn(server, cfg, workspace_root).await {
-            Ok(s) => s,
-            Err(e) => return format!("\n--- MCP_CALL {server}.{tool} ERROR: {e} ---\n"),
-        };
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let sess = match self.get_or_spawn(server, cfg, workspace_root).await {
+                Ok(s) => s,
+                Err(e) => return format!("\n--- MCP_CALL {server}.{tool} ERROR: {e} ---\n"),
+            };
 
-        let res = {
-            let mut proc = sess.lock().await;
-            proc.rpc_call(
-                "tools/call",
-                json!({ "name": tool, "arguments": args_val }),
-                45,
-            )
-            .await
-        };
+            let res = {
+                let mut proc = sess.lock().await;
+                proc.rpc_call(
+                    "tools/call",
+                    json!({ "name": tool, "arguments": args_val }),
+                    45,
+                )
+                .await
+            };
 
-        match res {
-            Ok(val) => {
-                let text = format_mcp_content(&val);
-                let compact = crate::crud::compress_cmd_output(&text, 3000, 6000);
-                format!("\n--- MCP_CALL {server}.{tool} ---\n{compact}\n")
+            match res {
+                Ok(val) => {
+                    let text = format_mcp_content(&val);
+                    let compact = crate::crud::compress_cmd_output(&text, 3000, 6000);
+                    return format!("\n--- MCP_CALL {server}.{tool} ---\n{compact}\n");
+                }
+                Err(e) => {
+                    last_err = e.clone();
+                    let is_broken = e.contains("closed stdout") || e.contains("write error") || e.contains("flush error");
+                    if attempt == 0 && is_broken {
+                        self.invalidate_session(workspace_root, server).await;
+                        continue;
+                    }
+                    break;
+                }
             }
-            Err(e) => format!("\n--- MCP_CALL {server}.{tool} ERROR: {e} ---\n"),
         }
+        format!("\n--- MCP_CALL {server}.{tool} ERROR: {last_err} ---\n")
     }
 
     pub async fn read_resource_formatted(
@@ -479,23 +595,36 @@ impl McpClientHub {
                 "\n--- MCP_READ_RESOURCE {server} ERROR: unknown MCP server '{server}' ---\n"
             );
         };
-        let sess = match self.get_or_spawn(server, cfg, workspace_root).await {
-            Ok(s) => s,
-            Err(e) => return format!("\n--- MCP_READ_RESOURCE {server} ERROR: {e} ---\n"),
-        };
-        let res = {
-            let mut proc = sess.lock().await;
-            proc.rpc_call("resources/read", json!({ "uri": uri }), 30)
-                .await
-        };
-        match res {
-            Ok(val) => {
-                let text = format_mcp_content(&val);
-                let compact = crate::crud::compress_cmd_output(&text, 3000, 6000);
-                format!("\n--- MCP_READ_RESOURCE {server} '{uri}' ---\n{compact}\n")
+        let clean_uri = crate::crud::strip_markdown_autolinks(uri.trim());
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let sess = match self.get_or_spawn(server, cfg, workspace_root).await {
+                Ok(s) => s,
+                Err(e) => return format!("\n--- MCP_READ_RESOURCE {server} ERROR: {e} ---\n"),
+            };
+            let res = {
+                let mut proc = sess.lock().await;
+                proc.rpc_call("resources/read", json!({ "uri": clean_uri }), 30)
+                    .await
+            };
+            match res {
+                Ok(val) => {
+                    let text = format_mcp_content(&val);
+                    let compact = crate::crud::compress_cmd_output(&text, 3000, 6000);
+                    return format!("\n--- MCP_READ_RESOURCE {server} '{clean_uri}' ---\n{compact}\n");
+                }
+                Err(e) => {
+                    last_err = e.clone();
+                    let is_broken = e.contains("closed stdout") || e.contains("write error") || e.contains("flush error");
+                    if attempt == 0 && is_broken {
+                        self.invalidate_session(workspace_root, server).await;
+                        continue;
+                    }
+                    break;
+                }
             }
-            Err(e) => format!("\n--- MCP_READ_RESOURCE {server} '{uri}' ERROR: {e} ---\n"),
         }
+        format!("\n--- MCP_READ_RESOURCE {server} '{clean_uri}' ERROR: {last_err} ---\n")
     }
 
     pub async fn shutdown_all(&self) -> usize {
@@ -511,7 +640,51 @@ impl McpClientHub {
     }
 }
 
+async fn futures_util_join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
+    use std::task::{Context, Poll};
+    struct JoinAll<F: std::future::Future> {
+        items: Vec<(Option<std::pin::Pin<Box<F>>>, Option<F::Output>)>,
+    }
+    impl<F: std::future::Future> Unpin for JoinAll<F> {}
+    impl<F: std::future::Future> std::future::Future for JoinAll<F> {
+        type Output = Vec<F::Output>;
+        fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            let mut all_done = true;
+            for (fut_opt, out_opt) in &mut this.items {
+                if let Some(fut) = fut_opt.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(val) => {
+                            *out_opt = Some(val);
+                            *fut_opt = None;
+                        }
+                        Poll::Pending => {
+                            all_done = false;
+                        }
+                    }
+                }
+            }
+            if all_done {
+                let res = this
+                    .items
+                    .iter_mut()
+                    .filter_map(|(_, o)| o.take())
+                    .collect();
+                Poll::Ready(res)
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    JoinAll {
+        items: futs.into_iter().map(|f| (Some(Box::pin(f)), None)).collect(),
+    }
+    .await
+}
+
 fn format_mcp_content(val: &Value) -> String {
+    let is_err = val.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let prefix = if is_err { "[MCP TOOL ERROR] " } else { "" };
     if let Some(arr) = val.get("content").and_then(|v| v.as_array()) {
         let mut parts = Vec::new();
         for item in arr {
@@ -528,7 +701,7 @@ fn format_mcp_content(val: &Value) -> String {
                 parts.push(item.to_string());
             }
         }
-        return parts.join("\n");
+        return format!("{prefix}{}", parts.join("\n"));
     }
     if let Some(arr) = val.get("contents").and_then(|v| v.as_array()) {
         let mut parts = Vec::new();
@@ -539,9 +712,9 @@ fn format_mcp_content(val: &Value) -> String {
                 parts.push(item.to_string());
             }
         }
-        return parts.join("\n");
+        return format!("{prefix}{}", parts.join("\n"));
     }
-    serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+    format!("{prefix}{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string()))
 }
 
 pub fn global_mcp_hub() -> &'static McpClientHub {

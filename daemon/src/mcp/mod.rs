@@ -357,7 +357,8 @@ pub fn mcp_tool_definitions() -> Value {
                                 "verify_cmd": { "type": "string" },
                                 "auto_release_lock": { "type": "boolean" },
                                 "session_key": { "type": "string" },
-                                "is_orchestrator": { "type": "boolean" }
+                                "is_orchestrator": { "type": "boolean" },
+                                "model_override": { "type": "string" }
                             }
                         }
                     }
@@ -413,7 +414,12 @@ pub fn mcp_tool_definitions() -> Value {
                     "worker_model": { "type": "string" },
                     "worker_effort": { "type": "string" },
                     "manual_slot_models": { "type": "boolean" },
-                    "slot_models": { "type": "object", "additionalProperties": { "type": "string" } }
+                    "slot_models": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "zero_dom_mode": { "type": "boolean" },
+                    "auto_verify_edits": { "type": "boolean" },
+                    "safe_cmd_gate": { "type": "boolean" },
+                    "quota_auto_reset_tracker": { "type": "boolean" },
+                    "stop_bg_process": { "type": "string" }
                 }
             }
         }

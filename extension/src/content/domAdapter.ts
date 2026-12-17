@@ -1773,6 +1773,19 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       return;
     }
 
+    // Preserve HTML5 <search> and custom <replace> protocol tags when Gemini renders <file_patch> outside code fences
+    if (tag === "SEARCH" || tag === "REPLACE") {
+      const lowerTag = tag.toLowerCase();
+      ensureNewline(1);
+      out += `<${lowerTag}>\n`;
+      for (const child of Array.from(el.childNodes)) {
+        walk(child, undefined, false, listDepth);
+      }
+      ensureNewline(1);
+      out += `</${lowerTag}>\n`;
+      return;
+    }
+
     if (tag === "BR") {
       out += "\n";
       return;

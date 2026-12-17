@@ -221,6 +221,59 @@ pub struct VerifyResult {
     pub duration_ms: u64,
 }
 
+fn unescape_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Strips Gemini's server-side Markdown auto-linkifier `[https://foo](https://foo)` -> `https://foo`
+/// so URLs inside `<http_request>`, `<web_fetch>`, `<run_cmd>`, and `<bg_start>` stay valid!
+pub fn strip_markdown_autolinks(raw: &str) -> String {
+    if !raw.contains("](") || !raw.contains("://") {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let rest = &raw[i + 1..];
+            if rest.starts_with("http://") || rest.starts_with("https://") {
+                if let Some(mid) = rest.find("](") {
+                    let label = &rest[..mid];
+                    let after_mid = &rest[mid + 2..];
+                    if let Some(end) = after_mid.find(')') {
+                        let target = &after_mid[..end];
+                        let clean_label = label.trim_end_matches('/');
+                        let clean_target = target.trim_end_matches('/');
+                        if clean_label == clean_target || target.starts_with("http://") || target.starts_with("https://") {
+                            out.push_str(target);
+                            i += 1 + mid + 2 + end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_attr_value(raw: &str) -> String {
+    strip_markdown_autolinks(&unescape_xml_entities(raw))
+}
+
 fn parse_attrs(attr_str: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let bytes = attr_str.as_bytes();
@@ -260,7 +313,7 @@ fn parse_attrs(attr_str: &str) -> BTreeMap<String, String> {
             while i < bytes.len() && bytes[i] != quote {
                 i += 1;
             }
-            let val = attr_str[val_start..i].to_string();
+            let val = sanitize_attr_value(&attr_str[val_start..i]);
             map.insert(key, val);
             if i < bytes.len() {
                 i += 1;
@@ -5377,6 +5430,42 @@ pub fn extra() {}
         // C1: Multi-turn LIFO checkpoint chain rollback restores app.rs all the way back to v1!
         rollback_backup_chain(ws, &["job_turn_1".into(), "job_turn_2".into()]).unwrap();
         assert_eq!(std::fs::read_to_string(ws.join("app.rs")).unwrap(), "pub fn v1() {}\n");
+    }
+
+    #[test]
+    fn test_v103_xml_entity_unescape_and_gemini_autolink_stripping() {
+        let req_xml = r#"
+<blindbox_request job_id="j1" nonce="n1">
+  <http_request method="GET" url="[http://127.0.0.1:11202/api/health](http://127.0.0.1:11202/api/health)" />
+  <run_cmd cmd="node -e &quot;console.log('BG_HELLO_777')&quot; &amp;&amp; curl [http://127.0.0.1:11202/api/health](http://127.0.0.1:11202/api/health)" />
+  <bg_start id="srv" cmd="node -e &quot;console.log(&#39;OK&#39;)&quot;" />
+</blindbox_request>
+"#;
+        let reqs = parse_blindbox_requests(req_xml).unwrap();
+        assert_eq!(reqs.len(), 3);
+        match &reqs[0] {
+            WorkerContextRequest::HttpRequest { method, url, .. } => {
+                assert_eq!(method, "GET");
+                assert_eq!(url, "http://127.0.0.1:11202/api/health");
+            }
+            other => panic!("expected HttpRequest, got {other:?}"),
+        }
+        match &reqs[1] {
+            WorkerContextRequest::RunCmd { cmd, .. } => {
+                assert_eq!(
+                    cmd,
+                    "node -e \"console.log('BG_HELLO_777')\" && curl http://127.0.0.1:11202/api/health"
+                );
+            }
+            other => panic!("expected RunCmd, got {other:?}"),
+        }
+        match &reqs[2] {
+            WorkerContextRequest::BgStart { id, cmd, .. } => {
+                assert_eq!(id, "srv");
+                assert_eq!(cmd, "node -e \"console.log('OK')\"");
+            }
+            other => panic!("expected BgStart, got {other:?}"),
+        }
     }
 
     #[test]

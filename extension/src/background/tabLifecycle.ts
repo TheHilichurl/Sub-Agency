@@ -578,7 +578,8 @@ export class TabLifecycleController {
 
   public async dispatchJob(cmd: DispatchJobCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
-    this.zeroDom.clearConversation(cmd.job_id);
+    // Fresh job dispatch always starts a clean Zero-DOM conversation (follow-up turns use sendFollowupPrompt)
+    this.zeroDom.clearConversation();
 
     // Zero-DOM Fast Lane: execute directly via authenticated Chrome fetch() with ~0 MB Renderer RAM!
     // Automatically skips to hidden Native Tab whenever binary/media upload (PDF/images/video) is needed,
@@ -799,6 +800,7 @@ export class TabLifecycleController {
         jobId: cmd.job_id,
         promptText: cmd.prompt_text,
         delimiterNonce: cmd.delimiter_nonce,
+        requestedModel: this.zeroDom.getLastRequestedModel(),
         timeoutMs: 180_000,
         onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
         onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {

@@ -243,11 +243,35 @@ fn extract_pdf_bytes(bytes: &[u8], max_chars: usize) -> DocumentExtraction {
     }
 }
 
+fn normalize_zip_path(name: &str) -> String {
+    name.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
 fn read_zip_entry_string(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<String> {
-    let mut file = archive.by_name(name).ok()?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
-    Some(buf)
+    if let Ok(mut file) = archive.by_name(name) {
+        let mut buf = String::new();
+        if file.read_to_string(&mut buf).is_ok() {
+            return Some(buf);
+        }
+    }
+    // Fallback for Windows Compress-Archive & legacy tools storing backslashes (`word\document.xml`)
+    let target = normalize_zip_path(name).to_ascii_lowercase();
+    for i in 0..archive.len() {
+        let matched = archive
+            .by_index(i)
+            .ok()
+            .map(|f| normalize_zip_path(f.name()).to_ascii_lowercase() == target)
+            .unwrap_or(false);
+        if matched {
+            if let Ok(mut file) = archive.by_index(i) {
+                let mut buf = String::new();
+                if file.read_to_string(&mut buf).is_ok() {
+                    return Some(buf);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn local_tag_name(raw: &[u8]) -> &[u8] {
@@ -566,11 +590,12 @@ fn extract_xlsx_bytes(bytes: &[u8], max_chars: usize) -> DocumentExtraction {
     let mut sheet_paths: Vec<(usize, String)> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(f) = archive.by_index(i) {
-            let name = f.name().to_string();
-            if let Some(rest) = name.strip_prefix("xl/worksheets/sheet") {
+            let raw_name = f.name().to_string();
+            let norm = normalize_zip_path(&raw_name);
+            if let Some(rest) = norm.strip_prefix("xl/worksheets/sheet") {
                 if let Some(num_str) = rest.strip_suffix(".xml") {
                     if let Ok(num) = num_str.parse::<usize>() {
-                        sheet_paths.push((num, name));
+                        sheet_paths.push((num, raw_name));
                     }
                 }
             }
@@ -781,11 +806,12 @@ fn extract_pptx_bytes(bytes: &[u8], max_chars: usize) -> DocumentExtraction {
     let mut slide_paths: Vec<(usize, String)> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(f) = archive.by_index(i) {
-            let name = f.name().to_string();
-            if let Some(rest) = name.strip_prefix("ppt/slides/slide") {
+            let raw_name = f.name().to_string();
+            let norm = normalize_zip_path(&raw_name);
+            if let Some(rest) = norm.strip_prefix("ppt/slides/slide") {
                 if let Some(num_str) = rest.strip_suffix(".xml") {
                     if let Ok(num) = num_str.parse::<usize>() {
-                        slide_paths.push((num, name));
+                        slide_paths.push((num, raw_name));
                     }
                 }
             }
@@ -1272,6 +1298,23 @@ mod tests {
                 assert_eq!(format, "PDF");
             }
             other => panic!("expected NeedsVisualUpload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_windows_backslash_docx_zip_entries() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body><w:p><w:r><w:t>DOCX_BACKSLASH_OK_103</w:t></w:r></w:p></w:body>
+        </w:document>"#;
+        let bytes = build_zip(&[("word\\document.xml", doc_xml)]);
+        let res = extract_document_from_bytes(&bytes, "win_archive.docx", 16_000);
+        match res {
+            DocumentExtraction::ExtractedText { format, markdown, .. } => {
+                assert_eq!(format, "DOCX");
+                assert!(markdown.contains("DOCX_BACKSLASH_OK_103"));
+            }
+            other => panic!("expected ExtractedText for backslash zip entry, got {other:?}"),
         }
     }
 

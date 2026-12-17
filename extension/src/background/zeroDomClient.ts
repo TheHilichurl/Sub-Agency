@@ -105,6 +105,8 @@ export class ZeroDomClient {
   private learnedHeaders = new Map<string, LearnedModelHeader>();
   private loadedStorage = false;
   private activeConversations = new Map<string, [string, string, string]>();
+  private lastConversationCtx: [string, string, string] | null = null;
+  private lastRequestedModel: string | null = null;
   private reqCounter = Math.floor(Math.random() * 800000) + 100000;
   private readonly fetchImpl: typeof fetch;
 
@@ -158,12 +160,21 @@ export class ZeroDomClient {
   }
 
   public hasConversation(jobId: string): boolean {
-    return this.activeConversations.has(jobId);
+    return this.activeConversations.has(jobId) || this.lastConversationCtx !== null;
+  }
+
+  public getLastRequestedModel(): string | null {
+    return this.lastRequestedModel;
   }
 
   public clearConversation(jobId?: string): void {
-    if (jobId) this.activeConversations.delete(jobId);
-    else this.activeConversations.clear();
+    if (jobId) {
+      this.activeConversations.delete(jobId);
+    } else {
+      this.activeConversations.clear();
+      this.lastConversationCtx = null;
+      this.lastRequestedModel = null;
+    }
   }
 
   public async canHandleModel(requestedModel?: string | null): Promise<boolean> {
@@ -203,14 +214,15 @@ export class ZeroDomClient {
 
   public async executePrompt(params: ZeroDomPromptParams): Promise<ZeroDomResult> {
     await this.ensureLoadedHeaders();
-    const modelKey = normalizeModelKey(params.requestedModel);
+    const effectiveModel = params.requestedModel ?? this.lastRequestedModel;
+    const modelKey = normalizeModelKey(effectiveModel);
     const learned = this.learnedHeaders.get(modelKey);
     if (modelKey !== "default" && modelKey !== "auto" && !learned) {
       return {
         ok: false,
         fallbackToTab: true,
         error_code: "MODEL_HEADER_UNLEARNED",
-        detail: `Model header not yet cached for ${params.requestedModel}; priming once on hidden tab`,
+        detail: `Model header not yet cached for ${effectiveModel}; priming once on hidden tab`,
       };
     }
 
@@ -235,7 +247,7 @@ export class ZeroDomClient {
       qs.set("_reqid", String(this.reqCounter));
       qs.set("rt", "c");
 
-      const convCtx = this.activeConversations.get(params.jobId) ?? null;
+      const convCtx = this.activeConversations.get(params.jobId) ?? this.lastConversationCtx ?? null;
       const innerPayload = JSON.stringify([[params.promptText], null, convCtx]);
       const fReq = JSON.stringify([null, innerPayload]);
       const body = new URLSearchParams({
@@ -384,6 +396,10 @@ export class ZeroDomClient {
 
     if (st.conversationCtx) {
       this.activeConversations.set(params.jobId, st.conversationCtx);
+      this.lastConversationCtx = st.conversationCtx;
+      if (effectiveModel) {
+        this.lastRequestedModel = effectiveModel;
+      }
     }
 
     // Parse with exact same strict -> relaxed -> Markdown rescue contract as DOM completionDetector!
