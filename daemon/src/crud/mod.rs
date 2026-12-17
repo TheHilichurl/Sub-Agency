@@ -2599,6 +2599,55 @@ fn read_workspace_file_smart(
         );
     }
 
+    // 5b. Smart JSON Schema Mode: when AI calls bare <read_file path="big.json" /> (no explicit
+    // start_line/end_line/byte_offset/tail_lines/symbol) on a JSON > 24 KB, return a compact
+    // JSON Schema Tree + 45-line head preview instead of dumping 24 KB of raw unreadable JSON!
+    if start_line.is_none()
+        && end_line.is_none()
+        && tail_lines.is_none()
+        && symbol.is_none()
+        && byte_offset.is_none()
+        && file_len > 24 * 1024
+        && rel.to_ascii_lowercase().ends_with(".json")
+    {
+        if let Some(schema) = build_json_schema_summary(&canon_file, &rel, file_len, 4200) {
+            let _ = file.seek(SeekFrom::Start(0));
+            let mut reader = BufReader::new(file);
+            let mut head = String::new();
+            let mut raw_buf = Vec::with_capacity(512);
+            let mut ln_no = 0usize;
+            while ln_no < 45 {
+                raw_buf.clear();
+                let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+                    break;
+                };
+                if rn == 0 {
+                    break;
+                }
+                ln_no += 1;
+                let s = String::from_utf8_lossy(&raw_buf);
+                let clean = s.trim_end_matches(['\r', '\n']);
+                let capped: String = if clean.len() > 260 {
+                    format!("{}...", clean.chars().take(260).collect::<String>())
+                } else {
+                    clean.to_string()
+                };
+                head.push_str(&format!("{ln_no}: {capped}\n"));
+                if head.len() >= 2400 {
+                    break;
+                }
+            }
+            return (
+                format!(
+                    "\n--- FILE: {rel} (SMART JSON SCHEMA + HEAD, {:.1} KB) ---\n{schema}\n--- Head Preview (lines 1..{ln_no}) ---\n{head}Use <grep_search query=\"...\" path=\"{rel}\" /> or <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> (or byte_offset=\"...\") to inspect specific entries.\n",
+                    file_len as f64 / 1024.0
+                ),
+                None,
+                Some((1, ln_no)),
+            );
+        }
+    }
+
     // 6. Symbol-Jump Mode: locate symbol declaration and return [hit - 3 .. hit + 120] in 1 turn!
     let mut resolved_start = start_line.unwrap_or(1).max(1);
     let mut resolved_end = end_line.unwrap_or(resolved_start.saturating_add(400));
@@ -3204,8 +3253,15 @@ fn inspect_file_info(canon_ws: &Path, raw_path: &str) -> String {
             lines_note = format!(", lines={cnt}");
         }
     }
+    let json_note = if !is_binary && size > 1024 && rel.to_ascii_lowercase().ends_with(".json") {
+        build_json_schema_summary(&abs, &rel, size, 1600)
+            .map(|s| format!("\n{s}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     format!(
-        "\n--- FILE_INFO '{rel}': file, bytes={size}, binary={is_binary}{lines_note} ---\n"
+        "\n--- FILE_INFO '{rel}': file, bytes={size}, binary={is_binary}{lines_note} ---{json_note}\n"
     )
 }
 
@@ -3398,6 +3454,11 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
         return format!("\n--- FILE_OUTLINE '{rel}' ERROR: file not found ---\n");
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len > 1024 && rel.to_ascii_lowercase().ends_with(".json") {
+        if let Some(schema) = build_json_schema_summary(&abs, &rel, file_len, 4200) {
+            return format!("\n--- FILE_OUTLINE '{rel}' (JSON SCHEMA, {:.1} KB) ---\n{schema}\n", file_len as f64 / 1024.0);
+        }
+    }
     if file_len > 64 * 1024 * 1024 {
         return format!(
             "\n--- FILE_OUTLINE '{rel}' SKIPPED: file too large ({:.1} MB > 64 MB; use <grep_search> or <read_file byte_offset=\"0\" />) ---\n",
@@ -3435,10 +3496,32 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
         }
         let line = String::from_utf8_lossy(&raw_buf);
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
-        let is_sym = trimmed.starts_with("fn ")
+        // Capture major section banner comments (e.g. `-- === UI ===`, `// === CORE ===`, `# --- Config ---`)
+        // and Markdown headings (`# `, `## `, `### `) so large scripts & .txt files expose clear landmarks!
+        let is_section_banner = ((trimmed.starts_with("--") || trimmed.starts_with("//") || trimmed.starts_with('#'))
+            && (trimmed.contains("===") || trimmed.contains("───") || trimmed.contains("━━━") || trimmed.contains("--- ")))
+            || trimmed.starts_with("# ")
+            || trimmed.starts_with("## ")
+            || trimmed.starts_with("### ");
+        if is_section_banner {
+            let excerpt: String = trimmed.chars().take(100).collect();
+            symbols.push(format!("L{total_lines}: {excerpt}"));
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_lua_assigned_fn = (trimmed.contains(" = function(") || trimmed.contains("=function("))
+            && !trimmed.starts_with("return ");
+        let is_js_arrow_fn = (trimmed.starts_with("const ") || trimmed.starts_with("let "))
+            && (trimmed.contains(" = (") || trimmed.contains(" = async ("))
+            && trimmed.contains("=>");
+        let is_sym = is_lua_assigned_fn
+            || is_js_arrow_fn
+            || trimmed.starts_with("fn ")
             || trimmed.starts_with("pub fn ")
             || trimmed.starts_with("pub async fn ")
             || trimmed.starts_with("pub(crate) fn ")
@@ -3479,6 +3562,407 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
         write_cached_outline(canon_ws, &rel, sig, total_lines, file_len, symbols);
     }
     formatted
+}
+
+fn summarize_json_value(
+    val: &serde_json::Value,
+    depth: usize,
+    max_depth: usize,
+    out: &mut String,
+    max_chars: usize,
+) {
+    if out.len() >= max_chars {
+        return;
+    }
+    let indent = "  ".repeat(depth);
+    match val {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.replace('\n', "\\n");
+            if trimmed.chars().count() > 64 {
+                let head: String = trimmed.chars().take(60).collect();
+                out.push_str(&format!("\"{head}...\" (str len={})", s.len()));
+            } else {
+                out.push_str(&format!("\"{trimmed}\""));
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str(&format!("Array[{}]", arr.len()));
+            if depth < max_depth {
+                if let Some(first) = arr.first() {
+                    out.push_str(" sample[0]: ");
+                    summarize_json_value(first, depth + 1, max_depth, out, max_chars);
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            let max_keys = if depth == 0 { 40 } else if depth == 1 { 20 } else { 12 };
+            if depth >= max_depth {
+                let sample_keys: Vec<&str> = map.keys().take(8).map(String::as_str).collect();
+                let more = if map.len() > sample_keys.len() {
+                    format!(", +{} more", map.len() - sample_keys.len())
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!("{{{} keys: {}{more}}}", map.len(), sample_keys.join(", ")));
+                return;
+            }
+            out.push_str(&format!("{{{} keys}}\n", map.len()));
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if out.len() >= max_chars {
+                    out.push_str(&format!("{indent}  ... (schema budget reached)\n"));
+                    break;
+                }
+                if idx >= max_keys {
+                    out.push_str(&format!(
+                        "{indent}  ... (+{} more keys)\n",
+                        map.len() - max_keys
+                    ));
+                    break;
+                }
+                out.push_str(&format!("{indent}  \"{k}\": "));
+                summarize_json_value(v, depth + 1, max_depth, out, max_chars);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+}
+
+/// Streaming byte-level key scanner for giant JSON files (> 16 MB, e.g. 240 MB dumps).
+/// Scans up to 12 MB in 64 KB chunks without loading the whole file into RAM, recording
+/// top-level (depth 1) & nested (depth 2) keys along with exact line & byte_offset!
+fn extract_large_json_keys_streaming(
+    abs_path: &Path,
+    rel: &str,
+    file_len: u64,
+    max_chars: usize,
+) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(abs_path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let max_scan_bytes: u64 = 12 * 1024 * 1024;
+    let mut scanned: u64 = 0;
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut cur_str = String::new();
+    let mut str_start_offset: u64 = 0;
+    let mut str_start_line: usize = 1;
+    let mut pending_key: Option<(String, i32, usize, u64)> = None;
+    let mut line_no: usize = 1;
+    let mut hits: Vec<String> = Vec::new();
+
+    while scanned < max_scan_bytes && hits.len() < 55 {
+        let Ok(n) = f.read(&mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        for (i, &b) in buf[..n].iter().enumerate() {
+            let abs_off = scanned + i as u64;
+            if b == b'\n' {
+                line_no += 1;
+            }
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                    if depth == 1 || depth == 2 {
+                        pending_key = Some((
+                            std::mem::take(&mut cur_str),
+                            depth,
+                            str_start_line,
+                            str_start_offset,
+                        ));
+                    } else {
+                        cur_str.clear();
+                    }
+                } else if (depth == 1 || depth == 2) && cur_str.len() < 80 {
+                    cur_str.push(b as char);
+                }
+                continue;
+            }
+            match b {
+                b'"' => {
+                    in_str = true;
+                    cur_str.clear();
+                    str_start_offset = abs_off;
+                    str_start_line = line_no;
+                    pending_key = None;
+                }
+                b':' => {
+                    if let Some((key, d, ln, off)) = pending_key.take() {
+                        let indent = if d == 1 { "" } else { "  " };
+                        hits.push(format!("{indent}\"{key}\" (L{ln}, byte_offset={off})"));
+                        if hits.len() >= 55 {
+                            break;
+                        }
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    pending_key = None;
+                }
+                b'}' | b']' => {
+                    depth = (depth - 1).max(0);
+                    pending_key = None;
+                }
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                _ => {
+                    pending_key = None;
+                }
+            }
+        }
+        scanned += n as u64;
+    }
+
+    if hits.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "[JSON SCHEMA MAP (streaming index): '{rel}' ({:.2} MB, scanned first {:.1} MB)]\n",
+        file_len as f64 / (1024.0 * 1024.0),
+        scanned as f64 / (1024.0 * 1024.0)
+    );
+    for h in hits {
+        if out.len() + h.len() + 2 > max_chars {
+            out.push_str("... (truncated)\n");
+            break;
+        }
+        out.push_str(&h);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// v1.1.4 Smart JSON Schema Extractor:
+/// Compresses multi-MB JSON files into a ~2–4 KB structural tree (keys, array counts, sample scalars)
+/// in <25ms so the AI navigates huge JSON data cleanly via <grep_search> / targeted <read_file>.
+pub fn build_json_schema_summary(
+    abs_path: &Path,
+    rel: &str,
+    file_len: u64,
+    max_chars: usize,
+) -> Option<String> {
+    if file_len > 16 * 1024 * 1024 {
+        return extract_large_json_keys_streaming(abs_path, rel, file_len, max_chars);
+    }
+    let file = std::fs::File::open(abs_path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let parsed: serde_json::Value = match serde_json::from_reader(reader) {
+        Ok(v) => v,
+        Err(_) => return extract_large_json_keys_streaming(abs_path, rel, file_len, max_chars),
+    };
+    let mut out = format!(
+        "[JSON SCHEMA MAP: '{rel}' ({:.1} KB, {file_len} bytes)]\n",
+        file_len as f64 / 1024.0
+    );
+    summarize_json_value(&parsed, 0, 3, &mut out, max_chars);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// v1.1.4 Antigravity-Style Smart Turn-0 `@file` Preview:
+/// - Small text files (<= 16 KB): full line-numbered content marked `[COMPLETE FILE]` (prevents redundant <read_file>).
+/// - Large JSON files (> 12 KB): `[JSON SCHEMA MAP]` + 20-line head preview (~2–4 KB instead of 32 KB truncated JSON).
+/// - Large code/text files (> 16 KB): `[SMART FILE MANIFEST]` with exact line count, full upgraded symbol/section
+///   outline, and 30-line top header preview (~2–4 KB instead of half-truncated 36 KB that forces double-reading!).
+pub fn build_smart_turn0_file_preview(
+    abs_path: &Path,
+    rel: &str,
+    file_len: u64,
+) -> Option<String> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(abs_path).ok()?;
+    let mut probe = [0u8; 512];
+    let pn = f.read(&mut probe).unwrap_or(0);
+    let is_utf16 = pn >= 2
+        && ((probe[0] == 0xFF && probe[1] == 0xFE) || (probe[0] == 0xFE && probe[1] == 0xFF));
+    if !is_utf16 && probe[..pn].contains(&0) {
+        return None;
+    }
+
+    let kb = file_len as f64 / 1024.0;
+    let is_json = rel.to_ascii_lowercase().ends_with(".json");
+
+    // Tier 1: Small text file (<= 16 KB) -> inline 100% with line numbers so AI NEVER re-reads it!
+    const SMALL_COMPLETE_BYTES: u64 = 16 * 1024;
+    if file_len <= SMALL_COMPLETE_BYTES {
+        let _ = f.seek(SeekFrom::Start(0));
+        let mut raw = Vec::with_capacity(file_len as usize);
+        f.read_to_end(&mut raw).ok()?;
+        let text = decode_text_bytes_lossy(&raw);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = format!(
+            "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) — ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
+            lines.len()
+        );
+        for (idx, ln) in lines.iter().enumerate() {
+            out.push_str(&format!("{}: {}\n", idx + 1, ln));
+        }
+        return Some(out);
+    }
+
+    // Tier 2: Large JSON (> 12 KB; here > 16 KB since <= 16 KB is already complete above) -> JSON Schema Map!
+    if is_json {
+        if let Some(schema) = build_json_schema_summary(abs_path, rel, file_len, 4200) {
+            let _ = f.seek(SeekFrom::Start(0));
+            let mut reader = std::io::BufReader::new(f);
+            let mut head = String::new();
+            let mut raw_buf = Vec::with_capacity(256);
+            let mut ln_no = 0usize;
+            while ln_no < 20 {
+                raw_buf.clear();
+                let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+                    break;
+                };
+                if rn == 0 {
+                    break;
+                }
+                ln_no += 1;
+                let s = String::from_utf8_lossy(&raw_buf);
+                let clean = s.trim_end_matches(['\r', '\n']);
+                let capped: String = if clean.len() > 220 {
+                    format!("{}...", clean.chars().take(220).collect::<String>())
+                } else {
+                    clean.to_string()
+                };
+                head.push_str(&format!("{ln_no}: {capped}\n"));
+                if head.len() >= 1400 {
+                    break;
+                }
+            }
+            return Some(format!(
+                "{schema}--- Head Preview (lines 1..{ln_no}) ---\n{head}Use <grep_search query=\"...\" path=\"{rel}\" /> or targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> (or byte_offset=\"...\") to inspect exact entries.\n"
+            ));
+        }
+    }
+
+    // Tier 3: Large code/text file (> 16 KB) -> Smart File Manifest (exact line count + symbols/sections + 30-line header)
+    let _ = f.seek(SeekFrom::Start(0));
+    let mut reader = std::io::BufReader::new(f);
+    let mut raw_buf = Vec::with_capacity(512);
+    let mut total_lines = 0usize;
+    let mut head_lines: Vec<String> = Vec::with_capacity(30);
+    let mut symbols: Vec<String> = Vec::new();
+    let scan_lines = file_len <= 16 * 1024 * 1024;
+    if scan_lines {
+        loop {
+            raw_buf.clear();
+            let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+                break;
+            };
+            if rn == 0 {
+                break;
+            }
+            total_lines += 1;
+            let line = String::from_utf8_lossy(&raw_buf);
+            let clean = line.trim_end_matches(['\r', '\n']);
+            if head_lines.len() < 30 {
+                let capped: String = if clean.len() > 240 {
+                    format!("{}...", clean.chars().take(240).collect::<String>())
+                } else {
+                    clean.to_string()
+                };
+                head_lines.push(format!("{total_lines}: {capped}"));
+            }
+            if symbols.len() < 120 {
+                let trimmed = clean.trim();
+                let is_section_banner = ((trimmed.starts_with("--")
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with('#'))
+                    && (trimmed.contains("===")
+                        || trimmed.contains("───")
+                        || trimmed.contains("━━━")
+                        || trimmed.contains("--- ")))
+                    || trimmed.starts_with("# ")
+                    || trimmed.starts_with("## ")
+                    || trimmed.starts_with("### ");
+                if is_section_banner {
+                    let excerpt: String = trimmed.chars().take(96).collect();
+                    symbols.push(format!("L{total_lines}: {excerpt}"));
+                } else if !trimmed.is_empty()
+                    && !trimmed.starts_with("//")
+                    && !trimmed.starts_with("--")
+                    && !trimmed.starts_with('#')
+                {
+                    let is_lua_assigned_fn = (trimmed.contains(" = function(")
+                        || trimmed.contains("=function("))
+                        && !trimmed.starts_with("return ");
+                    let is_js_arrow_fn = (trimmed.starts_with("const ")
+                        || trimmed.starts_with("let "))
+                        && (trimmed.contains(" = (") || trimmed.contains(" = async ("))
+                        && trimmed.contains("=>");
+                    let is_sym = is_lua_assigned_fn
+                        || is_js_arrow_fn
+                        || trimmed.starts_with("fn ")
+                        || trimmed.starts_with("pub fn ")
+                        || trimmed.starts_with("pub async fn ")
+                        || trimmed.starts_with("async fn ")
+                        || trimmed.starts_with("struct ")
+                        || trimmed.starts_with("pub struct ")
+                        || trimmed.starts_with("enum ")
+                        || trimmed.starts_with("impl ")
+                        || trimmed.starts_with("function ")
+                        || trimmed.starts_with("async function ")
+                        || trimmed.starts_with("export function ")
+                        || trimmed.starts_with("export async function ")
+                        || trimmed.starts_with("export class ")
+                        || trimmed.starts_with("export interface ")
+                        || trimmed.starts_with("class ")
+                        || trimmed.starts_with("def ")
+                        || trimmed.starts_with("async def ")
+                        || trimmed.starts_with("local function ")
+                        || trimmed.starts_with("func ");
+                    if is_sym {
+                        let excerpt: String = trimmed.chars().take(110).collect();
+                        symbols.push(format!("L{total_lines}: {excerpt}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = format!(
+        "/* [SMART FILE MANIFEST: '{rel}' ({total_lines} lines, {kb:.1} KB) — NOT inlined in full to keep Turn 1 fast. Use targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search>, and prefer <file_patch> for surgical edits.] */\n"
+    );
+    if !symbols.is_empty() {
+        out.push_str(&format!("--- Outline ({} symbols/sections) ---\n", symbols.len()));
+        for s in &symbols {
+            if out.len() + s.len() + 2 > 3400 {
+                out.push_str("... (more symbols; use <grep_search>)\n");
+                break;
+            }
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    if !head_lines.is_empty() {
+        out.push_str("--- Header Preview (lines 1..30) ---\n");
+        for h in &head_lines {
+            out.push_str(h);
+            out.push('\n');
+        }
+    }
+    Some(out)
 }
 
 fn append_project_memory(canon_ws: &Path, note: &str) -> String {
@@ -6273,5 +6757,79 @@ pub fn extra() {}
         let err = apply_patch_hunks_in_memory("demo.js", src, &bad).unwrap_err();
         assert!(err.contains("Closest lines in 'demo.js':"), "err: {err}");
         assert!(err.contains("const b = 2;"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_v114_smart_file_reading_tiers_and_json_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        // Tier 1: Small file (<= 16 KB) -> [COMPLETE FILE] with line numbers
+        let small = ws.join("config.lua");
+        std::fs::write(&small, "local A = 1\nlocal B = 2\n").unwrap();
+        let small_prev =
+            build_smart_turn0_file_preview(&small, "config.lua", std::fs::metadata(&small).unwrap().len())
+                .unwrap();
+        assert!(small_prev.contains("[COMPLETE FILE: 'config.lua'"), "got: {small_prev}");
+        assert!(small_prev.contains("1: local A = 1"), "got: {small_prev}");
+
+        // Tier 2: Large JSON (> 24 KB) -> [JSON SCHEMA MAP] in both Turn-0 preview and bare <read_file>
+        let mut items = Vec::new();
+        for i in 0..450 {
+            items.push(serde_json::json!({
+                "id": i,
+                "name": format!("Item_{i}_with_padding_payload_for_size"),
+                "price": i * 100
+            }));
+        }
+        let big_json_val = serde_json::json!({
+            "GameId": 994732206,
+            "Remotes": { "Auction": "ReplicatedStorage.Remotes.Auction", "Buy": "BuyRemote" },
+            "Items": items
+        });
+        let big_json_path = ws.join("data.json");
+        std::fs::write(&big_json_path, serde_json::to_string_pretty(&big_json_val).unwrap()).unwrap();
+        let big_json_len = std::fs::metadata(&big_json_path).unwrap().len();
+        assert!(big_json_len > 24 * 1024);
+
+        let json_prev = build_smart_turn0_file_preview(&big_json_path, "data.json", big_json_len).unwrap();
+        assert!(json_prev.contains("[JSON SCHEMA MAP: 'data.json'"), "got: {json_prev}");
+        assert!(json_prev.contains("\"Remotes\""), "got: {json_prev}");
+        assert!(json_prev.contains("Array[450]"), "got: {json_prev}");
+        assert!(json_prev.len() < 6500, "JSON preview should stay compact, got {} bytes", json_prev.len());
+
+        // Bare <read_file path="data.json" /> returns SMART JSON SCHEMA instead of 24 KB raw dump
+        let reqs = vec![WorkerContextRequest::ReadFile {
+            path: "data.json".into(),
+            start_line: None,
+            end_line: None,
+            byte_offset: None,
+            max_bytes: None,
+            tail_lines: None,
+            symbol: None,
+            visual: false,
+        }];
+        let mut cache = std::collections::HashMap::new();
+        let read_out = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 1)
+            .await
+            .text;
+        assert!(read_out.contains("SMART JSON SCHEMA + HEAD"), "got: {read_out}");
+        assert!(read_out.contains("Array[450]"), "got: {read_out}");
+
+        // Tier 3: Large .txt script (> 16 KB) -> [SMART FILE MANIFEST] capturing Lua section banners & assigned fns
+        let mut script = String::from("-- === CORE CONFIG ===\nlocal CFG = {}\nlocal function initHub()\nend\nHub.BuildUI = function()\nend\n");
+        for i in 0..420 {
+            script.push_str(&format!("local row_{i} = \"padding line content number {i} for large file test\"\n"));
+        }
+        let big_txt = ws.join("message.txt");
+        std::fs::write(&big_txt, &script).unwrap();
+        let txt_len = std::fs::metadata(&big_txt).unwrap().len();
+        assert!(txt_len > 16 * 1024);
+        let txt_prev = build_smart_turn0_file_preview(&big_txt, "message.txt", txt_len).unwrap();
+        assert!(txt_prev.contains("[SMART FILE MANIFEST: 'message.txt'"), "got: {txt_prev}");
+        assert!(txt_prev.contains("-- === CORE CONFIG ==="), "got: {txt_prev}");
+        assert!(txt_prev.contains("local function initHub()"), "got: {txt_prev}");
+        assert!(txt_prev.contains("Hub.BuildUI = function()"), "got: {txt_prev}");
+        assert!(txt_prev.len() < 5500, "Manifest should stay compact, got {} bytes", txt_prev.len());
     }
 }

@@ -2699,7 +2699,7 @@ impl Broker {
         }
 
         let artifact_str = String::from_utf8_lossy(artifact).to_string();
-        let resolved_kind = result_kind.unwrap_or_else(|| {
+        let mut resolved_kind = result_kind.unwrap_or_else(|| {
             if artifact_str.contains("<read_file path=")
                 || artifact_str.contains("<list_dir path=")
                 || artifact_str.contains("<grep_search query=")
@@ -3476,36 +3476,48 @@ impl Broker {
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(job_id = %job_id, error = %err, "invalid blindbox_request");
-                            let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
-                            let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
-                            let next_turn = meta.tool_turns + 1;
-                            {
-                                let mut guard = self.state.lock().await;
-                                if let Some(m) = guard.job_meta.get_mut(job_id) {
-                                    m.tool_turns = next_turn;
+                            // v1.1.4 Zero-Waste Auto-Promotion: if AI accidentally placed <file_write>/<file_patch>/
+                            // <file_delete>/<file_rename> inside <blindbox_request>, promote directly to `ops`
+                            // right in this turn instead of wasting a full 1–2m retry round-trip!
+                            if crud::parse_blindbox_ops(&artifact_str).is_ok() {
+                                tracing::info!(
+                                    job_id = %job_id,
+                                    "auto-promoted misplaced CRUD ops inside <blindbox_request> directly to <blindbox_ops>"
+                                );
+                                resolved_kind = "ops";
+                                short_circuited_to_complete = true;
+                            } else {
+                                tracing::warn!(job_id = %job_id, error = %err, "invalid blindbox_request");
+                                let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+                                let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+                                let next_turn = meta.tool_turns + 1;
+                                {
+                                    let mut guard = self.state.lock().await;
+                                    if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                        m.tool_turns = next_turn;
+                                    }
+                                    if let Some(j) = guard.jobs.get_mut(job_id) {
+                                        j.tool_turns = next_turn;
+                                        j.delimiter_nonce = next_nonce.clone();
+                                        j.updated_at = Utc::now();
+                                        let _ = self.packager.update_manifest_in_dir(&job_dir, j);
+                                    }
                                 }
-                                if let Some(j) = guard.jobs.get_mut(job_id) {
-                                    j.tool_turns = next_turn;
-                                    j.delimiter_nonce = next_nonce.clone();
-                                    j.updated_at = Utc::now();
-                                    let _ = self.packager.update_manifest_in_dir(&job_dir, j);
-                                }
+                                let fix_prompt = format!(
+                                    "[TOOL SYNTAX ERROR]: {err}.\nRe-emit using valid read/exec tags inside <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (e.g. <read_file>, <grep_search>, <file_outline>, <run_cmd>), OR write/patch files inside <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write .../></blindbox_ops>, OR finish with <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out>."
+                                );
+                                let _ = self
+                                    .transport
+                                    .send_followup_prompt(
+                                        slot_id,
+                                        job_id,
+                                        &fix_prompt,
+                                        &next_nonce,
+                                        next_turn,
+                                    )
+                                    .await;
+                                return Ok(());
                             }
-                            let fix_prompt = format!(
-                                "[TOOL SYNTAX ERROR]: {err}.\nRe-emit using valid tags inside <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (e.g. <read_file>, <bg_start>, <bg_logs>, <run_cmd>, <file_write>) or finish with <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out>."
-                            );
-                            let _ = self
-                                .transport
-                                .send_followup_prompt(
-                                    slot_id,
-                                    job_id,
-                                    &fix_prompt,
-                                    &next_nonce,
-                                    next_turn,
-                                )
-                                .await;
-                            return Ok(());
                         }
                     }
                 }

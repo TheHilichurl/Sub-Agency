@@ -613,14 +613,29 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                     }
                 }
                 let is_media = is_binary_media_path(rel);
-                if !is_media && file_len > MAX_TEXT_INLINE_BYTES {
-                    if let Ok(preview) = read_bounded_text_preview(&full_path, rel, file_len, 24 * 1024, 8 * 1024) {
+                if !is_media {
+                    // v1.1.4 Antigravity-Style Smart Turn-0 File Reading:
+                    // - <=16 KB text: full line-numbered [COMPLETE FILE] (eliminates redundant <read_file>).
+                    // - >16 KB JSON: compact [JSON SCHEMA MAP] + 20-line preview (~2–4 KB instead of 32 KB raw JSON).
+                    // - >16 KB code/text: compact [SMART FILE MANIFEST] with full symbol/section outline + 30-line header.
+                    if let Some(smart_preview) =
+                        crate::crud::build_smart_turn0_file_preview(&full_path, rel, file_len)
+                    {
                         context_payloads.push(ContextFilePayload {
                             path: rel.clone(),
-                            content_base64: encode_base64(preview.as_bytes()),
+                            content_base64: encode_base64(smart_preview.as_bytes()),
                         });
+                        continue;
                     }
-                    continue;
+                    if file_len > MAX_TEXT_INLINE_BYTES {
+                        if let Ok(preview) = read_bounded_text_preview(&full_path, rel, file_len, 24 * 1024, 8 * 1024) {
+                            context_payloads.push(ContextFilePayload {
+                                path: rel.clone(),
+                                content_base64: encode_base64(preview.as_bytes()),
+                            });
+                        }
+                        continue;
+                    }
                 }
                 if is_media && file_len > MAX_BINARY_ATTACH_BYTES {
                     let note = format!(
