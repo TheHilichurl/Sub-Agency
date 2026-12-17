@@ -573,7 +573,9 @@ impl WorkerTransport for NativeMessagingMultiplexer {
             let instruction_text = std::fs::read_to_string(&payload.instruction_path).ok();
             let mut context_payloads = Vec::with_capacity(payload.context_files.len());
             const MAX_TEXT_INLINE_BYTES: u64 = 128 * 1024; // 128 KB per text file over Native Messaging
-            const MAX_BINARY_ATTACH_BYTES: u64 = 15 * 1024 * 1024; // 15 MB binary attachment cap
+            const MAX_BINARY_ATTACH_BYTES: u64 = 50 * 1024 * 1024; // 50 MB binary attachment cap (v1.1.5)
+            const TURN1_COMPLETE_BUDGET: usize = 140 * 1024; // 140 KB total Turn-1 complete-file budget
+            let mut turn1_complete_used: usize = 0;
             for rel in &payload.context_files {
                 let full_path = payload.context_dir.join(rel);
                 let Ok(meta) = std::fs::metadata(&full_path) else {
@@ -621,11 +623,24 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                     if let Some(smart_preview) =
                         crate::crud::build_smart_turn0_file_preview(&full_path, rel, file_len)
                     {
-                        context_payloads.push(ContextFilePayload {
-                            path: rel.clone(),
-                            content_base64: encode_base64(smart_preview.as_bytes()),
-                        });
-                        continue;
+                        let is_complete = smart_preview.starts_with("/* [COMPLETE FILE:");
+                        if !is_complete || turn1_complete_used + smart_preview.len() <= TURN1_COMPLETE_BUDGET {
+                            if is_complete {
+                                turn1_complete_used += smart_preview.len();
+                            }
+                            context_payloads.push(ContextFilePayload {
+                                path: rel.clone(),
+                                content_base64: encode_base64(smart_preview.as_bytes()),
+                            });
+                            continue;
+                        }
+                        if let Ok(preview) = read_bounded_text_preview(&full_path, rel, file_len, 4 * 1024, 1 * 1024) {
+                            context_payloads.push(ContextFilePayload {
+                                path: rel.clone(),
+                                content_base64: encode_base64(preview.as_bytes()),
+                            });
+                            continue;
+                        }
                     }
                     if file_len > MAX_TEXT_INLINE_BYTES {
                         if let Ok(preview) = read_bounded_text_preview(&full_path, rel, file_len, 24 * 1024, 8 * 1024) {
@@ -639,7 +654,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 }
                 if is_media && file_len > MAX_BINARY_ATTACH_BYTES {
                     let note = format!(
-                        "[Binary file '{rel}' is {:.2} MB, exceeding the 15 MB browser attachment limit.]",
+                        "[Binary file '{rel}' is {:.2} MB, exceeding the 50 MB browser attachment limit.]",
                         file_len as f64 / (1024.0 * 1024.0)
                     );
                     context_payloads.push(ContextFilePayload {
@@ -793,7 +808,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         let nonce = delimiter_nonce.to_string();
         let att_list = attachments.to_vec();
         Box::pin(async move {
-            const MAX_BINARY_ATTACH_BYTES: u64 = 15 * 1024 * 1024;
+            const MAX_BINARY_ATTACH_BYTES: u64 = 50 * 1024 * 1024;
             let mut context_payloads = Vec::with_capacity(att_list.len());
             for (rel, abs) in att_list {
                 let Ok(meta) = std::fs::metadata(&abs) else {

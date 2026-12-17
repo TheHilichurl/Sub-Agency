@@ -2099,7 +2099,10 @@ class OrbitChatManager {
 
   async openWorkspaceFile(rawPath, targetLine = 0) {
     const ws = getWorkspaceRoot();
-    const clean = String(rawPath || "")
+    const rawStr = String(rawPath || "");
+    const lineHashMatch = rawStr.match(/#L(\d+)(?:-L?\d+)?$/i);
+    const resolvedLine = Number(targetLine || 0) || (lineHashMatch ? Number(lineHashMatch[1]) : 0);
+    const clean = rawStr
       .replace(/^file:\/+/i, "")
       .replace(/^[+~PR-]\s+/, "")
       .replace(/^["'`]|["'`]$/g, "")
@@ -2120,8 +2123,8 @@ class OrbitChatManager {
     if (hit) {
       const doc = await vscode.workspace.openTextDocument(hit);
       const editor = await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
-      const ln = Math.max(0, Number(targetLine || 0) - 1);
-      if (targetLine > 0 && ln < doc.lineCount) {
+      const ln = Math.max(0, resolvedLine - 1);
+      if (resolvedLine > 0 && ln < doc.lineCount) {
         const pos = new vscode.Position(ln, 0);
         editor.selection = new vscode.Selection(pos, pos);
         editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);

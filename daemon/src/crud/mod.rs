@@ -25,6 +25,13 @@ pub enum CrudOp {
         path: String,
         hunks: Vec<PatchHunk>,
     },
+    ReplaceLines {
+        path: String,
+        start_line: usize,
+        end_line: usize,
+        anchor_start: Option<String>,
+        content: String,
+    },
     Delete {
         path: String,
     },
@@ -41,6 +48,7 @@ pub enum WorkerContextRequest {
         path: String,
         start_line: Option<usize>,
         end_line: Option<usize>,
+        ranges: Option<String>,
         byte_offset: Option<u64>,
         max_bytes: Option<usize>,
         tail_lines: Option<usize>,
@@ -54,6 +62,7 @@ pub enum WorkerContextRequest {
         query: String,
         path: Option<String>,
         case_sensitive: bool,
+        context_lines: Option<usize>,
     },
     RunCmd {
         cmd: String,
@@ -186,6 +195,14 @@ pub enum WorkerContextRequest {
     ClipboardGet,
     ClipboardSet {
         text: String,
+    },
+    /// v1.1.5 Data-Local Compute tool: structured JSON path/search, CSV stats/filter, and multi-GB streaming log filter
+    QueryData {
+        path: String,
+        mode: String,
+        expr: Option<String>,
+        query: Option<String>,
+        limit: usize,
     },
 }
 
@@ -519,7 +536,7 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
     let mut ops = Vec::new();
     let mut cursor = 0usize;
 
-    let tags = ["<file_write", "<file_patch", "<file_delete", "<file_rename"];
+    let tags = ["<file_write", "<file_patch", "<replace_lines", "<file_delete", "<file_rename"];
     while cursor < text.len() {
         let next = tags
             .iter()
@@ -580,6 +597,55 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                 let hunks = parse_patch_hunks(&text[body_start..body_end])?;
                 ops.push(CrudOp::Patch { path, hunks });
                 cursor = body_end + "</file_patch>".len();
+            }
+            "<replace_lines" => {
+                let Some(path) = attrs.get("path").cloned() else {
+                    return Err("<replace_lines> missing 'path' attribute".into());
+                };
+                let Some(start_line) = attrs
+                    .get("start_line")
+                    .or_else(|| attrs.get("start"))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                else {
+                    return Err(format!("<replace_lines> for '{path}' missing valid 1-based 'start_line'"));
+                };
+                let end_line = attrs
+                    .get("end_line")
+                    .or_else(|| attrs.get("end"))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(start_line)
+                    .max(start_line);
+                let anchor_start = attrs
+                    .get("anchor_start")
+                    .or_else(|| attrs.get("anchor"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                if is_self_closing {
+                    ops.push(CrudOp::ReplaceLines {
+                        path,
+                        start_line,
+                        end_line,
+                        anchor_start,
+                        content: String::new(),
+                    });
+                    cursor = gt_idx + 1;
+                } else {
+                    let body_start = gt_idx + 1;
+                    let Some(close_rel) = text[body_start..].find("</replace_lines>") else {
+                        return Err(format!("unclosed </replace_lines> for path '{path}'"));
+                    };
+                    let body_end = body_start + close_rel;
+                    let content = strip_single_outer_fence(&text[body_start..body_end]);
+                    ops.push(CrudOp::ReplaceLines {
+                        path,
+                        start_line,
+                        end_line,
+                        anchor_start,
+                        content,
+                    });
+                    cursor = body_end + "</replace_lines>".len();
+                }
             }
             "<file_delete" => {
                 let Some(path) = attrs.get("path").cloned() else {
@@ -666,6 +732,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<gui_action",
         "<clipboard_get",
         "<clipboard_set",
+        "<query_data",
     ];
 
     while cursor < text.len() {
@@ -693,6 +760,10 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     let end_line = attrs
                         .get("end_line")
                         .and_then(|s| s.trim().parse::<usize>().ok());
+                    let ranges = attrs
+                        .get("ranges")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty());
                     let byte_offset = attrs
                         .get("byte_offset")
                         .and_then(|s| s.trim().parse::<u64>().ok());
@@ -717,6 +788,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         path,
                         start_line,
                         end_line,
+                        ranges,
                         byte_offset,
                         max_bytes,
                         tail_lines,
@@ -741,10 +813,16 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                             .get("case_sensitive")
                             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                             .unwrap_or(false);
+                        let context_lines = attrs
+                            .get("context_lines")
+                            .or_else(|| attrs.get("context"))
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .map(|n| n.min(5));
                         requests.push(WorkerContextRequest::GrepSearch {
                             query,
                             path: attrs.get("path").cloned().filter(|p| !p.trim().is_empty()),
                             case_sensitive,
+                            context_lines,
                         });
                     }
                 }
@@ -1263,6 +1341,39 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 }
                 requests.push(WorkerContextRequest::ClipboardSet { text: text_val });
             }
+            "<query_data" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    if !path.trim().is_empty() {
+                        let mode = attrs
+                            .get("mode")
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "json_search".to_string());
+                        let expr = attrs
+                            .get("expr")
+                            .or_else(|| attrs.get("json_path"))
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty());
+                        let query = attrs
+                            .get("query")
+                            .or_else(|| attrs.get("filter"))
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty());
+                        let limit = attrs
+                            .get("limit")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .unwrap_or(40)
+                            .clamp(1, 200);
+                        requests.push(WorkerContextRequest::QueryData {
+                            path,
+                            mode,
+                            expr,
+                            query,
+                            limit,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
         cursor = gt_idx + 1;
@@ -1683,7 +1794,37 @@ pub fn apply_crud_ops(
     // Keep virtual file text state for sequential ops hitting the same path in one batch
     let mut virtual_contents: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
 
-    for op in ops {
+    // v1.1.5 Bottom-Up Ordering for ReplaceLines:
+    // If multiple <replace_lines> target the same file in one batch, sort them descending by start_line
+    // so replacing lines at the bottom NEVER shifts line numbers for edits higher up in the file!
+    let mut ordered_ops: Vec<CrudOp> = ops.to_vec();
+    let mut idx = 0usize;
+    while idx < ordered_ops.len() {
+        if let CrudOp::ReplaceLines { ref path, .. } = ordered_ops[idx] {
+            let group_path = path.clone();
+            let start_idx = idx;
+            while idx < ordered_ops.len() {
+                if let CrudOp::ReplaceLines { ref path, .. } = ordered_ops[idx] {
+                    if path == &group_path {
+                        idx += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if idx - start_idx > 1 {
+                ordered_ops[start_idx..idx].sort_by(|a, b| {
+                    let sa = match a { CrudOp::ReplaceLines { start_line, .. } => *start_line, _ => 0 };
+                    let sb = match b { CrudOp::ReplaceLines { start_line, .. } => *start_line, _ => 0 };
+                    sb.cmp(&sa)
+                });
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    for op in &ordered_ops {
         match op {
             CrudOp::Write { path, op: op_kind, content } => {
                 let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
@@ -1739,6 +1880,47 @@ pub fn apply_crud_ops(
                 virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
                 report.patched.push(rel.clone());
                 preview_lines.push(format!("P patch {rel} ({} hunk(s))", hunks.len()));
+                mutations.push(PlannedMutation::WriteFile {
+                    abs,
+                    bytes: next_bytes,
+                });
+            }
+            CrudOp::ReplaceLines {
+                path,
+                start_line,
+                end_line,
+                anchor_start,
+                content,
+            } => {
+                let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
+                let orig_bytes = match virtual_contents.get(&rel) {
+                    Some(Some(b)) => b.clone(),
+                    Some(None) => {
+                        return Err(format!("REPLACE_LINES_MISSING: '{rel}' was deleted earlier in this batch"));
+                    }
+                    None => {
+                        if !abs.is_file() {
+                            return Err(format!("REPLACE_LINES_MISSING: target file '{rel}' does not exist"));
+                        }
+                        std::fs::read(&abs)
+                            .map_err(|e| format!("failed to read '{rel}' for replace_lines: {e}"))?
+                    }
+                };
+                let orig_str = String::from_utf8(orig_bytes)
+                    .map_err(|_| format!("cannot replace_lines in binary file '{rel}'"))?;
+                let next_str = apply_replace_lines_in_memory(
+                    &rel,
+                    &orig_str,
+                    *start_line,
+                    *end_line,
+                    anchor_start.as_deref(),
+                    content,
+                )?;
+                touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
+                let next_bytes = next_str.into_bytes();
+                virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
+                report.patched.push(rel.clone());
+                preview_lines.push(format!("P replace_lines {rel}#L{start_line}-L{end_line}"));
                 mutations.push(PlannedMutation::WriteFile {
                     abs,
                     bytes: next_bytes,
@@ -2291,6 +2473,7 @@ fn read_workspace_file_smart(
     path: &str,
     start_line: Option<usize>,
     end_line: Option<usize>,
+    ranges: Option<&str>,
     byte_offset: Option<u64>,
     max_bytes: Option<usize>,
     tail_lines: Option<usize>,
@@ -2329,7 +2512,7 @@ fn read_workspace_file_smart(
     //    - If a PDF/Office file is scanned/image-only (low text density), it automatically falls back
     //      to native Chrome multimodal upload for Gemini Vision inspection!
     //    - Pure media (.png, .jpg, .mp3, .mp4, ...) always attaches natively for Vision/Audio/Video.
-    const MAX_MEDIA_BYTES: u64 = 15 * 1024 * 1024;
+    const MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
     if !force_visual && doc_extract::is_extractable_document(&rel) {
         let extract_budget = budget_bytes.max(32 * 1024);
         match doc_extract::extract_document_from_path(&canon_file, &rel, extract_budget * 2) {
@@ -2599,6 +2782,76 @@ fn read_workspace_file_smart(
         );
     }
 
+    // 5a. Multi-Range Surgical Read Mode (v1.1.5): e.g. ranges="120-165,480-540,1820-1890"
+    // Streams the file ONCE in a single pass and returns exact numbered `ANALYZED: path#Ls-Le` windows!
+    if let Some(ranges_raw) = ranges {
+        let parsed_ranges = parse_line_ranges(ranges_raw);
+        if !parsed_ranges.is_empty() {
+            let max_end = parsed_ranges.iter().map(|(_, e)| *e).max().unwrap_or(1);
+            let _ = file.seek(SeekFrom::Start(0));
+            let mut reader = BufReader::new(file);
+            let mut raw_buf = Vec::with_capacity(512);
+            let mut cur_line = 0usize;
+            let mut buckets: Vec<String> = vec![String::new(); parsed_ranges.len()];
+            let mut total_collected = 0usize;
+            loop {
+                raw_buf.clear();
+                let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+                    break;
+                };
+                if rn == 0 {
+                    break;
+                }
+                cur_line += 1;
+                if cur_line > max_end {
+                    break;
+                }
+                let mut needed = false;
+                for (s, e) in &parsed_ranges {
+                    if cur_line >= *s && cur_line <= *e {
+                        needed = true;
+                        break;
+                    }
+                }
+                if !needed {
+                    continue;
+                }
+                let text = if cur_line == 1 {
+                    decode_text_bytes_lossy(&raw_buf)
+                } else {
+                    String::from_utf8_lossy(&raw_buf).into_owned()
+                };
+                let clean = text.trim_end_matches(['\r', '\n']);
+                let capped = if clean.len() > 2000 {
+                    format!("{}...[truncated]", clean.chars().take(2000).collect::<String>())
+                } else {
+                    clean.to_string()
+                };
+                let formatted_line = format!("{cur_line}: {capped}\n");
+                for (i, (s, e)) in parsed_ranges.iter().enumerate() {
+                    if cur_line >= *s && cur_line <= *e {
+                        if total_collected + formatted_line.len() <= budget_bytes.max(4096) {
+                            buckets[i].push_str(&formatted_line);
+                            total_collected += formatted_line.len();
+                        }
+                    }
+                }
+            }
+            let mut out = String::new();
+            for ((s, e), body) in parsed_ranges.iter().zip(buckets.into_iter()) {
+                out.push_str(&format!("\n--- ANALYZED: {rel}#L{s}-L{e} ---\n"));
+                if body.is_empty() {
+                    out.push_str("(no lines in range)\n");
+                } else {
+                    out.push_str(&body);
+                }
+            }
+            let first_s = parsed_ranges.first().map(|(s, _)| *s).unwrap_or(1);
+            let last_e = parsed_ranges.last().map(|(_, e)| *e).unwrap_or(first_s);
+            return (out, None, Some((first_s, last_e)));
+        }
+    }
+
     // 5b. Smart JSON Schema Mode: when AI calls bare <read_file path="big.json" /> (no explicit
     // start_line/end_line/byte_offset/tail_lines/symbol) on a JSON > 24 KB, return a compact
     // JSON Schema Tree + 45-line head preview instead of dumping 24 KB of raw unreadable JSON!
@@ -2686,7 +2939,10 @@ fn read_workspace_file_smart(
             );
         };
         resolved_start = hit_line.saturating_sub(3).max(1);
-        resolved_end = end_line.unwrap_or(hit_line.saturating_add(120));
+        resolved_end = end_line.unwrap_or_else(|| {
+            detect_symbol_end_line(&canon_file, &rel, hit_line, 350)
+                .unwrap_or_else(|| hit_line.saturating_add(120))
+        });
     }
 
     // 7. Standard Lossless Streaming Line-Range Mode (UTF-8 lossy, never aborts on bad bytes)
@@ -2801,6 +3057,7 @@ fn fulfill_worker_requests_sync_inner(
                 path,
                 start_line,
                 end_line,
+                ranges,
                 byte_offset,
                 max_bytes,
                 tail_lines,
@@ -2819,6 +3076,7 @@ fn fulfill_worker_requests_sync_inner(
                     path,
                     *start_line,
                     *end_line,
+                    ranges.as_deref(),
                     *byte_offset,
                     *max_bytes,
                     *tail_lines,
@@ -2877,14 +3135,36 @@ fn fulfill_worker_requests_sync_inner(
                 query,
                 path,
                 case_sensitive,
+                context_lines,
             } => {
-                let res = grep_workspace_files(
+                let raw_res = grep_workspace_files(
                     &canon_ws,
                     query,
                     path.as_deref(),
                     *case_sensitive,
+                    *context_lines,
                     60,
                 );
+                let res = spill_long_tool_output(&canon_ws, "grep", &raw_res);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::QueryData {
+                path,
+                mode,
+                expr,
+                query,
+                limit,
+            } => {
+                let raw_res = execute_query_data(
+                    &canon_ws,
+                    path,
+                    mode,
+                    expr.as_deref(),
+                    query.as_deref(),
+                    *limit,
+                );
+                let res = spill_long_tool_output(&canon_ws, "query_data", &raw_res);
                 used_bytes += res.len();
                 out.push_str(&res);
             }
@@ -3095,12 +3375,55 @@ fn line_matches_query(line: &str, query: &str, case_sensitive: bool) -> bool {
 }
 
 /// Streaming BufReader grep supporting multi-100MB files (up to 256MB), binary detection,
-/// alternation (`a|b`), wildcards (`*`), and optional case sensitivity.
+/// alternation (`a|b`), wildcards (`*`), optional case sensitivity, ±context_lines, and enclosing function name!
+fn extract_enclosing_symbol_name(trimmed: &str) -> Option<String> {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
+        return None;
+    }
+    for prefix in [
+        "pub async fn ",
+        "pub(crate) fn ",
+        "pub fn ",
+        "async fn ",
+        "fn ",
+        "export async function ",
+        "export function ",
+        "async function ",
+        "function ",
+        "local function ",
+        "async def ",
+        "def ",
+        "func ",
+        "class ",
+        "export class ",
+        "impl ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':' || *c == '.')
+                .take(40)
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    if let Some(eq_idx) = trimmed.find(" = function(") {
+        let lhs = trimmed[..eq_idx].trim().trim_start_matches("local ").trim();
+        if !lhs.is_empty() && lhs.len() <= 40 && !lhs.contains(' ') {
+            return Some(lhs.to_string());
+        }
+    }
+    None
+}
+
 fn grep_workspace_files(
     canon_ws: &Path,
     query: &str,
     subpath: Option<&str>,
     case_sensitive: bool,
+    context_lines_opt: Option<usize>,
     max_matches: usize,
 ) -> String {
     use std::io::{BufRead, Read};
@@ -3121,12 +3444,15 @@ fn grep_workspace_files(
     };
 
     const MAX_STREAM_FILE_BYTES: u64 = 256 * 1024 * 1024;
+    // Default to 1 context line if not specified (kept compact by spill-to-disk if > 8 KB)
+    let ctx_lines = context_lines_opt.unwrap_or(1).min(5);
     let mut matches = Vec::new();
     fn walk_grep(
         ws: &Path,
         dir: &Path,
         query: &str,
         case_sensitive: bool,
+        ctx_lines: usize,
         max_matches: usize,
         out: &mut Vec<String>,
     ) {
@@ -3159,6 +3485,11 @@ fn grep_workspace_files(
                 let mut reader = std::io::BufReader::with_capacity(64 * 1024, f2);
                 let mut buf = Vec::with_capacity(1024);
                 let mut line_no = 0usize;
+                let mut last_sym: Option<String> = None;
+                let mut prev_ring: std::collections::VecDeque<(usize, String)> =
+                    std::collections::VecDeque::with_capacity(ctx_lines + 1);
+                let mut pending_after: usize = 0;
+
                 loop {
                     buf.clear();
                     match reader.read_until(b'\n', &mut buf) {
@@ -3166,12 +3497,39 @@ fn grep_workspace_files(
                         Ok(_) => {
                             line_no += 1;
                             let line = String::from_utf8_lossy(&buf);
+                            let trimmed_full = line.trim();
+                            if let Some(sym) = extract_enclosing_symbol_name(trimmed_full) {
+                                last_sym = Some(sym);
+                            }
+                            let excerpt: String = trimmed_full.chars().take(180).collect();
+
                             if line_matches_query(&line, query, case_sensitive) {
-                                let trimmed: String = line.trim().chars().take(180).collect();
-                                out.push(format!("{rel_s}:{line_no}: {trimmed}"));
+                                if ctx_lines > 0 && !prev_ring.is_empty() {
+                                    for (pln, ptxt) in &prev_ring {
+                                        out.push(format!("  {rel_s}#L{pln}: {ptxt}"));
+                                    }
+                                }
+                                let sym_tag = last_sym
+                                    .as_deref()
+                                    .map(|s| format!(" [in {s}]"))
+                                    .unwrap_or_default();
+                                out.push(format!("{rel_s}#L{line_no}{sym_tag}: {excerpt}"));
+                                pending_after = ctx_lines;
+                                prev_ring.clear();
                                 if out.len() >= max_matches {
                                     return;
                                 }
+                            } else if pending_after > 0 {
+                                out.push(format!("  {rel_s}#L{line_no}: {excerpt}"));
+                                pending_after -= 1;
+                                if out.len() >= max_matches {
+                                    return;
+                                }
+                            } else if ctx_lines > 0 {
+                                if prev_ring.len() == ctx_lines {
+                                    prev_ring.pop_front();
+                                }
+                                prev_ring.push_back((line_no, excerpt));
                             }
                         }
                         Err(_) => break,
@@ -3193,19 +3551,732 @@ fn grep_workspace_files(
             if p.is_dir() && should_skip_scan_dir(name) {
                 continue;
             }
-            walk_grep(ws, &p, query, case_sensitive, max_matches, out);
+            walk_grep(ws, &p, query, case_sensitive, ctx_lines, max_matches, out);
         }
     }
 
-    walk_grep(canon_ws, &start_dir, query, case_sensitive, max_matches, &mut matches);
+    walk_grep(
+        canon_ws,
+        &start_dir,
+        query,
+        case_sensitive,
+        ctx_lines,
+        max_matches,
+        &mut matches,
+    );
     if matches.is_empty() {
         format!("\n--- GREP '{query}': 0 matches ---\n")
     } else {
         format!(
-            "\n--- GREP '{query}' ({} match(es)) ---\n{}\n",
+            "\n--- GREP '{query}' ({} line(s)) ---\n{}\n",
             matches.len(),
             matches.join("\n")
         )
+    }
+}
+
+/// v1.1.5 Line-Range Surgical Replacement (`<replace_lines>`):
+/// Replaces inclusive 1-based lines `[start_line..=end_line]` with `replacement`, preserving CRLF/LF.
+/// When `anchor_start` is provided, verifies the start line (auto-healing ±8 lines drift safely!).
+pub fn apply_replace_lines_in_memory(
+    rel: &str,
+    orig: &str,
+    start_line: usize,
+    end_line: usize,
+    anchor_start: Option<&str>,
+    replacement: &str,
+) -> Result<String, String> {
+    let use_crlf = orig.contains("\r\n");
+    let orig_lf = orig.replace("\r\n", "\n");
+    let had_trailing_nl = orig_lf.ends_with('\n');
+    let mut lines: Vec<String> = orig_lf.lines().map(str::to_string).collect();
+    let total = lines.len();
+    if total == 0 {
+        return Err(format!("REPLACE_LINES_EMPTY: file '{rel}' is empty"));
+    }
+    if start_line == 0 || start_line > total || end_line < start_line {
+        return Err(format!(
+            "REPLACE_LINES_BOUNDS: invalid range L{start_line}-L{end_line} for '{rel}' ({total} lines)"
+        ));
+    }
+
+    let mut eff_start = start_line;
+    let mut eff_end = end_line.min(total);
+
+    if let Some(anchor_raw) = anchor_start {
+        let needle = anchor_raw.trim();
+        if !needle.is_empty() && !lines[eff_start - 1].contains(needle) {
+            // Auto-heal ±8 line drift if unique match found nearby
+            let lo = eff_start.saturating_sub(8).max(1);
+            let hi = (eff_start + 8).min(total);
+            let mut found: Vec<usize> = Vec::new();
+            for ln in lo..=hi {
+                if lines[ln - 1].contains(needle) {
+                    found.push(ln);
+                }
+            }
+            if found.len() == 1 {
+                let shifted = found[0];
+                let span = eff_end - eff_start;
+                eff_start = shifted;
+                eff_end = (shifted + span).min(total);
+            } else {
+                let ctx_lo = eff_start.saturating_sub(3).max(1);
+                let ctx_hi = (eff_start + 3).min(total);
+                let preview: String = (ctx_lo..=ctx_hi)
+                    .map(|ln| format!("  {ln}: {}", lines[ln - 1]))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(format!(
+                    "REPLACE_LINES_ANCHOR_MISMATCH in '{rel}' at L{start_line}: expected anchor \"{needle}\".\nActual lines around L{start_line}:\n{preview}"
+                ));
+            }
+        }
+    }
+
+    let rep_lf = replacement.replace("\r\n", "\n");
+    let rep_lines: Vec<String> = if rep_lf.is_empty() {
+        Vec::new()
+    } else {
+        let trimmed_end = rep_lf.strip_suffix('\n').unwrap_or(&rep_lf);
+        trimmed_end.split('\n').map(str::to_string).collect()
+    };
+
+    lines.splice((eff_start - 1)..eff_end, rep_lines);
+    let mut joined = lines.join("\n");
+    if had_trailing_nl && !joined.ends_with('\n') && !joined.is_empty() {
+        joined.push('\n');
+    }
+    if use_crlf {
+        Ok(joined.replace('\n', "\r\n"))
+    } else {
+        Ok(joined)
+    }
+}
+
+/// Parses comma/semicolon-separated 1-based ranges like `"120-165,480-540"` or `"L10..L30"`.
+pub fn parse_line_ranges(raw: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for tok in raw.split([',', ';']) {
+        let clean = tok.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let norm = clean.replace("..", "-");
+        let parts: Vec<&str> = norm.split('-').collect();
+        let parse_num = |s: &str| -> Option<usize> {
+            s.trim()
+                .trim_start_matches(['L', 'l'])
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1)
+        };
+        if parts.len() == 2 {
+            if let (Some(a), Some(b)) = (parse_num(parts[0]), parse_num(parts[1])) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                out.push((lo, hi));
+            }
+        } else if parts.len() == 1 {
+            if let Some(a) = parse_num(parts[0]) {
+                out.push((a, a));
+            }
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// Detects the exact closing line of a function/block starting at `decl_line` (1-based),
+/// supporting brace languages (`{}`), Lua (`function/if/for/while/do/repeat ... end/until`),
+/// and Python indentation, bounded safely at `max_span` lines.
+fn detect_symbol_end_line(
+    abs_path: &Path,
+    rel: &str,
+    decl_line: usize,
+    max_span: usize,
+) -> Option<usize> {
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(abs_path).ok()?;
+    let mut reader = BufReader::new(f);
+    let mut raw_buf = Vec::with_capacity(512);
+    let mut cur = 0usize;
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let is_python = ext == "py";
+    let is_lua = ext == "lua";
+    let mut is_lua_detected = is_lua;
+
+    let mut brace_depth: i32 = 0;
+    let mut saw_brace = false;
+    let mut lua_depth: i32 = 0;
+    let mut saw_lua_opener = false;
+    let mut py_decl_indent: Option<usize> = None;
+    let mut py_last_body_line = decl_line;
+
+    while cur < decl_line + max_span {
+        raw_buf.clear();
+        let Ok(rn) = reader.read_until(b'\n', &mut raw_buf) else {
+            break;
+        };
+        if rn == 0 {
+            break;
+        }
+        cur += 1;
+        if cur < decl_line {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw_buf);
+        let trimmed = line.trim();
+
+        if cur == decl_line && !is_lua_detected {
+            if trimmed.starts_with("local function ")
+                || trimmed.starts_with("function ")
+                || trimmed.contains("= function(")
+                || trimmed.contains("=function(")
+            {
+                if !trimmed.contains('{') {
+                    is_lua_detected = true;
+                }
+            }
+        }
+
+        if is_python {
+            if cur == decl_line {
+                py_decl_indent = Some(line.chars().take_while(|c| *c == ' ' || *c == '\t').count());
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let ind = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            if let Some(di) = py_decl_indent {
+                if ind <= di {
+                    return Some(py_last_body_line);
+                }
+                py_last_body_line = cur;
+            }
+            continue;
+        }
+
+        if is_lua_detected {
+            // Strip Lua line comments (`--...`) before tokenizing keywords
+            let code_part = trimmed.split("--").next().unwrap_or("");
+            let tokens: Vec<&str> = code_part
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|t| !t.is_empty())
+                .collect();
+            for &tok in &tokens {
+                if matches!(tok, "function" | "if" | "for" | "while" | "repeat") {
+                    lua_depth += 1;
+                    saw_lua_opener = true;
+                } else if tok == "do" {
+                    // `for ... do` and `while ... do` already counted `for`/`while`; standalone `do` opens a block
+                    if !tokens.contains(&"for") && !tokens.contains(&"while") {
+                        lua_depth += 1;
+                        saw_lua_opener = true;
+                    }
+                } else if tok == "end" || tok == "until" {
+                    lua_depth -= 1;
+                }
+            }
+            if saw_lua_opener && lua_depth <= 0 {
+                return Some(cur);
+            }
+            continue;
+        }
+
+        // Default: brace-delimited languages (Rust, JS/TS, Go, C/C++, C#, Java)
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
+        for ch in trimmed.chars() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if ch == '\\' && (in_sq || in_dq) {
+                esc = true;
+                continue;
+            }
+            if ch == '\'' && !in_dq {
+                in_sq = !in_sq;
+                continue;
+            }
+            if ch == '"' && !in_sq {
+                in_dq = !in_dq;
+                continue;
+            }
+            if !in_sq && !in_dq {
+                if ch == '{' {
+                    brace_depth += 1;
+                    saw_brace = true;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+        }
+        if saw_brace && brace_depth <= 0 {
+            return Some(cur);
+        }
+        if !saw_brace && cur >= decl_line + 5 {
+            break;
+        }
+    }
+
+    if is_python && py_last_body_line > decl_line {
+        return Some(py_last_body_line);
+    }
+    None
+}
+
+/// v1.1.5 Antigravity-Style Spill-to-Disk Output Manager:
+/// Whenever a verbose tool output (run_cmd, grep_search, query_data) exceeds 8 KB,
+/// saves the full text cleanly to `agent-workspace/tool_outputs/` and returns a compact
+/// ~2.5 KB preview (head + extracted error/FAIL lines + tail + file path pointer) so
+/// Gemini's context window stays lean across 10+ turns without ever losing information!
+pub fn spill_long_tool_output(canon_ws: &Path, tag: &str, raw: &str) -> String {
+    const SPILL_THRESHOLD: usize = 8_000;
+    if raw.len() <= SPILL_THRESHOLD {
+        return raw.to_string();
+    }
+    let clean = strip_ansi_codes(raw);
+    if clean.len() <= SPILL_THRESHOLD {
+        return clean;
+    }
+
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(canon_ws);
+    let out_dir = canon_ws.join("agent-workspace").join("tool_outputs");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_tag: String = tag
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let file_name = format!("{safe_tag}_{ts_ms}.txt");
+    let rel_saved = format!("agent-workspace/tool_outputs/{file_name}");
+    let abs_saved = out_dir.join(&file_name);
+    let saved_ok = std::fs::write(&abs_saved, clean.as_bytes()).is_ok();
+
+    let head: String = clean.chars().take(1_000).collect();
+    let total_chars = clean.chars().count();
+    let tail: String = clean
+        .chars()
+        .skip(total_chars.saturating_sub(1_200))
+        .collect();
+
+    // Extract up to 10 high-signal error/fail lines from the middle so compiler errors never get hidden
+    let mut highlights: Vec<String> = Vec::new();
+    for (idx, ln) in clean.lines().enumerate() {
+        let low = ln.to_ascii_lowercase();
+        if low.contains("error[")
+            || low.contains("error:")
+            || low.contains("fail")
+            || low.contains("panic")
+            || low.contains("exception")
+        {
+            let ex: String = ln.trim().chars().take(180).collect();
+            highlights.push(format!("  L{}: {ex}", idx + 1));
+            if highlights.len() >= 10 {
+                break;
+            }
+        }
+    }
+    let hl_block = if highlights.is_empty() {
+        String::new()
+    } else {
+        format!("\n[Key Error/Failure Lines]:\n{}\n", highlights.join("\n"))
+    };
+    let pointer = if saved_ok {
+        format!(
+            "[Full output ({:.1} KB) saved to `{rel_saved}` — inspect via <grep_search path=\"{rel_saved}\" /> or <read_file path=\"{rel_saved}\" /> if needed]",
+            clean.len() as f64 / 1024.0
+        )
+    } else {
+        format!("[Output truncated ({:.1} KB total)]", clean.len() as f64 / 1024.0)
+    };
+    format!("{head}\n... [middle compacted] ...{hl_block}\n{tail}\n{pointer}\n")
+}
+
+/// v1.1.5 Data-Local Compute Tool (`<query_data>`):
+/// Supports `json_path`, `json_search` (full parse <= 32 MB, streaming O(1) RAM > 32 MB),
+/// `csv_stats`, `csv_filter`, and `stream_filter` (multi-GB logs in O(1) RAM).
+pub fn execute_query_data(
+    canon_ws: &Path,
+    raw_path: &str,
+    mode: &str,
+    expr: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> String {
+    use std::io::{BufRead, BufReader};
+    let rel = match normalize_rel_path(raw_path, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- QUERY_DATA '{raw_path}' ERROR: {e} ---\n"),
+    };
+    if is_sensitive_or_reserved_path(&rel) {
+        return format!("\n--- QUERY_DATA '{rel}' BLOCKED ---\n");
+    }
+    let abs = canon_ws.join(&rel);
+    let Ok(meta) = std::fs::metadata(&abs) else {
+        return format!("\n--- QUERY_DATA '{rel}' ERROR: file not found ---\n");
+    };
+    let file_len = meta.len();
+    let mode_low = mode.trim().to_ascii_lowercase();
+
+    match mode_low.as_str() {
+        "json_path" => {
+            let expr_s = expr.or(query).unwrap_or("").trim();
+            if file_len > 32 * 1024 * 1024 {
+                return format!(
+                    "\n--- QUERY_DATA '{rel}' (json_path): file is {:.1} MB (> 32 MB). Use mode=\"json_search\" (streaming O(1) RAM) or <run_cmd> with python/node to query giant JSON. ---\n",
+                    file_len as f64 / (1024.0 * 1024.0)
+                );
+            }
+            let Ok(f) = std::fs::File::open(&abs) else {
+                return format!("\n--- QUERY_DATA '{rel}' ERROR: cannot open ---\n");
+            };
+            let parsed: serde_json::Value = match serde_json::from_reader(BufReader::new(f)) {
+                Ok(v) => v,
+                Err(e) => return format!("\n--- QUERY_DATA '{rel}' JSON parse error: {e} ---\n"),
+            };
+            let mut cur = &parsed;
+            let mut walked = String::from("$");
+            if !expr_s.is_empty() && expr_s != "$" && expr_s != "." {
+                for raw_seg in expr_s.trim_start_matches("$.").split('.') {
+                    let seg = raw_seg.trim();
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    // Handle optional array index/slice like `Items[0]` or `Items[0..5]`
+                    if let Some(lb) = seg.find('[') {
+                        let key = &seg[..lb];
+                        if !key.is_empty() {
+                            match cur.get(key) {
+                                Some(next) => {
+                                    cur = next;
+                                    walked.push('.');
+                                    walked.push_str(key);
+                                }
+                                None => {
+                                    let avail: Vec<&str> = cur
+                                        .as_object()
+                                        .map(|m| m.keys().take(15).map(String::as_str).collect())
+                                        .unwrap_or_default();
+                                    return format!(
+                                        "\n--- QUERY_DATA '{rel}' path '{expr_s}' NOT FOUND at key '{key}' (available: [{}]) ---\n",
+                                        avail.join(", ")
+                                    );
+                                }
+                            }
+                        }
+                        let inner = seg[lb + 1..].trim_end_matches(']');
+                        if let Some((a, b)) = inner.split_once("..") {
+                            if let Some(arr) = cur.as_array() {
+                                let lo = a.trim().parse::<usize>().unwrap_or(0).min(arr.len());
+                                let hi = b.trim().parse::<usize>().unwrap_or(lo + limit).min(arr.len());
+                                let slice_val = serde_json::Value::Array(arr[lo..hi].to_vec());
+                                let pretty = serde_json::to_string_pretty(&slice_val).unwrap_or_default();
+                                let capped: String = pretty.chars().take(6000).collect();
+                                return format!(
+                                    "\n--- QUERY_DATA '{rel}' json_path '{walked}[{lo}..{hi}]' (of {} items) ---\n{capped}\n",
+                                    arr.len()
+                                );
+                            }
+                        } else if let Ok(idx) = inner.trim().parse::<usize>() {
+                            match cur.get(idx) {
+                                Some(next) => {
+                                    cur = next;
+                                    walked.push_str(&format!("[{idx}]"));
+                                }
+                                None => {
+                                    return format!("\n--- QUERY_DATA '{rel}' index [{idx}] out of bounds ---\n");
+                                }
+                            }
+                        }
+                    } else {
+                        match cur.get(seg) {
+                            Some(next) => {
+                                cur = next;
+                                walked.push('.');
+                                walked.push_str(seg);
+                            }
+                            None => {
+                                let avail: Vec<&str> = cur
+                                    .as_object()
+                                    .map(|m| m.keys().take(15).map(String::as_str).collect())
+                                    .unwrap_or_default();
+                                return format!(
+                                    "\n--- QUERY_DATA '{rel}' path '{expr_s}' NOT FOUND at key '{seg}' (available: [{}]) ---\n",
+                                    avail.join(", ")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let pretty = serde_json::to_string_pretty(cur).unwrap_or_default();
+            if pretty.len() > 6000 {
+                let mut schema = format!("(value is {} bytes — schema summary + head):\n", pretty.len());
+                summarize_json_value(cur, 0, 3, &mut schema, 3200);
+                let head: String = pretty.chars().take(2200).collect();
+                format!("\n--- QUERY_DATA '{rel}' json_path '{walked}' ---\n{schema}\n--- Head ---\n{head}\n...[truncated]...\n")
+            } else {
+                format!("\n--- QUERY_DATA '{rel}' json_path '{walked}' ---\n{pretty}\n")
+            }
+        }
+        "json_search" => {
+            let needle = query.or(expr).unwrap_or("").trim();
+            if needle.is_empty() {
+                return format!("\n--- QUERY_DATA '{rel}' ERROR: json_search requires query=\"...\" ---\n");
+            }
+            let needle_low = needle.to_ascii_lowercase();
+            if file_len <= 32 * 1024 * 1024 {
+                if let Ok(f) = std::fs::File::open(&abs) {
+                    if let Ok(parsed) = serde_json::from_reader::<_, serde_json::Value>(BufReader::new(f)) {
+                        let mut hits = Vec::new();
+                        fn rec_search(
+                            val: &serde_json::Value,
+                            path: &str,
+                            needle_low: &str,
+                            limit: usize,
+                            hits: &mut Vec<String>,
+                        ) {
+                            if hits.len() >= limit {
+                                return;
+                            }
+                            match val {
+                                serde_json::Value::Object(map) => {
+                                    for (k, v) in map {
+                                        if hits.len() >= limit {
+                                            break;
+                                        }
+                                        let next_p = if path.is_empty() {
+                                            k.clone()
+                                        } else {
+                                            format!("{path}.{k}")
+                                        };
+                                        if k.to_ascii_lowercase().contains(needle_low) {
+                                            let mut brief = String::new();
+                                            summarize_json_value(v, 0, 1, &mut brief, 160);
+                                            hits.push(format!("{next_p} = {}", brief.trim()));
+                                        }
+                                        rec_search(v, &next_p, needle_low, limit, hits);
+                                    }
+                                }
+                                serde_json::Value::Array(arr) => {
+                                    for (i, item) in arr.iter().enumerate() {
+                                        if hits.len() >= limit {
+                                            break;
+                                        }
+                                        let next_p = format!("{path}[{i}]");
+                                        rec_search(item, &next_p, needle_low, limit, hits);
+                                    }
+                                }
+                                serde_json::Value::String(s) => {
+                                    if s.to_ascii_lowercase().contains(needle_low) {
+                                        let ex: String = s.replace('\n', "\\n").chars().take(140).collect();
+                                        hits.push(format!("{path} = \"{ex}\""));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        rec_search(&parsed, "", &needle_low, limit, &mut hits);
+                        if hits.is_empty() {
+                            return format!("\n--- QUERY_DATA '{rel}' json_search '{needle}': 0 matches ---\n");
+                        }
+                        return format!(
+                            "\n--- QUERY_DATA '{rel}' json_search '{needle}' ({} match(es)) ---\n{}\n",
+                            hits.len(),
+                            hits.join("\n")
+                        );
+                    }
+                }
+            }
+            // Streaming O(1) RAM fallback for giant JSON (> 32 MB, e.g. 240 MB dumps!)
+            let Ok(f) = std::fs::File::open(&abs) else {
+                return format!("\n--- QUERY_DATA '{rel}' ERROR: cannot open ---\n");
+            };
+            let mut reader = BufReader::with_capacity(128 * 1024, f);
+            let mut buf = Vec::with_capacity(1024);
+            let mut ln_no = 0usize;
+            let mut byte_pos = 0u64;
+            let mut hits = Vec::new();
+            let mut total_hits = 0usize;
+            loop {
+                buf.clear();
+                let Ok(rn) = reader.read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if rn == 0 {
+                    break;
+                }
+                ln_no += 1;
+                let line = String::from_utf8_lossy(&buf);
+                if line_matches_query(&line, needle, false) {
+                    total_hits += 1;
+                    if hits.len() < limit {
+                        let ex: String = line.trim().chars().take(180).collect();
+                        hits.push(format!("L{ln_no} (byte_offset={byte_pos}): {ex}"));
+                    }
+                }
+                byte_pos += rn as u64;
+            }
+            format!(
+                "\n--- QUERY_DATA '{rel}' streaming json_search '{needle}' ({total_hits} total match(es), showing {}) ---\n{}\n",
+                hits.len(),
+                hits.join("\n")
+            )
+        }
+        "csv_stats" | "csv_filter" => {
+            let Ok(f) = std::fs::File::open(&abs) else {
+                return format!("\n--- QUERY_DATA '{rel}' ERROR: cannot open ---\n");
+            };
+            let mut reader = BufReader::with_capacity(128 * 1024, f);
+            let mut header_line = String::new();
+            if reader.read_line(&mut header_line).unwrap_or(0) == 0 {
+                return format!("\n--- QUERY_DATA '{rel}': empty CSV ---\n");
+            }
+            let delim = if header_line.matches('\t').count() > header_line.matches(',').count() {
+                '\t'
+            } else {
+                ','
+            };
+            let headers: Vec<String> = header_line
+                .trim_end_matches(['\r', '\n'])
+                .split(delim)
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .collect();
+            let filter_spec = query.or(expr).unwrap_or("").trim();
+            let col_filter: Option<(usize, String)> = if let Some((c_name, val)) = filter_spec.split_once('=') {
+                let c_low = c_name.trim().to_ascii_lowercase();
+                headers
+                    .iter()
+                    .position(|h| h.to_ascii_lowercase() == c_low)
+                    .map(|idx| (idx, val.trim().to_ascii_lowercase()))
+            } else {
+                None
+            };
+            let mut total_rows = 0usize;
+            let mut matched_rows = 0usize;
+            let mut samples: Vec<String> = Vec::new();
+            let mut buf = Vec::with_capacity(512);
+            loop {
+                buf.clear();
+                let Ok(rn) = reader.read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if rn == 0 {
+                    break;
+                }
+                total_rows += 1;
+                let line = String::from_utf8_lossy(&buf);
+                let clean = line.trim_end_matches(['\r', '\n']);
+                if mode_low == "csv_stats" {
+                    if samples.len() < 5 {
+                        samples.push(format!("R{total_rows}: {}", clean.chars().take(180).collect::<String>()));
+                    }
+                } else {
+                    let is_match = if let Some((cidx, ref val_low)) = col_filter {
+                        clean
+                            .split(delim)
+                            .nth(cidx)
+                            .map(|cell| cell.trim().trim_matches('"').to_ascii_lowercase().contains(val_low))
+                            .unwrap_or(false)
+                    } else if !filter_spec.is_empty() {
+                        line_matches_query(clean, filter_spec, false)
+                    } else {
+                        true
+                    };
+                    if is_match {
+                        matched_rows += 1;
+                        if samples.len() < limit {
+                            samples.push(format!("L{}: {}", total_rows + 1, clean.chars().take(200).collect::<String>()));
+                        }
+                    }
+                }
+            }
+            if mode_low == "csv_stats" {
+                format!(
+                    "\n--- QUERY_DATA '{rel}' csv_stats ({:.2} MB, {total_rows} data rows, {} cols) ---\nColumns: {}\nSample rows:\n{}\n",
+                    file_len as f64 / (1024.0 * 1024.0),
+                    headers.len(),
+                    headers.join(" | "),
+                    samples.join("\n")
+                )
+            } else {
+                format!(
+                    "\n--- QUERY_DATA '{rel}' csv_filter '{filter_spec}' ({matched_rows}/{total_rows} matched, showing {}) ---\nColumns: {}\n{}\n",
+                    samples.len(),
+                    headers.join(" | "),
+                    samples.join("\n")
+                )
+            }
+        }
+        _ => {
+            // Default `stream_filter`: O(1) RAM streaming filter for multi-GB logs & text files!
+            let needle = query.or(expr).unwrap_or("").trim();
+            if needle.is_empty() {
+                return format!("\n--- QUERY_DATA '{rel}' ERROR: stream_filter requires query=\"...\" ---\n");
+            }
+            let Ok(f) = std::fs::File::open(&abs) else {
+                return format!("\n--- QUERY_DATA '{rel}' ERROR: cannot open ---\n");
+            };
+            let mut reader = BufReader::with_capacity(128 * 1024, f);
+            let mut buf = Vec::with_capacity(1024);
+            let mut ln_no = 0usize;
+            let mut total_hits = 0usize;
+            let mut first_hits: Vec<String> = Vec::new();
+            let mut last_hits: std::collections::VecDeque<String> =
+                std::collections::VecDeque::with_capacity(limit / 2 + 1);
+            let head_cap = (limit / 2).max(1);
+            let tail_cap = limit.saturating_sub(head_cap);
+            loop {
+                buf.clear();
+                let Ok(rn) = reader.read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if rn == 0 {
+                    break;
+                }
+                ln_no += 1;
+                let line = String::from_utf8_lossy(&buf);
+                if line_matches_query(&line, needle, false) {
+                    total_hits += 1;
+                    let ex: String = line.trim().chars().take(180).collect();
+                    let row = format!("L{ln_no}: {ex}");
+                    if first_hits.len() < head_cap {
+                        first_hits.push(row);
+                    } else if tail_cap > 0 {
+                        if last_hits.len() == tail_cap {
+                            last_hits.pop_front();
+                        }
+                        last_hits.push_back(row);
+                    }
+                }
+            }
+            let mut body = first_hits.join("\n");
+            if !last_hits.is_empty() {
+                if total_hits > first_hits.len() + last_hits.len() {
+                    body.push_str(&format!(
+                        "\n... ({} middle matches omitted) ...\n",
+                        total_hits - first_hits.len() - last_hits.len()
+                    ));
+                } else {
+                    body.push('\n');
+                }
+                body.push_str(&last_hits.into_iter().collect::<Vec<_>>().join("\n"));
+            }
+            format!(
+                "\n--- QUERY_DATA '{rel}' stream_filter '{needle}' ({total_hits} matches across {ln_no} lines, {:.2} MB) ---\n{body}\n",
+                file_len as f64 / (1024.0 * 1024.0)
+            )
+        }
     }
 }
 
@@ -3803,25 +4874,31 @@ pub fn build_smart_turn0_file_preview(
     let kb = file_len as f64 / 1024.0;
     let is_json = rel.to_ascii_lowercase().ends_with(".json");
 
-    // Tier 1: Small text file (<= 16 KB) -> inline 100% with line numbers so AI NEVER re-reads it!
-    const SMALL_COMPLETE_BYTES: u64 = 16 * 1024;
-    if file_len <= SMALL_COMPLETE_BYTES {
+    // Tier 1 (v1.1.5 Adaptive Full-Load):
+    // - Non-JSON, non-minified code/text files up to 80 KB (e.g. message.txt 2,200 lines) load 100%
+    //   with line numbers right on Turn 1 -> 0 redundant <read_file> round-trips!
+    // - JSON files keep a 16 KB complete threshold so larger JSON always gets [JSON SCHEMA MAP].
+    let complete_limit: u64 = if is_json { 16 * 1024 } else { 80 * 1024 };
+    if file_len <= complete_limit {
         let _ = f.seek(SeekFrom::Start(0));
         let mut raw = Vec::with_capacity(file_len as usize);
         f.read_to_end(&mut raw).ok()?;
         let text = decode_text_bytes_lossy(&raw);
         let lines: Vec<&str> = text.lines().collect();
-        let mut out = format!(
-            "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) — ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
-            lines.len()
-        );
-        for (idx, ln) in lines.iter().enumerate() {
-            out.push_str(&format!("{}: {}\n", idx + 1, ln));
+        let is_minified = lines.iter().any(|l| l.len() > 4_000);
+        if !is_minified {
+            let mut out = format!(
+                "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) — ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
+                lines.len()
+            );
+            for (idx, ln) in lines.iter().enumerate() {
+                out.push_str(&format!("{}: {}\n", idx + 1, ln));
+            }
+            return Some(out);
         }
-        return Some(out);
     }
 
-    // Tier 2: Large JSON (> 12 KB; here > 16 KB since <= 16 KB is already complete above) -> JSON Schema Map!
+    // Tier 2: Large JSON (> 16 KB) -> JSON Schema Map + <query_data> guidance!
     if is_json {
         if let Some(schema) = build_json_schema_summary(abs_path, rel, file_len, 4200) {
             let _ = f.seek(SeekFrom::Start(0));
@@ -3851,7 +4928,7 @@ pub fn build_smart_turn0_file_preview(
                 }
             }
             return Some(format!(
-                "{schema}--- Head Preview (lines 1..{ln_no}) ---\n{head}Use <grep_search query=\"...\" path=\"{rel}\" /> or targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> (or byte_offset=\"...\") to inspect exact entries.\n"
+                "{schema}--- Head Preview (lines 1..{ln_no}) ---\n{head}Use <query_data path=\"{rel}\" mode=\"json_path\" expr=\"Key.SubKey\" /> or mode=\"json_search\" query=\"...\" (or <grep_search>) instead of reading raw JSON sequentially.\n"
             ));
         }
     }
@@ -4714,11 +5791,14 @@ pub async fn fulfill_worker_requests_async(
         }
     }
     cmd_results.sort_by_key(|(idx, _)| *idx);
+    let canon_ws_cmd =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     for (_, res) in cmd_results {
-        out.push_str(&format!(
+        let block = format!(
             "\n--- RUN_CMD `{}` (exit {}, {}ms) ---\n{}\n",
             res.command, res.exit_code, res.duration_ms, res.output_excerpt
-        ));
+        );
+        out.push_str(&spill_long_tool_output(&canon_ws_cmd, "cmd", &block));
     }
     FulfillWithMedia {
         text: out,
@@ -5073,6 +6153,7 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
             path,
             start_line,
             end_line,
+            ranges,
             byte_offset,
             max_bytes,
             tail_lines,
@@ -5083,10 +6164,11 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
                 return None; // Always pass through pure image/audio/video or explicit visual=true attachment
             }
             Some(format!(
-                "READ_FILE:{}:{}:{}:{}:{}:{}:{}",
+                "READ_FILE:{}:{}:{}:{}:{}:{}:{}:{}",
                 path.trim(),
                 start_line.unwrap_or(0),
                 end_line.unwrap_or(0),
+                ranges.as_deref().unwrap_or(""),
                 byte_offset.unwrap_or(u64::MAX),
                 max_bytes.unwrap_or(0),
                 tail_lines.unwrap_or(0),
@@ -5144,6 +6226,7 @@ pub async fn fulfill_worker_requests_with_cache(
                 path,
                 start_line,
                 end_line,
+                ranges: None,
                 byte_offset: None,
                 tail_lines: None,
                 symbol: None,
@@ -5213,6 +6296,7 @@ pub async fn fulfill_worker_requests_with_cache(
                 path,
                 start_line,
                 end_line,
+                ranges: None,
                 byte_offset: None,
                 tail_lines: None,
                 symbol: None,
@@ -5540,7 +6624,7 @@ async fn query_vscode_lsp_bridge(
                 }
                 let sym: String = chars[start..end].iter().collect();
                 if sym.len() >= 2 {
-                    let fallback = grep_workspace_files(&canon_ws, &sym, None, true, 30);
+                    let fallback = grep_workspace_files(&canon_ws, &sym, None, true, Some(0), 30);
                     return format!(
                         "\n--- LSP_{} '{rel}:{line}:{col}' (VS Code LSP offline; grep fallback for `{sym}`) ---\n{fallback}",
                         kind.to_uppercase()
@@ -5952,23 +7036,51 @@ pub fn auto_record_learned_memory(workspace_root: &Path, note: &str) {
 /// F1 Granular Per-Tool Activity metadata for Antigravity-style compact activity tree.
 pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::Value> {
     match req {
-        WorkerContextRequest::ReadFile { path, start_line, end_line, symbol, tail_lines, .. } => {
-            let range = if let Some(sym) = symbol {
-                format!(" ({sym})")
+        WorkerContextRequest::ReadFile { path, start_line, end_line, ranges, symbol, tail_lines, .. } => {
+            let (label, target_line) = if let Some(rs) = ranges {
+                let parsed = parse_line_ranges(rs);
+                let first_ln = parsed.first().map(|(s, _)| *s).unwrap_or(1);
+                let pretty = if parsed.is_empty() {
+                    rs.clone()
+                } else {
+                    parsed
+                        .iter()
+                        .map(|(s, e)| if s == e { format!("L{s}") } else { format!("L{s}-L{e}") })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                (format!("Analyzed {path}#{pretty}"), first_ln)
+            } else if let Some(sym) = symbol {
+                (format!("Analyzed {path} ({sym})"), start_line.unwrap_or(1))
             } else if let Some(tl) = tail_lines {
-                format!(" (tail {tl}L)")
+                (format!("Analyzed {path} (tail {tl}L)"), 1)
             } else if let (Some(s), Some(e)) = (start_line, end_line) {
-                format!(" (L{s}–{e})")
+                (format!("Analyzed {path}#L{s}-L{e}"), *s)
             } else if let Some(s) = start_line {
-                format!(" (L{s}+)")
+                (format!("Analyzed {path}#L{s}+"), *s)
             } else {
-                String::new()
+                (format!("Analyzed {path}"), 1)
             };
             Some(serde_json::json!({
                 "kind": "read",
-                "label": format!("Read {path}{range}"),
+                "label": label,
                 "file": path,
-                "line": start_line.unwrap_or(1),
+                "line": target_line,
+            }))
+        }
+        WorkerContextRequest::QueryData { path, mode, expr, query, .. } => {
+            let q = expr.as_deref().or(query.as_deref()).unwrap_or("");
+            let q_short: String = q.chars().take(36).collect();
+            let detail = if q_short.is_empty() {
+                format!("Queried {path} ({mode})")
+            } else {
+                format!("Queried {path} ({mode}: {q_short})")
+            };
+            Some(serde_json::json!({
+                "kind": "search",
+                "label": detail,
+                "file": path,
+                "line": 1,
             }))
         }
         WorkerContextRequest::FileOutline { path } => Some(serde_json::json!({
@@ -6195,6 +7307,7 @@ const a = 2;
                 path: "src/main.rs".into(),
                 start_line: Some(10),
                 end_line: Some(25),
+                ranges: None,
                 byte_offset: None,
                 max_bytes: None,
                 tail_lines: None,
@@ -6308,6 +7421,7 @@ const a = 2;
             path: "sample.ts".into(),
             start_line: Some(1),
             end_line: Some(25),
+            ranges: None,
             byte_offset: None,
             max_bytes: None,
             tail_lines: None,
@@ -6328,6 +7442,7 @@ const a = 2;
             path: "sample.ts".into(),
             start_line: Some(5),
             end_line: Some(15),
+            ranges: None,
             byte_offset: None,
             max_bytes: None,
             tail_lines: None,
@@ -6433,8 +7548,8 @@ const a = 2;
         let mut big = "padding line 1234567890\n".repeat(28_000);
         big.push_str("const SECRET_NEEDLE_BIG = 42;\n");
         std::fs::write(ws.join("huge.json"), &big).unwrap();
-        let grep_res = grep_workspace_files(ws, "SECRET_NEEDLE_BIG", None, false, 10);
-        assert!(grep_res.contains("huge.json:"), "Expected streaming grep hit: {grep_res}");
+        let grep_res = grep_workspace_files(ws, "SECRET_NEEDLE_BIG", None, false, Some(0), 10);
+        assert!(grep_res.contains("huge.json#L"), "Expected streaming grep hit: {grep_res}");
 
         // 3. Fuzzy file_patch (trailing whitespace tolerance) + contextual mismatch hint
         std::fs::write(ws.join("demo.ts"), "export function alpha() {   \n  return 1;\n}\n").unwrap();
@@ -6803,6 +7918,7 @@ pub fn extra() {}
             path: "data.json".into(),
             start_line: None,
             end_line: None,
+            ranges: None,
             byte_offset: None,
             max_bytes: None,
             tail_lines: None,
@@ -6816,20 +7932,105 @@ pub fn extra() {}
         assert!(read_out.contains("SMART JSON SCHEMA + HEAD"), "got: {read_out}");
         assert!(read_out.contains("Array[450]"), "got: {read_out}");
 
-        // Tier 3: Large .txt script (> 16 KB) -> [SMART FILE MANIFEST] capturing Lua section banners & assigned fns
+        // Tier 1b (v1.1.5): Medium 40 KB code script (<= 80 KB) -> [COMPLETE FILE] right on Turn 1!
+        let mut med_script = String::from("-- === MED ===\nlocal function hello()\n  return 1\nend\n");
+        for i in 0..550 {
+            med_script.push_str(&format!("local med_{i} = \"medium script line padding content {i} for test\"\n"));
+        }
+        let med_txt = ws.join("med.lua");
+        std::fs::write(&med_txt, &med_script).unwrap();
+        let med_len = std::fs::metadata(&med_txt).unwrap().len();
+        assert!(med_len > 25 * 1024 && med_len < 80 * 1024);
+        let med_prev = build_smart_turn0_file_preview(&med_txt, "med.lua", med_len).unwrap();
+        assert!(med_prev.contains("[COMPLETE FILE: 'med.lua'"), "got: {}", &med_prev[..med_prev.len().min(200)]);
+
+        // Tier 3: Large .txt script (> 80 KB) -> [SMART FILE MANIFEST] capturing Lua section banners & assigned fns
         let mut script = String::from("-- === CORE CONFIG ===\nlocal CFG = {}\nlocal function initHub()\nend\nHub.BuildUI = function()\nend\n");
-        for i in 0..420 {
+        for i in 0..1600 {
             script.push_str(&format!("local row_{i} = \"padding line content number {i} for large file test\"\n"));
         }
         let big_txt = ws.join("message.txt");
         std::fs::write(&big_txt, &script).unwrap();
         let txt_len = std::fs::metadata(&big_txt).unwrap().len();
-        assert!(txt_len > 16 * 1024);
+        assert!(txt_len > 80 * 1024);
         let txt_prev = build_smart_turn0_file_preview(&big_txt, "message.txt", txt_len).unwrap();
         assert!(txt_prev.contains("[SMART FILE MANIFEST: 'message.txt'"), "got: {txt_prev}");
         assert!(txt_prev.contains("-- === CORE CONFIG ==="), "got: {txt_prev}");
         assert!(txt_prev.contains("local function initHub()"), "got: {txt_prev}");
         assert!(txt_prev.contains("Hub.BuildUI = function()"), "got: {txt_prev}");
         assert!(txt_prev.len() < 5500, "Manifest should stay compact, got {} bytes", txt_prev.len());
+    }
+
+    #[tokio::test]
+    async fn test_v115_surgical_multirange_symbol_replace_lines_query_data_and_spill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+
+        // 1. Multi-Range Surgical Read + Full-Symbol Body detection (Lua `function ... end`)
+        let lua_src = "\
+-- header
+local A = 1
+local function calcScore(x)
+    if x > 10 then
+        return x * 2
+    end
+    return x + 1
+end
+local B = 2
+local function secondFn()
+    return calcScore(5)
+end
+";
+        std::fs::write(ws.join("game.lua"), lua_src).unwrap();
+
+        let mr_xml = r#"<blindbox_request job_id="j1" nonce="n1"><read_file path="game.lua" ranges="1-2,10-12" /><read_file path="game.lua" symbol="calcScore" /><grep_search query="calcScore" path="game.lua" context_lines="1" /></blindbox_request>"#;
+        let reqs = parse_blindbox_requests(mr_xml).unwrap();
+        assert_eq!(reqs.len(), 3);
+        let act0 = describe_tool_activity(&reqs[0]).unwrap();
+        assert_eq!(act0["label"], "Analyzed game.lua#L1-L2, L10-L12");
+        assert_eq!(act0["line"], 1);
+
+        let mut cache = std::collections::HashMap::new();
+        let out = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 1)
+            .await
+            .text;
+        assert!(out.contains("ANALYZED: game.lua#L1-L2"), "out: {out}");
+        assert!(out.contains("ANALYZED: game.lua#L10-L12"), "out: {out}");
+        assert!(out.contains("8: end"), "symbol read must capture exact closing end of calcScore: {out}");
+        assert!(out.contains("game.lua#L11 [in secondFn]:"), "grep must include enclosing symbol: {out}");
+
+        // 2. Bottom-Up <replace_lines> with anchor_start auto-heal
+        let ops_xml = r#"<replace_lines path="game.lua" start_line="2" end_line="2" anchor_start="local A">local A = 42</replace_lines><replace_lines path="game.lua" start_line="9" end_line="9" anchor_start="local B">local B = 99
+local C = 100</replace_lines>"#;
+        let ops = parse_blindbox_ops(ops_xml).unwrap();
+        assert_eq!(ops.len(), 2);
+        let rep = apply_crud_ops(ws, "job_rl_1", &ops, &["**".into()], false).unwrap();
+        assert_eq!(rep.patched.len(), 2);
+        let updated = std::fs::read_to_string(ws.join("game.lua")).unwrap();
+        assert!(updated.contains("local A = 42\n"), "updated: {updated}");
+        assert!(updated.contains("local B = 99\nlocal C = 100\n"), "updated: {updated}");
+
+        // 3. <query_data> json_path, json_search, csv_stats, csv_filter, stream_filter
+        std::fs::write(
+            ws.join("data.json"),
+            r#"{"Remotes":{"Auction":{"Bid":"BidRemote","Buy":"BuyRemote"}},"Items":[{"id":1,"name":"Sword"},{"id":2,"name":"Bow"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join("sales.csv"), "id,region,amount\n1,VN,500\n2,US,300\n3,VN,800\n").unwrap();
+        let q_xml = r#"<blindbox_request job_id="j2" nonce="n2"><query_data path="data.json" mode="json_path" expr="Remotes.Auction" /><query_data path="data.json" mode="json_search" query="Sword" /><query_data path="sales.csv" mode="csv_filter" query="region=VN" /></blindbox_request>"#;
+        let q_reqs = parse_blindbox_requests(q_xml).unwrap();
+        let q_out = fulfill_worker_requests_with_cache(ws, &q_reqs, false, 32768, &mut cache, 2)
+            .await
+            .text;
+        assert!(q_out.contains("BidRemote"), "json_path failed: {q_out}");
+        assert!(q_out.contains("Items[0].name = \"Sword\""), "json_search failed: {q_out}");
+        assert!(q_out.contains("2/3 matched"), "csv_filter failed: {q_out}");
+
+        // 4. Spill-to-Disk for > 8 KB output
+        let huge_log = format!("START\n{}\nerror: CRITICAL_BOOM_777\n{}\nEND\n", "ok line\n".repeat(900), "more\n".repeat(900));
+        let spilled = spill_long_tool_output(ws, "test_cmd", &huge_log);
+        assert!(spilled.len() < 4500, "spilled output must stay compact, got {}", spilled.len());
+        assert!(spilled.contains("CRITICAL_BOOM_777"), "must preserve key error line: {spilled}");
+        assert!(spilled.contains("agent-workspace/tool_outputs/test_cmd_"), "must point to saved file: {spilled}");
     }
 }

@@ -28,8 +28,8 @@ export function base64ToBytes(base64: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
-const MAX_INLINE_FILE_CHARS = 36_000;
-const MAX_INLINE_TOTAL_CHARS = 90_000;
+const MAX_INLINE_FILE_CHARS = 100_000;
+const MAX_INLINE_TOTAL_CHARS = 160_000;
 const MAX_SINGLE_LINE_CHARS = 2_000;
 
 export function formatContextFilesForPrompt(payloads: ContextFilePayload[]): string {
