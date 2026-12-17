@@ -659,6 +659,24 @@ export class ZeroDomClient {
         };
       }
 
+      // Truncated massive <blindbox_ops>/<file_write> (>10 KB cut off before closing tag):
+      // pass directly to Daemon's truncation-recovery guard instead of wasting 3 min retrying on a Chrome tab!
+      if (
+        rawText.length > 10_000 &&
+        /<(?:blindbox_ops|file_write)\b/i.test(rawText) &&
+        !/<\/blindbox_ops>/i.test(rawText)
+      ) {
+        const checksum = await computeSha256Hex(rawText);
+        return {
+          ok: true,
+          artifact: rawText,
+          summary: "",
+          checksum_sha256: checksum,
+          result_kind: "artifact",
+          conversationCtx: st.conversationCtx,
+        };
+      }
+
       // Clean Markdown fallback if HTTP EOF completed without XML wrapper (and not a partial tool call)
       if (!/<blindbox_(?:ops|request)\b/i.test(rawText)) {
         const rescued = sanitizeLiveStreamPreview(rawText);

@@ -231,6 +231,9 @@ struct QueuedJobMeta {
     recent_tool_sigs: Vec<String>,
     last_thought_sec: u32,
     last_thought_text: String,
+    original_request_short: String,
+    reply_language: String,
+    recovery_nudged: bool,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
@@ -1044,6 +1047,7 @@ impl Broker {
                     staged_deferred_media.join(", ")
                 ));
             }
+            let (orig_goal, reply_lang) = extract_user_goal_and_language(&task.instruction);
             let effective_instruction = if prefix_blocks.is_empty() {
                 task.instruction
             } else {
@@ -1120,6 +1124,9 @@ impl Broker {
                         recent_tool_sigs: Vec::new(),
                         last_thought_sec: 0,
                         last_thought_text: String::new(),
+                        original_request_short: orig_goal,
+                        reply_language: reply_lang,
+                        recovery_nudged: false,
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -2522,10 +2529,11 @@ impl Broker {
                         }
                     }
                 }
+                let (_goal_short, reply_lang) = extract_user_goal_and_language(&raw_instruction);
                 let followup_prompt = format!(
                     "[NEW USER MESSAGE — LOCAL IDE XML PARSER BRIDGE]\n\
-                     Continue inside this SAME conversation. You ONLY generate text/XML — you do NOT touch any disk yourself. The user's local VS Code extension parses your XML tags and executes reads/edits/deletes/commands on the user's machine on their behalf.\n\
-                     NEVER refuse by saying you lack local disk/filesystem access — simply emit the XML tags below!\n\
+                     Continue inside this SAME conversation. MANDATORY LANGUAGE: Reply strictly in {reply_lang} (match the user's language 100%; NEVER drift to English).\n\
+                     You ONLY generate text/XML — the user's local VS Code extension parses your XML tags and executes local reads/edits/deletes/commands on their machine (with auto-backup). NEVER refuse by saying you lack disk access. When asked to create/edit/redesign code, ALWAYS write/patch onto disk via <blindbox_ops> instead of dumping huge code in chat!\n\
                      MANDATORY OUTPUT TAGS for this turn: job_id=\"{jid}\", nonce=\"{delimiter_nonce}\"\n\
                      - Request local read/list/find/grep/shell/quota refresh:\n\
                        <blindbox_request job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
@@ -2537,15 +2545,15 @@ impl Broker {
                          <pool_status refresh=\"true\" />\n\
                          <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|tester\" model=\"\" read_files=\"...\" write_files=\"...\" verify_cmd=\"\">Detailed subtask</spawn_worker>\n\
                        </blindbox_request>\n\
-                     - Emit structured file create/edit/delete instructions for the local IDE bridge to apply:\n\
+                     - Create/patch/edit/delete files on disk (prefer <file_patch> on large existing files >250 lines):\n\
                        <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
                          <file_write path=\"rel/file\" op=\"create\">...content...</file_write>\n\
                          <file_patch path=\"rel/file\"><search>...old...</search><replace>...new...</replace></file_patch>\n\
                          <file_delete path=\"rel/file\" />\n\
                          <file_rename from=\"old\" to=\"new\" />\n\
                        </blindbox_ops>\n\
-                       <blindbox_summary nonce=\"{delimiter_nonce}\">- summary</blindbox_summary>\n\
-                     - Final text answer only: <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...</blindbox_out><blindbox_summary nonce=\"{delimiter_nonce}\">- summary</blindbox_summary>\n\n\
+                       <blindbox_summary nonce=\"{delimiter_nonce}\">- summary in {reply_lang}</blindbox_summary>\n\
+                     - Final text answer only: <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...answer in {reply_lang}...</blindbox_out><blindbox_summary nonce=\"{delimiter_nonce}\">- summary in {reply_lang}</blindbox_summary>\n\n\
                      {attached_ctx}[USER REQUEST]\n{raw_instruction}"
                 );
 
@@ -3323,9 +3331,20 @@ impl Broker {
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
-                            // P2 Slim Turn-2+ continuation prompt (zero repeated boilerplate!)
+                            // Goal-Anchored & Language-Locked Turn-2+ continuation prompt:
+                            // prevents context amnesia ("Context ingested successfully") and English drift after large tool outputs!
+                            let goal_anchor = if meta.original_request_short.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n[USER GOAL]: {}", meta.original_request_short)
+                            };
+                            let lang_lock = if meta.reply_language.is_empty() {
+                                "the exact language of [USER GOAL]"
+                            } else {
+                                meta.reply_language.as_str()
+                            };
                             let followup_prompt = format!(
-                                "{context_block}\n\n[T{next_turn}/{max} job_id=\"{job_id}\" nonce=\"{next_nonce}\"] Emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary>, or <blindbox_out>+<blindbox_summary>.",
+                                "{context_block}{goal_anchor}\n\n[T{next_turn}/{max} job_id=\"{job_id}\" nonce=\"{next_nonce}\"] MANDATORY LANGUAGE: {lang_lock}. Fulfill [USER GOAL] now — emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary> (write/patch/delete files on disk — do NOT dump huge code in chat), or <blindbox_out>+<blindbox_summary> in {lang_lock}. NEVER reply \"Context ingested successfully\" or ask for next instructions.",
                                 max = sys_cfg.max_worker_tool_turns
                             );
 
@@ -3715,6 +3734,82 @@ impl Broker {
                     if self
                         .transport
                         .send_followup_prompt(slot_id, job_id, &nudge_prompt, &next_nonce, 1)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Context-Amnesia & Mid-Code Truncation Auto-Recovery Guard:
+        // 1) If model suffered amnesia ("Context ingested successfully... Ready for specific questions") instead of completing [USER GOAL]
+        // 2) OR if model dumped huge code straight into chat and got cut off mid-fence (>10KB with odd ``` count)
+        if override_artifact.is_none() && applied_badges.is_empty() {
+            let rec_meta = {
+                let guard = self.state.lock().await;
+                guard.job_meta.get(job_id).cloned()
+            };
+            if let Some(meta) = rec_meta {
+                let is_amnesia = looks_like_context_amnesia(&artifact_str);
+                let is_truncated = looks_like_truncated_code_dump(&artifact_str);
+                if (is_amnesia || is_truncated)
+                    && !meta.recovery_nudged
+                    && meta.tool_turns < sys_cfg.max_worker_tool_turns
+                {
+                    let next_nonce = format!("bbx_{:08x}", rand::random::<u32>());
+                    let next_turn = meta.tool_turns.saturating_add(1);
+                    let lang_lock = if meta.reply_language.is_empty() {
+                        "the user's language"
+                    } else {
+                        meta.reply_language.as_str()
+                    };
+                    let rec_stage_msg = if is_truncated {
+                        "Detected mid-code truncation — switching to direct file write/patch..."
+                    } else {
+                        "Detected context amnesia — re-anchoring goal & language..."
+                    };
+                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                        job_id: job_id.to_string(),
+                        session_id: meta.session_id.clone(),
+                        stage: "tool_exec".into(),
+                        detail: rec_stage_msg.into(),
+                    });
+                    let rec_prompt = if is_truncated {
+                        format!(
+                            "[OUTPUT TRUNCATED — DO NOT DUMP HUGE CODE IN CHAT]\n\
+                             Your previous response was cut off mid-code because it exceeded the output token limit!\n\
+                             [USER GOAL]: {}\n\
+                             Instead of pasting thousands of lines into chat, write/patch the code DIRECTLY ON DISK using <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (use targeted <file_patch> hunks for existing large files, or a clean <file_write path=\"...\" op=\"create\"> for a new file) + a concise <blindbox_summary nonce=\"{next_nonce}\"> strictly in {lang_lock}.",
+                            meta.original_request_short
+                        )
+                    } else {
+                        format!(
+                            "[GOAL & LANGUAGE CORRECTION — DO NOT JUST SUMMARIZE CONTEXT]\n\
+                             You replied as if waiting for a task, or switched to the wrong language!\n\
+                             [USER GOAL]: {}\n\
+                             MANDATORY LANGUAGE: {lang_lock} (100% in {lang_lock}).\n\
+                             Execute [USER GOAL] RIGHT NOW: if a file needs to be created/updated (e.g. README.md), emit <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write path=\"...\" op=\"create\">...</file_write></blindbox_ops><blindbox_summary nonce=\"{next_nonce}\">- summary in {lang_lock}</blindbox_summary>. Otherwise emit <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out> strictly in {lang_lock}.",
+                            meta.original_request_short
+                        )
+                    };
+                    {
+                        let mut guard = self.state.lock().await;
+                        if let Some(m) = guard.job_meta.get_mut(job_id) {
+                            m.recovery_nudged = true;
+                            m.tool_turns = next_turn;
+                        }
+                        if let Some(job) = guard.jobs.get_mut(job_id) {
+                            job.tool_turns = next_turn;
+                            job.delimiter_nonce = next_nonce.clone();
+                            job.updated_at = Utc::now();
+                            let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                        }
+                    }
+                    if self
+                        .transport
+                        .send_followup_prompt(slot_id, job_id, &rec_prompt, &next_nonce, next_turn)
                         .await
                         .is_ok()
                     {
@@ -5364,4 +5459,100 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
         "upload the file directly",
     ];
     patterns.iter().any(|p| lower.contains(p))
+}
+
+/// Extracts the actual user prompt (stripping [WORKSPACE] / [MATCHED WORKSPACE FILES] envelopes)
+/// and detects the user's primary reply language so multi-turn tool loops never drift to English.
+fn extract_user_goal_and_language(instruction: &str) -> (String, String) {
+    let mut body = instruction;
+    if let Some(idx) = body.rfind("[REQUEST]") {
+        body = &body[idx + "[REQUEST]".len()..];
+    } else if let Some(idx) = body.rfind("[USER REQUEST]") {
+        body = &body[idx + "[USER REQUEST]".len()..];
+    }
+    if let Some(idx) = body.find("[MATCHED WORKSPACE FILES") {
+        body = &body[..idx];
+    }
+    let clean = body.trim();
+    let goal_short: String = clean.chars().take(420).collect();
+
+    // Detect Vietnamese via Unicode Vietnamese diacritics or common non-diacritic Vietnamese words
+    let has_vi_diacritics = clean.chars().any(|c| {
+        matches!(
+            c,
+            'ă' | 'Ă' | 'â' | 'Â' | 'đ' | 'Đ' | 'ê' | 'Ê' | 'ô' | 'Ô' | 'ơ' | 'Ơ' | 'ư' | 'Ư'
+                | 'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ'
+                | 'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ'
+                | 'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ'
+                | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ'
+                | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ'
+                | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự'
+        )
+    });
+    let lang = if has_vi_diacritics {
+        "Vietnamese (Tiếng Việt)".to_string()
+    } else if clean.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)) {
+        "Japanese".to_string()
+    } else if clean.chars().any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c)) {
+        "Korean".to_string()
+    } else if clean.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        "Chinese".to_string()
+    } else {
+        "the exact language of [USER GOAL]".to_string()
+    };
+    (goal_short, lang)
+}
+
+/// Detects when the model forgot the user's goal after a large [REQUESTED CONTEXT] tool turn
+/// and replied like a blank assistant acknowledging pasted materials.
+fn looks_like_context_amnesia(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let patterns = [
+        "context ingested successfully",
+        "here is a structured summary of the provided materials",
+        "ready for specific questions or follow-up tasks",
+        "i have reviewed the provided context. what would you like",
+        "i've ingested the context",
+        "please let me know what you would like me to do",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+/// Detects when a long chat response (>10 KB) was cut off mid-code-block by Gemini's output limit
+/// (odd number of ``` fences or unclosed <file_write> / <blindbox_ops> tag).
+fn looks_like_truncated_code_dump(text: &str) -> bool {
+    if text.len() < 10_000 {
+        return false;
+    }
+    let fence_count = text.matches("```").count();
+    let unclosed_write = text.contains("<file_write") && !text.contains("</file_write>");
+    let unclosed_ops = text.contains("<blindbox_ops") && !text.contains("</blindbox_ops>");
+    (fence_count % 2 == 1) || unclosed_write || unclosed_ops
+}
+
+#[cfg(test)]
+mod v106_guard_tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_goal_and_vietnamese_language_lock() {
+        let instr = "[WORKSPACE]\nfoo.lua\nbar.pdf\n\n[REQUEST]\ntạo 1 file readme cho thư mục này\n\n[MATCHED WORKSPACE FILES]\n- foo.lua";
+        let (goal, lang) = extract_user_goal_and_language(instr);
+        assert_eq!(goal, "tạo 1 file readme cho thư mục này");
+        assert_eq!(lang, "Vietnamese (Tiếng Việt)");
+    }
+
+    #[test]
+    fn test_amnesia_and_truncated_code_dump_detectors() {
+        assert!(looks_like_context_amnesia(
+            "Context ingested successfully. Here is a structured summary of the provided materials:"
+        ));
+        assert!(!looks_like_context_amnesia("Đã tạo README.md cho thư mục dự án."));
+
+        let mut truncated = String::from("Mình đã nâng cấp:\n```lua\n");
+        truncated.push_str(&"local x = 1\n".repeat(950));
+        assert!(looks_like_truncated_code_dump(&truncated));
+        truncated.push_str("\n```\nXong!");
+        assert!(!looks_like_truncated_code_dump(&truncated));
+    }
 }
