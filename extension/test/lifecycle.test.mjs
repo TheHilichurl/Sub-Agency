@@ -149,3 +149,117 @@ test("TabLifecycleController maintains anchor tab on hibernate and never leaks w
     client.stop();
   }
 });
+
+test("TabLifecycleController waits for slow-loading Gemini tab & DOM hydration before sending EXECUTE_JOB and emits Loading status", async () => {
+  const sent = [];
+  let msgCb = null;
+  const client = new NativeClient({
+    profileDir: "Profile Slow",
+    connectNative: () => ({
+      postMessage(m) {
+        sent.push(m);
+      },
+      disconnect() {},
+      onMessage: {
+        addListener(cb) {
+          msgCb = cb;
+        },
+      },
+      onDisconnect: { addListener() {} },
+    }),
+    onCommand: async () => {},
+  });
+  client.start();
+  try {
+    msgCb({
+      type: "REGISTER_ACK",
+      slot_id: "slot_slow_01",
+      role: "coder",
+      proxy_url: null,
+      target_url: "https://gemini.google.com/app",
+      heartbeat_interval_sec: 60,
+    });
+
+    let tabStatus = "loading";
+    let domHydrated = false;
+    let executeJobCalledWhileNotReady = false;
+    const updatedListeners = [];
+    const slowTabs = {
+      async get(tabId) {
+        return { id: tabId, url: "https://gemini.google.com/app", status: tabStatus, active: true };
+      },
+      async create(props) {
+        return { id: 501, url: props.url, status: tabStatus, active: true };
+      },
+      async update(tabId, props) {
+        return { id: tabId, url: props.url ?? "https://gemini.google.com/app", status: tabStatus, active: true };
+      },
+      async reload() {},
+      async discard() {},
+      async sendMessage(_tabId, msg) {
+        if (msg?.type === "CHECK_DOM_HEALTH") {
+          if (!domHydrated) throw new Error("Receiving end does not exist");
+          return { ok: true, missing_anchors: [], checked_anchors: { input: true } };
+        }
+        if (msg?.type === "EXECUTE_JOB") {
+          if (tabStatus !== "complete" || !domHydrated) {
+            executeJobCalledWhileNotReady = true;
+          }
+          return {
+            ok: true,
+            artifact: "Loaded cleanly!",
+            summary: "- ok",
+            checksum_sha256: "abc",
+          };
+        }
+        return { ok: true };
+      },
+      onUpdated: {
+        addListener(cb) {
+          updatedListeners.push(cb);
+        },
+        removeListener(cb) {
+          const i = updatedListeners.indexOf(cb);
+          if (i >= 0) updatedListeners.splice(i, 1);
+        },
+      },
+    };
+
+    const controller = new TabLifecycleController(client, slowTabs);
+    controller.adoptOpenTab(501);
+
+    setTimeout(() => {
+      tabStatus = "complete";
+      for (const fn of [...updatedListeners]) {
+        fn(501, { status: "complete", url: "https://gemini.google.com/app" });
+      }
+    }, 220);
+    setTimeout(() => {
+      domHydrated = true;
+    }, 400);
+
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_slow_01",
+      job_id: "job_slow_1",
+      instruction_path: "instruction.md",
+      instruction_text: "Hello",
+      context_files: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_slow1",
+      target_url: "https://gemini.google.com/app",
+    });
+
+    assert.equal(executeJobCalledWhileNotReady, false, "EXECUTE_JOB must NOT fire before page load & DOM hydration!");
+    const loadingEvents = sent.filter(
+      (m) => m.type === "STREAM_PROGRESS" && typeof m.status_label === "string" && m.status_label.includes("Loading Gemini")
+    );
+    assert.ok(loadingEvents.length >= 1, "Expected at least 1 Loading Gemini status event");
+    const alerts = sent.filter((m) => m.type === "SLOT_ALERT");
+    assert.equal(alerts.length, 0, `Unexpected SLOT_ALERT on slow load: ${JSON.stringify(alerts)}`);
+    const results = sent.filter((m) => m.type === "JOB_RESULT" && m.status === "ok");
+    assert.equal(results.length, 1, "Expected job to complete ok after page finished loading");
+  } finally {
+    client.stop();
+  }
+});

@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v0.9.0"), "Expected v0.9.0 badge in rendered Webview HTML");
+assert.ok(html.includes("v0.9.1"), "Expected v0.9.1 badge in rendered Webview HTML");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
 assert.ok(scriptMatch && scriptMatch[1], "Could not extract inline <script> from Webview HTML");
@@ -128,7 +128,15 @@ assert.ok(!liveHtml.includes("blindbox_request"), "Leaked blindbox_request into 
 assert.ok(!liveHtml.includes("update_plan"), "Leaked update_plan into Webview DOM!");
 assert.ok(!liveHtml.includes("file_info"), "Leaked file_info into Webview DOM!");
 
-// Test D: Compact Live Activity Accordion + Thought + Per-Tool Clickable Row
+// Test D: Live Loading Status + Compact Live Activity Accordion + Thought + Per-Tool Clickable Row
+sendMsg({
+  type: "busyProgress",
+  stage: "loading_status",
+  detail: "Loading Gemini page… (6s)",
+});
+const loadingHdr = window.document.querySelector(".live-acc-hdr");
+assert.ok(loadingHdr && loadingHdr.textContent.includes("Loading Gemini page"), `Expected Loading Gemini header, got: ${loadingHdr?.textContent}`);
+
 sendMsg({
   type: "busyProgress",
   stage: "tool_activity",

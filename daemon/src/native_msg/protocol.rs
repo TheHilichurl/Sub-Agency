@@ -85,6 +85,8 @@ pub enum ExtToDaemonMessage {
         thinking_text: Option<String>,
         #[serde(default)]
         thinking_sec: Option<u32>,
+        #[serde(default)]
+        status_label: Option<String>,
     },
 }
 

@@ -3983,16 +3983,24 @@ impl Broker {
 
     pub async fn handle_stream_progress(
         &self,
-        _slot_id: &str,
+        slot_id: &str,
         job_id: &str,
         text_preview: &str,
         thinking_chars: usize,
         total_chars: usize,
         thinking_text: Option<&str>,
         thinking_sec: Option<u32>,
+        status_label: Option<&str>,
     ) {
         let (session_id, is_primary) = {
             let mut guard = self.state.lock().await;
+            let now = Utc::now();
+            if let Some(slot) = guard.slots.get_mut(slot_id) {
+                slot.last_heartbeat = Some(now);
+            }
+            if let Some(job) = guard.jobs.get_mut(job_id) {
+                job.updated_at = now;
+            }
             match guard.job_meta.get_mut(job_id) {
                 Some(m) => {
                     if let Some(sec) = thinking_sec {
@@ -4010,6 +4018,15 @@ impl Broker {
                 None => (None, false),
             }
         };
+        if let Some(lbl) = status_label.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                job_id: job_id.to_string(),
+                session_id,
+                stage: "loading_status".into(),
+                detail: lbl.to_string(),
+            });
+            return;
+        }
         if is_primary {
             // Only stream the Lead/Primary agent's answer directly into the user's main chat bubble!
             let detail = serde_json::json!({

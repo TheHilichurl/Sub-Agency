@@ -121,7 +121,8 @@ export class NativeClient {
     thinkingChars: number,
     totalChars: number,
     thinkingText?: string,
-    thinkingSec?: number
+    thinkingSec?: number,
+    statusLabel?: string
   ): boolean {
     if (!this.slotId) return false;
     return this.send({
@@ -133,6 +134,20 @@ export class NativeClient {
       total_chars: totalChars,
       thinking_text: thinkingText || undefined,
       thinking_sec: typeof thinkingSec === "number" && thinkingSec > 0 ? thinkingSec : undefined,
+      status_label: statusLabel || undefined,
+    });
+  }
+
+  public sendLoadingStatus(jobId: string | null, statusLabel: string): boolean {
+    if (!this.slotId || !jobId || !statusLabel) return false;
+    return this.send({
+      type: "STREAM_PROGRESS",
+      slot_id: this.slotId,
+      job_id: jobId,
+      text_preview: "",
+      thinking_chars: 0,
+      total_chars: 0,
+      status_label: statusLabel,
     });
   }
 

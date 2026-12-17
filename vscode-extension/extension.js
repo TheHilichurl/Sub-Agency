@@ -1295,7 +1295,7 @@ class OrbitChatSession {
                     capturedActivity.push(act);
                   }
                 } catch {}
-              } else if (st !== "subworker_live" && capturedSteps.length < 30) {
+              } else if (st !== "subworker_live" && st !== "loading_status" && capturedSteps.length < 30) {
                 capturedSteps.push({ stage: st, detail: String(ev.detail).slice(0, 220) });
               }
               this._post({
@@ -3394,7 +3394,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v0.9.0${winBadge}</span>
+      <span id="verTag" class="ver-tag">v0.9.1${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -3430,7 +3430,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.9.0</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v0.9.1</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -6149,6 +6149,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         renderArtifactCard(msg.detail || "{}");
       } else if (msg.stage === "stream_delta") {
         renderLiveStream(msg.detail || "{}");
+      } else if (msg.stage === "loading_status") {
+        setLiveAccordionStatus(msg.detail || "Loading Gemini…");
       } else if (msg.stage === "tool_activity") {
         addLiveToolActivity(msg.detail || "{}");
       } else if (msg.stage === "subworker_live") {

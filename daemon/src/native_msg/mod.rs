@@ -491,6 +491,7 @@ impl NativeMessagingMultiplexer {
                 total_chars,
                 thinking_text,
                 thinking_sec,
+                status_label,
             } => {
                 broker
                     .handle_stream_progress(
@@ -501,6 +502,7 @@ impl NativeMessagingMultiplexer {
                         total_chars,
                         thinking_text.as_deref(),
                         thinking_sec,
+                        status_label.as_deref(),
                     )
                     .await;
                 Ok(())

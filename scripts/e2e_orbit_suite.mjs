@@ -106,7 +106,7 @@ function readOutput(job) {
 
 async function runSuite() {
   const report = {
-    version: "0.9.0",
+    version: "0.9.1",
     timestamp: new Date().toISOString(),
     cases: [],
   };
@@ -116,7 +116,7 @@ async function runSuite() {
   console.log(
     `Daemon v${capsBefore.app_version} | slots=${capsBefore.total_slots} | idle=${capsBefore.idle} | auto_verify=${capsBefore.auto_verify_edits} | safe_gate=${capsBefore.safe_cmd_gate}`
   );
-  assert.equal(capsBefore.app_version, "0.9.0", `Expected daemon 0.9.0, got ${capsBefore.app_version}`);
+  assert.equal(capsBefore.app_version, "0.9.1", `Expected daemon 0.9.1, got ${capsBefore.app_version}`);
   assert.ok(capsBefore.total_slots >= 2, `Need >= 2 Chrome slots for E2E, found ${capsBefore.total_slots}`);
 
   const savedCfg = {
@@ -189,7 +189,7 @@ async function runSuite() {
     const c1Sec = Number(((Date.now() - t1) / 1000).toFixed(2));
     const c1Out = readOutput(res1.completed?.[0]);
     assert.equal(res1.completed?.length, 1, `Case 1 failed: ${JSON.stringify(res1.failed)}`);
-    assert.ok(c1Out.includes("0.9.0"), `Case 1 expected 0.9.0 in output, got: ${c1Out.slice(0, 200)}`);
+    assert.ok(c1Out.includes("0.9.1"), `Case 1 expected 0.9.1 in output, got: ${c1Out.slice(0, 200)}`);
     assert.equal(c1XmlLeaks, 0, `Case 1 detected ${c1XmlLeaks} XML stream leak(s)!`);
     console.log(`  PASS Case 1: ${c1Sec}s | 0 XML leaks | activities=${c1Activities} | out="${c1Out.trim().slice(0, 90)}"`);
     report.cases.push({ name: "Single Fast Read (4 Hydrogen Low)", status: "PASS", sec: c1Sec, xmlLeaks: c1XmlLeaks, activities: c1Activities });

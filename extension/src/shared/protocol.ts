@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "0.9.0";
+export const EXTENSION_VERSION = "0.9.1";
 
 export type SlotState =
   | "OFFLINE"
@@ -139,6 +139,7 @@ export interface StreamProgressMessage {
   total_chars: number;
   thinking_text?: string;
   thinking_sec?: number;
+  status_label?: string;
 }
 
 export type ExtToDaemonMessage =

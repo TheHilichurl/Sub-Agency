@@ -102,7 +102,8 @@ export class TabLifecycleController {
   public async waitForTabComplete(
     tabId: number,
     expectedOrigin?: string,
-    timeoutMs = 90_000
+    timeoutMs = 120_000,
+    jobIdForStatus?: string | null
   ): Promise<void> {
     const matchesUrl = (url?: string): boolean => {
       if (!expectedOrigin) return true;
@@ -115,9 +116,15 @@ export class TabLifecycleController {
       return;
     }
 
+    if (jobIdForStatus) {
+      this.client.sendLoadingStatus(jobIdForStatus, "Loading Gemini page…");
+    }
+
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const startedAt = Date.now();
+      let lastStatusAt = startedAt;
+      let lastHbAt = startedAt;
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
@@ -132,17 +139,27 @@ export class TabLifecycleController {
         finish(new Error(`Timed out waiting for tab ${tabId} load`));
       }, timeoutMs);
 
-      // Polling safety net: if status="complete" event was missed or a slow third-party tracker keeps
-      // Chrome spinning while Gemini's SPA DOM is already hydrated, detect readiness cleanly!
+      // Polling safety net: while waiting on slow networks, emit live "Loading Gemini…" progress
+      // and keep heartbeats flowing so neither Daemon nor user mistakes slow page load for a crash!
       const poller = setInterval(() => {
         void (async () => {
           try {
+            const now = Date.now();
+            if (jobIdForStatus && now - lastStatusAt >= 2_500) {
+              lastStatusAt = now;
+              const sec = Math.max(1, Math.round((now - startedAt) / 1000));
+              this.client.sendLoadingStatus(jobIdForStatus, `Loading Gemini page… (${sec}s)`);
+            }
+            if (now - lastHbAt >= 9_000) {
+              lastHbAt = now;
+              void this.client.emitHeartbeat();
+            }
             const t = await this.tabs.get(tabId);
             if (t.status === "complete" && matchesUrl(t.url)) {
               finish();
               return;
             }
-            if (Date.now() - startedAt >= 500 && matchesUrl(t.url)) {
+            if (now - startedAt >= 500 && matchesUrl(t.url)) {
               const health = (await this.tabs
                 .sendMessage(tabId, { type: "CHECK_DOM_HEALTH" })
                 .catch(() => undefined)) as DomHealthReport | undefined;
@@ -154,7 +171,7 @@ export class TabLifecycleController {
             // ignore transient tabs.get errors while navigating
           }
         })();
-      }, 120);
+      }, 150);
 
       const listener = (updatedId: number, info: { status?: string; url?: string }) => {
         if (updatedId !== tabId || info.status !== "complete") return;
@@ -264,7 +281,7 @@ export class TabLifecycleController {
 
       if (this.workerTabId !== null) {
         await this.closeDuplicateWorkerTabs(this.workerTabId, origin);
-        await this.waitForTabComplete(this.workerTabId, origin);
+        await this.waitForTabComplete(this.workerTabId, origin, 120_000, preserveBusyJobId);
 
         const loaded = await this.tabs.get(this.workerTabId);
         // Clean up any anchor blank tab & bring conversation window to normal visible state
@@ -300,8 +317,8 @@ export class TabLifecycleController {
           return;
         }
 
-        // Wait for SPA (Angular rich-textarea) hydration (up to 30s on slow networks)
-        const hydrated = await this.waitForDomHydration(30_000);
+        // Wait for SPA (Angular/React composer) hydration (up to 60s on slow networks)
+        const hydrated = await this.waitForDomHydration(60_000, preserveBusyJobId);
 
         if (preserveBusyJobId) {
           this.client.setState("BUSY", preserveBusyJobId);
@@ -328,10 +345,21 @@ export class TabLifecycleController {
     }
   }
 
-  private async waitForDomHydration(maxWaitMs: number): Promise<boolean> {
+  private async waitForDomHydration(
+    maxWaitMs: number,
+    jobIdForStatus?: string | null
+  ): Promise<boolean> {
     if (this.workerTabId === null) return false;
-    const deadline = Date.now() + maxWaitMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + maxWaitMs;
+    let lastStatusAt = 0;
+    let lastHbAt = startedAt;
+    let injectedContent = false;
+    let reloadedOnce = false;
+
     while (Date.now() < deadline) {
+      if (this.workerTabId === null) return false;
+      const now = Date.now();
       try {
         const report = (await this.tabs.sendMessage(this.workerTabId, {
           type: "CHECK_DOM_HEALTH",
@@ -339,10 +367,51 @@ export class TabLifecycleController {
         if (report?.ok) {
           return true;
         }
-      } catch {
-        // content script may still be initializing
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Once the tab finishes loading, inject content.js if it wasn't mounted yet
+        if (!injectedContent && msg.includes("Receiving end does not exist")) {
+          try {
+            const tab = await this.tabs.get(this.workerTabId);
+            const scripting = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.scripting;
+            if (tab.status === "complete" && scripting?.executeScript) {
+              injectedContent = true;
+              await scripting.executeScript({
+                target: { tabId: this.workerTabId },
+                files: ["dist/content.js"],
+              });
+            }
+          } catch {
+            // ignore while navigating
+          }
+        }
       }
-      await new Promise((r) => setTimeout(r, 100));
+
+      if (jobIdForStatus && now - lastStatusAt >= 2_500) {
+        lastStatusAt = now;
+        const sec = Math.max(1, Math.round((now - startedAt) / 1000));
+        this.client.sendLoadingStatus(jobIdForStatus, `Loading Gemini UI… (${sec}s)`);
+      }
+      if (now - lastHbAt >= 9_000) {
+        lastHbAt = now;
+        void this.client.emitHeartbeat();
+      }
+      // If stuck blank > 45s on a weak network, auto-reload once before giving up
+      if (!reloadedOnce && maxWaitMs >= 60_000 && now - startedAt >= 45_000) {
+        reloadedOnce = true;
+        injectedContent = false;
+        if (jobIdForStatus) {
+          this.client.sendLoadingStatus(jobIdForStatus, "Reloading slow Gemini tab…");
+        }
+        try {
+          await this.tabs.reload(this.workerTabId);
+          await this.waitForTabComplete(this.workerTabId, "https://gemini.google.com", 45_000, jobIdForStatus);
+        } catch {
+          // continue polling until overall deadline
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, 180));
     }
     return false;
   }
@@ -452,19 +521,30 @@ export class TabLifecycleController {
 
   public async dispatchJob(cmd: DispatchJobCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
+    const targetOrigin = expectedOriginOf(cmd.target_url);
     if (this.workerTabId === null) {
       await this.wakeTab(cmd.target_url, cmd.job_id);
     } else {
-      await this.closeDuplicateWorkerTabs(this.workerTabId, expectedOriginOf(cmd.target_url));
-      // Ensure a brand-new DISPATCH_JOB always starts on a fresh /app chat (never appends into an old conversation!)
+      await this.closeDuplicateWorkerTabs(this.workerTabId, targetOrigin);
       try {
         const curTab = await this.tabs.get(this.workerTabId);
-        if (curTab?.url && /\/app\/[a-zA-Z0-9_-]{4,}/.test(curTab.url)) {
+        const curUrl = curTab?.url || curTab?.pendingUrl || "";
+        // If existing tab is blank or not yet on Gemini, navigate & wait for full page load!
+        if (!targetOrigin || !curUrl.startsWith(targetOrigin)) {
+          this.client.sendLoadingStatus(cmd.job_id, "Loading Gemini page…");
+          await this.tabs.update(this.workerTabId, { url: cmd.target_url, active: true });
+          await this.waitForTabComplete(this.workerTabId, targetOrigin, 120_000, cmd.job_id);
+        } else if (curTab.status !== "complete") {
+          // Slow network: tab is STILL spinning on gemini.google.com — wait cleanly instead of failing!
+          await this.waitForTabComplete(this.workerTabId, targetOrigin, 120_000, cmd.job_id);
+        } else if (/\/app\/[a-zA-Z0-9_-]{4,}/.test(curUrl)) {
           await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" }).catch(() => {});
           await new Promise((r) => setTimeout(r, 250));
         }
       } catch {
-        // ignore transient tabs.get errors
+        // Fallback: tab may have closed or failed to load — wake fresh tab
+        this.workerTabId = null;
+        await this.wakeTab(cmd.target_url, cmd.job_id);
       }
     }
     if (this.workerTabId === null) {
@@ -481,6 +561,20 @@ export class TabLifecycleController {
 
     // Guarantee MAIN-world Zero-Render NetTap is installed even on pre-existing Chrome tabs
     void this.ensureMainWorldNetTap(this.workerTabId);
+
+    // Strict Readiness Gate: NEVER inject/send prompt data until Gemini's composer UI is genuinely mounted!
+    const ready = await this.waitForDomHydration(90_000, cmd.job_id);
+    if (!ready) {
+      this.client.setState("HIBERNATED", null);
+      this.client.send({
+        type: "SLOT_ALERT",
+        slot_id: cmd.slot_id,
+        job_id: cmd.job_id,
+        reason: "DOM_ERROR",
+        detail: "Timed out waiting for Gemini page & composer UI to finish loading (slow network)",
+      });
+      return;
+    }
 
     try {
       let res:

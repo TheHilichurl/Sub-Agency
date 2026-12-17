@@ -157,6 +157,15 @@ export async function executeWorkerJob(
   const previousText = adapter.getLatestResponseText();
   const netTap = createNetTapHandle(win);
   try {
+    // Defensive slow-network hydration guard: wait up to 25s for Gemini's composer input to mount
+    // before attempting model selection or prompt injection!
+    if (!adapter.getInputElement()) {
+      const waitDeadline = Date.now() + 25_000;
+      while (!adapter.getInputElement() && Date.now() < waitDeadline) {
+        adapter.tryDismissOnboardingOrConsentDialog?.();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
     if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
       await new Promise((r) => setTimeout(r, 350));
     }
@@ -332,6 +341,15 @@ export async function executeFollowupTurn(
   const previousText = adapter.getLatestResponseText();
   const netTap = createNetTapHandle(win);
   try {
+    // Defensive slow-network hydration guard: wait up to 25s for Gemini's composer input to mount
+    // before attempting model selection or prompt injection!
+    if (!adapter.getInputElement()) {
+      const waitDeadline = Date.now() + 25_000;
+      while (!adapter.getInputElement() && Date.now() < waitDeadline) {
+        adapter.tryDismissOnboardingOrConsentDialog?.();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
     if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
       await new Promise((r) => setTimeout(r, 200));
     }
