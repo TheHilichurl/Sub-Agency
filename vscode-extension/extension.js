@@ -1447,6 +1447,21 @@ class OrbitChatSession {
         .filter(Boolean)
         .join("\n\n");
 
+      const pendingIds = Array.isArray(runRes.pending) ? runRes.pending : [];
+      const failedList = Array.isArray(runRes.failed) ? runRes.failed : [];
+      if (enrichedCompleted.length === 0 && failedList.length === 0) {
+        if (pendingIds.length > 0) {
+          void callOrbitPipe("cancel_job", { job_ids: pendingIds }, 5000).catch(() => {});
+        }
+        const reason =
+          pendingIds.length > 0
+            ? `Task timed out after ${elapsedSec}s while still waiting on Gemini (${pendingIds.length} pending job cancelled). Please retry.`
+            : `Task ended after ${elapsedSec}s without a completed response from Gemini. Please retry.`;
+        this._post({ type: "assistantError", error: reason });
+        await this._manager.pushStatusAll();
+        return;
+      }
+
       const assistantPayload = {
         kind: "assistant",
         timestamp: Date.now(),
@@ -1454,7 +1469,7 @@ class OrbitChatSession {
         promptText: prompt,
         isOrchestrator: isOrches,
         completed: enrichedCompleted,
-        failed: runRes.failed || [],
+        failed: failedList,
         markdown: combinedMarkdown,
         changeStats,
         backupIds,
@@ -6011,7 +6026,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         failed.map((f) => escHtml((f.error_code || "FAILED") + (f.summary ? ": " + f.summary : ""))).join("<br/>") +
         "</div>";
     } else if (!askMatch) {
-      mdContainer.innerHTML = "<p>Done.</p>";
+      if ((msg.changeStats && msg.changeStats.files > 0) || completed.length > 0) {
+        mdContainer.innerHTML = "<p>Completed requested file updates.</p>";
+      } else {
+        mdContainer.innerHTML = '<div class="error-box">No output received from Gemini — please retry.</div>';
+      }
     }
 
     mdContainer.querySelectorAll("[data-code-b64]").forEach((btn) => {
@@ -6511,7 +6530,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         pumpPromptQueue();
       }
     } else if (msg.type === "assistantResult") {
-      clearLiveTimeline(true);
+      const hasSuccess = Array.isArray(msg.completed) && msg.completed.length > 0 && (!Array.isArray(msg.failed) || msg.failed.length === 0);
+      clearLiveTimeline(hasSuccess);
       setBusy(false);
       renderAssistantTurn(msg);
       if (Array.isArray(msg.fileDiffs) && msg.fileDiffs.length > 0) {
