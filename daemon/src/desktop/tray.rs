@@ -528,10 +528,21 @@ mod win32_tray {
                         CMD_QUIT => {
                             let app_dir = crate::bootstrap::resolve_app_data_dir();
                             let _ = std::fs::write(app_dir.join("manual_quit.flag"), "tray_quit");
-                            let _ = st.runtime.block_on(async {
-                                st.controller.broker().close_all_worker_windows().await
+                            let _ = std::fs::remove_file(app_dir.join("restarting.flag"));
+                            let broker = Arc::clone(st.controller.broker());
+                            let shutdown_tx = st.shutdown_tx.clone();
+                            st.runtime.spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(350),
+                                    broker.close_all_worker_windows(),
+                                )
+                                .await;
+                                let _ = shutdown_tx.send(true);
                             });
-                            let _ = st.shutdown_tx.send(true);
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(1600));
+                                std::process::exit(0);
+                            });
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }
                         id if id >= CMD_RELEASE_BASE => {

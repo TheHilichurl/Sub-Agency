@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v1.1.0"), "Expected v1.1.0 badge in rendered Webview HTML");
+assert.ok(html.includes("v1.1.1"), "Expected v1.1.1 badge in rendered Webview HTML");
 assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -230,7 +230,7 @@ assert.equal(directMsgs[0].text, "Queued prompt A");
 assert.equal(directMsgs[0].interrupt, true);
 assert.equal(window.document.querySelectorAll(".queue-item").length, 1, "Queued prompt B should remain queued");
 
-// Test H (v1.1.0): Theme + Accent Color live preview, CSS variable sync (--accent-rgb/--accent-soft), Cancel revert, & live thinking headline
+// Test H (v1.1.1): Theme + Accent Color live preview, CSS variable sync (--accent-rgb/--accent-soft), Cancel revert, & live thinking headline
 const settingsTopBtn = window.document.getElementById("settingsTopBtn");
 settingsTopBtn.click();
 const cfgTheme = window.document.getElementById("cfgTheme");

@@ -152,6 +152,24 @@ async fn connect_or_autostart_pipe(
                 tokio::time::sleep(tokio::time::Duration::from_millis(35)).await;
             }
             Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
+                let restarting_flag = resolve_app_data_dir().join("restarting.flag");
+                if restarting_flag.exists() {
+                    let is_fresh = std::fs::metadata(&restarting_flag)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d.as_secs() < 10)
+                        .unwrap_or(false);
+                    if is_fresh {
+                        // Official foreground Restart App is in progress — do NOT race-spawn --background!
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(e);
+                        }
+                        tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(&restarting_flag);
+                }
                 let flag_path = resolve_app_data_dir().join("manual_quit.flag");
                 if flag_path.exists() {
                     let content = std::fs::read_to_string(&flag_path).unwrap_or_default();
@@ -170,7 +188,7 @@ async fn connect_or_autostart_pipe(
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+                        .creation_flags(CREATE_NO_WINDOW);
                     let _ = cmd.spawn()?;
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -839,8 +857,15 @@ struct StartedBridgeGuard {
 
 impl StartedBridgeGuard {
     fn shutdown(self) {
-        // Close all active Chrome worker windows cleanly before tearing down Native Messaging pipes
-        let closed = self.rt.block_on(self.broker.close_all_worker_windows());
+        // Close active Chrome worker windows with a strict 450ms ceiling so shutdown NEVER hangs!
+        let closed = self.rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(450),
+                self.broker.close_all_worker_windows(),
+            )
+            .await
+            .unwrap_or(0)
+        });
         tracing::info!(closed_worker_windows = closed, "closed managed Chrome worker windows on app shutdown");
         if let Some(h) = self.tray {
             h.shutdown();
@@ -850,7 +875,8 @@ impl StartedBridgeGuard {
         self.cfg_sync_handle.abort();
         self.quarantine_ui_handle.abort();
         let _ = std::fs::remove_file(&self.pid_file);
-        drop(self.rt);
+        // Bounded runtime shutdown (NEVER drop(self.rt) which blocks forever on pending pipe tasks!)
+        self.rt.shutdown_timeout(std::time::Duration::from_millis(250));
     }
 }
 
@@ -1087,10 +1113,12 @@ fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let is_background = args.iter().any(|a| a == "--background");
 
     if !is_background {
-        let _ = std::fs::remove_file(resolve_app_data_dir().join("manual_quit.flag"));
+        let app_dir = resolve_app_data_dir();
+        let _ = std::fs::remove_file(app_dir.join("manual_quit.flag"));
+        let _ = std::fs::remove_file(app_dir.join("restarting.flag"));
     }
 
-    let Some(_instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
+    let Some(instance_guard) = SingleInstanceGuard::acquire(&mutex_name)? else {
         if !no_tray && !is_background {
             let _ = signal_existing_instance_show_window();
         }
@@ -1171,14 +1199,67 @@ fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
 
     let maybe_guard = guard_slot.lock().ok().and_then(|mut g| g.take());
+    // Release SingleInstance mutex BEFORE runtime teardown so a restarting instance never collides!
+    drop(instance_guard);
     if let Some(guard) = maybe_guard {
         guard.shutdown();
     }
     Ok(())
 }
 
+#[cfg(windows)]
+fn wait_pid_exit_then_relaunch(old_pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    if old_pid > 0 {
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, old_pid);
+            if !h.is_null() {
+                let wait_res = WaitForSingleObject(h, 2500);
+                if wait_res != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = WaitForSingleObject(h, 600);
+                }
+                CloseHandle(h);
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let app_dir = resolve_app_data_dir();
+    let _ = std::fs::remove_file(app_dir.join("restarting.flag"));
+    let _ = std::fs::remove_file(app_dir.join("manual_quit.flag"));
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+
+    if let Some(pos) = args.iter().position(|a| a == "--relaunch-after") {
+        let old_pid = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        #[cfg(windows)]
+        wait_pid_exit_then_relaunch(old_pid);
+        #[cfg(not(windows))]
+        {
+            let _ = old_pid;
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
+        return Ok(());
+    }
 
     let is_native_host = args
         .iter()

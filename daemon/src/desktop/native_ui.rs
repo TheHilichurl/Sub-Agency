@@ -153,6 +153,9 @@ pub struct BridgeUiService {
     pub shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
+static APP_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static APP_QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl BridgeUiService {
     pub fn snapshot(&self) -> BridgeSnapshot {
         let rt_cfg = self.config.get();
@@ -722,20 +725,51 @@ impl BridgeUiService {
     }
 
     pub fn request_app_quit(&self) {
+        if APP_RESTARTING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if APP_QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let _ = std::fs::write(self.bridge_root.join("manual_quit.flag"), b"1");
-        let _ = self
-            .runtime
-            .block_on(async { self.controller.broker().close_all_worker_windows().await });
-        let _ = self.shutdown_tx.send(true);
+        let _ = std::fs::remove_file(self.bridge_root.join("restarting.flag"));
+        // NEVER block_on() on the Win32/egui GUI thread — close Chrome windows asynchronously with a tight timeout!
+        let broker = Arc::clone(self.controller.broker());
+        let shutdown_tx = self.shutdown_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(350),
+                broker.close_all_worker_windows(),
+            )
+            .await;
+            let _ = shutdown_tx.send(true);
+        });
+        // Hard-exit safety watchdog so Windows OpenGL/eframe teardown can NEVER hang or crash
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1600));
+            std::process::exit(0);
+        });
     }
 
-    /// Cleanly closes managed Chrome worker windows, picks the newest OrbitAgents.exe
-    /// (auto-syncing into bridge_root if a newer build exists), and relaunches fresh!
+    /// Cleanly restarts OrbitAgents using a pure native Rust `--relaunch-after <pid>` helper
+    /// (zero PowerShell overhead, zero Win32 flag conflicts, zero GUI thread blocking!).
     pub fn request_app_restart(&self) {
+        if APP_RESTARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let _ = std::fs::remove_file(self.bridge_root.join("manual_quit.flag"));
-        let _ = self
-            .runtime
-            .block_on(async { self.controller.broker().close_all_worker_windows().await });
+        let restarting_flag = self.bridge_root.join("restarting.flag");
+        let _ = std::fs::write(&restarting_flag, b"1");
+
+        // Close Chrome windows asynchronously (never block the GUI thread!)
+        let broker = Arc::clone(self.controller.broker());
+        self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(350),
+                broker.close_all_worker_windows(),
+            )
+            .await;
+        });
 
         let cur_exe = std::env::current_exe()
             .unwrap_or_else(|_| self.bridge_root.join("OrbitAgents.exe"));
@@ -743,7 +777,6 @@ impl BridgeUiService {
         let mut launch_exe = cur_exe.clone();
 
         // Pick whichever binary on disk has the newest modified timestamp
-        // (checks current exe, installed C:\SubAgentsBridge\OrbitAgents.exe, and versioned OrbitAgents_v*.exe in cur_exe's folder)
         let mtime = |p: &Path| {
             std::fs::metadata(p)
                 .and_then(|m| m.modified())
@@ -776,25 +809,29 @@ impl BridgeUiService {
             }
         }
 
+        let cur_pid = std::process::id();
+        let mut cmd = std::process::Command::new(&launch_exe);
+        cmd.args(["--relaunch-after", &cur_pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(dir) = launch_exe.parent() {
+            cmd.current_dir(dir);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let escaped = launch_exe.to_string_lossy().replace('\'', "''");
-            let ps_cmd = format!(
-                "Start-Sleep -Milliseconds 900; Start-Process -FilePath '{escaped}'"
-            );
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        #[cfg(not(windows))]
-        {
-            let _ = std::process::Command::new(&launch_exe).spawn();
-        }
+        let _ = cmd.spawn();
 
         let _ = self.shutdown_tx.send(true);
+        // Hard-exit safety watchdog so Windows OpenGL/eframe teardown never hangs or leaves a crashed zombie!
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            std::process::exit(0);
+        });
     }
 }
 
@@ -1280,8 +1317,10 @@ impl eframe::App for SubAgentsBridgeApp {
         }
 
         if self.control.shutdown_requested.load(Ordering::SeqCst) {
-            if let AppPhase::Running(st) = &self.phase {
-                st.svc.request_app_quit();
+            if !APP_RESTARTING.load(Ordering::SeqCst) {
+                if let AppPhase::Running(st) = &self.phase {
+                    st.svc.request_app_quit();
+                }
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -2293,6 +2332,7 @@ impl RunningState {
                                                 )
                                                 .clicked()
                                             {
+                                                self.toast = "Restarting OrbitAgents...".into();
                                                 control.request_shutdown();
                                                 self.svc.request_app_restart();
                                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
