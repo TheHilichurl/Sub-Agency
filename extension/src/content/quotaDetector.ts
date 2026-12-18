@@ -60,6 +60,34 @@ function deriveStatus(
   return "OK";
 }
 
+function extractSectionUsedPercent(section: string): number | null {
+  if (!section) return null;
+  const m = section.match(
+    /(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*(\d{1,3}(?:\.\d+)?)\s*%)/i
+  );
+  if (!m) return null;
+  const v = Number(m[1] ?? m[2]);
+  return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null;
+}
+
+function extractSectionResetTime(section: string): string | null {
+  if (!section) return null;
+  // Match line-by-line first so Vietnamese dates ("22 thg 12 lúc 21:39") and EN ("Dec 24 at 2:35 AM") stay crisp with zero bleed!
+  const lines = section.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const m = line.match(
+      /(?:resets?\s+(?:at|in|on)\s+|resets?\s+|đặt lại\s+(?:vào|lúc|sau)\s+|đặt lại\s+)(.+)$/i
+    );
+    if (m && m[1]) {
+      const cleaned = m[1]
+        .replace(/\s*(?:\d{1,3}(?:\.\d+)?\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*\d{1,3}(?:\.\d+)?\s*%).*$/i, "")
+        .trim();
+      if (cleaned.length >= 2) return cleaned.slice(0, 48);
+    }
+  }
+  return null;
+}
+
 export function parseUsagePageText(
   rawText: string,
   tierHint: string | null = null
@@ -86,62 +114,64 @@ export function parseUsagePageText(
     else if (b === "free") detectedTier = "Gemini Free";
   }
 
-  // Extract "Current usage ... 5% used ... Resets at 7:38 PM" (EN & VI)
-  const currentMatch = flat.match(
-    /(?:current\s+usage|mức sử dụng hiện tại)[\s\S]{0,160}?(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*(\d{1,3}(?:\.\d+)?)\s*%)/i
-  );
-  const weeklyMatch = flat.match(
-    /(?:weekly\s+limit|(?:giới hạn|hạn mức)\s+(?:hằng|hàng)\s+tuần)[\s\S]{0,160}?(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*(\d{1,3}(?:\.\d+)?)\s*%)/i
-  );
+  // Slice into independent 5h Current section & Weekly Limit section preserving newlines
+  const curIdx = normalized.search(/(?:current\s+usage|mức sử dụng hiện tại)/i);
+  const wkIdx = normalized.search(/(?:weekly\s+limit|(?:giới hạn|hạn mức)\s+(?:hằng|hàng)\s+tuần)/i);
+  const endTailRe = /(?:get\s+5x|upgrade|nâng cấp|usage\s+settings|cài đặt mức sử dụng|extra\s+usage)/i;
 
-  const curUsedRaw = currentMatch ? Number(currentMatch[1] ?? currentMatch[2]) : null;
-  const wkUsedRaw = weeklyMatch ? Number(weeklyMatch[1] ?? weeklyMatch[2]) : null;
-  if (curUsedRaw === null && wkUsedRaw === null) {
+  let currentSection = "";
+  if (curIdx >= 0) {
+    const endPos = wkIdx > curIdx ? wkIdx : Math.min(normalized.length, curIdx + 280);
+    currentSection = normalized.slice(curIdx, endPos);
+  }
+  let weeklySection = "";
+  if (wkIdx >= 0) {
+    const tailSlice = normalized.slice(wkIdx);
+    const tailEndRel = tailSlice.search(endTailRe);
+    weeklySection =
+      tailEndRel > 0 ? tailSlice.slice(0, tailEndRel) : tailSlice.slice(0, 280);
+  }
+
+  const curUsed = extractSectionUsedPercent(currentSection);
+  const wkUsed = extractSectionUsedPercent(weeklySection);
+  if (curUsed === null && wkUsed === null) {
     return null;
   }
 
-  const curUsed = curUsedRaw !== null && Number.isFinite(curUsedRaw)
-    ? Math.max(0, Math.min(100, curUsedRaw))
-    : null;
-  const wkUsed = wkUsedRaw !== null && Number.isFinite(wkUsedRaw)
-    ? Math.max(0, Math.min(100, wkUsedRaw))
-    : null;
-
+  // Google displays "% used" -> Remaining quota is strictly (100 - used)%!
   const curRemaining = curUsed !== null ? Math.round((100 - curUsed) * 10) / 10 : null;
   const wkRemaining = wkUsed !== null ? Math.round((100 - wkUsed) * 10) / 10 : null;
-  const effectiveRemaining =
+  const minRemaining =
     curRemaining !== null && wkRemaining !== null
       ? Math.min(curRemaining, wkRemaining)
       : (curRemaining ?? wkRemaining ?? 100);
 
-  // Extract reset time closest to Current usage block first
-  let resetAt: string | null = null;
-  const curResetMatch = flat.match(
-    /(?:current\s+usage|mức sử dụng hiện tại)[\s\S]{0,220}?(?:resets?\s+(?:at|in|on)\s+|đặt lại\s+(?:lúc|sau|vào)\s+)([A-Za-z0-9:,\s]{2,36}?)(?=\s*(?:weekly\s+limit|giới hạn|hạn mức|đã sử dụng|đã dùng|get\s+5x|usage\s+settings|extra\s+usage|$))/i
-  );
-  if (curResetMatch && curResetMatch[1]) {
-    resetAt = curResetMatch[1].trim().slice(0, 48);
-  } else {
-    resetAt = extractResetAt(flat);
-  }
+  const curResetAt = extractSectionResetTime(currentSection);
+  const wkResetAt = extractSectionResetTime(weeklySection);
 
   const labelParts: string[] = [];
   if (detectedTier) labelParts.push(detectedTier.replace(/^Gemini\s+/i, ""));
-  if (curUsed !== null) labelParts.push(`Current ${curUsed}% used`);
-  if (wkUsed !== null) labelParts.push(`Weekly ${wkUsed}% used`);
-  if (resetAt) labelParts.push(`Resets ${resetAt}`);
+  if (curUsed !== null && curRemaining !== null) {
+    labelParts.push(`5h: ${curRemaining}% left (${curUsed}% used)`);
+  }
+  if (wkUsed !== null && wkRemaining !== null) {
+    labelParts.push(`Wk: ${wkRemaining}% left (${wkUsed}% used)`);
+  }
+  if (curResetAt) labelParts.push(`Resets ${curResetAt}`);
 
   return {
-    status: deriveStatus(effectiveRemaining, null, effectiveRemaining <= 0),
-    remaining_percent: effectiveRemaining,
+    status: deriveStatus(minRemaining, null, minRemaining <= 0),
+    remaining_percent: curRemaining ?? wkRemaining,
+    weekly_remaining_percent: wkRemaining,
     remaining_requests: null,
     limit_requests: null,
     used_in_window: 0,
-    reset_at: resetAt,
+    reset_at: curResetAt,
+    weekly_reset_at: wkResetAt,
     plan_tier: detectedTier,
     active_model: null,
     source: "gemini_usage_page",
-    raw_label: labelParts.join(" • ").slice(0, 140),
+    raw_label: labelParts.join(" • ").slice(0, 160),
     updated_at: new Date().toISOString(),
   };
 }

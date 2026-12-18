@@ -42,7 +42,13 @@ fn is_auto_fallback_or_free(s: &SlotRuntime) -> bool {
 fn remaining_pct(s: &SlotRuntime) -> f64 {
     s.quota
         .as_ref()
-        .and_then(|q| q.remaining_percent)
+        .map(|q| {
+            let cur = q.remaining_percent.unwrap_or(100.0);
+            match q.weekly_remaining_percent {
+                Some(wk) => cur.min(wk),
+                None => cur,
+            }
+        })
         .unwrap_or(100.0)
 }
 
@@ -249,10 +255,12 @@ mod tests {
             quota: Some(QuotaInfo {
                 status: QuotaStatus::Ok,
                 remaining_percent: Some(pct),
+                weekly_remaining_percent: None,
                 remaining_requests: Some((pct * 3.0) as u32),
                 limit_requests: Some(300),
                 used_in_window: 0,
                 reset_at: None,
+                weekly_reset_at: None,
                 plan_tier: Some("Gemini Pro".to_string()),
                 active_model: Some("4 Hydrogen".to_string()),
                 raw_label: None,

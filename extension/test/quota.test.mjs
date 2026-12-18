@@ -45,32 +45,38 @@ test("v1.4.2 parseUsagePageText & detectQuotaFromDocument parse real gemini.goog
   assert.equal(q.source, "gemini_usage_page");
   assert.equal(q.plan_tier, "Gemini Pro");
   assert.equal(q.remaining_percent, 95);
+  assert.equal(q.weekly_remaining_percent, 95);
   assert.equal(q.status, "OK");
   assert.equal(q.reset_at, "7:38 PM");
-  assert.ok(q.raw_label.includes("Current 5% used"), `raw_label=${q.raw_label}`);
-  assert.ok(q.raw_label.includes("Weekly 5% used"), `raw_label=${q.raw_label}`);
+  assert.equal(q.weekly_reset_at, "Dec 22 at 9:38 PM");
+  assert.ok(q.raw_label.includes("5h: 95% left (5% used)"), `raw_label=${q.raw_label}`);
+  assert.ok(q.raw_label.includes("Wk: 95% left (5% used)"), `raw_label=${q.raw_label}`);
 
-  // 0% used + 3% weekly -> effective remaining = min(100, 97) = 97%
+  // 0% current used (= 100% 5h left) + 3% weekly used (= 97% Wk left) — BOTH tracked independently!
   const qZero = parseUsagePageText(
-    "Usage limits PRO\nCurrent usage\n0% used\nResets at 10:35 PM\nWeekly limit\n3% used\nResets Dec 24 at 2:35 AM"
+    "Usage limits PRO\nCurrent usage\n0% used\nResets at 10:35 PM\nWeekly limit\nResets Dec 24 at 2:35 AM\n3% used"
   );
   assert.ok(qZero);
   assert.equal(qZero.plan_tier, "Gemini Pro");
-  assert.equal(qZero.remaining_percent, 97);
+  assert.equal(qZero.remaining_percent, 100);
+  assert.equal(qZero.weekly_remaining_percent, 97);
   assert.equal(qZero.status, "OK");
   assert.equal(qZero.reset_at, "10:35 PM");
+  assert.equal(qZero.weekly_reset_at, "Dec 24 at 2:35 AM");
 
   // Vietnamese UI (live Google Gemini wording: "Hạn mức sử dụng" / "Hạn mức hằng tuần")
   const qVi = parseUsagePageText(
-    "Hạn mức sử dụng PRO\nMức sử dụng hiện tại\nĐã sử dụng 1%\nĐặt lại lúc 19:39\nHạn mức hằng tuần\nĐặt lại vào 22 thg 12 lúc 21:39\nĐã sử dụng 4%"
+    "Hạn mức sử dụng PRO\nMức sử dụng hiện tại\nĐặt lại lúc 19:39\nĐã sử dụng 1%\nHạn mức hằng tuần\nĐặt lại vào 22 thg 12 lúc 21:39\nĐã sử dụng 4%"
   );
   assert.ok(qVi);
   assert.equal(qVi.plan_tier, "Gemini Pro");
-  assert.equal(qVi.remaining_percent, 96);
+  assert.equal(qVi.remaining_percent, 99);
+  assert.equal(qVi.weekly_remaining_percent, 96);
   assert.equal(qVi.reset_at, "19:39");
+  assert.equal(qVi.weekly_reset_at, "22 thg 12 lúc 21:39");
   assert.equal(qVi.status, "OK");
-  assert.ok(qVi.raw_label.includes("Current 1% used"), `raw_label=${qVi.raw_label}`);
-  assert.ok(qVi.raw_label.includes("Weekly 4% used"), `raw_label=${qVi.raw_label}`);
+  assert.ok(qVi.raw_label.includes("5h: 99% left (1% used)"), `raw_label=${qVi.raw_label}`);
+  assert.ok(qVi.raw_label.includes("Wk: 96% left (4% used)"), `raw_label=${qVi.raw_label}`);
 });
 
 test("parseQuotaFromText detects EN exhausted message and reset time", () => {

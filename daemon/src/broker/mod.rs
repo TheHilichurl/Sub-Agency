@@ -740,6 +740,9 @@ impl Broker {
                 profile_directory: s.profile_directory.clone(),
                 state: s.state,
                 remaining_percent: s.quota.as_ref().and_then(|q| q.remaining_percent),
+                weekly_remaining_percent: s.quota.as_ref().and_then(|q| q.weekly_remaining_percent),
+                reset_at: s.quota.as_ref().and_then(|q| q.reset_at.clone()),
+                weekly_reset_at: s.quota.as_ref().and_then(|q| q.weekly_reset_at.clone()),
                 manual_model: sys.slot_models.get(&s.slot_id).cloned(),
                 active_model: s.quota.as_ref().and_then(|q| q.active_model.clone()),
                 plan_tier: s.quota.as_ref().and_then(|q| q.plan_tier.clone()),
@@ -5770,10 +5773,12 @@ pub fn compute_estimated_quota(
     QuotaInfo {
         status,
         remaining_percent: Some(pct),
+        weekly_remaining_percent: existing.and_then(|e| e.weekly_remaining_percent),
         remaining_requests: Some(remaining),
         limit_requests: Some(limit),
         used_in_window,
         reset_at: existing.and_then(|e| e.reset_at.clone()),
+        weekly_reset_at: existing.and_then(|e| e.weekly_reset_at.clone()),
         plan_tier: existing.and_then(|e| e.plan_tier.clone()),
         active_model: existing.and_then(|e| e.active_model.clone()),
         source: "usage_estimate".to_string(),
@@ -5880,6 +5885,8 @@ fn merge_quota_report(
             default_limit,
         );
         let pct = out.remaining_percent.unwrap_or(100.0).clamp(0.0, 100.0);
+        let wk_pct = out.weekly_remaining_percent.map(|w| w.clamp(0.0, 100.0));
+        let eff_min = wk_pct.map(|w| pct.min(w)).unwrap_or(pct);
         let synced_used = (((100.0 - pct) / 100.0) * real_limit as f64)
             .round()
             .clamp(0.0, real_limit as f64) as u32;
@@ -5887,9 +5894,10 @@ fn merge_quota_report(
         out.used_in_window = synced_used;
         out.remaining_requests = Some(real_limit.saturating_sub(synced_used));
         out.remaining_percent = Some(pct);
-        out.status = if pct <= 0.0 {
+        out.weekly_remaining_percent = wk_pct;
+        out.status = if eff_min <= 0.0 {
             QuotaStatus::Exhausted
-        } else if pct <= 20.0 {
+        } else if eff_min <= 20.0 {
             QuotaStatus::Low
         } else {
             QuotaStatus::Ok
@@ -6329,10 +6337,12 @@ mod v106_guard_tests {
         let poisoned = QuotaInfo {
             status: QuotaStatus::Exhausted,
             remaining_percent: Some(0.0),
+            weekly_remaining_percent: None,
             remaining_requests: Some(0),
             limit_requests: Some(30),
             used_in_window: 57,
             reset_at: None,
+            weekly_reset_at: None,
             plan_tier: Some("Gemini Free".into()),
             active_model: Some("Hydrogen High".into()),
             source: "usage_estimate".into(),
@@ -6343,36 +6353,42 @@ mod v106_guard_tests {
         };
         let real_usage = QuotaInfo {
             status: QuotaStatus::Ok,
-            remaining_percent: Some(95.0),
+            remaining_percent: Some(100.0),
+            weekly_remaining_percent: Some(97.0),
             remaining_requests: None,
             limit_requests: None,
             used_in_window: 0,
-            reset_at: Some("7:38 PM".into()),
+            reset_at: Some("10:35 PM".into()),
+            weekly_reset_at: Some("Dec 24 at 2:35 AM".into()),
             plan_tier: Some("Gemini Pro".into()),
             active_model: None,
             source: "gemini_usage_page".into(),
-            raw_label: Some("Pro • Current 5% used • Weekly 5% used".into()),
+            raw_label: Some("Pro • 5h: 100% left (0% used) • Wk: 97% left (3% used)".into()),
             learned_model_header: None,
             learned_model_endpoint: None,
             updated_at: Utc::now(),
         };
         let merged = merge_quota_report(Some(&poisoned), real_usage, 100);
         assert_eq!(merged.status, QuotaStatus::Ok);
-        assert_eq!(merged.remaining_percent, Some(95.0));
+        assert_eq!(merged.remaining_percent, Some(100.0));
+        assert_eq!(merged.weekly_remaining_percent, Some(97.0));
         assert_eq!(merged.plan_tier.as_deref(), Some("Gemini Pro"));
         assert_eq!(merged.limit_requests, Some(100));
-        assert_eq!(merged.used_in_window, 5);
-        assert_eq!(merged.remaining_requests, Some(95));
-        assert_eq!(merged.reset_at.as_deref(), Some("7:38 PM"));
+        assert_eq!(merged.used_in_window, 0);
+        assert_eq!(merged.remaining_requests, Some(100));
+        assert_eq!(merged.reset_at.as_deref(), Some("10:35 PM"));
+        assert_eq!(merged.weekly_reset_at.as_deref(), Some("Dec 24 at 2:35 AM"));
 
-        // Subsequent noisy dom_clean probe claiming "Gemini Free" must NEVER downgrade Gemini Pro or wipe 95%
+        // Subsequent noisy dom_clean probe claiming "Gemini Free" must NEVER downgrade Gemini Pro or wipe 100%/97%
         let noisy_dom = QuotaInfo {
             status: QuotaStatus::Ok,
             remaining_percent: None,
+            weekly_remaining_percent: None,
             remaining_requests: None,
             limit_requests: None,
             used_in_window: 0,
             reset_at: None,
+            weekly_reset_at: None,
             plan_tier: Some("Gemini Free".into()),
             active_model: Some("4 Hydrogen (High)".into()),
             source: "dom_clean".into(),
@@ -6383,7 +6399,8 @@ mod v106_guard_tests {
         };
         let kept = merge_quota_report(Some(&merged), noisy_dom, 100);
         assert_eq!(kept.plan_tier.as_deref(), Some("Gemini Pro"));
-        assert_eq!(kept.remaining_percent, Some(95.0));
+        assert_eq!(kept.remaining_percent, Some(100.0));
+        assert_eq!(kept.weekly_remaining_percent, Some(97.0));
         assert_eq!(kept.source, "gemini_usage_page");
     }
 }

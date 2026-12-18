@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "1.4.2";
+export const EXTENSION_VERSION = "1.4.3";
 
 export type SlotState =
   | "OFFLINE"
@@ -27,10 +27,12 @@ export type QuotaStatus = "OK" | "LOW" | "EXHAUSTED" | "UNKNOWN";
 export interface QuotaInfo {
   status: QuotaStatus;
   remaining_percent: number | null;
+  weekly_remaining_percent?: number | null;
   remaining_requests: number | null;
   limit_requests: number | null;
   used_in_window: number;
   reset_at: string | null;
+  weekly_reset_at?: string | null;
   plan_tier: string | null;
   active_model?: string | null;
   source: string;

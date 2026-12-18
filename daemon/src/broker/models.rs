@@ -152,6 +152,8 @@ pub struct QuotaInfo {
     #[serde(default)]
     pub remaining_percent: Option<f64>,
     #[serde(default)]
+    pub weekly_remaining_percent: Option<f64>,
+    #[serde(default)]
     pub remaining_requests: Option<u32>,
     #[serde(default)]
     pub limit_requests: Option<u32>,
@@ -159,6 +161,8 @@ pub struct QuotaInfo {
     pub used_in_window: u32,
     #[serde(default)]
     pub reset_at: Option<String>,
+    #[serde(default)]
+    pub weekly_reset_at: Option<String>,
     #[serde(default)]
     pub plan_tier: Option<String>,
     #[serde(default)]
@@ -251,6 +255,12 @@ pub struct SlotModelSummary {
     pub state: SlotState,
     #[serde(default)]
     pub remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub weekly_remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    #[serde(default)]
+    pub weekly_reset_at: Option<String>,
     #[serde(default)]
     pub manual_model: Option<String>,
     #[serde(default)]

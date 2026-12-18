@@ -2686,46 +2686,108 @@ impl RunningState {
                                                                 });
                                                             });
 
-                                                            // Minimal purple quota bar with centered % inside
+                                                            // Dual Quota Bars: Top = 5h Current Remaining (100 - used%), Bottom = Weekly Remaining (100 - used%)
                                                             ui.vertical(|ui| {
                                                                 ui.set_min_width(quota_w);
                                                                 ui.set_max_width(quota_w);
-                                                                ui.add_space(6.0);
+                                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                                let bar_w = (quota_w - 8.0).max(120.0);
                                                                 if let Some(q) = &s.quota {
-                                                                    let pct = q
+                                                                    let cur_rem = q
                                                                         .remaining_percent
                                                                         .unwrap_or(if q.status == QuotaStatus::Exhausted { 0.0 } else { 100.0 })
                                                                         .clamp(0.0, 100.0) as f32;
-                                                                    let mdl = q.active_model.as_deref().unwrap_or("");
-                                                                    let hover = if let Some(rst) = &q.reset_at {
-                                                                        format!("{:.0}% remaining • {mdl} • Reset: {rst}", pct)
-                                                                    } else if !mdl.is_empty() {
-                                                                        format!("{:.0}% remaining • {mdl}", pct)
+                                                                    let cur_used = (100.0 - cur_rem).max(0.0);
+                                                                    let cur_status = if cur_rem <= 0.0 {
+                                                                        QuotaStatus::Exhausted
+                                                                    } else if cur_rem <= 20.0 {
+                                                                        QuotaStatus::Low
                                                                     } else {
-                                                                        format!("{:.0}% remaining", pct)
+                                                                        QuotaStatus::Ok
                                                                     };
-                                                                    let pb = egui::ProgressBar::new(pct / 100.0)
+                                                                    let cur_rst = q.reset_at.as_deref().unwrap_or("-");
+                                                                    let cur_hover = format!(
+                                                                        "5h Current Quota: {:.0}% remaining ({:.0}% used) • Reset: {}",
+                                                                        cur_rem, cur_used, cur_rst
+                                                                    );
+                                                                    let cur_lbl = format!(
+                                                                        "5h: {:.0}% left ({:.0}% used)",
+                                                                        cur_rem, cur_used
+                                                                    );
+                                                                    let pb_cur = egui::ProgressBar::new(cur_rem / 100.0)
                                                                         .text(
-                                                                            egui::RichText::new(format!("{:.0}%", pct))
-                                                                                .small()
+                                                                            egui::RichText::new(cur_lbl)
+                                                                                .size(10.5)
                                                                                 .strong()
                                                                                 .color(TEXT_PRIMARY),
                                                                         )
-                                                                        .fill(quota_color(q.status))
-                                                                        .corner_radius(6.0);
-                                                                    ui.add_sized([quota_w - 8.0, 18.0], pb)
-                                                                        .on_hover_text(hover);
+                                                                        .fill(quota_color(cur_status))
+                                                                        .corner_radius(5.0);
+                                                                    ui.add_sized([bar_w, 16.0], pb_cur)
+                                                                        .on_hover_text(cur_hover);
+
+                                                                    if let Some(wk_raw) = q.weekly_remaining_percent {
+                                                                        let wk_rem = wk_raw.clamp(0.0, 100.0) as f32;
+                                                                        let wk_used = (100.0 - wk_rem).max(0.0);
+                                                                        let wk_fill = if wk_rem <= 0.0 {
+                                                                            STATUS_DANGER
+                                                                        } else if wk_rem <= 20.0 {
+                                                                            STATUS_WARN
+                                                                        } else {
+                                                                            egui::Color32::from_rgb(6, 182, 212) // Cyan accent to visually distinguish Weekly vs 5h Purple
+                                                                        };
+                                                                        let wk_rst = q.weekly_reset_at.as_deref().unwrap_or("-");
+                                                                        let wk_hover = format!(
+                                                                            "Weekly Quota: {:.0}% remaining ({:.0}% used) • Reset: {}",
+                                                                            wk_rem, wk_used, wk_rst
+                                                                        );
+                                                                        let wk_lbl = format!(
+                                                                            "Wk: {:.0}% left ({:.0}% used)",
+                                                                            wk_rem, wk_used
+                                                                        );
+                                                                        let pb_wk = egui::ProgressBar::new(wk_rem / 100.0)
+                                                                            .text(
+                                                                                egui::RichText::new(wk_lbl)
+                                                                                    .size(10.5)
+                                                                                    .strong()
+                                                                                    .color(TEXT_PRIMARY),
+                                                                            )
+                                                                            .fill(wk_fill)
+                                                                            .corner_radius(5.0);
+                                                                        ui.add_sized([bar_w, 16.0], pb_wk)
+                                                                            .on_hover_text(wk_hover);
+                                                                    } else {
+                                                                        let pb_wk = egui::ProgressBar::new(0.0)
+                                                                            .text(
+                                                                                egui::RichText::new("Wk: — (click Refresh Quota)")
+                                                                                    .size(10.0)
+                                                                                    .color(TEXT_MUTED),
+                                                                            )
+                                                                            .fill(BTN_IDLE)
+                                                                            .corner_radius(5.0);
+                                                                        ui.add_sized([bar_w, 16.0], pb_wk)
+                                                                            .on_hover_text("Click 'Refresh Quota' to scan Weekly Limit from gemini.google.com/usage");
+                                                                    }
                                                                 } else {
-                                                                    let pb = egui::ProgressBar::new(1.0)
+                                                                    let pb_cur = egui::ProgressBar::new(1.0)
                                                                         .text(
-                                                                            egui::RichText::new("100%")
-                                                                                .small()
+                                                                            egui::RichText::new("5h: 100% left (0% used)")
+                                                                                .size(10.5)
                                                                                 .strong()
                                                                                 .color(TEXT_PRIMARY),
                                                                         )
                                                                         .fill(ACCENT_PURPLE)
-                                                                        .corner_radius(6.0);
-                                                                    ui.add_sized([quota_w - 8.0, 18.0], pb);
+                                                                        .corner_radius(5.0);
+                                                                    ui.add_sized([bar_w, 16.0], pb_cur);
+                                                                    let pb_wk = egui::ProgressBar::new(0.0)
+                                                                        .text(
+                                                                            egui::RichText::new("Wk: — (click Refresh Quota)")
+                                                                                .size(10.0)
+                                                                                .color(TEXT_MUTED),
+                                                                        )
+                                                                        .fill(BTN_IDLE)
+                                                                        .corner_radius(5.0);
+                                                                    ui.add_sized([bar_w, 16.0], pb_wk);
                                                                 }
                                                             });
 
