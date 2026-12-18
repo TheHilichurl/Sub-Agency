@@ -183,6 +183,8 @@ const DEFAULT_UI_PREFS = {
   showVerify: false,
   notifyOnComplete: true,
   notifySound: true,
+  agentMode: "orchestrator",
+  selectedModel: "Neon",
   effortByModel: {},
 };
 
@@ -1423,7 +1425,7 @@ class OrbitChatSession {
     term.sendText(cmd, true);
   }
 
-  async handleUserPrompt(text, mode, verifyCmd, applyMode = "auto") {
+  async handleUserPrompt(text, mode, verifyCmd, applyMode = "auto", explicitModel = "", explicitProvider = "") {
     const prompt = text.trim();
     if (!prompt) return;
 
@@ -1763,6 +1765,8 @@ class OrbitChatSession {
         // NEVER collide or mix conversations on the same Chrome profile!
         session_key: this._sessionKey,
         is_orchestrator: isOrches,
+        model: String(explicitModel || "").trim() || undefined,
+        provider: String(explicitProvider || "").trim() || undefined,
       };
 
       const runRes = await callOrbitPipe(
@@ -2018,7 +2022,9 @@ class OrbitChatSession {
           msg.text || "",
           msg.mode || "orchestrator",
           msg.verifyCmd || "",
-          msg.safetyMode === "safe" ? "staged" : "auto"
+          msg.safetyMode === "safe" ? "staged" : "auto",
+          msg.model || "",
+          msg.provider || ""
         );
       } else if (msg.type === "applyStaged") {
         await this.handleApplyStaged(msg.jobId);
@@ -4871,8 +4877,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     return "custom";
   }
 
+  function inferProviderFromModelJs(raw) {
+    const low = String(raw || "").toLowerCase();
+    if (/(claude|sonnet|opus|haiku|fable)/i.test(low)) return "claude";
+    if (/(deepseek|deepthink|\\br1\\b|\\bv3\\b)/i.test(low)) return "deepseek";
+    return "gemini";
+  }
+
   function resolveCatalogModel(raw) {
-    const base = stripEffortTagJs(raw);
+    const base = stripEffortTagJs(raw)
+      .replace(/\\s*\\((?:search|web\\s*search|standard)\\)\\s*$/i, "")
+      .trim();
     if (!base) return null;
     const low = base.toLowerCase();
     let hit = availableModels.find((m) => String(m.name || "").toLowerCase() === low || String(m.id || "").toLowerCase() === low);
@@ -4880,8 +4895,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     hit = availableModels.find((m) => Array.isArray(m.aliases) && m.aliases.some((a) => String(a).toLowerCase() === low));
     if (hit) return hit;
     const tier = resolveSemanticTierJs(base);
-    if (tier !== "custom") {
-      hit = availableModels.find((m) => m.tier === tier && m.provider === "gemini") || availableModels.find((m) => m.tier === tier);
+    const reqProv = inferProviderFromModelJs(base);
+    if (tier !== "custom" && reqProv === "gemini") {
+      hit = availableModels.find((m) => m.tier === tier && m.provider === "gemini") || availableModels.find((m) => m.tier === tier && m.provider !== "claude" && m.provider !== "deepseek");
       if (hit) return hit;
     }
     return null;
@@ -4894,11 +4910,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function canonicalModelMemoryKeyJs(raw) {
     const base = stripEffortTagJs(raw);
-    const tier = resolveSemanticTierJs(base);
-    if (tier === "fast") return "gemini:fast";
-    if (tier === "pro") return "gemini:pro";
-    if (tier === "ultra") return "gemini:ultra";
-    if (tier === "auto") return "gemini:auto";
+    if (!modelSupportsEffort(base)) return "";
+    const prov = inferProviderFromModelJs(base);
+    if (prov === "gemini") {
+      const tier = resolveSemanticTierJs(base);
+      if (tier === "fast") return "gemini:fast";
+      if (tier === "pro") return "gemini:pro";
+      return base.toLowerCase();
+    }
     const hit = resolveCatalogModel(base);
     if (hit && hit.id) return String(hit.id).toLowerCase();
     return base.toLowerCase();
@@ -5180,11 +5199,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         card.onclick = (e) => {
           e.stopPropagation();
           agentMode = "single";
-          selectedModel = m.name;
-          const restored = resolveStickyEffortForModel(m.name);
-          if (restored) {
-            selectedEffort = restored;
-            rememberEffortForModel(m.name, restored);
+          uiAgentModeInitialized = true;
+          if (activeModelTab === "deepseek") {
+            const hadSearch = /\\(Search\\)/i.test(String(selectedModel || ""));
+            selectedModel = hadSearch && !/\\(Search\\)/i.test(String(m.name || "")) ? m.name + " (Search)" : m.name;
+          } else {
+            selectedModel = m.name;
+            const restored = resolveStickyEffortForModel(m.name);
+            if (restored) {
+              selectedEffort = restored;
+              rememberEffortForModel(m.name, restored);
+            }
           }
           pushModelConfig();
           renderDynamicModels(caps);
@@ -5267,6 +5292,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   let agentMode = "orchestrator"; // "orchestrator" | "single"
+  let uiAgentModeInitialized = false;
   let sessionMode = "chat";       // "chat" | "task"
   let selectedModel = "Neon";
   let selectedEffort = "Medium";  // "Low" | "Medium" | "High"
@@ -5636,7 +5662,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
     renderDynamicModels(lastCaps);
     const activePickerValue = agentMode === "orchestrator" ? "Orchestrator" : canonicalCatalogName(selectedModel);
-    const activeProv = agentMode === "orchestrator" ? "orchestrator" : (resolveCatalogModel(selectedModel)?.provider || "gemini");
+    const activeCat = resolveCatalogModel(selectedModel);
+    const activeProv = agentMode === "orchestrator" ? "orchestrator" : ((activeCat && activeCat.provider) || inferProviderFromModelJs(selectedModel));
     modelLabel.textContent = activePickerValue;
     if (modelBtn) {
       const iconHost = modelBtn.querySelector(".sparkle-svg");
@@ -5661,18 +5688,23 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function pushModelConfig() {
     modelSyncLockUntil = Date.now() + 2800;
+    uiAgentModeInitialized = true;
     syncControlLabels();
     syncOrchSummaryBadges();
     if (lastCaps) renderModelQuota(lastCaps);
+    const outModel = agentMode === "orchestrator" ? orchModel : selectedModel;
+    const outProv = inferProviderFromModelJs(outModel);
+    const allowEff = modelSupportsEffort(outModel) && !(agentMode !== "orchestrator" && sessionMode === "task" && outProv === "gemini");
     const payload = {
       type: "setModelDirect",
       gemini_mode: sessionMode,
-      selected_model: agentMode === "orchestrator" ? orchModel : selectedModel,
+      selected_model: outModel,
       thinking_level: agentMode === "orchestrator"
-        ? orchEffort
-        : (getModelEfforts(selectedModel).length > 0 ? selectedEffort : ""),
+        ? (modelSupportsEffort(orchModel) ? orchEffort : "")
+        : (allowEff ? selectedEffort : ""),
     };
     vscode.postMessage(payload);
+    vscode.postMessage({ type: "saveUiPrefs", prefs: { agentMode, selectedModel } });
   }
 
   function syncOrchSummaryBadges() {
@@ -5831,10 +5863,30 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function dispatchPromptItem(item, opts) {
+    const effMode = item.mode || agentMode;
+    const rawTarget = effMode === "orchestrator" ? orchModel : (item.model || selectedModel);
+    const catHit = resolveCatalogModel(rawTarget);
+    const baseName = (catHit && catHit.name) || stripEffortTagJs(rawTarget);
+    const prov = (catHit && catHit.provider) || inferProviderFromModelJs(baseName);
+    let turnModel = baseName;
+    if (prov === "deepseek") {
+      if (/\\(Search\\)/i.test(String(rawTarget || "")) && !/\\(Search\\)/i.test(turnModel)) {
+        turnModel += " (Search)";
+      }
+    } else if (modelSupportsEffort(baseName) && !(effMode !== "orchestrator" && sessionMode === "task" && prov === "gemini")) {
+      const effVal = effMode === "orchestrator"
+        ? orchEffort
+        : (item.effort || selectedEffort || resolveStickyEffortForModel(baseName));
+      if (effVal) {
+        turnModel = baseName + " (" + effVal + ")";
+      }
+    }
     vscode.postMessage({
       type: "sendPrompt",
       text: item.text,
-      mode: item.mode || agentMode,
+      mode: effMode,
+      model: turnModel,
+      provider: prov,
       verifyCmd: item.verifyCmd ?? verifyEl.value,
       safetyMode: item.safetyMode || safetyMode,
       interrupt: Boolean(opts && opts.interrupt),
@@ -7641,10 +7693,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       retryBtn.title = "Retry";
       retryBtn.onclick = () => {
         if (!isBusy) {
-          vscode.postMessage({
-            type: "sendPrompt",
+          dispatchPromptItem({
             text: msg.promptText,
             mode: agentMode,
+            model: agentMode === "orchestrator" ? orchModel : selectedModel,
+            effort: agentMode === "orchestrator" ? orchEffort : selectedEffort,
             verifyCmd: verifyEl.value,
             safetyMode,
           });
@@ -7706,7 +7759,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       }
       promptEl.value = "";
       promptEl.style.height = "auto";
-      const item = { text, mode: agentMode, verifyCmd: verifyEl.value, safetyMode };
+      const item = {
+        text,
+        mode: agentMode,
+        model: agentMode === "orchestrator" ? orchModel : selectedModel,
+        effort: agentMode === "orchestrator" ? orchEffort : selectedEffort,
+        verifyCmd: verifyEl.value,
+        safetyMode,
+      };
       if (queueMode === "direct") {
         dispatchDirectNow(item);
       } else {
@@ -7719,7 +7779,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (!text) return;
     promptEl.value = "";
     promptEl.style.height = "auto";
-    dispatchPromptItem({ text, mode: agentMode, verifyCmd: verifyEl.value, safetyMode });
+    dispatchPromptItem({
+      text,
+      mode: agentMode,
+      model: agentMode === "orchestrator" ? orchModel : selectedModel,
+      effort: agentMode === "orchestrator" ? orchEffort : selectedEffort,
+      verifyCmd: verifyEl.value,
+      safetyMode,
+    });
     updateActionBtnState();
   }
 
@@ -7818,7 +7885,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
                 : (msg.caps.selected_model || msg.caps.active_model || "")
             );
             const resolvedSel = canonicalCatalogName(rawModel);
-            if (resolvedSel) selectedModel = resolvedSel;
+            if (resolvedSel) {
+              selectedModel = /\\(Search\\)/i.test(rawModel) && !/\\(Search\\)/i.test(resolvedSel)
+                ? resolvedSel + " (Search)"
+                : resolvedSel;
+            }
             const parsedFromRaw = normalizeEffortLabelJs((rawModel.match(/\\(([^)]+)\\)\\s*$/) || [])[1] || "");
             if (parsedFromRaw && getModelEfforts(selectedModel).some((x) => x.toLowerCase() === parsedFromRaw.toLowerCase())) {
               selectedEffort = parsedFromRaw;
@@ -7968,11 +8039,28 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         });
       }
     } else if (msg.type === "uiPrefs") {
-      if (msg.prefs && msg.prefs.effortByModel && typeof msg.prefs.effortByModel === "object") {
-        effortByModel = { ...effortByModel, ...msg.prefs.effortByModel };
-        const sticky = resolveStickyEffortForModel(selectedModel);
-        if (sticky && agentMode !== "orchestrator") {
-          selectedEffort = sticky;
+      if (msg.prefs) {
+        if (!uiAgentModeInitialized && Date.now() >= modelSyncLockUntil) {
+          uiAgentModeInitialized = true;
+          if (msg.prefs.agentMode === "single" || msg.prefs.agentMode === "orchestrator") {
+            agentMode = msg.prefs.agentMode;
+          }
+          if (agentMode === "single" && typeof msg.prefs.selectedModel === "string" && msg.prefs.selectedModel.trim()) {
+            selectedModel = msg.prefs.selectedModel.trim();
+          }
+        }
+        if (msg.prefs.effortByModel && typeof msg.prefs.effortByModel === "object") {
+          const cleanMap = {};
+          Object.entries({ ...effortByModel, ...msg.prefs.effortByModel }).forEach(([k, v]) => {
+            const kl = String(k || "").toLowerCase();
+            if (!kl || kl.includes("deepseek") || kl.includes("haiku") || kl === "gemini:auto" || kl === "gemini:ultra") return;
+            cleanMap[k] = v;
+          });
+          effortByModel = cleanMap;
+          const sticky = resolveStickyEffortForModel(selectedModel);
+          if (sticky && agentMode !== "orchestrator") {
+            selectedEffort = sticky;
+          }
         }
         syncControlLabels();
       }

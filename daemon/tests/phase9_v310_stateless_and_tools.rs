@@ -4,7 +4,7 @@ use blindbox_broker::broker::models::{
     SlotRuntime, SlotState, UsageMeter,
 };
 use blindbox_broker::broker::telemetry::{JobPerfTrace, PerfTracker, UsageLedger};
-use blindbox_broker::config::{LoadBalancingMode, SystemConfig};
+use blindbox_broker::config::{GeminiSessionMode, LoadBalancingMode, SystemConfig};
 use blindbox_broker::crud;
 use chrono::Utc;
 use std::collections::BTreeMap;
@@ -160,4 +160,77 @@ fn usage_ledger_and_perf_trace_and_dep_inspect_work() {
 
     let deps = crud::dep_inspect(std::path::Path::new(".."), "cargo", "tokio", false);
     assert!(deps.get("cargo").is_some());
+}
+
+#[test]
+fn per_provider_effort_isolation_never_pollutes_deepseek_or_haiku() {
+    assert_eq!(
+        SystemConfig::format_model_with_effort("DeepSeek V3", "High", GeminiSessionMode::Chat),
+        "DeepSeek V3"
+    );
+    assert_eq!(
+        SystemConfig::format_model_with_effort(
+            "DeepSeek R1 (Medium)",
+            "High",
+            GeminiSessionMode::Chat
+        ),
+        "DeepSeek R1"
+    );
+    assert_eq!(
+        SystemConfig::format_model_with_effort(
+            "DeepSeek R1 (Search)",
+            "High",
+            GeminiSessionMode::Chat
+        ),
+        "DeepSeek R1 (Search)"
+    );
+    assert_eq!(
+        SystemConfig::format_model_with_effort("Claude Haiku", "High", GeminiSessionMode::Chat),
+        "Claude Haiku"
+    );
+    assert_eq!(
+        SystemConfig::format_model_with_effort(
+            "Claude Sonnet 4",
+            "High",
+            GeminiSessionMode::Chat
+        ),
+        "Claude Sonnet 4 (High)"
+    );
+    assert_eq!(
+        SystemConfig::format_model_with_effort("Helium", "High", GeminiSessionMode::Chat),
+        "Helium (High)"
+    );
+    assert_eq!(SystemConfig::canonical_model_memory_key("DeepSeek R1"), "");
+    assert_eq!(SystemConfig::canonical_model_memory_key("Claude Haiku"), "");
+    assert_eq!(
+        SystemConfig::canonical_model_memory_key("Helium"),
+        "gemini:fast"
+    );
+
+    let mut cfg = SystemConfig::default();
+    cfg.model_efforts
+        .insert("deepseek r1".into(), "Medium".into());
+    cfg.model_efforts
+        .insert("deepseek v3".into(), "High".into());
+    cfg.model_efforts
+        .insert("claude haiku".into(), "Low".into());
+    cfg.model_efforts
+        .insert("gemini:auto".into(), "High".into());
+    cfg.model_efforts
+        .insert("gemini:fast".into(), "High".into());
+    cfg.model_efforts
+        .insert("claude:sonnet-4".into(), "Medium".into());
+    cfg.sanitize_model_efforts();
+    assert!(!cfg.model_efforts.contains_key("deepseek r1"));
+    assert!(!cfg.model_efforts.contains_key("deepseek v3"));
+    assert!(!cfg.model_efforts.contains_key("claude haiku"));
+    assert!(!cfg.model_efforts.contains_key("gemini:auto"));
+    assert_eq!(
+        cfg.model_efforts.get("gemini:fast").map(String::as_str),
+        Some("High")
+    );
+    assert_eq!(
+        cfg.model_efforts.get("claude:sonnet-4").map(String::as_str),
+        Some("Medium")
+    );
 }

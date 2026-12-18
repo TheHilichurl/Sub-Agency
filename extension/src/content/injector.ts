@@ -371,9 +371,11 @@ export async function waitForUploadReady(
 }
 
 function isButtonDisabled(btn: HTMLButtonElement): boolean {
+  const cls = typeof btn.className === "string" ? btn.className : "";
   return (
-    btn.disabled ||
-    btn.getAttribute("aria-disabled") === "true"
+    Boolean(btn.disabled) ||
+    btn.getAttribute("aria-disabled") === "true" ||
+    /(?:^|\s|--|_)disabled(?:\s|$|--)/i.test(cls)
   );
 }
 
@@ -390,10 +392,34 @@ export async function injectAndSubmitPrompt(
   input.focus();
 
   if (input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) {
-    input.value = promptText;
+    const proto =
+      input instanceof win.HTMLTextAreaElement
+        ? win.HTMLTextAreaElement?.prototype
+        : win.HTMLInputElement?.prototype;
+    const nativeSetter = proto
+      ? Object.getOwnPropertyDescriptor(proto, "value")?.set
+      : undefined;
+    if (nativeSetter) {
+      nativeSetter.call(input, promptText);
+    } else {
+      input.value = promptText;
+    }
+    const tracker = (input as unknown as { _valueTracker?: { setValue?: (v: string) => void } })
+      ._valueTracker;
+    if (tracker && typeof tracker.setValue === "function") {
+      tracker.setValue("");
+    }
   } else {
-    // 1. Primary path for normal prompts (<= 24KB): clear existing text & execCommand("insertText")
+    // Rich contenteditable editors: Gemini Quill (.ql-editor) & Claude ProseMirror (.ProseMirror).
     let inserted = false;
+    const isProseMirror =
+      input.classList.contains("ProseMirror") ||
+      (input.getAttribute("data-testid") ?? "").includes("chat-input");
+    const minExpectedLen = Math.min(promptText.trim().length, 16);
+    const matchesInsertedLen = () => {
+      const curLen = (input.textContent ?? "").trim().length;
+      return curLen >= minExpectedLen && curLen <= promptText.length + 128;
+    };
     const selectAllInInput = () => {
       try {
         input.focus();
@@ -409,12 +435,35 @@ export async function injectAndSubmitPrompt(
       }
     };
 
-    if (promptText.length <= 24_000 && typeof win.document?.execCommand === "function") {
+    // 1a. For Claude ProseMirror: synthetic ClipboardEvent("paste") updates ProseMirror EditorState reliably
+    //     even in background/unfocused tabs and preserves large payloads without execCommand limits.
+    if (
+      isProseMirror &&
+      typeof win.ClipboardEvent === "function" &&
+      typeof win.DataTransfer === "function"
+    ) {
+      try {
+        selectAllInInput();
+        const dt = new win.DataTransfer();
+        dt.setData("text/plain", promptText);
+        const pasteEv = new win.ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        input.dispatchEvent(pasteEv);
+        inserted = matchesInsertedLen();
+      } catch {
+        inserted = false;
+      }
+    }
+
+    // 1b. Primary path for normal prompts (<= 24KB): clear existing text & execCommand("insertText")
+    if (!inserted && promptText.length <= 24_000 && typeof win.document?.execCommand === "function") {
       try {
         selectAllInInput();
         inserted = win.document.execCommand("insertText", false, promptText);
-        const curLen = (input.textContent ?? "").trim().length;
-        if (curLen < Math.min(promptText.trim().length, 16) || curLen > promptText.length + 128) {
+        if (!matchesInsertedLen()) {
           inserted = false;
         }
       } catch {
@@ -422,7 +471,7 @@ export async function injectAndSubmitPrompt(
       }
     }
 
-    // 2. Direct .ql-editor <p> TextNode replacement (NEVER double-pastes beforeinput+paste which duplicated 40KB prompts!)
+    // 2. Direct <p> paragraph / DOM fallback when browser blocked synthetic paste & execCommand
     if (!inserted || !(input.textContent ?? "").trim()) {
       if (input.classList.contains("ql-editor") && win.document?.createElement) {
         const existingP = input.querySelector("p");
@@ -439,10 +488,23 @@ export async function injectAndSubmitPrompt(
           input.appendChild(p);
         }
         input.classList.remove("ql-blank");
+      } else if (isProseMirror && win.document?.createElement) {
+        input.innerHTML = "";
+        const lines = promptText.split(/\r?\n/);
+        for (const line of lines) {
+          const p = win.document.createElement("p");
+          if (line.length > 0) {
+            p.textContent = line;
+          } else {
+            p.appendChild(win.document.createElement("br"));
+          }
+          input.appendChild(p);
+        }
+        input.classList.remove("is-empty", "is-editor-empty");
       } else {
         input.textContent = promptText;
       }
-      // Sync Quill's internal Delta / Angular FormControl via single lightweight beforeinput space nudge
+      // Sync editor internal state (Quill Delta / ProseMirror view) via lightweight beforeinput nudge
       try {
         input.focus();
         const sel = win.getSelection?.();
@@ -458,12 +520,12 @@ export async function injectAndSubmitPrompt(
             new win.InputEvent("beforeinput", {
               bubbles: true,
               cancelable: true,
-              inputType: "insertText",
-              data: " ",
+              inputType: isProseMirror ? "insertFromPaste" : "insertText",
+              data: isProseMirror ? (promptText.length > 4096 ? null : promptText) : " ",
             })
           );
         }
-        if (typeof win.document?.execCommand === "function") {
+        if (!isProseMirror && typeof win.document?.execCommand === "function") {
           win.document.execCommand("insertText", false, " ");
         }
       } catch {

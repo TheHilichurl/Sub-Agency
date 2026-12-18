@@ -136,7 +136,11 @@ export function resolveSemanticTier(raw?: string | null): SemanticModelTier {
   ) {
     return "auto";
   }
-  if (/\bpro\b/i.test(c) && !/\bpro\s+plan\b/i.test(c)) {
+  if (
+    /\bpro\b/i.test(c) &&
+    !/\bpro\s+plan\b/i.test(c) &&
+    !/(claude|sonnet|opus|haiku|fable|deepseek)/i.test(c)
+  ) {
     return "pro";
   }
   return "custom";

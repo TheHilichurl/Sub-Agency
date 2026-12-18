@@ -253,6 +253,18 @@ impl SystemConfig {
         if lower.is_empty() {
             return "custom";
         }
+        if lower == "gemini:fast" {
+            return "fast";
+        }
+        if lower == "gemini:pro" {
+            return "pro";
+        }
+        if lower == "gemini:ultra" {
+            return "ultra";
+        }
+        if lower == "gemini:auto" {
+            return "auto";
+        }
         if lower.contains("helium")
             || lower.contains("hydrogen")
             || lower.contains("everyday")
@@ -345,19 +357,57 @@ impl SystemConfig {
         s
     }
 
+    pub fn model_supports_effort(raw: &str) -> bool {
+        let clean = Self::strip_effort_tag(raw);
+        let prov = Self::infer_provider_from_model(&clean);
+        if prov == "deepseek" {
+            return false;
+        }
+        if prov == "claude" {
+            return !clean.to_ascii_lowercase().contains("haiku");
+        }
+        let tier = Self::resolve_semantic_tier(&clean);
+        matches!(tier, "fast" | "pro")
+    }
+
+    pub fn sanitize_model_efforts(&mut self) {
+        self.model_efforts.retain(|k, v| {
+            let clean_val = v.trim();
+            if clean_val.is_empty() {
+                return false;
+            }
+            let kl = k.trim().to_ascii_lowercase();
+            if kl.contains("deepseek")
+                || kl.contains("r1")
+                || kl.contains("v3")
+                || kl.contains("haiku")
+                || kl == "gemini:auto"
+                || kl == "gemini:ultra"
+            {
+                return false;
+            }
+            Self::model_supports_effort(&kl)
+        });
+    }
+
     /// Canonical effort memory key so Gemini model renames (`Hydrogen` -> `Helium`) share
     /// the exact same remembered thinking level (`gemini:fast`), while Neon, Auto, Claude,
-    /// and DeepSeek each keep their own independent sticky effort!
+    /// and DeepSeek each keep their own strict effort policy (DeepSeek & Haiku have none!).
     pub fn canonical_model_memory_key(raw: &str) -> String {
         let clean = Self::strip_effort_tag(raw);
-        let tier = Self::resolve_semantic_tier(&clean);
-        match tier {
-            "fast" => "gemini:fast".to_string(),
-            "pro" => "gemini:pro".to_string(),
-            "ultra" => "gemini:ultra".to_string(),
-            "auto" => "gemini:auto".to_string(),
-            _ => clean.to_ascii_lowercase(),
+        if !Self::model_supports_effort(&clean) {
+            return String::new();
         }
+        let prov = Self::infer_provider_from_model(&clean);
+        if prov == "gemini" {
+            let tier = Self::resolve_semantic_tier(&clean);
+            return match tier {
+                "fast" => "gemini:fast".to_string(),
+                "pro" => "gemini:pro".to_string(),
+                _ => clean.to_ascii_lowercase(),
+            };
+        }
+        clean.to_ascii_lowercase()
     }
 
     pub fn format_model_with_effort(
@@ -367,47 +417,70 @@ impl SystemConfig {
     ) -> String {
         let base = base_raw.trim();
         let lvl = effort_raw.trim();
+        let prov = Self::infer_provider_from_model(base);
+        // DeepSeek uses composer toggles (DeepThink R1 + Search), NEVER Thinking Effort levels!
+        if prov == "deepseek" {
+            let has_search = base.to_ascii_lowercase().contains("(search)");
+            let stripped = Self::strip_effort_tag(base)
+                .replace("(Search)", "")
+                .replace("(search)", "")
+                .trim()
+                .to_string();
+            let clean_ds = if stripped.is_empty() {
+                if base.to_ascii_lowercase().contains("r1") {
+                    "DeepSeek R1".to_string()
+                } else {
+                    "DeepSeek V3".to_string()
+                }
+            } else {
+                stripped
+            };
+            return if has_search {
+                format!("{clean_ds} (Search)")
+            } else {
+                clean_ds
+            };
+        }
         if Self::is_auto_tier_model(base) {
             return "Auto".to_string();
         }
         let tier = Self::resolve_semantic_tier(base);
-        if mode == GeminiSessionMode::Task {
+        if tier == "ultra" && prov == "gemini" {
+            let stripped = Self::strip_effort_tag(base);
+            return if stripped.eq_ignore_ascii_case("carbon") {
+                "Carbon".to_string()
+            } else if stripped.eq_ignore_ascii_case("4 carbon") {
+                "4 Carbon".to_string()
+            } else {
+                stripped
+            };
+        }
+        let lower_base = base.to_ascii_lowercase();
+        if prov == "claude" && lower_base.contains("haiku") {
+            return Self::strip_effort_tag(base);
+        }
+        if mode == GeminiSessionMode::Task && prov == "gemini" {
             return match tier {
                 "fast" => {
-                    if base.to_ascii_lowercase().contains("helium") {
+                    if lower_base.contains("helium") {
                         "Helium".to_string()
                     } else {
                         "4 Hydrogen".to_string()
                     }
                 }
                 "pro" => {
-                    if base.eq_ignore_ascii_case("neon") {
+                    if base.eq_ignore_ascii_case("neon") || lower_base.starts_with("neon ") {
                         "Neon".to_string()
                     } else {
                         "4 Neon".to_string()
                     }
                 }
-                _ => {
-                    if base.is_empty() {
-                        "4 Neon".to_string()
-                    } else {
-                        base.split('(').next().unwrap_or(base).trim().to_string()
-                    }
-                }
+                _ => Self::strip_effort_tag(base),
             };
         }
-        // If caller already passed a full string like "4 Neon (High)" or "Helium (High)", preserve it cleanly
-        if base.contains('(') && base.contains(')') {
+        // If caller already passed a valid effort string like "4 Neon (High)" or "Claude Sonnet 4 (High)", preserve it
+        if base.contains('(') && base.contains(')') && Self::model_supports_effort(base) {
             return base.to_string();
-        }
-        if tier == "ultra" {
-            return if base.eq_ignore_ascii_case("carbon") {
-                "Carbon".to_string()
-            } else if base.eq_ignore_ascii_case("4 carbon") {
-                "4 Carbon".to_string()
-            } else {
-                base.to_string()
-            };
         }
         if tier == "fast" {
             let clean = if base.eq_ignore_ascii_case("hydrogen") || base.eq_ignore_ascii_case("4 hydrogen") {
@@ -442,12 +515,7 @@ impl SystemConfig {
                 "4 Neon".to_string()
             };
         }
-        let lower_base = base.to_ascii_lowercase();
-        let is_claude_with_effort = (lower_base.contains("claude")
-            || lower_base.contains("sonnet")
-            || lower_base.contains("opus"))
-            && !lower_base.contains("haiku");
-        if is_claude_with_effort && !lvl.is_empty() {
+        if Self::model_supports_effort(base) && !lvl.is_empty() {
             return format!("{base} ({lvl})");
         }
         base.to_string()
@@ -682,10 +750,11 @@ impl ConfigManager {
             path: system_path.to_path_buf(),
             source: e,
         })?;
-        let system: SystemConfig = toml::from_str(&sys_str).map_err(|e| ConfigError::Toml {
+        let mut system: SystemConfig = toml::from_str(&sys_str).map_err(|e| ConfigError::Toml {
             path: system_path.to_path_buf(),
             source: e,
         })?;
+        system.sanitize_model_efforts();
 
         let slots_str = std::fs::read_to_string(slots_path).map_err(|e| ConfigError::Io {
             path: slots_path.to_path_buf(),

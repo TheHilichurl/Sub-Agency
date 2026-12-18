@@ -51,9 +51,8 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
   ],
   submitSelectors: [
     "button.send-button:not(.stop)",
-    'button[aria-label="Send message"]',
-    'button[aria-label="Send Message"]',
-    'button[aria-label="Gửi tin nhắn"]',
+    'button[aria-label="Send message" i]',
+    'button[aria-label="Gửi tin nhắn" i]',
     'button[aria-label*="Send" i]',
     'button[aria-label*="Gửi" i]',
     'button[aria-label*="Submit" i]',
@@ -66,18 +65,22 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     'button:has(mat-icon[data-mat-icon-name="arrow_upward"])',
     ".send-button-container button",
     "button[data-blindbox-submit]",
-    'button[data-testid="send-button"]',
+    '[data-testid="send-button"]',
+    '[role="button"][aria-label*="Send" i]',
+    '[role="button"][aria-label*="Gửi" i]',
     'button[type="submit"]',
   ],
   streamingSelectors: [
     "button.send-button.stop",
     'button[aria-label*="Stop response" i]',
     'button[aria-label*="Stop generating" i]',
+    'button[aria-label*="Stop" i]',
     'button[aria-label*="Dừng phản hồi" i]',
     'button[aria-label*="Ngừng tạo" i]',
+    '[role="button"][aria-label*="Stop" i]',
+    '[data-testid="stop-button"]',
     'mat-icon[fonticon="stop"]',
     '[data-blindbox-streaming="true"]',
-    'button[data-testid="stop-button"]',
   ],
   responseContainerSelectors: [
     "infinite-scroller.chat-history",
@@ -906,9 +909,38 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     return this.queryFirst<HTMLElement>(this.profile.inputSelector);
   }
 
+  private findComposerContainer(input: HTMLElement | null): HTMLElement | null {
+    if (!input) return null;
+    const direct =
+      input.closest<HTMLElement>(
+        ".input-area-container, input-container, .text-input-field, .input-area, fieldset, form, .ds-chat-input-box"
+      ) ?? null;
+    if (direct) return direct;
+    let cur: HTMLElement | null = input.parentElement;
+    for (let depth = 0; cur && depth < 6; depth++, cur = cur.parentElement) {
+      const tag = cur.tagName?.toUpperCase() ?? "";
+      if (tag === "BODY" || tag === "HTML" || tag === "MAIN" || tag === "HEADER" || tag === "NAV") {
+        break;
+      }
+      const btns = Array.from(cur.querySelectorAll<HTMLElement>('button, [role="button"]')).filter(
+        (b) => !b.closest("header, nav")
+      );
+      if (btns.length >= 1) {
+        return cur;
+      }
+    }
+    return null;
+  }
+
   public getSubmitButton(): HTMLButtonElement | null {
-    const isDisabled = (btn: HTMLButtonElement): boolean =>
-      Boolean(btn.disabled) || btn.getAttribute("aria-disabled") === "true";
+    const isDisabled = (btn: HTMLButtonElement): boolean => {
+      const cls = typeof btn.className === "string" ? btn.className : "";
+      return (
+        Boolean(btn.disabled) ||
+        btn.getAttribute("aria-disabled") === "true" ||
+        /(?:^|\s|--|_)disabled(?:\s|$|--)/i.test(cls)
+      );
+    };
     const hasLayout = (() => {
       try {
         const inp = this.getInputElement();
@@ -937,20 +969,19 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.getAttribute("mattooltip") ?? "") +
         " " +
+        (btn.getAttribute("data-testid") ?? "") +
+        " " +
         (btn.getAttribute("data-test-id") ?? "") +
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|screenshot|capture|connector|integration|style|preference|switch model|đổi mô hình|bard-mode-menu|model-selector|sonnet|opus|haiku|fable|effort|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|\br1\b|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
         meta + " " + extractCleanButtonText(btn).toLowerCase()
       );
     };
 
     const input = this.getInputElement();
-    const composerRoot =
-      input?.closest<HTMLElement>(
-        ".input-area-container, input-container, .text-input-field, .input-area, fieldset, form"
-      ) ?? null;
+    const composerRoot = this.findComposerContainer(input);
 
     // 1. Prefer configured submit selectors INSIDE the composer container first (never click sidebar/footer/Avatar buttons!)
     //    If a real Send button exists inside composerRoot but is currently disabled (e.g. ProcessFile still uploading),
@@ -981,36 +1012,38 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     }
 
     // 2. Smart Positional Fallback: locate the rightmost visible enabled action button inside/near the prompt box
-    //    (reliably finds Gemini 4 / DeepSeek round ↑ send buttons regardless of icon/aria-label changes!)
+    //    (reliably finds Gemini 4 / DeepSeek round ↑ `<div role="button">` / Claude icon send buttons regardless of label!)
     if (composerRoot) {
-      const btns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>('button, div[role="button"]')).filter(
-        (b) => !isExcludedAction(b) && isVisible(b) && !isDisabled(b)
+      const allBtns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>('button, [role="button"]')).filter(
+        (b) => !isExcludedAction(b) && isVisible(b)
       );
-      if (btns.length > 0) {
+      const enabledBtns = allBtns.filter((b) => !isDisabled(b));
+      const pool = enabledBtns.length > 0 ? enabledBtns : allBtns;
+      if (pool.length > 0) {
         if (hasLayout) {
-          btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-          return btns[0];
+          pool.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+          return pool[0];
         }
-        return btns[btns.length - 1];
+        return pool[pool.length - 1];
       }
     }
 
     // 3. Coordinate Proximity Fallback (real browser only): find rightmost visible enabled button near input bottom-right
     if (hasLayout && input) {
       const ir = input.getBoundingClientRect();
-      const nearby = Array.from(this.doc.querySelectorAll<HTMLButtonElement>("button")).filter(
+      const nearby = Array.from(this.doc.querySelectorAll<HTMLButtonElement>('button, [role="button"]')).filter(
         (b) => {
           if (isExcludedAction(b) || isDisabled(b) || !isVisible(b)) return false;
           const r = b.getBoundingClientRect();
           return (
-            r.width >= 24 &&
-            r.width <= 72 &&
-            r.height >= 24 &&
-            r.height <= 72 &&
+            r.width >= 20 &&
+            r.width <= 76 &&
+            r.height >= 20 &&
+            r.height <= 76 &&
             r.left >= ir.left &&
             r.right <= ir.right + 160 &&
             r.top >= ir.top - 40 &&
-            r.bottom <= ir.bottom + 140
+            r.bottom <= ir.bottom + 160
           );
         }
       );
@@ -1020,7 +1053,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
-    // 4. Final fallback: any matching button even if currently disabled (so injector can wait for Angular to enable it)
+    // 4. Final fallback: any matching button even if currently disabled (so injector can wait for Angular/React to enable it)
     return this.queryFirst<HTMLButtonElement>(this.profile.submitSelector);
   }
 
@@ -1063,6 +1096,35 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         }
       } catch {
         // ignore
+      }
+    }
+    const inp = this.getInputElement();
+    const inpEmpty = inp
+      ? (((inp as HTMLTextAreaElement).value ?? inp.textContent ?? "").trim().length === 0)
+      : false;
+    if (inpEmpty && inp) {
+      const box = this.findComposerContainer(inp);
+      if (box) {
+        for (const el of Array.from(box.querySelectorAll<HTMLElement>('button, [role="button"]'))) {
+          if (el.closest("header, nav")) continue;
+          if (hasLayout) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+          }
+          const meta = (
+            (el.getAttribute("aria-label") ?? "") +
+            " " +
+            (el.getAttribute("data-testid") ?? "") +
+            " " +
+            (el.className ?? "")
+          ).toLowerCase();
+          if (/\b(stop|dừng|ngừng|abort)\b/i.test(meta)) return true;
+          // DeepSeek renders an unlabeled square <rect> inside <div role="button"> while streaming
+          const svg = el.querySelector("svg");
+          if (svg && (el.textContent ?? "").trim() === "" && svg.querySelector("rect") && !svg.querySelector("circle")) {
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -1274,8 +1336,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       ".cdk-overlay-container .mat-mdc-menu-item",
       '.cdk-overlay-container [tabindex="0"]',
       ".cdk-overlay-container mat-list-item",
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="option"]',
       '[role="menu"] button',
       '[role="listbox"] [role="option"]',
+      '[data-radix-popper-content-wrapper] [role="menuitem"]',
+      '[data-radix-popper-content-wrapper] [role="option"]',
+      '[data-radix-popper-content-wrapper] button',
       "mat-bottom-sheet-container button",
       'mat-bottom-sheet-container [role="menuitem"]',
       '[role="dialog"] button',
@@ -1305,7 +1372,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   private isModelOrThinkingItem(text: string): boolean {
     const c = text.toLowerCase().replace(/\s+/g, " ").trim();
     if (!c) return false;
-    return /(auto|tự động|helium|hydrogen|neon|carbon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro)/i.test(
+    return /(auto|tự động|helium|hydrogen|neon|carbon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro|claude|sonnet|opus|haiku|fable|extended|effort|deepseek|deepthink|\br1\b|\bv3\b)/i.test(
       c
     );
   }
@@ -1786,7 +1853,12 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       let verifiedEffortClaude: string | null = null;
       if (picker) {
         const curName = extractCleanButtonText(picker).toLowerCase();
-        if (cleanBaseTarget && curName.includes(cleanBaseTarget)) {
+        const curCanon = extractCanonicalClaudeModelName(curName)?.title.toLowerCase() ?? curName;
+        const targetCanon = extractCanonicalClaudeModelName(cleanBaseTarget)?.title.toLowerCase() ?? cleanBaseTarget;
+        if (
+          (cleanBaseTarget && curName.includes(cleanBaseTarget)) ||
+          (targetCanon && curCanon === targetCanon)
+        ) {
           baseMatchedClaude = true;
         } else {
           const opts = await this.openPickerAndWaitForMenu(picker);
@@ -1794,8 +1866,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           let bestS = 0;
           for (const opt of opts) {
             const ot = extractCleanButtonText(opt).toLowerCase();
-            if (!ot) continue;
-            if (cleanBaseTarget && ot.includes(cleanBaseTarget)) {
+            if (!ot || isClaudeJunkEntry(ot)) continue;
+            const optCanon = extractCanonicalClaudeModelName(ot)?.title.toLowerCase() ?? "";
+            if (cleanBaseTarget && (ot.includes(cleanBaseTarget) || (targetCanon && optCanon === targetCanon))) {
               bestOpt = opt;
               bestS = 100;
               break;
@@ -1808,11 +1881,11 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           if (bestOpt && bestS > 0) {
             this.triggerUserClick(bestOpt);
             baseMatchedClaude = true;
-            await new Promise((r) => setTimeout(r, 140));
+            await new Promise((r) => setTimeout(r, 160));
           }
         }
       }
-      if (effort) {
+      if (effort && !cleanBaseTarget.includes("haiku")) {
         const ctrl = this.detectClaudeEffortControls();
         const canon = canonicalEffortLabel(effort);
         const btn = canon ? ctrl.buttonsByLabel.get(canon) : undefined;
@@ -2002,6 +2075,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       let bestOpt: HTMLElement | null = null;
       let bestScore = 0;
       let bestOptText = "";
+      let posMatchedName: string | null = null;
       for (const opt of options) {
         const txt = extractCleanButtonText(opt);
         const s = scoreBaseCandidate(txt);
@@ -2022,6 +2096,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
               bestOpt = opt;
               bestOptText = txt;
               bestScore = 88;
+              posMatchedName = posMatch.name.toLowerCase();
               diagParts.push(`pos_tier_match=${posMatch.name}`);
               break;
             }
@@ -2074,30 +2149,69 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           diag: diagParts.join(";").slice(0, 380),
         };
       }
-      bestOpt.click();
-      baseMatched = true;
-      diagParts.push(`base=true/${bestOptText.slice(0, 28)}`);
-      await new Promise((r) => setTimeout(r, 160));
+      const verifyActiveBase = (candidateName: string | null): boolean => {
+        if (!candidateName) return false;
+        const cLow = candidateName.toLowerCase();
+        if (posMatchedName && cLow.includes(posMatchedName)) {
+          return true;
+        }
+        if (targetTier !== "custom") {
+          return resolveSemanticTier(cLow) === targetTier;
+        }
+        return Boolean(cleanBaseTarget && cLow.includes(cleanBaseTarget));
+      };
 
-      // Post-click verification: detect if Gemini automatically forced a free/exhausted account back to Auto / Tự động
-      if (targetTier !== "auto") {
-        const postClickModel = this.getActiveModelName();
-        if (postClickModel && isAutoModelLabel(postClickModel)) {
-          diagParts.push(`downgraded_post_click=${postClickModel}`);
-          return {
-            ok: true,
-            active_model: "Auto",
-            verified_effort: null,
-            picker_found: true,
-            base_matched: false,
-            effort_matched: false,
-            downgraded_to_auto: true,
-            fallback_reason: "forced_to_auto_by_gemini",
-            discovered_models: discoveredModels,
-            diag: diagParts.join(";").slice(0, 380),
-          };
+      this.triggerUserClick(bestOpt);
+      diagParts.push(`baseClick=${bestOptText.slice(0, 28)}`);
+      let postClickModel: string | null = null;
+      const baseDeadline = Date.now() + 480;
+      while (Date.now() < baseDeadline) {
+        await new Promise((r) => setTimeout(r, 80));
+        postClickModel = this.getActiveModelName();
+        if (targetTier !== "auto" && postClickModel && isAutoModelLabel(postClickModel)) {
+          break;
+        }
+        if (verifyActiveBase(postClickModel)) {
+          break;
         }
       }
+
+      // Post-click verification: detect if Gemini automatically forced a free/exhausted account back to Auto / Tự động
+      if (targetTier !== "auto" && postClickModel && isAutoModelLabel(postClickModel)) {
+        diagParts.push(`downgraded_post_click=${postClickModel}`);
+        return {
+          ok: true,
+          active_model: "Auto",
+          verified_effort: null,
+          picker_found: true,
+          base_matched: false,
+          effort_matched: false,
+          downgraded_to_auto: true,
+          fallback_reason: "forced_to_auto_by_gemini",
+          discovered_models: discoveredModels,
+          diag: diagParts.join(";").slice(0, 380),
+        };
+      }
+
+      // If Angular Material menu swallowed click 1 (e.g. picker stayed on Neon when Helium was clicked), retry once
+      if (!verifyActiveBase(postClickModel)) {
+        const retryPicker = this.findModelPickerButton() ?? picker;
+        const retryOpts = await this.openPickerAndWaitForMenu(retryPicker);
+        const retryOpt =
+          retryOpts.find((o) => scoreBaseCandidate(extractCleanButtonText(o)) >= 90) ?? null;
+        if (retryOpt) {
+          this.triggerUserClick(retryOpt);
+          const dl2 = Date.now() + 420;
+          while (Date.now() < dl2) {
+            await new Promise((r) => setTimeout(r, 80));
+            postClickModel = this.getActiveModelName();
+            if (verifyActiveBase(postClickModel)) break;
+          }
+        }
+      }
+
+      baseMatched = verifyActiveBase(postClickModel);
+      diagParts.push(`base=${baseMatched}/${postClickModel ?? "null"}`);
     } else {
       diagParts.push("base=already");
     }
@@ -2113,7 +2227,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       const afterBaseText = (this.getActiveModelName() ?? current).toLowerCase();
       const afterBaseTier = resolveSemanticTier(afterBaseText);
       if (
-        (targetTier === "custom" || afterBaseTier === targetTier) &&
+        (baseMatched || targetTier === "custom" || afterBaseTier === targetTier) &&
         matchesEffortWord(afterBaseText, effort)
       ) {
         verifiedEffort = formatEffort(effort);

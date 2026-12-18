@@ -10,7 +10,7 @@ import { createNetTapHandle, waitForCompletion } from "./completionDetector";
 export { waitForCompletion } from "./completionDetector";
 export { injectAndSubmitPrompt } from "./injector";
 import { detectQuotaFromDocument } from "./quotaDetector";
-import { resolveSemanticTier } from "../shared/provider";
+import { detectProviderFromUrl, resolveSemanticTier } from "../shared/provider";
 import {
   DEFAULT_EXTERNAL_SELECTORS,
   DefaultDomAdapter,
@@ -253,7 +253,11 @@ export async function executeWorkerJob(
     if (requestedModel && reqLower !== "follow" && reqLower !== "global") {
       if (typeof adapter.selectModelDetailed === "function") {
         let mRes = await adapter.selectModelDetailed(requestedModel);
-        for (let retry = 0; retry < 2 && !mRes.ok && !mRes.downgraded_to_auto; retry++) {
+        for (
+          let retry = 0;
+          retry < 2 && (!mRes.ok || !mRes.base_matched) && !mRes.downgraded_to_auto;
+          retry++
+        ) {
           await new Promise((r) => setTimeout(r, 420));
           mRes = await adapter.selectModelDetailed(requestedModel);
         }
@@ -354,6 +358,7 @@ export async function executeWorkerJob(
   activeJobAbort = abortSignal;
 
   let outcome;
+  const activeTabProvider = detectProviderFromUrl(win.location?.href);
   try {
     outcome = await waitForCompletion(adapter, {
       jobId: cmd.job_id,
@@ -373,10 +378,11 @@ export async function executeWorkerJob(
           `Read the attached prompt file and respond now using job_id="${cmd.job_id}" nonce="${cmd.delimiter_nonce}".`,
           win
         ),
+      silentDropDetectMs: activeTabProvider === "gemini" ? undefined : 60_000,
       getDiag: () => describeSubmitBtn(adapter),
       abortSignal,
       win,
-      netTap,
+      netTap: activeTabProvider === "gemini" ? netTap : undefined,
       MutationObserverCtor: win.MutationObserver,
     });
   } finally {

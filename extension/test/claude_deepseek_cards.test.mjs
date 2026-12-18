@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
-import { DefaultDomAdapter, extractCatalogFromMenuItems } from "../dist/lib/domAdapter.mjs";
+import { DefaultDomAdapter, extractCatalogFromMenuItems, compileSelectorProfile } from "../dist/lib/domAdapter.mjs";
+import { injectAndSubmitPrompt } from "../dist/lib/contentPipeline.mjs";
+import { readFileSync } from "node:fs";
 
 test("v3.2.0 Claude menu sanitizer strips promo/upsell/submenu junk and extracts clean models", () => {
   const dom = new JSDOM(
@@ -57,4 +59,139 @@ test("v3.2.0 DeepSeek toggles both DeepThink (R1) and Web Search buttons", async
   assert.equal(dt.getAttribute("aria-pressed"), "true");
   assert.equal(srch.getAttribute("aria-pressed"), "true");
   assert.equal(res.verified_effort, "Search");
+});
+
+test("v3.3.0 DeepSeek React textarea valueTracker injection, SVG div[role=button] submit & ds-markdown extraction", async () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <main>
+        <div class="ds-markdown"><p>OK_DEEPSEEK</p></div>
+        <div class="ds-wrapper">
+          <textarea placeholder="Message DeepSeek"></textarea>
+          <div class="ds-actions">
+            <div id="dt" role="button">DeepThink</div>
+            <div id="srch" role="button">Search</div>
+            <div id="send" role="button" aria-disabled="true"><svg><path d="M12 4L4 12"/></svg></div>
+          </div>
+        </div>
+      </main>
+    </body></html>`,
+    { url: "https://chat.deepseek.com/" }
+  );
+  const doc = dom.window.document;
+  const ta = doc.querySelector("textarea");
+  const sendBtn = doc.getElementById("send");
+  let trackerCleared = false;
+  ta._valueTracker = {
+    setValue(v) {
+      if (v === "") trackerCleared = true;
+    },
+  };
+  let reactStateValue = "";
+  ta.addEventListener("input", () => {
+    reactStateValue = ta.value;
+    if (trackerCleared && reactStateValue.trim().length > 0) {
+      sendBtn.setAttribute("aria-disabled", "false");
+    }
+  });
+  let submittedText = "";
+  sendBtn.addEventListener("click", () => {
+    if (sendBtn.getAttribute("aria-disabled") === "true") return;
+    submittedText = reactStateValue;
+    ta.value = "";
+  });
+
+  const cfg = JSON.parse(readFileSync(new URL("../selectors.json", import.meta.url), "utf8"));
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(cfg));
+  await injectAndSubmitPrompt(adapter, "Hello DeepSeek!", dom.window);
+  assert.equal(trackerCleared, true);
+  assert.equal(submittedText, "Hello DeepSeek!");
+  assert.match(adapter.getLatestResponseText(), /OK_DEEPSEEK/);
+});
+
+test("v3.3.0 Claude ProseMirror injection, Send button discrimination & response extraction", async () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <main>
+        <div data-testid="assistant-message" class="font-claude-response"><p>OK_CLAUDE</p></div>
+        <fieldset>
+          <div class="ProseMirror is-empty" contenteditable="true" data-testid="chat-input"><p><br></p></div>
+          <button type="button" aria-label="Attach files">+</button>
+          <button id="claude-send" type="button" aria-label="Send message" disabled>Send</button>
+        </fieldset>
+      </main>
+    </body></html>`,
+    { url: "https://claude.ai/new" }
+  );
+  const doc = dom.window.document;
+  const editor = doc.querySelector(".ProseMirror");
+  const sendBtn = doc.getElementById("claude-send");
+  let clickedSend = false;
+  editor.addEventListener("input", () => {
+    if ((editor.textContent || "").trim().length > 0) {
+      sendBtn.disabled = false;
+    }
+  });
+  sendBtn.addEventListener("click", () => {
+    clickedSend = true;
+    editor.innerHTML = "<p><br></p>";
+  });
+
+  const cfg = JSON.parse(readFileSync(new URL("../selectors.json", import.meta.url), "utf8"));
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(cfg));
+  await injectAndSubmitPrompt(adapter, "Line 1\nLine 2", dom.window);
+  assert.equal(clickedSend, true);
+  assert.match(adapter.getLatestResponseText(), /OK_CLAUDE/);
+});
+
+test("v3.3.0 Gemini switches cleanly from Neon to Helium (High) and verifies base_matched", async () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <div class="input-area-container">
+        <rich-textarea><div class="ql-editor" contenteditable="true"></div></rich-textarea>
+        <button id="picker" data-test-id="bard-mode-menu-button">Neon Medium</button>
+      </div>
+      <div class="cdk-overlay-container"></div>
+    </body></html>`,
+    { url: "https://gemini.google.com/app" }
+  );
+  const doc = dom.window.document;
+  const picker = doc.getElementById("picker");
+  const overlay = doc.querySelector(".cdk-overlay-container");
+  let curBase = "Neon";
+  let curEff = "Medium";
+  const mountMenu = () => {
+    overlay.innerHTML = `
+      <div role="menu">
+        <button role="menuitemradio" aria-checked="${curBase === "Auto"}"><span>Auto</span><span>Adapts to your needs</span></button>
+        <button id="opt-fast" role="menuitemradio" aria-checked="${curBase === "Helium"}"><span>Helium</span><span>Everyday help</span></button>
+        <button id="opt-pro" role="menuitemradio" aria-checked="${curBase === "Neon"}"><span>Neon</span><span>Deeper analysis</span></button>
+        <button id="opt-think" role="menuitem" aria-haspopup="menu"><span>Thinking level</span><span>${curEff}</span></button>
+        <button id="eff-low" role="menuitemradio" aria-checked="${curEff === "Low"}"><span>Low</span></button>
+        <button id="eff-med" role="menuitemradio" aria-checked="${curEff === "Medium"}"><span>Medium</span></button>
+        <button id="eff-high" role="menuitemradio" aria-checked="${curEff === "High"}"><span>High</span></button>
+      </div>
+    `;
+    doc.getElementById("opt-fast").onclick = () => {
+      curBase = "Helium";
+      picker.textContent = `${curBase} ${curEff}`;
+    };
+    doc.getElementById("opt-pro").onclick = () => {
+      curBase = "Neon";
+      picker.textContent = `${curBase} ${curEff}`;
+    };
+    doc.getElementById("eff-high").onclick = () => {
+      curEff = "High";
+      picker.textContent = `${curBase} ${curEff}`;
+      overlay.innerHTML = "";
+    };
+  };
+  picker.onclick = mountMenu;
+
+  const adapter = new DefaultDomAdapter(doc);
+  const res = await adapter.selectModelDetailed("Helium (High)");
+  assert.equal(res.ok, true);
+  assert.equal(res.base_matched, true);
+  assert.equal(res.effort_matched, true);
+  assert.equal(res.active_model, "Helium High");
 });

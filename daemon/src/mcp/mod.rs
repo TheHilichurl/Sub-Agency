@@ -244,7 +244,7 @@ struct SpawnAgentSpec {
     session_key: Option<String>,
     #[serde(default)]
     is_orchestrator: bool,
-    #[serde(default)]
+    #[serde(default, alias = "model_override")]
     model: Option<String>,
     #[serde(default)]
     provider: Option<String>,

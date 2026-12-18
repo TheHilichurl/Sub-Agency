@@ -385,6 +385,35 @@ postedMessages.length = 0;
 window.document.querySelector('#historyDrawer .hist-item button[title="Delete conversation"]').click();
 assert.ok(postedMessages.some((m) => m.type === "deleteHistoryItem" && m.sessionKey === "s1"), "Clicking delete must emit deleteHistoryItem");
 
+// Test L (v3.3.0): Explicit per-turn model & provider sent in sendPrompt; Helium NEVER hijacked by Neon & DeepSeek Search stays effort-free
+sendMsg({ type: "assistantResult", markdown: "done", elapsedSec: 1, completed: [], failed: [] });
+Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab")).find((t) => t.textContent.includes("Gemini")).click();
+window.document.querySelector('#popDynamicModels [data-model="Helium"]').click();
+postedMessages.length = 0;
+const promptBox = window.document.getElementById("prompt");
+const sendActionBtn = window.document.getElementById("actionBtn");
+promptBox.value = "test helium explicit turn";
+promptBox.dispatchEvent(new window.Event("input", { bubbles: true }));
+sendActionBtn.click();
+const heliumPromptMsg = postedMessages.find((m) => m.type === "sendPrompt");
+assert.ok(
+  heliumPromptMsg && heliumPromptMsg.mode === "single" && heliumPromptMsg.model === "Helium (High)" && heliumPromptMsg.provider === "gemini",
+  `Expected explicit Helium (High) gemini turn, got: ${JSON.stringify(heliumPromptMsg)}`
+);
+
+Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab")).find((t) => t.textContent.includes("DeepSeek")).click();
+window.document.querySelector('#popDynamicModels [data-model="DeepSeek R1"]').click();
+window.document.getElementById("dsSearchPill").click();
+postedMessages.length = 0;
+promptBox.value = "test deepseek search turn";
+promptBox.dispatchEvent(new window.Event("input", { bubbles: true }));
+sendActionBtn.click();
+const dsPromptMsg = postedMessages.find((m) => m.type === "sendPrompt");
+assert.ok(
+  dsPromptMsg && dsPromptMsg.mode === "single" && dsPromptMsg.model === "DeepSeek R1 (Search)" && dsPromptMsg.provider === "deepseek",
+  `Expected explicit DeepSeek R1 (Search) without effort, got: ${JSON.stringify(dsPromptMsg)}`
+);
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 11/11 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 13/13 assertions OK, 0 runtime errors)`);
 process.exit(0);

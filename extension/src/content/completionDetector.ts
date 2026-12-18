@@ -141,7 +141,7 @@ export async function waitForCompletion(
       const doc = adapter.getResponseContainer()?.ownerDocument;
       if (!doc) return "";
       const nodes = doc.querySelectorAll(
-        'model-thoughts, .thought-content, [data-test-id="thought-content"], .thoughts-content'
+        'model-thoughts, .thought-content, [data-test-id="thought-content"], .thoughts-content, .ds-think-content, [class*="thinking-content" i]'
       );
       if (!nodes || nodes.length === 0) return "";
       const last = nodes[nodes.length - 1] as HTMLElement;

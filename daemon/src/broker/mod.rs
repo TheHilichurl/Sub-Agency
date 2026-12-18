@@ -2314,29 +2314,42 @@ impl Broker {
                 updated_model = true;
             }
             if explicit_effort.is_none() {
-                let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
-                if let Some(saved_eff) = sys.model_efforts.get(&mkey).cloned() {
-                    if !saved_eff.trim().is_empty() {
-                        sys.thinking_level = saved_eff;
+                if crate::config::SystemConfig::model_supports_effort(&sys.selected_model) {
+                    let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
+                    if let Some(saved_eff) = sys.model_efforts.get(&mkey).cloned() {
+                        if !saved_eff.trim().is_empty() {
+                            sys.thinking_level = saved_eff;
+                        }
                     }
+                } else {
+                    sys.selected_model = crate::config::SystemConfig::format_model_with_effort(
+                        &sys.selected_model,
+                        "",
+                        sys.gemini_session_mode,
+                    );
                 }
             }
         }
         if let Some(t) = explicit_effort {
-            sys.thinking_level = t.clone();
-            let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
-            if !mkey.is_empty() && mkey != "gemini:auto" && mkey != "gemini:ultra" {
-                sys.model_efforts.insert(mkey, t);
+            if crate::config::SystemConfig::model_supports_effort(&sys.selected_model) {
+                sys.thinking_level = t.clone();
+                let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
+                if !mkey.is_empty() {
+                    sys.model_efforts.insert(mkey, t);
+                }
             }
             updated_model = true;
         } else if updated_model && !sys.selected_model.trim().is_empty() && !sys.thinking_level.trim().is_empty() {
-            let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
-            if !mkey.is_empty() && mkey != "gemini:auto" && mkey != "gemini:ultra" {
-                sys.model_efforts
-                    .entry(mkey)
-                    .or_insert_with(|| sys.thinking_level.clone());
+            if crate::config::SystemConfig::model_supports_effort(&sys.selected_model) {
+                let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
+                if !mkey.is_empty() {
+                    sys.model_efforts
+                        .entry(mkey)
+                        .or_insert_with(|| sys.thinking_level.clone());
+                }
             }
         }
+        sys.sanitize_model_efforts();
         if let Some(gm) = gemini_mode.as_deref().map(str::trim) {
             if gm.eq_ignore_ascii_case("task") {
                 sys.gemini_session_mode = crate::config::GeminiSessionMode::Task;
@@ -2784,9 +2797,16 @@ impl Broker {
                         let mut eff_model = if let Some(m) = manual_override.clone() {
                             m
                         } else if let Some(ref ov) = meta.model_override {
+                            let default_eff = if meta.is_orchestrator {
+                                cfg.system.orchestrator_effort.as_str()
+                            } else if meta.session_key.is_some() {
+                                cfg.system.thinking_level.as_str()
+                            } else {
+                                cfg.system.worker_effort.as_str()
+                            };
                             crate::config::SystemConfig::format_model_with_effort(
                                 ov,
-                                &cfg.system.worker_effort,
+                                default_eff,
                                 cfg.system.gemini_session_mode,
                             )
                         } else if meta.is_orchestrator {
@@ -7493,8 +7513,12 @@ fn cap_subworker_model(
             sys_cfg.gemini_session_mode,
         ));
     }
-    // Preserve custom / future multi-provider model names (e.g. Claude Sonnet 4, DeepSeek R1) cleanly!
-    Some(raw.to_string())
+    // Preserve custom / multi-provider model names while strictly respecting per-provider effort rules
+    Some(crate::config::SystemConfig::format_model_with_effort(
+        raw,
+        &sys_cfg.worker_effort,
+        sys_cfg.gemini_session_mode,
+    ))
 }
 
 /// C5 (Optional): Checks whether a reported quota reset timestamp/duration has elapsed since `updated_at`.

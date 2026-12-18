@@ -5,14 +5,17 @@
     "rich-textarea div.ql-editor[contenteditable=\"true\"]",
     "div.ql-editor[role=\"textbox\"]",
     "rich-textarea textarea",
+    "div.ProseMirror[contenteditable=\"true\"][data-testid=\"chat-input\"]",
+    "div.ProseMirror[contenteditable=\"true\"]",
+    "textarea[placeholder*=\"DeepSeek\" i]",
     "div[contenteditable=\"true\"][role=\"textbox\"]",
     "textarea[data-blindbox-input]",
     "textarea"
   ],
   "submitSelectors": [
     "button.send-button:not(.stop)",
-    "button[aria-label=\"Send message\"]",
-    "button[aria-label=\"Gửi tin nhắn\"]",
+    "button[aria-label=\"Send message\" i]",
+    "button[aria-label=\"Gửi tin nhắn\" i]",
     "button[aria-label*=\"Send\" i]",
     "button[aria-label*=\"Gửi\" i]",
     "button[aria-label*=\"Submit\" i]",
@@ -25,18 +28,22 @@
     "button:has(mat-icon[data-mat-icon-name=\"arrow_upward\"])",
     ".send-button-container button",
     "button[data-blindbox-submit]",
-    "button[data-testid=\"send-button\"]",
+    "[data-testid=\"send-button\"]",
+    "[role=\"button\"][aria-label*=\"Send\" i]",
+    "[role=\"button\"][aria-label*=\"Gửi\" i]",
     "button[type=\"submit\"]"
   ],
   "streamingSelectors": [
     "button.send-button.stop",
     "button[aria-label*=\"Stop response\" i]",
     "button[aria-label*=\"Stop generating\" i]",
+    "button[aria-label*=\"Stop\" i]",
     "button[aria-label*=\"Dừng phản hồi\" i]",
     "button[aria-label*=\"Ngừng tạo\" i]",
+    "[role=\"button\"][aria-label*=\"Stop\" i]",
+    "[data-testid=\"stop-button\"]",
     "mat-icon[fonticon=\"stop\"]",
-    "[data-blindbox-streaming=\"true\"]",
-    "button[data-testid=\"stop-button\"]"
+    "[data-blindbox-streaming=\"true\"]"
   ],
   "responseContainerSelectors": [
     "infinite-scroller.chat-history",
@@ -48,6 +55,10 @@
     "model-response message-content",
     "model-response .model-response-text",
     "message-content .markdown",
+    "[data-testid=\"assistant-message\"]",
+    ".font-claude-response",
+    ".font-claude-message",
+    ".ds-markdown",
     "[data-blindbox-message=\"assistant\"]",
     "[data-message-author-role=\"assistant\"]",
     ".assistant-message"
@@ -113,6 +124,9 @@
   "modelPickerSelectors": [
     "button[data-test-id=\"bard-mode-menu-button\"]",
     "bard-mode-switcher button",
+    "button[data-testid=\"model-selector-dropdown\"]",
+    "button[data-testid*=\"model-selector\" i]",
+    "[data-testid*=\"model-selector\" i] button",
     "button[aria-haspopup=\"menu\"][aria-label*=\"model\" i]",
     "[data-blindbox-model-picker]"
   ],
@@ -121,6 +135,8 @@
     "[role=\"menuitemradio\"]",
     "[role=\"option\"]",
     ".mat-mdc-menu-item",
+    "[data-radix-popper-content-wrapper] button",
+    "[data-radix-popper-content-wrapper] [role=\"menuitem\"]",
     "[data-blindbox-model-option]"
   ]
 }
