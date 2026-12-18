@@ -348,3 +348,100 @@ test("ZeroDomClient v1.1.2 uses daemon-shared modelHeaderHint on Turn 1 without 
   assert.equal(res.artifact, "Fast Turn 1!");
   assert.equal(capturedModelHdr, "[1,null,null,null,\"hydrogen_high_shared_token\"]");
 });
+
+test("ZeroDomClient v1.4.0 supports Same-Model Adaptive Effort (High -> Low) without cross-family switch or DOM fallback", async () => {
+  const capturedHdrs = [];
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_ADAPT","cfb2h":"bl_adapt","FdrFJe":"66"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    capturedHdrs.push(init?.headers?.["x-goog-ext-525001261-jspb"] ?? null);
+    const inner = JSON.stringify([
+      null,
+      ["c_adapt", "r_adapt"],
+      null,
+      null,
+      [["rc_adapt", ['<blindbox_out job_id="job_adapt" nonce="bbx_a1">Adaptive OK</blindbox_out><blindbox_summary nonce="bbx_a1">- ok</blindbox_summary>']]],
+    ]);
+    return new Response(")]}'\n\n140\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n", { status: 200 });
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  // Seed both 4_neon_high AND 4_neon_low (same model family)
+  await zc.recordLearnedModelHeader("4 Neon (High)", "[1,null,null,null,\"neon_high_hdr\"]", undefined);
+  await zc.recordLearnedModelHeader("4 Neon (Low)", "[1,null,null,null,\"neon_low_hdr\"]", undefined);
+
+  // 1. Normal High turn stays on neon_high_hdr
+  const rHigh = await zc.executePrompt({
+    jobId: "job_adapt",
+    promptText: "Write code",
+    delimiterNonce: "bbx_a1",
+    requestedModel: "4 Neon (High)",
+    preferLowEffort: false,
+  });
+  assert.equal(rHigh.ok, true);
+  assert.equal(capturedHdrs[0], "[1,null,null,null,\"neon_high_hdr\"]");
+
+  // 2. Mechanical/verify turn with preferLowEffort=true steps down to neon_low_hdr (same family!)
+  const rLow = await zc.executePrompt({
+    jobId: "job_adapt",
+    promptText: "Summarize syntax check PASS",
+    delimiterNonce: "bbx_a1",
+    requestedModel: "4 Neon (High)",
+    preferLowEffort: true,
+    conversationCtx: rHigh.conversationCtx,
+  });
+  assert.equal(rLow.ok, true);
+  assert.equal(capturedHdrs[1], "[1,null,null,null,\"neon_low_hdr\"]");
+
+  // 3. If 4_hydrogen_low is NOT learned yet, 4_hydrogen_high with preferLowEffort=true MUST stay on 4_hydrogen_high (never cross to Neon or fallback to DOM!)
+  await zc.recordLearnedModelHeader("4 Hydrogen (High)", "[1,null,null,null,\"hydro_high_hdr\"]", undefined);
+  const rHydro = await zc.executePrompt({
+    jobId: "job_adapt",
+    promptText: "Check status",
+    delimiterNonce: "bbx_a1",
+    requestedModel: "4 Hydrogen (High)",
+    preferLowEffort: true,
+  });
+  assert.equal(rHydro.ok, true);
+  assert.equal(capturedHdrs[2], "[1,null,null,null,\"hydro_high_hdr\"]");
+});
+
+test("ZeroDomClient v1.4.0 Zero-Quota [cid] Reload Recovery fetches completed response from GET /app/<cid> on stream drop", async () => {
+  let cidReloadCalls = 0;
+  const fakeFetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_CID","cfb2h":"bl_cid","FdrFJe":"44"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    if (u.includes("/app/9f8e7d6c5b")) {
+      cidReloadCalls += 1;
+      const escaped = JSON.stringify(
+        '<blindbox_out job_id="job_cid" nonce="bbx_c1">Recovered at zero quota!</blindbox_out><blindbox_summary nonce="bbx_c1">- zero-quota cid reload</blindbox_summary>'
+      );
+      return new Response(`<html><script>AF_initDataCallback({data:[${escaped}]});</script></html>`, { status: 200 });
+    }
+    // Simulate a stalled/empty StreamGenerate response that returned cid in metadata frame but no text body
+    const metaOnlyInner = JSON.stringify([null, ["c_9f8e7d6c5b", "r_meta"], null, null, null]);
+    return new Response(
+      ")]}'\n\n120\n" + JSON.stringify([["wrb.fr", null, metaOnlyInner, null, null, null, "generic"]]) + "\n",
+      { status: 200 }
+    );
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  const res = await zc.executePrompt({
+    jobId: "job_cid",
+    promptText: "Long thinking task",
+    delimiterNonce: "bbx_c1",
+    requestedModel: "Auto",
+  });
+  assert.equal(cidReloadCalls, 1, "must invoke GET /app/<cid> zero-quota reload recovery once!");
+  assert.equal(res.ok, true, `expected cid recovery to succeed, got: ${JSON.stringify(res)}`);
+  assert.equal(res.artifact, "Recovered at zero quota!");
+  assert.equal(res.summary, "- zero-quota cid reload");
+});

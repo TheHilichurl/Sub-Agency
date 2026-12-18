@@ -154,6 +154,8 @@ pub enum DaemonToExtMessage {
         turn_index: u32,
         #[serde(default)]
         context_payloads: Vec<ContextFilePayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive_low_effort: Option<bool>,
     },
     #[serde(rename = "DISPATCH_JOB_CHUNK")]
     DispatchJobChunk {

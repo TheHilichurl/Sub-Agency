@@ -53,6 +53,7 @@ export interface ZeroDomPromptParams {
   delimiterNonce: string;
   requestedModel?: string | null;
   forceRefreshTokens?: boolean;
+  preferLowEffort?: boolean;
   modelHeaderHint?: string | null;
   modelEndpointHint?: string | null;
   timeoutMs?: number;
@@ -332,10 +333,120 @@ export class ZeroDomClient implements ProviderAdapter {
     }
   }
 
+  public getConversationCid(jobId: string): string | null {
+    const ctx = this.activeConversations.get(jobId) ?? this.lastConversationCtx;
+    const cid = ctx?.[0];
+    return typeof cid === "string" && cid.trim().length > 2 ? cid.trim() : null;
+  }
+
+  /**
+   * v1.4.0 Zero-Quota `[cid]` Conversation Reload Recovery:
+   * When Gemini Web stalls/drops the SSE stream after already generating the answer server-side,
+   * reloading `https://gemini.google.com/app/<cid>` via GET costs ZERO quota and immediately
+   * recovers the completed `<blindbox_*>` response!
+   */
+  public async recoverCompletedResponseFromCid(
+    jobId: string,
+    delimiterNonce: string
+  ): Promise<ZeroDomResult | null> {
+    const rawCid = this.getConversationCid(jobId);
+    if (!rawCid) return null;
+    const slug = rawCid.replace(/^c_/, "");
+    if (!slug || slug.length < 4) return null;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      if (!ctrl.signal.aborted) ctrl.abort("CID_RELOAD_TIMEOUT");
+    }, 15_000);
+    try {
+      const resp = await this.fetchImpl(`https://gemini.google.com/app/${encodeURIComponent(slug)}`, {
+        method: "GET",
+        credentials: "include",
+        redirect: "follow",
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || (resp.url && resp.url.includes("accounts.google.com"))) {
+        return null;
+      }
+      const html = await resp.text();
+      // Refresh session tokens opportunistically from the same zero-quota GET!
+      const parsedTok = extractSessionTokensFromHtml(html);
+      if (parsedTok) this.tokens = parsedTok;
+
+      // Unescape JSON-encoded angle brackets & quotes embedded inside Gemini SSR payload
+      const normalizedHtml = html
+        .replace(/\\u003c/gi, "<")
+        .replace(/\\u003e/gi, ">")
+        .replace(/\\u0026/gi, "&")
+        .replace(/\\"/g, '"')
+        .replace(/\\n/g, "\n");
+
+      const nonceIdx = normalizedHtml.lastIndexOf(delimiterNonce);
+      if (nonceIdx === -1) return null;
+      const winStart = Math.max(0, nonceIdx - 2500);
+      const winEnd = Math.min(normalizedHtml.length, nonceIdx + 120_000);
+      const snippet = normalizedHtml.slice(winStart, winEnd);
+
+      const strict = parseWorkerResponse(snippet, jobId, delimiterNonce, false);
+      const parsed =
+        strict.kind !== "incomplete"
+          ? strict
+          : parseWorkerResponse(snippet, jobId, delimiterNonce, true);
+
+      if (parsed.kind === "request") {
+        const checksum = await computeSha256Hex(parsed.requestXml);
+        return {
+          ok: true,
+          artifact: parsed.requestXml,
+          summary: "- Recovered tool request via zero-quota conversation reload",
+          checksum_sha256: checksum,
+          result_kind: "request",
+          conversationCtx: this.activeConversations.get(jobId) ?? this.lastConversationCtx,
+        };
+      }
+      if (parsed.kind === "ops") {
+        const checksum = await computeSha256Hex(parsed.opsXml);
+        return {
+          ok: true,
+          artifact: parsed.opsXml,
+          summary: parsed.summary || "- Recovered edits via zero-quota conversation reload",
+          checksum_sha256: checksum,
+          result_kind: "ops",
+          conversationCtx: this.activeConversations.get(jobId) ?? this.lastConversationCtx,
+        };
+      }
+      if (parsed.kind === "success") {
+        const checksum = await computeSha256Hex(parsed.artifact);
+        return {
+          ok: true,
+          artifact: parsed.artifact,
+          summary: parsed.summary || "- Recovered answer via zero-quota conversation reload",
+          checksum_sha256: checksum,
+          result_kind: "artifact",
+          conversationCtx: this.activeConversations.get(jobId) ?? this.lastConversationCtx,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   public async executePrompt(params: ZeroDomPromptParams): Promise<ZeroDomResult> {
     await this.ensureLoadedHeaders();
     const effectiveModel = params.requestedModel ?? this.lastRequestedModel;
-    const modelKey = normalizeModelKey(effectiveModel);
+    let modelKey = normalizeModelKey(effectiveModel);
+    // v1.4.0 Per-Turn Same-Model Adaptive Effort: if preferLowEffort is set AND the same model family's
+    // `_low` header is ALREADY learned locally, switch at 0ms cost (NEVER crosses Neon <-> Hydrogen and
+    // NEVER triggers a DOM tab fallback if `_low` isn't learned yet!).
+    if (params.preferLowEffort && (modelKey.endsWith("_high") || modelKey.endsWith("_medium"))) {
+      const sameFamilyLow = modelKey.replace(/_(?:high|medium)$/, "_low");
+      if (this.learnedHeaders.has(sameFamilyLow)) {
+        modelKey = sameFamilyLow;
+      }
+    }
     if (
       modelKey !== "default" &&
       modelKey !== "auto" &&
@@ -633,6 +744,21 @@ export class ZeroDomClient implements ProviderAdapter {
             detail: "Zero-DOM stream cancelled by user/recycle",
           };
         }
+        // v1.4.0 Zero-Quota [cid] Reload Recovery before falling back!
+        if (st.conversationCtx) {
+          this.activeConversations.set(params.jobId, st.conversationCtx);
+          this.lastConversationCtx = st.conversationCtx;
+        }
+        if (this.getConversationCid(params.jobId)) {
+          params.onStatus?.("⚡ Stream stalled — reloading conversation (0 quota)…");
+          const recovered = await this.recoverCompletedResponseFromCid(
+            params.jobId,
+            params.delimiterNonce
+          );
+          if (recovered && recovered.ok) {
+            return recovered;
+          }
+        }
         return {
           ok: false,
           fallbackToTab: true,
@@ -652,6 +778,20 @@ export class ZeroDomClient implements ProviderAdapter {
 
       const rawText = st.bestText.trim();
       if (!rawText) {
+        if (st.conversationCtx) {
+          this.activeConversations.set(params.jobId, st.conversationCtx);
+          this.lastConversationCtx = st.conversationCtx;
+        }
+        if (this.getConversationCid(params.jobId)) {
+          params.onStatus?.("⚡ Checking conversation [cid] for finished answer (0 quota)…");
+          const recovered = await this.recoverCompletedResponseFromCid(
+            params.jobId,
+            params.delimiterNonce
+          );
+          if (recovered && recovered.ok) {
+            return recovered;
+          }
+        }
         return {
           ok: false,
           fallbackToTab: true,

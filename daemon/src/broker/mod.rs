@@ -138,6 +138,7 @@ pub trait WorkerTransport: Send + Sync {
         delimiter_nonce: &'a str,
         turn_index: u32,
         _attachments: &'a [(String, PathBuf)],
+        _adaptive_low_effort: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
         self.send_followup_prompt(slot_id, job_id, prompt_text, delimiter_nonce, turn_index)
     }
@@ -1067,6 +1068,11 @@ impl Broker {
             if !playbook_block.is_empty() {
                 prefix_blocks.push_str(&playbook_block);
             }
+            // v1.4.0 Read-Only Natural Predictive Pre-Fetch (LSP red errors / git diff stat)
+            let prefetch_block = crud::build_predictive_prefetch_context(&canon_ws, &task.instruction);
+            if !prefetch_block.is_empty() {
+                prefix_blocks.push_str(&prefetch_block);
+            }
             // Track large data files (> 200 KB JSON/CSV) for v1.2.0 Completion Audit
             let large_data_files: Vec<String> = raw_target_files
                 .read_only
@@ -1491,9 +1497,11 @@ impl Broker {
                                 slot.active_job_id = None;
                                 slot.active_role_label = None;
                                 slot.active_job_started_at = None;
+                                // Keep slot in Recycling until RECYCLE_TAB is enqueued into Native Messaging FIFO
+                                // so a concurrent dispatch can NEVER steal the slot before RECYCLE_TAB is sent
+                                // and get silently aborted by the stale RECYCLE_TAB!
                                 if slot.state == SlotState::Busy {
-                                    slot.state = SlotState::Idle;
-                                    slot.idle_since = Some(Utc::now());
+                                    slot.state = SlotState::Recycling;
                                 }
                                 // Gently deprioritize the just-aborted Google account so an immediate
                                 // Direct Interrupt routes to another fresh account while Google winds down.
@@ -1515,14 +1523,24 @@ impl Broker {
             }
         }
 
-        // Send RECYCLE_TAB BEFORE schedule_ready_jobs() so Native Messaging FIFO guarantees
-        // the Chrome worker immediately aborts its active Zero-DOM fetch / DOM stream
-        // strictly before any newly scheduled DISPATCH_JOB arrives on the same slot!
+        // Send RECYCLE_TAB BEFORE transitioning slots back to Idle / calling schedule_ready_jobs()
+        // so Native Messaging FIFO strictly orders RECYCLE_TAB before any subsequent DISPATCH_JOB!
         for sid in &slots_to_abort {
             let _ = self
                 .transport
                 .send_recycle_tab(sid, RecycleMode::NewChat)
                 .await;
+        }
+        if !slots_to_abort.is_empty() {
+            let mut state = self.state.lock().await;
+            for sid in &slots_to_abort {
+                if let Some(slot) = state.slots.get_mut(sid) {
+                    if slot.state == SlotState::Recycling && slot.active_job_id.is_none() {
+                        slot.state = SlotState::Idle;
+                        slot.idle_since = Some(Utc::now());
+                    }
+                }
+            }
         }
 
         self.locks.release_jobs(&all_ids_to_cancel)?;
@@ -2804,6 +2822,7 @@ impl Broker {
                 || artifact_str.contains("<process_list")
                 || artifact_str.contains("<read_playbooks")
                 || artifact_str.contains("<save_playbook")
+                || artifact_str.contains("<tool_help")
             {
                 "request"
             } else if artifact_str.contains("<file_write path=")
@@ -3263,8 +3282,23 @@ impl Broker {
                                 for (wname, wrole, read_files, write_files, verify_cmd, req_model, task) in spawn_reqs {
                                     let (norm_role, scoped_writes, role_banner) =
                                         enforce_subworker_role_permissions(wrole.as_deref(), write_files);
-                                    let capped_model =
+                                    let mut capped_model =
                                         cap_subworker_model(req_model.as_deref(), &sys_cfg);
+                                    // v1.4.0 Role-Aware Adaptive Effort for Orchestrator/Sub-Agent Workers:
+                                    // When Smart Effort is ON and no explicit model was pinned, read-only
+                                    // `researcher` / `reviewer` sub-workers run at (Low) on the SAME worker
+                                    // model family for fast parallel discovery, while `coder` keeps full effort!
+                                    if sys_cfg.smart_effort_routing
+                                        && capped_model.is_none()
+                                        && matches!(norm_role.as_str(), "researcher" | "reviewer")
+                                    {
+                                        let low_wm = default_wm
+                                            .replace("(High)", "(Low)")
+                                            .replace("(Medium)", "(Low)");
+                                        if low_wm != default_wm {
+                                            capped_model = Some(low_wm);
+                                        }
+                                    }
                                     let display_m = capped_model
                                         .clone()
                                         .unwrap_or_else(|| default_wm.clone());
@@ -3560,6 +3594,38 @@ impl Broker {
                                 }
                             }
 
+                            // v1.4.0 Per-Turn Same-Model Adaptive Effort:
+                            // When smart_effort_routing is ON, step down ONLY effort (High -> Low) on the SAME
+                            // model family for purely mechanical/summary turns:
+                            //   1) Post-edit verify summary: edits already applied & syntax/audit passed cleanly.
+                            //   2) Mechanical discovery/doc lookup only (list_dir, find_by_name, pool_status, tool_help)
+                            //      before actual source code reading/synthesis.
+                            // Code generation, source analysis, and self-heal ALWAYS stay at full user-chosen effort!
+                            let post_edit_clean_summary = !combined_ops_note.is_empty()
+                                && !context_block.contains("SYNTAX ERROR")
+                                && !context_block.contains("ERROR:")
+                                && !context_block.contains("FAIL")
+                                && reqs.iter().all(|r| {
+                                    matches!(
+                                        r,
+                                        crud::WorkerContextRequest::SyntaxCheck { .. }
+                                            | crud::WorkerContextRequest::AuditFile { .. }
+                                            | crud::WorkerContextRequest::GetDiagnostics { .. }
+                                    )
+                                });
+                            let mechanical_nav_only = !reqs.is_empty()
+                                && reqs.iter().all(|r| {
+                                    matches!(
+                                        r,
+                                        crud::WorkerContextRequest::ListDir { .. }
+                                            | crud::WorkerContextRequest::FindFiles { .. }
+                                            | crud::WorkerContextRequest::PoolStatus { .. }
+                                            | crud::WorkerContextRequest::ToolHelp { .. }
+                                    )
+                                });
+                            let adaptive_low_effort = sys_cfg.smart_effort_routing
+                                && (post_edit_clean_summary || mechanical_nav_only);
+
                             // Retry up to 5 times (1s apart) in case Chrome MV3 Service Worker briefly
                             // reconnected its Native Messaging port during a long sub-worker wait.
                             let mut send_err: Option<String> = None;
@@ -3573,6 +3639,7 @@ impl Broker {
                                         &next_nonce,
                                         next_turn,
                                         &media_attachments,
+                                        adaptive_low_effort,
                                     )
                                     .await
                                 {

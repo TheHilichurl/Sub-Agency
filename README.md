@@ -3,35 +3,34 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/OrbitAgents/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.1.2.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.1.2.exe)
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.4.0.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.4.0.exe)
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
 
-## Highlights (`v1.1.2`)
+## Highlights (`v1.4.0`)
 
-- **Single Portable `.exe` (`9.06 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension.
-- **Genuine Commercial Chrome Eco-RAM Engine & Gemini-First Optimization:** Disables unused background Chrome subsystems (`BackForwardCache`, `InterestFeedContentSuggestions`, `AutofillServerCommunication`, component-update/sync/breakpad/audio) while preserving 100% native Google Chrome TLS/HTTP3/Cookie integrity; adds an mtime+size LRU RAM document extraction cache (`<0.2ms` hit on large PDF/DOCX/XLSX/PPTX), Tier-3 indentation-agnostic fuzzy `<file_patch>` auto-healing + multi-line similarity mismatch hints, and `<gui_action>` target-window safety guards.
-- **Extensible Multi-Provider Foundation (`ProviderAdapter` & `PROVIDER_REGISTRY`):** Keeps Gemini first-class today while cleanly reserving typed provider adapters & per-slot `provider` metadata so Claude Pro (`claude.ai`), DeepSeek (`chat.deepseek.com`), and ChatGPT can plug in later without refactoring the daemon or VS Code UI.
-- **Native Windows PC Automation & Desktop Vision (6 New Tools, Zero-CDP):** `<screenshot window="" />` (DPI-aware desktop/window PNG capture auto-attached to Gemini Vision), `<desktop_windows />`, `<open_app target="..." args="" />`, `<gui_action action="click|double_click|right_click|move|focus|type|hotkey|scroll" />`, `<clipboard_get />`, and `<clipboard_set text="..." />`.
-- **Ultra-Smooth 60fps Streaming & Instant First-Chunk Emit:** Slashed Chrome stream throttles (`280–400ms` → `60–80ms`, `0ms` first chunk), raised live preview cap from `4 KB` → `60 KB`, upgraded VS Code Webview to true `16ms` word-aligned pacing with Longest Common Prefix anti-flicker & live bold thinking headlines.
-- **Full Dynamic Theme & Accent Customization:** Fixed 25+ hardcoded purple selectors across the VS Code Sidebar, added live instant preview + Cancel revert, custom `<input type="color">` picker, and the new **Obsidian Carbon** theme (`Purple Onyx`, `Obsidian Carbon`, `Midnight Slate`, `Emerald Noir`, `Sync with VS Code`).
-- **Hybrid Document & Media Format Engine:** Pure-Rust local Markdown extraction (`<50ms`, Zero-DOM compatible) for `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.epub`, and `.rtf` with automatic scanned/image-heavy PDF detection routing to Chrome Native Vision upload.
-- **Zero-DOM Turbo Fast Lane & Eco RAM (`default: ON`):** Direct authenticated Chrome MV3 `fetch()` fast lane with 100% Zero-Loss auto-fallback to hidden Native Tabs for binary/media uploads (`PDF/Images/Office/Video`) or unlearned models, plus BFCache renderer destruction & `--disable-gpu` cutting Chrome RAM by ~57%.
-- **180s Slow-Network Load & Media Upload Gate:** Deduplicates attached workspace files, waits cleanly up to 180s for heavy PDF/media uploads and slow Gemini hydration with live progress labels in VS Code (`Loading Gemini…` / `Uploading N file(s)…`).
-- **Zero-CDP Native Chrome Architecture:** Strictly genuine Google Chrome profiles via Chrome Native Messaging (no Playwright/Puppeteer/Selenium/WebDriver), running cleanly in hidden background windows.
-- **Multi-Account Quota Pooling & Auto-Fallback:** Balances work across multiple Chrome accounts (Fair Round-Robin, highest remaining quota first) with automatic fallback to `4 Hydrogen` when primary quota reaches `0%`.
-- **37 Autonomous Local Tools + External MCP Client Hub:**
-  - **Smart `<read_file>`:** Streaming line ranges, `byte_offset` paging for minified/huge JSON files, instant `symbol` jump, `O(1)` `tail_lines`, UTF-8/UTF-16 resilience, fair multi-file budget sharing, interval-aware dedup, and **native auto-attachment of workspace PNG/JPG/PDF/DOCX/XLSX/Audio/Video** directly to Gemini.
-  - **Scoped CRUD + Auto-Backup + 1-Click Undo:** `<file_write>`, fuzzy self-healing `<file_patch>`, `<file_rename>`, `<file_delete>`, `<mkdir>`, `<copy_file>` with atomic locks and `.env`/`.git` protection.
-  - **Parallel Shell & Background Daemons:** `<run_cmd>` (ANSI-stripped, Head+Tail compressed), `<bg_start>`, `<bg_logs>`, `<bg_stop>` (auto-terminated on exit).
-  - **Git, IDE Diagnostics & Network:** `<git_status>`, `<git_diff>`, `<git_log>`, `<git_blame>`, `<get_diagnostics />` (live VS Code Problems), `<web_search>`, `<web_fetch>`, `<http_request>`.
-  - **External MCP Client Hub:** `<mcp_list />`, `<mcp_call>`, `<mcp_read_resource>` supporting standard `mcpServers` JSON in `C:\OrbitAgents\config\mcp_servers.json` or `<workspace>\.orbitmcp.json`.
-  - **Orchestration & UX:** `<spawn_worker>` (parallel sub-agents across Chrome profiles), `<update_plan>` (live checklist), `<ask_user>` (interactive option buttons), `<save_memory>`.
-- **Works Seamlessly in Both VS Code & Antigravity IDE:**
-  - **VS Code:** Unlimited parallel isolated chat windows, drag-drop/paste up to 10 files, Orchestrator/Single modes, per-role & per-profile model policies, 2-column Diff Review & Undo.
-  - **Antigravity IDE:** Zero-touch `blindbox-broker` MCP server auto-registration + thin-orchestrator delegation rules.
+- **Single Portable `.exe` (`9.34 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension — zero Python/Node runtime required for end users.
+- **Lean 2-Layer System Prompt & Lazy Tool Discovery (`<tool_help group="..." />`):** Cuts Turn-1 system prompt overhead by ~65% while auto-injecting contextual tool groups (`git`, `pc_gui`, `web`, `mcp`, `bg_proc`, `lsp`, `sub_agent`, `fs`) and exposing full schemas on demand via `<tool_help />`.
+- **Code Skeleton Compression & Local Rust Auto-Scout:** Automatically compresses large (`85 KB – 600 KB`) non-minified source files into a compact `~16 KB` skeleton (imports, top config, function/class signatures + exact line ranges) for ultra-fast Turn-1 TTFT (while keeping `<= 80 KB` files verbatim), and pre-matches code remotes inside 90 MB–256 MB JSON dumps before Turn 1.
+- **Same-Model Adaptive Effort Policy (Single vs Orchestrator Clean Separation):**
+  - **Single Mode:** Strictly stays on the user's chosen model family (never crosses Neon ↔ Hydrogen); when **Adaptive Effort** is toggled ON, steps down effort (`High` → `Low`) on the **same model family** for fast post-edit verify/summary and mechanical discovery turns while preserving full `High` effort for code synthesis & self-heal.
+  - **Orchestrator Mode:** Dedicated multi-model delegation layer (`Lead: 4 Neon` + parallel `Sub-Workers: 4 Hydrogen` with role-aware `coder`/`researcher`/`reviewer` effort routing).
+- **Zero-Quota `[cid]` Conversation Reload Recovery:** If Gemini stalls during long thinking or drops a stream mid-response, `ZeroDomClient` automatically runs a 0-quota `GET /app/<cid>` reload to recover the already-completed answer before ever retrying or spending extra quota.
+- **Read-Only Natural Predictive Pre-Fetch:** Never edits files locally behind the model's back — when the user naturally asks to fix errors/bugs or review recent edits, OrbitAgents stages live VS Code red LSP errors (`±12` lines) or `git diff --stat` into Turn 0 so the AI fixes issues in 1 shot.
+- **120fps+ Turbo Text Streamer & Antigravity-Style UX in VS Code:** Delta-time normalized `requestAnimationFrame` (`Turbo 120fps+`, `Smooth 60fps`, `Instant`), inline visual image thumbnails (`54×54` composer previews + `74×74` chat thumbnails + click-to-zoom lightbox), Antigravity-style completion notifications (VS Code toast + Windows desktop balloon), tokenized natural-language file resolution (`"file janus"` → `JanusMonitorBot.lua`), dynamic theme/accent customization, and per-message **Undo to this point**.
+- **Zero-DOM Turbo Fast Lane & Eco RAM (`default: ON`):** Direct authenticated Chrome MV3 `fetch()` fast lane with 100% Zero-Loss auto-fallback to hidden Native Tabs for binary/media uploads (`PDF/Images/Office/Video`) or unlearned model headers, plus genuine Google Chrome Eco-RAM flags (`~57%` lower RAM, strictly Zero-CDP).
+- **Antigravity Execution Loop & Unified Quota Pool:** Fair LRU Round-Robin across 10% quota bands, unified quota tracking, built-in zero-dependency Luau/JSON/CSS/HTML syntax auto-verify & self-heal, Completion Audit & Discovery-to-Implementation guards, persistent Antigravity Playbooks, and `<batch_replace>` single-turn mass substitution.
+- **53 Autonomous Local Tools (`47` Read/Exec/Automation/Verify/MCP/Orchestration + `6` Scoped CRUD) + External MCP Client Hub:**
+  - **Smart File & Data Engine:** `<read_file>` (line ranges, `byte_offset`, `symbol`, `tail_lines`, auto-Vision media attach), `<file_outline>`, `<file_info>`, `<list_dir>`, `<find_files>`, `<grep_search>` (up to 256 MB streaming), `<query_data>` (streaming JSON/CSV/multi-GB log queries), `<mkdir>`, `<copy_file>`, Hybrid local PDF/DOCX/XLSX/PPTX/RTF/EPUB Markdown extractor (`<50ms` with LRU cache & scanned-PDF Vision routing).
+  - **Scoped CRUD + Auto-Backup + 1-Click Undo:** `<file_write>`, Tier-3 fuzzy self-healing `<file_patch>`, `<replace_lines>`, `<batch_replace>`, `<file_rename>`, `<file_delete>` with atomic locks, `.env`/`.git` protection, and automatic pre-write backups in `<workspace>/agent-workspace/backups/`.
+  - **Verify, Shell & Background Daemons:** `<syntax_check>`, `<audit_file>`, `<run_script>`, `<run_cmd>` (ANSI-stripped, Head+Tail compressed), `<bg_start>`, `<bg_logs>`, `<bg_stop>`, `<system_info>`, `<process_list>`.
+  - **Windows PC Automation & Desktop Vision (Zero-CDP):** `<screenshot>`, `<desktop_windows>`, `<open_app>`, `<gui_action>`, `<clipboard_get>`, `<clipboard_set>`.
+  - **Git, Live IDE Diagnostics & Network:** `<git_status>`, `<git_diff>`, `<git_log>`, `<git_blame>`, `<get_diagnostics>`, `<lsp_definition>`, `<lsp_references>`, `<web_search>`, `<web_fetch>`, `<http_request>`.
+  - **External MCP Client Hub:** `<mcp_list>`, `<mcp_call>`, `<mcp_read_resource>` supporting standard `mcpServers` JSON in `C:\OrbitAgents\config\mcp_servers.json` or `<workspace>\.orbitmcp.json`.
+  - **Orchestration, Memory & Playbooks:** `<spawn_worker>`, `<pool_status>`, `<update_plan>`, `<ask_user>`, `<write_artifact>`, `<rollback_last>`, `<save_memory>`, `<read_playbooks>`, `<save_playbook>`, `<tool_help>`.
+- **Extensible Multi-Provider Foundation:** Gemini first-class today with typed `ProviderAdapter` & `PROVIDER_REGISTRY` hooks ready for Claude Pro, DeepSeek, and ChatGPT.
 
 ![OrbitAgents in VS Code](docs/assets/vscode-chat.png)
 
@@ -39,7 +38,7 @@
 
 ## Quick Start (End Users)
 
-1. Download **[OrbitAgents_v1.1.2.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.1.2.exe)** on Windows 10/11 (x64) with Google Chrome installed.
+1. Download **[OrbitAgents_v1.4.0.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.4.0.exe)** on Windows 10/11 (x64) with Google Chrome installed.
 2. Double-click to run → pick your data folder (default `C:\OrbitAgents`). OrbitAgents automatically installs the MV3 extension, Chrome Native Messaging registry entry, VS Code extension, and Antigravity MCP config.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -60,14 +59,14 @@ Full illustrated guide: **https://thehilichurl.github.io/OrbitAgents/**
 git clone https://github.com/TheHilichurl/OrbitAgents.git
 cd OrbitAgents
 
-# 1. Run Rust unit tests
+# 1. Run Rust unit tests (37 tests)
 Push-Location daemon; cargo test --lib; Pop-Location
 
-# 2. Build & test Extension MV3 + compile single portable dist\OrbitAgents_v*.exe
+# 2. Build & test Extension MV3 (49 tests) + compile single portable dist\OrbitAgents_v1.4.0.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`46` tests), compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.1.2.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`49` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.4.0.exe`.
 
 ---
 
@@ -76,9 +75,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```text
 OrbitAgents/
 ├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
-├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Service Worker)
-├── vscode-extension/     # VS Code Sidebar & Multi-Window Chat Panel Extension
+├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Zero-DOM Service Worker)
+├── vscode-extension/     # VS Code Sidebar & Multi-Window Chat Panel Extension (120fps+ Turbo Streamer)
 ├── config/               # Generic template configs (system.toml, slots.toml, selectors.json)
-├── scripts/              # Single-exe build & packaging scripts
+├── scripts/              # Single-exe build, webview syntax verifier & packaging scripts
 └── docs/                 # GitHub Pages showcase & visual user guide (docs/index.html)
 ```

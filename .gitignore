@@ -4,7 +4,24 @@ agent-workspace/
 daemon/target/
 extension/node_modules/
 extension/dist/
+vscode-extension/node_modules/
 dist/
+*.exe
+*.vsix
+
+# Local test fixtures, large dumps & scratch files
+data.json
+message.txt
+GameStructureAndDecompile_*.json
+_tmp_*
+
+# Local secrets & machine-specific overrides
+.env
+.env.*
+config/slots.local.toml
+config/mcp_servers.local.json
+
+# Logs, backups & OS files
 *.log
 *.tmp
 *.bak

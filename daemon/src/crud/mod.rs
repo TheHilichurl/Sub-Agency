@@ -236,6 +236,10 @@ pub enum WorkerContextRequest {
         title: String,
         lesson: String,
     },
+    /// v1.4.0 Lazy Tool Discovery: fetches exact XML usage for extended tool groups on demand
+    ToolHelp {
+        group: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -819,6 +823,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<process_list",
         "<read_playbooks",
         "<save_playbook",
+        "<tool_help",
     ];
 
     while cursor < text.len() {
@@ -1573,6 +1578,15 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         lesson,
                     });
                 }
+            }
+            "<tool_help" => {
+                let group = attrs
+                    .get("group")
+                    .or_else(|| attrs.get("category"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "all".to_string());
+                requests.push(WorkerContextRequest::ToolHelp { group });
             }
             _ => {}
         }
@@ -3392,6 +3406,11 @@ fn fulfill_worker_requests_sync_inner(
                     60,
                 );
                 let res = spill_long_tool_output(&canon_ws, "grep", &raw_res);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::ToolHelp { group } => {
+                let res = render_tool_help_group(group);
                 used_bytes += res.len();
                 out.push_str(&res);
             }
@@ -7833,6 +7852,10 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
             "kind": "memory",
             "label": format!("Saved playbook \"{title}\""),
         })),
+        WorkerContextRequest::ToolHelp { group } => Some(serde_json::json!({
+            "kind": "read",
+            "label": format!("Loaded tool schema ({group})"),
+        })),
         _ => None,
     }
 }
@@ -8721,6 +8744,224 @@ pub fn count_legacy_slate_colors_in_file(workspace_root: &Path, rel_path: &str) 
     patterns.iter().map(|p| src.matches(p).count()).sum()
 }
 
+/// v1.4.0 Lazy Tool Discovery: returns crisp XML schema for extended tool groups on demand
+/// so Turn-1 System Prompt stays ~3-4x leaner without ever losing access to all 47 native tools!
+pub fn render_tool_help_group(group: &str) -> String {
+    let g = group.trim().to_ascii_lowercase();
+    let mut out = format!("--- TOOL_HELP [{g}] ---\n");
+    let show = |name: &str| g == "all" || g.contains(name);
+    if show("git") {
+        out.push_str("git: <git_status /> | <git_diff path=\"\" /> | <git_log count=\"10\" path=\"\" /> | <git_blame path=\"f\" start_line=\"1\" end_line=\"40\" />\n");
+    }
+    if show("lsp") {
+        out.push_str("lsp: <get_diagnostics /> | <lsp_definition path=\"f\" line=\"1\" col=\"1\" /> | <lsp_references path=\"f\" line=\"1\" col=\"1\" />\n");
+    }
+    if show("web") {
+        out.push_str("web: <web_search query=\"...\" /> | <web_fetch url=\"https://...\" /> | <http_request method=\"POST\" url=\"...\" headers='{}'>body</http_request>\n");
+    }
+    if show("pc") || show("gui") {
+        out.push_str("pc_gui: <screenshot window=\"\" /> | <desktop_windows /> | <open_app target=\"...\" args=\"\" /> | <gui_action action=\"click|double_click|right_click|type|hotkey|focus|scroll\" x=\"\" y=\"\" text=\"\" keys=\"\" window=\"\" delta=\"\" /> | <clipboard_get /> | <clipboard_set text=\"...\" /> | <system_info /> | <process_list filter=\"\" />\n");
+    }
+    if show("mcp") {
+        out.push_str("mcp: <mcp_list server=\"\" /> | <mcp_call server=\"s\" tool=\"t\">{\"arg\":\"val\"}</mcp_call> | <mcp_read_resource server=\"s\" uri=\"...\" />\n");
+    }
+    if show("bg") || show("proc") {
+        out.push_str("bg_proc: <bg_start id=\"srv\" cmd=\"...\" cwd=\".\" /> | <bg_logs id=\"srv\" tail=\"40\" /> | <bg_stop id=\"srv\" />\n");
+    }
+    if show("sub") || show("agent") || show("worker") {
+        out.push_str("sub_agent: <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|architect|tester\" model=\"\" read_files=\"a,b\" write_files=\"out\" verify_cmd=\"\">subtask</spawn_worker> | <pool_status refresh=\"false\" />\n");
+    }
+    if show("fs") || show("memory") || show("ux") {
+        out.push_str("fs/ux: <list_dir path=\".\" /> | <find_files glob=\"**\" /> | <file_outline path=\"f\" /> | <file_info path=\"f\" /> | <mkdir path=\"d\" /> | <copy_file from=\"a\" to=\"b\" /> | <save_memory note=\"...\" /> | <read_playbooks /> | <save_playbook category=\"general\" title=\"...\">lesson</save_playbook> | <write_artifact name=\"doc.md\" title=\"Title\">...</write_artifact> | <rollback_last />\n");
+    }
+    if out.lines().count() <= 1 {
+        out.push_str("Unknown group. Available groups: git, lsp, web, pc_gui, mcp, bg_proc, sub_agent, fs, all.\n");
+    }
+    out
+}
+
+/// v1.4.0 Code Skeleton Compression:
+/// Compresses large non-minified code files (> 85 KB, <= 600 KB) from ~120-300 KB down to ~12-18 KB
+/// for 3x faster Gemini Web Turn-1 TTFT while preserving headers, all function/class signatures,
+/// config/remote/UI signals, and tail! AI can inspect exact function bodies on demand via <read_file symbol="..." />.
+pub fn build_code_skeleton(abs_path: &Path, rel: &str, max_bytes: usize) -> Option<String> {
+    let raw = std::fs::read_to_string(abs_path).ok()?;
+    let lines: Vec<&str> = raw.lines().collect();
+    let total_lines = lines.len();
+    if total_lines < 200 {
+        return None;
+    }
+    let orig_kb = raw.len() as f64 / 1024.0;
+    let mut out = format!(
+        "/* [CODE SKELETON (v1.4.0): '{rel}' compressed from {orig_kb:.1} KB ({total_lines} lines) for fast Turn-1 TTFT.\n\
+         *  Includes full header, all function/class signatures, key remotes/configs/UI anchors, and tail.\n\
+         *  Before editing a specific function, read its exact body via <read_file path=\"{rel}\" symbol=\"fnName\" /> or ranges=\"L1-L2\".] */\n\n"
+    );
+    let mut included = std::collections::BTreeSet::<usize>::new();
+    // 1. Header lines (first 35 lines)
+    for i in 0..35.min(total_lines) {
+        included.insert(i);
+    }
+    // 2. Structural signatures, dividers, remotes, configs, UI headers
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let is_sig = t.starts_with("local function ")
+            || t.starts_with("function ")
+            || t.contains(" = function(")
+            || t.starts_with("pub fn ")
+            || t.starts_with("pub async fn ")
+            || t.starts_with("async fn ")
+            || t.starts_with("fn ")
+            || t.starts_with("pub struct ")
+            || t.starts_with("pub enum ")
+            || t.starts_with("impl ")
+            || t.starts_with("export function ")
+            || t.starts_with("export async function ")
+            || t.starts_with("export class ")
+            || t.starts_with("export interface ")
+            || t.starts_with("class ")
+            || t.starts_with("def ")
+            || t.starts_with("async def ")
+            || t.starts_with("-- ===");
+        let is_signal = t.contains("InvokeServer(")
+            || t.contains("FireServer(")
+            || t.contains("WaitForChild(\"Remotes")
+            || t.contains("discord.com/api/webhooks")
+            || t.contains("GITHUB_RAW")
+            || t.contains("ScreenGui")
+            || t.contains("addHubTab(")
+            || t.contains("HeaderTitle.Text")
+            || t.contains("queue_on_teleport");
+        if is_sig || is_signal {
+            included.insert(i);
+            // Include 1 line right after section divider for title
+            if t.starts_with("-- ===") && i + 1 < total_lines {
+                included.insert(i + 1);
+            }
+        }
+    }
+    // 3. Tail lines (last 20 lines)
+    for i in total_lines.saturating_sub(20)..total_lines {
+        included.insert(i);
+    }
+
+    let mut last_idx: Option<usize> = None;
+    for idx in included {
+        if let Some(prev) = last_idx {
+            if idx > prev + 1 {
+                let gap = idx - prev - 1;
+                if gap >= 3 {
+                    let gap_line = format!("  ... [{gap} lines omitted: L{}-L{}] ...\n", prev + 2, idx);
+                    if out.len() + gap_line.len() > max_bytes {
+                        break;
+                    }
+                    out.push_str(&gap_line);
+                }
+            }
+        }
+        let clipped: String = lines[idx].chars().take(160).collect();
+        let entry = format!("L{}: {clipped}\n", idx + 1);
+        if out.len() + entry.len() > max_bytes {
+            out.push_str("... [skeleton budget reached]\n");
+            break;
+        }
+        out.push_str(&entry);
+        last_idx = Some(idx);
+    }
+    Some(out)
+}
+
+/// v1.4.0 Read-Only Natural Predictive Pre-Fetch:
+/// NEVER modifies code locally — 100% read-only context staging so the AI skips Turn-1 lookup calls!
+/// - Natural error/bug phrasing + live VS Code red diagnostics -> attaches exact errors + +/-20 lines.
+/// - Natural git/review phrasing -> attaches compact `git status --short` + `git diff --stat`.
+pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &str) -> String {
+    let low = user_prompt.to_ascii_lowercase();
+    let mut out = String::new();
+
+    // 1. Live IDE red error diagnostics + surrounding lines when user naturally mentions fixing errors/bugs
+    let mentions_error = [
+        "lỗi", "loi ", "báo đỏ", "bao do", "bug", "fix", "crash", "error", "không chạy",
+        "khong chay", "problems", "warning", "sửa giúp", "sua giup",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if mentions_error {
+        let diag_path = workspace_root.join("agent-workspace").join("ide_diagnostics.json");
+        if let Ok(raw) = std::fs::read_to_string(&diag_path) {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                let errs: Vec<&serde_json::Value> = arr
+                    .iter()
+                    .filter(|d| d.get("severity").and_then(|s| s.as_str()) == Some("error"))
+                    .take(4)
+                    .collect();
+                if !errs.is_empty() {
+                    out.push_str("[PRE-FETCHED IDE RED ERRORS & SURROUNDING CODE (READ-ONLY)]\n");
+                    let mut budget = 3200usize;
+                    for d in errs {
+                        let f = d.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                        let ln = d.get("line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let msg = d.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                        let hdr = format!("- {f}#L{ln}: {msg}\n");
+                        if hdr.len() > budget { break; }
+                        budget -= hdr.len();
+                        out.push_str(&hdr);
+                        if !f.is_empty() && budget > 300 {
+                            if let Ok(src) = std::fs::read_to_string(workspace_root.join(f)) {
+                                let slines: Vec<&str> = src.lines().collect();
+                                let s0 = ln.saturating_sub(12).max(1);
+                                let e0 = (ln + 12).min(slines.len());
+                                for k in s0..=e0 {
+                                    if let Some(ltxt) = slines.get(k - 1) {
+                                        let mark = if k == ln { ">>" } else { "  " };
+                                        let snip: String = ltxt.chars().take(120).collect();
+                                        let row = format!("  {mark} L{k}: {snip}\n");
+                                        if row.len() > budget { break; }
+                                        budget -= row.len();
+                                        out.push_str(&row);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    // 2. Compact git diff stat when user naturally asks to review recent edits
+    let mentions_git = [
+        "vừa sửa", "vua sua", "diff", "git", "thay đổi gần đây", "thay doi gan day",
+        "review code", "review diff", "commit",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if mentions_git && workspace_root.join(".git").exists() {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(workspace_root).args(["diff", "--stat"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(o) = cmd.output() {
+            let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !txt.is_empty() {
+                let clipped: String = txt.chars().take(1500).collect();
+                out.push_str("[PRE-FETCHED GIT DIFF STAT (READ-ONLY)]\n");
+                out.push_str(&clipped);
+                out.push_str("\n\n");
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9598,5 +9839,58 @@ end
         assert!(is_simple_qa_prompt("đọc file janus rồi cho tôi biết file đó là cái gì"));
         assert!(!is_simple_qa_prompt("đọc file message và data rồi nâng cấp tính năng và thiết kế lại giao diện"));
         assert!(select_antigravity_playbooks(ws, "đọc file janus rồi cho tôi biết file đó là cái gì", &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_v140_tool_help_code_skeleton_and_predictive_prefetch() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path();
+
+        // 1. <tool_help group="..." /> parsing & lazy group docs
+        let xml = r#"<blindbox_request job_id="j14" nonce="n14">
+            <tool_help group="git" />
+            <tool_help group="all" />
+        </blindbox_request>"#;
+        let reqs = parse_blindbox_requests(xml).unwrap();
+        assert_eq!(reqs.len(), 2);
+        let mut cache = std::collections::HashMap::new();
+        let out = fulfill_worker_requests_with_cache(ws, &reqs, false, 32768, &mut cache, 1)
+            .await
+            .text;
+        assert!(out.contains("TOOL_HELP [git]"), "missing git tool_help: {out}");
+        assert!(out.contains("<git_diff"), "missing git_diff syntax: {out}");
+        assert!(out.contains("TOOL_HELP [all]"), "missing all tool_help: {out}");
+
+        // 2. Code Skeleton Compression for large (85KB+) non-minified code files
+        let mut big_lua = String::from("-- Config Header\nlocal CFG = { Rate = 10 }\n\n");
+        for i in 0..600 {
+            big_lua.push_str(&format!(
+                "local function handler_{i}(player, payload)\n    local x = payload and payload.v or {i}\n    local y = string.rep(\"padding_line_data_for_size_check_{i}_\", 8)\n    return x, y\nend\n\n"
+            ));
+        }
+        assert!(big_lua.len() > 85_000, "fixture should exceed 85KB");
+        let big_lua_path = ws.join("big_script.lua");
+        std::fs::write(&big_lua_path, &big_lua).unwrap();
+        let skel = build_code_skeleton(&big_lua_path, "big_script.lua", 16_000)
+            .expect("skeleton should be generated for 85KB+ code file");
+        assert!(skel.contains("CODE SKELETON"), "missing skeleton banner: {skel}");
+        assert!(skel.contains("local function handler_0"), "missing early symbol");
+        assert!(skel.len() <= 17_500, "skeleton must stay compact (~16KB), got {}", skel.len());
+
+        // 3. Read-Only Predictive Pre-Fetch (LSP red errors when user mentions bug/error)
+        let diag_dir = ws.join("agent-workspace");
+        std::fs::create_dir_all(&diag_dir).unwrap();
+        std::fs::write(ws.join("broken_app.ts"), "const a = 1;\nconst b: number = \"oops\";\nconsole.log(a, b);\n").unwrap();
+        std::fs::write(
+            diag_dir.join("ide_diagnostics.json"),
+            r#"[{"severity":"error","file":"broken_app.ts","line":2,"message":"Type 'string' is not assignable to type 'number'."}]"#,
+        )
+        .unwrap();
+        let prefetch_bug = build_predictive_prefetch_context(ws, "hãy fix lỗi đỏ trong project giúp tôi");
+        assert!(prefetch_bug.contains("PRE-FETCHED IDE RED ERRORS"), "must attach read-only LSP errors: {prefetch_bug}");
+        assert!(prefetch_bug.contains("broken_app.ts#L2"), "must include exact file#line: {prefetch_bug}");
+        // Non-error prompt should NOT blindly dump diagnostics
+        let prefetch_plain = build_predictive_prefetch_context(ws, "giới thiệu tổng quan kiến trúc dự án");
+        assert!(prefetch_plain.is_empty(), "plain overview prompt should not trigger bug pre-fetch: {prefetch_plain}");
     }
 }

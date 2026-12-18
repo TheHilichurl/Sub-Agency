@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "1.1.2";
+export const EXTENSION_VERSION = "1.4.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -203,6 +203,7 @@ export interface FollowupPromptCommand {
   delimiter_nonce: string;
   turn_index: number;
   context_payloads?: ContextFilePayload[];
+  adaptive_low_effort?: boolean;
 }
 
 export interface DispatchJobChunkCommand {

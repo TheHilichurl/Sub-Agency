@@ -790,7 +790,15 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         delimiter_nonce: &'a str,
         turn_index: u32,
     ) -> BoxFuture<'a, Result<(), String>> {
-        self.send_followup_prompt_with_files(slot_id, job_id, prompt_text, delimiter_nonce, turn_index, &[])
+        self.send_followup_prompt_with_files(
+            slot_id,
+            job_id,
+            prompt_text,
+            delimiter_nonce,
+            turn_index,
+            &[],
+            false,
+        )
     }
 
     fn send_followup_prompt_with_files<'a>(
@@ -801,6 +809,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         delimiter_nonce: &'a str,
         turn_index: u32,
         attachments: &'a [(String, PathBuf)],
+        adaptive_low_effort: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
         let sid = slot_id.to_string();
         let jid = job_id.to_string();
@@ -832,6 +841,7 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 delimiter_nonce: nonce,
                 turn_index,
                 context_payloads,
+                adaptive_low_effort: if adaptive_low_effort { Some(true) } else { None },
             };
             let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
             if encoded_json.len() <= MAX_OUTBOUND_FRAME_BYTES {

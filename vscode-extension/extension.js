@@ -159,7 +159,7 @@ const DEFAULT_UI_PREFS = {
   accent: "#8b5cf6",
   density: "comfortable",
   fontSize: 13.5,
-  streamMode: "smooth",
+  streamMode: "turbo",
   showQuota: true,
   showSpawn: true,
   showVersion: true,
@@ -4060,7 +4060,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <button id="cfgZeroDomBtn" class="toggle-pill on">ON</button>
         </div>
         <div class="cfg-row">
-          <span>Smart Effort (Fast Low-Effort Q&amp;A)</span>
+          <span>Adaptive Effort (Low for Tools &middot; Same Model)</span>
           <button id="cfgSmartEffortBtn" class="toggle-pill">OFF</button>
         </div>
         <div class="cfg-row">
@@ -4118,6 +4118,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <div class="cfg-row">
           <span>Streaming Style</span>
           <select id="cfgStreamMode" class="cfg-sel">
+            <option value="turbo">Turbo (120fps+)</option>
             <option value="smooth">Smooth (60fps)</option>
             <option value="instant">Instant</option>
           </select>
@@ -4425,7 +4426,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     accent: "#8b5cf6",
     density: "comfortable",
     fontSize: 13.5,
-    streamMode: "smooth",
+    streamMode: "turbo",
     showQuota: true,
     showSpawn: true,
     showVersion: true,
@@ -4967,7 +4968,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgTheme) cfgTheme.value = uiPrefs.theme || "purple-onyx";
     if (cfgDensity) cfgDensity.value = uiPrefs.density || "comfortable";
     if (cfgFontSize) cfgFontSize.value = String(uiPrefs.fontSize || 13.5);
-    if (cfgStreamMode) cfgStreamMode.value = uiPrefs.streamMode || "smooth";
+    if (cfgStreamMode) cfgStreamMode.value = uiPrefs.streamMode || "turbo";
     if (cfgShowQuota) cfgShowQuota.checked = uiPrefs.showQuota !== false;
     if (cfgShowSpawn) cfgShowSpawn.checked = uiPrefs.showSpawn !== false;
     if (cfgShowVersion) cfgShowVersion.checked = uiPrefs.showVersion !== false;
@@ -5887,20 +5888,35 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     streamRafId = null;
     if (!liveStreamEl) return;
     if (streamTargetText.length > 0) {
-      if (ts - streamLastPaintAt >= 16 || streamShownLen === 0) {
+      const mode = uiPrefs.streamMode || "turbo";
+      const minIntervalMs = mode === "smooth" ? 16 : 7;
+      const dt = streamLastPaintAt > 0 ? (ts - streamLastPaintAt) : minIntervalMs;
+      if (dt >= minIntervalMs || streamShownLen === 0) {
         streamLastPaintAt = ts;
         const remaining = streamTargetText.length - streamShownLen;
-        if (uiPrefs.streamMode === "instant") {
+        if (mode === "instant") {
           streamShownLen = streamTargetText.length;
         } else if (remaining > 0) {
-          // v1.3.0 Silky 60fps Typewriter Pacing: eliminates chunky wrb.fr burst jumps
           let step;
-          if (remaining <= 45) {
-            step = Math.max(1, Math.min(3, Math.ceil(remaining * 0.14)));
-          } else if (remaining <= 320) {
-            step = Math.max(3, Math.min(10, Math.ceil(remaining * 0.06)));
+          if (mode === "smooth") {
+            // Smooth 60fps typewriter pacing
+            if (remaining <= 45) {
+              step = Math.max(1, Math.min(3, Math.ceil(remaining * 0.14)));
+            } else if (remaining <= 320) {
+              step = Math.max(3, Math.min(10, Math.ceil(remaining * 0.06)));
+            } else {
+              step = Math.max(10, Math.min(28, Math.ceil(remaining * 0.09)));
+            }
           } else {
-            step = Math.max(10, Math.min(28, Math.ceil(remaining * 0.09)));
+            // v1.4.0 Turbo 120fps+ delta-time normalized streamer (higher chars/frame, ultra-fluid on 120Hz/144Hz/240Hz)
+            const dtScale = Math.max(0.5, Math.min(2.5, dt / 8.33));
+            if (remaining <= 120) {
+              step = Math.max(8, Math.min(24, Math.ceil(remaining * 0.25 * dtScale)));
+            } else if (remaining <= 650) {
+              step = Math.max(24, Math.min(72, Math.ceil(remaining * 0.16 * dtScale)));
+            } else {
+              step = Math.max(64, Math.min(180, Math.ceil(remaining * 0.20 * dtScale)));
+            }
           }
           streamShownLen = advanceWordAligned(streamTargetText, streamShownLen, step);
         }

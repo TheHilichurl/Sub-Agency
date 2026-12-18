@@ -93,7 +93,10 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
       thinkingChars = thinkingText.length || measureNestedTextChars(thoughtSlot, 0);
     }
     if (text.length > 0 || thinkingChars > 0) {
-      return { text, thinkingChars, thinkingText, conversationCtx };
+      if (!conversationCtx && cid) {
+    conversationCtx = [cid, rid, ""];
+  }
+  return { text, thinkingChars, thinkingText, conversationCtx };
     }
   }
 
@@ -135,7 +138,10 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
         thinkingText = collectNestedThoughtText(node[37], 0);
         thinkingChars = thinkingText.length || measureNestedTextChars(node[37], 0);
       }
-      return { text, thinkingChars, thinkingText, conversationCtx };
+      if (!conversationCtx && cid) {
+    conversationCtx = [cid, rid, ""];
+  }
+  return { text, thinkingChars, thinkingText, conversationCtx };
     }
     for (let i = node.length - 1; i >= 0; i--) {
       if (Array.isArray(node[i]) || typeof node[i] === "string") {
@@ -144,6 +150,9 @@ export function extractGeminiCandidateFromPayload(inner: unknown, parseDepth = 0
     }
   }
 
+  if (!conversationCtx && cid) {
+    conversationCtx = [cid, rid, ""];
+  }
   return { text, thinkingChars, thinkingText, conversationCtx };
 }
 
@@ -225,7 +234,11 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
           state.framesParsed++;
           const extracted = extractGeminiCandidateFromPayload(inner);
           if (extracted.conversationCtx) {
-            state.conversationCtx = extracted.conversationCtx;
+            const [nc, nr, nrc] = extracted.conversationCtx;
+            const prev = state.conversationCtx;
+            if (!prev || nrc || prev[0] !== nc || !prev[2]) {
+              state.conversationCtx = [nc, nr || (prev?.[1] ?? ""), nrc || (prev?.[0] === nc ? (prev?.[2] ?? "") : "")];
+            }
           }
           if (extracted.thinkingText.length > state.thinkingText.length) {
             state.thinkingText = extracted.thinkingText;

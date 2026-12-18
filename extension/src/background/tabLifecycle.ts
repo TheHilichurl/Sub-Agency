@@ -884,6 +884,7 @@ export class TabLifecycleController {
         promptText: cmd.prompt_text,
         delimiterNonce: cmd.delimiter_nonce,
         requestedModel: this.zeroDom.getLastRequestedModel(),
+        preferLowEffort: Boolean(cmd.adaptive_low_effort),
         timeoutMs: 180_000,
         onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
         onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
@@ -910,26 +911,37 @@ export class TabLifecycleController {
           zRes.error_code === "ZERO_DOM_FETCH_ERROR" ||
           zRes.error_code === "GEMINI_TRANSIENT_ERROR")
       ) {
-        this.client.sendLoadingStatus(cmd.job_id, "⚡ Refreshing Gemini session & retrying turn…");
-        zRes = await this.zeroDom.executePrompt({
-          jobId: cmd.job_id,
-          promptText: cmd.prompt_text,
-          delimiterNonce: cmd.delimiter_nonce,
-          requestedModel: this.zeroDom.getLastRequestedModel(),
-          forceRefreshTokens: true,
-          timeoutMs: 180_000,
-          onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
-          onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
-            this.client.sendStreamProgress(
-              cmd.job_id,
-              preview,
-              thinkingChars,
-              totalChars,
-              thinkingText,
-              thinkingSec
-            );
-          },
-        });
+        // v1.4.0 Zero-Quota [cid] Reload Recovery FIRST before burning a retry turn!
+        this.client.sendLoadingStatus(cmd.job_id, "⚡ Reloading conversation [cid] (0 quota)…");
+        const recovered = await this.zeroDom.recoverCompletedResponseFromCid(
+          cmd.job_id,
+          cmd.delimiter_nonce
+        );
+        if (recovered && recovered.ok) {
+          zRes = recovered;
+        } else {
+          this.client.sendLoadingStatus(cmd.job_id, "⚡ Refreshing Gemini session & retrying turn…");
+          zRes = await this.zeroDom.executePrompt({
+            jobId: cmd.job_id,
+            promptText: cmd.prompt_text,
+            delimiterNonce: cmd.delimiter_nonce,
+            requestedModel: this.zeroDom.getLastRequestedModel(),
+            preferLowEffort: Boolean(cmd.adaptive_low_effort),
+            forceRefreshTokens: true,
+            timeoutMs: 180_000,
+            onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
+            onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
+              this.client.sendStreamProgress(
+                cmd.job_id,
+                preview,
+                thinkingChars,
+                totalChars,
+                thinkingText,
+                thinkingSec
+              );
+            },
+          });
+        }
         if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
           return;
         }
