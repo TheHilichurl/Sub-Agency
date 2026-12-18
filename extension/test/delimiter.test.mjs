@@ -570,7 +570,7 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   const { readFileSync } = await import("node:fs");
   const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "3.1.0");
+  assert.equal(manifest.version, "3.2.0");
 
   const prompt = buildWorkerPrompt("job_v2", "bbx_v2", "Hãy chạy test cargo, đặt breakpoint debugpy và tìm hàm parse_ops đang mở trong editor", {
     isOrchestrator: true,

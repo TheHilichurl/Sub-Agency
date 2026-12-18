@@ -321,6 +321,39 @@ function isElementSelectedOption(el: HTMLElement): boolean {
   return false;
 }
 
+const CLAUDE_NOISE_RE =
+  /(\(opens in new tab\)|opens in new tab|\bmore models\b|\bextended thinking\b|\bthinking budget\b|\blearn more\b|\bmanage plan\b|\bupgrade to\b|\bincluded in max\b|\bfor complex work\b|\bavailable on\b|\bsee plans\b|\bselect effort\b|\bchoose effort\b|\bfor your toughest challenges\b|\bpro,\s*max,\s*or ultra\b|^effort\b)/i;
+
+function isClaudeJunkEntry(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) return true;
+  if (CLAUDE_NOISE_RE.test(clean)) return true;
+  const low = clean.toLowerCase();
+  if (low === "effort" || low === "medium" || low === "low" || low === "high" || low === "max") {
+    return true;
+  }
+  return false;
+}
+
+function extractCanonicalClaudeModelName(raw: string): {
+  title: string;
+  tier: SemanticModelTier;
+  slug: string;
+} | null {
+  const clean = raw.replace(/\(opens in new tab\)/gi, " ").replace(/\s+/g, " ").trim();
+  const m = clean.match(/\b(?:claude\s*)?(opus|sonnet|haiku|fable)\s*(\d+(?:\.\d+)?)?\b/i);
+  if (!m) return null;
+  const familyRaw = m[1].toLowerCase();
+  const familyTitle = familyRaw.charAt(0).toUpperCase() + familyRaw.slice(1);
+  const ver = m[2] ? ` ${m[2]}` : "";
+  const title = `${familyTitle}${ver}`;
+  const slugVer = m[2] ? `-${m[2].replace(/\./g, "-")}` : "";
+  const slug = `claude:${familyRaw}${slugVer}`;
+  const tier: SemanticModelTier =
+    familyRaw === "haiku" ? "fast" : familyRaw === "opus" || familyRaw === "fable" ? "ultra" : "pro";
+  return { title, tier, slug };
+}
+
 export function extractCatalogFromMenuItems(
   options: HTMLElement[],
   provider: ProviderId = "gemini"
@@ -334,12 +367,57 @@ export function extractCatalogFromMenuItems(
     tier: SemanticModelTier;
     locked: boolean;
     selected: boolean;
+    explicitSlug?: string;
   }> = [];
 
   for (const opt of options) {
     const rawCombined = extractCleanButtonText(opt);
     if (!rawCombined) continue;
     const low = rawCombined.toLowerCase();
+    // Strict Claude sanitizer: reject promo/upsell links, submenu headers ("More models", "Effort"),
+    // and "(opens in new tab)" accessibility garbage BEFORE parsing model names!
+    if (provider === "claude") {
+      if (opt.tagName?.toUpperCase() === "A" || opt.closest('a[target="_blank"]')) {
+        continue;
+      }
+      if (isClaudeJunkEntry(rawCombined) && !/\b(sonnet|opus|haiku|fable)\s*\d/i.test(rawCombined)) {
+        if (/effort|extended thinking/i.test(low)) {
+          hasThinkingSubmenu = true;
+        }
+        continue;
+      }
+      const claudeMatch = extractCanonicalClaudeModelName(rawCombined);
+      if (!claudeMatch) {
+        continue;
+      }
+      if (/\bfor complex work\b|\bincluded in max\b|\(opens in new tab\)/i.test(rawCombined) && !opt.hasAttribute("aria-checked") && !opt.hasAttribute("aria-selected")) {
+        // Still allow locked indicator for real upgrade-gated models like Fable 5.2,
+        // but skip pure promo banners wrapping another model name.
+        if (rawCombined.length > 90) continue;
+      }
+      const locked =
+        isModelOptionLockedOrExhausted(opt, rawCombined) ||
+        /\b(upgrade|max and ultra|pro,\s*max,\s*or ultra)\b/i.test(rawCombined);
+      const subtitle =
+        claudeMatch.tier === "fast"
+          ? "Fastest for quick answers"
+          : claudeMatch.tier === "ultra"
+            ? locked
+              ? "Upgrade required · Max/Ultra"
+              : "Deep architecture & analysis"
+            : "Balanced coding & reasoning";
+      parsedRaw.push({
+        el: opt,
+        title: claudeMatch.title,
+        subtitle,
+        rawCombined,
+        tier: claudeMatch.tier,
+        locked,
+        selected: isElementSelectedOption(opt),
+        explicitSlug: claudeMatch.slug,
+      });
+      continue;
+    }
     const hasSubmenuAttr = opt.getAttribute("aria-haspopup") === "menu";
     const isThinking =
       THINKING_MENU_RE.test(low) &&
@@ -420,7 +498,7 @@ export function extractCatalogFromMenuItems(
       }
       nonAutoIdx++;
     }
-    const id = buildCanonicalModelSlug(provider, item.title, tier);
+    const id = item.explicitSlug ?? buildCanonicalModelSlug(provider, item.title, tier);
     if (seenIds.has(id)) continue;
     seenIds.add(id);
     const defaultEfforts = defaultEffortsForModel(provider, tier, item.title);
@@ -1340,6 +1418,18 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     return null;
   }
 
+  private findDeepSeekSearchButton(): HTMLElement | null {
+    const btns = this.doc.querySelectorAll<HTMLElement>('button, [role="button"]');
+    for (const btn of btns) {
+      if (btn.closest("header, nav")) continue;
+      const txt = extractCleanButtonText(btn).toLowerCase();
+      if (/^(search|web search|tìm kiếm|tìm web)$/i.test(txt.trim())) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
   private isDeepThinkSelected(btn: HTMLElement | null): boolean {
     if (!btn) return false;
     if (
@@ -1384,14 +1474,16 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         return [];
       }
       const deepThinkBtn = this.findDeepSeekDeepThinkButton();
+      const searchBtn = this.findDeepSeekSearchButton();
       const r1Selected = this.isDeepThinkSelected(deepThinkBtn);
+      const searchOn = this.isDeepThinkSelected(searchBtn);
       return [
         {
           id: "deepseek:v3",
           provider: "deepseek",
           name: "DeepSeek V3",
           display_name: "DeepSeek V3",
-          subtitle: "DeepSeek Chat (Fast)",
+          subtitle: searchOn ? "Fast chat · Web Search ON" : "Fast chat (Standard)",
           tier: "fast",
           supports_effort: false,
           efforts: [],
@@ -1404,7 +1496,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           provider: "deepseek",
           name: "DeepSeek R1",
           display_name: "DeepSeek R1",
-          subtitle: "DeepThink Reasoning",
+          subtitle: searchOn ? "DeepThink Reasoning · Web Search ON" : "DeepThink Reasoning",
           tier: "pro",
           supports_effort: false,
           efforts: [],
@@ -1637,22 +1729,30 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const t = cleanTarget.toLowerCase();
     if (provider === "deepseek") {
       const wantR1 = /\b(r1|deepthink|reasoner)\b/i.test(t);
+      const wantSearch = /\b(search|web search|tìm kiếm)\b/i.test(t);
       const deepThinkBtn = this.findDeepSeekDeepThinkButton();
+      const searchBtn = this.findDeepSeekSearchButton();
       const curR1 = this.isDeepThinkSelected(deepThinkBtn);
+      const curSearch = this.isDeepThinkSelected(searchBtn);
       if (deepThinkBtn && wantR1 !== curR1) {
         this.triggerUserClick(deepThinkBtn);
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 140));
+      }
+      if (searchBtn && wantSearch !== curSearch) {
+        this.triggerUserClick(searchBtn);
+        await new Promise((r) => setTimeout(r, 140));
       }
       const afterName = this.getActiveModelName() ?? (wantR1 ? "DeepSeek R1" : "DeepSeek V3");
+      const searchAfter = this.isDeepThinkSelected(this.findDeepSeekSearchButton());
       return {
         ok: true,
         active_model: afterName,
-        verified_effort: null,
-        picker_found: Boolean(deepThinkBtn),
+        verified_effort: searchAfter ? "Search" : "Standard",
+        picker_found: Boolean(deepThinkBtn || searchBtn),
         base_matched: true,
         effort_matched: true,
         discovered_models: await this.discoverAvailableModels(false),
-        diag: `deepseek_toggle(wantR1=${wantR1},after=${afterName})`,
+        diag: `deepseek_toggle(wantR1=${wantR1},wantSearch=${wantSearch},after=${afterName},search=${searchAfter})`,
       };
     }
     const targetTier: SemanticModelTier = resolveSemanticTier(cleanTarget);

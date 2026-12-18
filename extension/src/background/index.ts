@@ -142,8 +142,30 @@ function mergeDiscoveredModels(
     }
   }
   if (Array.isArray(incoming)) {
+    const incomingProv = incoming[0]?.provider || "gemini";
+    const incomingHasVersionedClaude =
+      incomingProv === "claude" && incoming.some((m) => /\b(sonnet|opus|haiku|fable)\s+\d+\.\d+/i.test(m.name || ""));
+    if (incomingHasVersionedClaude) {
+      for (const [k, v] of Array.from(byKey.entries())) {
+        if (
+          v.provider === "claude" &&
+          (k === "claude:sonnet-4" ||
+            k === "claude:opus-4" ||
+            k === "claude:haiku" ||
+            /\(opens in new tab\)|more models|^effort$|for complex work/i.test(v.name || ""))
+        ) {
+          byKey.delete(k);
+        }
+      }
+    }
     for (const m of incoming) {
       if (!m || !m.name) continue;
+      if (
+        m.provider === "claude" &&
+        /\(opens in new tab\)|more models|^effort$|for complex work/i.test(m.name)
+      ) {
+        continue;
+      }
       const key = m.id || `${m.provider || "gemini"}:${m.name.toLowerCase()}`;
       const prev = byKey.get(key);
       // If passive single-model probe arrives, update name/selected without erasing previously scanned catalog siblings!

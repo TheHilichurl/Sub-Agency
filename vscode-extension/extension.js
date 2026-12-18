@@ -3956,12 +3956,120 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     gap: 2px;
   }
   .popover.model-popover {
-    width: 326px;
-    max-width: calc(100vw - 24px);
-    max-height: min(74vh, 520px);
+    width: 356px;
+    max-width: calc(100vw - 20px);
+    max-height: min(76vh, 560px);
     overflow-y: auto;
     scrollbar-width: thin;
-    padding: 7px;
+    padding: 8px;
+  }
+  .prov-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    margin: 4px 0 7px;
+    border-radius: 9px;
+    background: rgba(var(--text-rgb, 244, 244, 245), 0.04);
+    border: 1px solid var(--border);
+  }
+  .prov-tab {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 10.5px;
+    text-align: left;
+    min-width: 0;
+  }
+  .prov-tab.active {
+    background: rgba(var(--accent-rgb), 0.16);
+    border-color: rgba(var(--accent-rgb), 0.48);
+    color: var(--text);
+  }
+  .prov-tab-top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 600;
+    font-size: 11px;
+    width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .prov-tab-status {
+    font-size: 9.5px;
+    opacity: 0.92;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .prov-tab-status.ok { color: #34d399; }
+  .prov-tab-status.warn { color: #fbbf24; }
+  .prov-tab-status.err { color: #f87171; }
+  .model-card-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    padding: 2px 0 5px;
+  }
+  .model-card {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 9px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: rgba(var(--text-rgb, 244, 244, 245), 0.03);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+    min-width: 0;
+  }
+  .model-card:hover {
+    border-color: rgba(var(--accent-rgb), 0.55);
+    background: rgba(var(--accent-rgb), 0.12);
+  }
+  .model-card.selected {
+    border-color: rgba(var(--accent-rgb), 0.88);
+    background: rgba(var(--accent-rgb), 0.22);
+  }
+  .model-card.locked { opacity: 0.65; }
+  .model-card-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .model-card-name {
+    font-size: 11.4px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+  }
+  .model-card-sub {
+    font-size: 9.8px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .model-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-top: 1px;
   }
   .popover.effort-popover { min-width: 158px; }
   .pop-section-hdr {
@@ -4880,8 +4988,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         popEffortStrip.classList.add("show");
         const hdr = document.createElement("div");
         hdr.className = "pop-effort-hdr";
+        const curObj = resolveCatalogModel(activeTarget);
+        const effTitle =
+          curObj && curObj.provider === "deepseek"
+            ? "Web Search · " + canonicalCatalogName(activeTarget)
+            : curObj && curObj.provider === "claude"
+              ? "Claude Effort · " + canonicalCatalogName(activeTarget)
+              : "Thinking Effort · " + canonicalCatalogName(activeTarget);
         hdr.innerHTML =
-          '<span>Thinking Effort · ' + escHtml(canonicalCatalogName(activeTarget)) + "</span>" +
+          "<span>" + escHtml(effTitle) + "</span>" +
           '<span class="pop-section-badge">' + escHtml(allowed.length + " levels") + "</span>";
         const pills = document.createElement("div");
         pills.className = "pop-effort-pills";
@@ -4923,6 +5038,46 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
   }
 
+  let activeModelTab = "gemini";
+
+  function computeProviderLiveStatus(pid, caps) {
+    const matrix = (caps && caps.provider_matrix) || {};
+    let bestPct = null;
+    let sawAny = false;
+    let sawUsable = false;
+    let sawExhausted = false;
+    let req1hTotal = 0;
+    Object.values(matrix).forEach((perSlot) => {
+      const pa = perSlot && perSlot[pid];
+      if (!pa) return;
+      sawAny = true;
+      const m = pa.meter || {};
+      if (typeof m.requests_last_1h === "number") req1hTotal += m.requests_last_1h;
+      const isExh =
+        pa.auth_status === "RATE_LIMITED" ||
+        (typeof m.session_remaining_percent === "number" && m.session_remaining_percent <= 0);
+      if (isExh) {
+        sawExhausted = true;
+      } else {
+        sawUsable = true;
+        if (typeof m.session_remaining_percent === "number") {
+          bestPct = bestPct === null ? m.session_remaining_percent : Math.max(bestPct, m.session_remaining_percent);
+        }
+      }
+    });
+    if (bestPct !== null) {
+      const p = Math.max(0, Math.min(100, Math.round(bestPct)));
+      return { text: p + "% còn lại", cls: p <= 20 ? "warn" : "ok" };
+    }
+    if (sawExhausted && !sawUsable) {
+      return { text: "Hết chạy được", cls: "err" };
+    }
+    if (sawAny || pid === "deepseek") {
+      return { text: req1hTotal > 0 ? "Dùng được · " + req1hTotal + "/h" : "Vẫn dùng được", cls: "ok" };
+    }
+    return { text: "Vẫn dùng được", cls: "ok" };
+  }
+
   function renderDynamicModels(caps) {
     if (caps && Array.isArray(caps.available_models) && caps.available_models.length > 0) {
       availableModels = caps.available_models;
@@ -4930,16 +5085,22 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (caps && Array.isArray(caps.providers) && caps.providers.length > 0) {
       availableProviders = caps.providers;
     }
-    const provInfoMap = new Map();
-    availableProviders.forEach((p) => { if (p && p.id) provInfoMap.set(p.id, p); });
-    const filtered = availableModels.filter((m) => !(sessionMode === "task" && m.provider === "gemini" && m.tier === "ultra"));
+    const filtered = availableModels.filter((m) => {
+      if (sessionMode === "task" && m.provider === "gemini" && m.tier === "ultra") return false;
+      if (m.provider === "claude") {
+        const nl = String(m.name || "").toLowerCase();
+        if (nl.includes("opens in new tab") || nl.includes("more models") || nl.includes("for complex work") || nl === "effort") return false;
+      }
+      return true;
+    });
 
     if (popDynamicModels) {
       popDynamicModels.innerHTML = "";
-      const provOrder = ["gemini", "claude", "deepseek", "chatgpt"];
+      const provOrder = ["gemini", "claude", "deepseek"];
       const grouped = new Map();
       filtered.forEach((m) => {
         const pid = m.provider || "gemini";
+        if (pid === "chatgpt") return;
         if (!grouped.has(pid)) grouped.set(pid, []);
         grouped.get(pid).push(m);
       });
@@ -4948,50 +5109,101 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         const ib = provOrder.indexOf(b);
         return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
       });
-      orderedProvs.forEach((pid) => {
-        const groupModels = grouped.get(pid) || [];
-        const info = provInfoMap.get(pid);
-        const sec = document.createElement("div");
-        sec.className = "pop-section-hdr";
-        const badgeText = info && info.enabled_slots > 0
-          ? info.online_slots + "/" + info.enabled_slots + " acc"
-          : (groupModels.some((x) => x.selected) ? "Live tab" : "Ready");
-        sec.innerHTML = "<span>" + escHtml(providerSectionTitle(pid)) + '</span><span class="pop-section-badge">' + escHtml(badgeText) + "</span>";
-        popDynamicModels.appendChild(sec);
+      if (orderedProvs.length > 0 && !grouped.has(activeModelTab)) {
+        const curModelObj = resolveCatalogModel(selectedModel);
+        activeModelTab = (curModelObj && grouped.has(curModelObj.provider)) ? curModelObj.provider : orderedProvs[0];
+      }
 
-        groupModels.forEach((m) => {
-          const btn = document.createElement("button");
-          btn.className = "pop-item";
-          btn.setAttribute("data-model", m.name);
-          const titleTxt = m.display_name || m.name;
-          const badge = shortModelBadge(m);
-          const tagHtml = badge ? '<span class="pop-tag">' + escHtml(badge) + "</span>" : "";
-          const mEfforts = getModelEfforts(m.name);
-          const rememberedEff = mEfforts.length > 0 ? resolveStickyEffortForModel(m.name) : "";
-          const effChip = rememberedEff ? '<span class="pop-eff-chip">' + escHtml(rememberedEff === "Medium" ? "Med" : rememberedEff) + "</span>" : "";
-          const subText = m.subtitle || (mEfforts.length > 0 ? mEfforts.join(" · ") : (pid === "deepseek" ? "No thinking level selector" : ""));
-          const subHtml = subText ? '<span class="pop-item-sub">' + escHtml(subText) + "</span>" : "";
-          btn.innerHTML =
-            '<div class="pop-item-stack">' +
-            '<div class="pop-item-title-row">' + providerIconSvg(pid) + '<span class="pop-item-name">' + escHtml(titleTxt) + "</span>" + tagHtml + effChip + "</div>" +
-            subHtml +
-            "</div>" +
-            CHECK_SVG;
-          btn.onclick = (e) => {
-            e.stopPropagation();
-            agentMode = "single";
-            selectedModel = m.name;
-            const restored = resolveStickyEffortForModel(m.name);
-            if (restored) {
-              selectedEffort = restored;
-              rememberEffortForModel(m.name, restored);
-            }
-            pushModelConfig();
-            closeAllPopovers();
-          };
-          popDynamicModels.appendChild(btn);
-        });
+      const tabStrip = document.createElement("div");
+      tabStrip.className = "prov-tabs";
+      orderedProvs.forEach((pid) => {
+        const st = computeProviderLiveStatus(pid, caps);
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = "prov-tab" + (pid === activeModelTab ? " active" : "");
+        tab.innerHTML =
+          '<div class="prov-tab-top">' + providerIconSvg(pid) + "<span>" + escHtml(formatProviderPrefix(pid)) + "</span></div>" +
+          '<div class="prov-tab-status ' + st.cls + '">' + escHtml(st.text) + "</div>";
+        tab.onclick = (e) => {
+          e.stopPropagation();
+          activeModelTab = pid;
+          renderDynamicModels(caps);
+        };
+        tabStrip.appendChild(tab);
       });
+      popDynamicModels.appendChild(tabStrip);
+
+      const grid = document.createElement("div");
+      grid.className = "model-card-grid";
+      const activeModels = grouped.get(activeModelTab) || [];
+      activeModels.forEach((m) => {
+        const card = document.createElement("button");
+        card.type = "button";
+        const isSel = agentMode !== "orchestrator" && canonicalCatalogName(selectedModel).toLowerCase() === String(m.name || "").toLowerCase();
+        card.className = "model-card" + (isSel ? " selected" : "") + (m.locked ? " locked" : "");
+        card.setAttribute("data-model", m.name);
+        const badge = shortModelBadge(m);
+        const tagHtml = badge ? '<span class="pop-tag">' + escHtml(badge) + "</span>" : "";
+        const mEfforts = getModelEfforts(m.name);
+        const rememberedEff = mEfforts.length > 0 ? resolveStickyEffortForModel(m.name) : "";
+        const effChip = rememberedEff ? '<span class="pop-eff-chip">' + escHtml(rememberedEff === "Medium" ? "Med" : rememberedEff) + "</span>" : "";
+        const subText = m.subtitle || (activeModelTab === "deepseek" ? "DeepThink / Search" : "");
+        card.innerHTML =
+          '<div class="model-card-head">' + providerIconSvg(activeModelTab) + '<span class="model-card-name">' + escHtml(m.display_name || m.name) + "</span></div>" +
+          (subText ? '<div class="model-card-sub">' + escHtml(subText) + "</div>" : "") +
+          '<div class="model-card-meta">' + tagHtml + effChip + "</div>";
+        card.onclick = (e) => {
+          e.stopPropagation();
+          agentMode = "single";
+          selectedModel = m.name;
+          const restored = resolveStickyEffortForModel(m.name);
+          if (restored) {
+            selectedEffort = restored;
+            rememberEffortForModel(m.name, restored);
+          }
+          pushModelConfig();
+          renderDynamicModels(caps);
+        };
+        grid.appendChild(card);
+      });
+      popDynamicModels.appendChild(grid);
+
+      // Dedicated DeepSeek Web Search toggle bar matching chat.deepseek.com composer pills
+      if (activeModelTab === "deepseek") {
+        const dsBar = document.createElement("div");
+        dsBar.className = "pop-effort-bar show";
+        const searchOn = /\(Search\)/i.test(String(selectedModel || ""));
+        dsBar.innerHTML =
+          '<div class="pop-effort-hdr"><span>DeepSeek Composer Toggles</span><span class="pop-section-badge">chat.deepseek.com</span></div>' +
+          '<div class="pop-effort-pills">' +
+          '<button type="button" class="pop-effort-pill' + (/r1/i.test(String(selectedModel || "")) ? " active" : "") + '" id="dsDeepThinkPill">DeepThink (R1)</button>' +
+          '<button type="button" class="pop-effort-pill' + (searchOn ? " active" : "") + '" id="dsSearchPill">Search</button>' +
+          "</div>";
+        popDynamicModels.appendChild(dsBar);
+        const dtPill = dsBar.querySelector("#dsDeepThinkPill");
+        const srchPill = dsBar.querySelector("#dsSearchPill");
+        if (dtPill) {
+          dtPill.onclick = (e) => {
+            e.stopPropagation();
+            const isR1 = /r1/i.test(String(selectedModel || ""));
+            const base = isR1 ? "DeepSeek V3" : "DeepSeek R1";
+            agentMode = "single";
+            selectedModel = searchOn ? base + " (Search)" : base;
+            pushModelConfig();
+            renderDynamicModels(caps);
+          };
+        }
+        if (srchPill) {
+          srchPill.onclick = (e) => {
+            e.stopPropagation();
+            const base = /r1/i.test(String(selectedModel || "")) ? "DeepSeek R1" : "DeepSeek V3";
+            agentMode = "single";
+            selectedModel = searchOn ? base : base + " (Search)";
+            pushModelConfig();
+            renderDynamicModels(caps);
+          };
+        }
+      }
     }
 
     const rebuildSelect = (selEl, currentVal, isWorker) => {

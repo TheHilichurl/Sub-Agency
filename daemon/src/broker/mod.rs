@@ -5914,6 +5914,129 @@ impl Broker {
         }
     }
 
+    fn sync_provider_account_from_quota(
+        slot: &mut SlotRuntime,
+        reported: &QuotaInfo,
+    ) {
+    let prov = reported
+        .provider
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::config::infer_provider_from_url(Some(&slot.target_url)));
+
+    let auth = if slot.state == SlotState::Quarantined {
+        crate::broker::models::ProviderAuthStatus::Quarantined
+    } else if reported.status == QuotaStatus::Exhausted
+        || reported.remaining_percent.map(|p| p <= 0.0).unwrap_or(false)
+    {
+        crate::broker::models::ProviderAuthStatus::RateLimited
+    } else {
+        crate::broker::models::ProviderAuthStatus::Connected
+    };
+
+    let models_count = reported
+        .available_models
+        .as_ref()
+        .map(|ms| ms.iter().filter(|m| m.provider.eq_ignore_ascii_case(&prov)).count())
+        .unwrap_or(0);
+
+    let entry = slot
+        .provider_accounts
+        .entry(prov.clone())
+        .or_insert_with(|| crate::broker::models::ProviderAccountState {
+            provider_id: prov.clone(),
+            auth_status: auth,
+            enabled: true,
+            plan_tier: reported.plan_tier.clone(),
+            active_model: reported.active_model.clone(),
+            models_count,
+            meter: crate::broker::models::UsageMeter {
+                kind: if prov == "deepseek" {
+                    crate::broker::models::MeterKind::TrackedEstimate
+                } else {
+                    crate::broker::models::MeterKind::ExactPercent
+                },
+                session_remaining_percent: reported.remaining_percent,
+                weekly_remaining_percent: reported.weekly_remaining_percent,
+                session_reset_at: reported.reset_at.clone(),
+                weekly_reset_at: reported.weekly_reset_at.clone(),
+                requests_last_1h: 0,
+                requests_today: reported.used_in_window,
+                est_input_tokens_today: 0,
+                est_output_tokens_today: 0,
+            },
+            last_checked_at: Some(reported.updated_at),
+        });
+    entry.auth_status = auth;
+    if reported.plan_tier.is_some() {
+        entry.plan_tier = reported.plan_tier.clone();
+    }
+    if reported.active_model.is_some() {
+        entry.active_model = reported.active_model.clone();
+    }
+    if models_count > 0 {
+        entry.models_count = models_count;
+    }
+    if reported.remaining_percent.is_some() {
+        entry.meter.session_remaining_percent = reported.remaining_percent;
+    }
+    if reported.weekly_remaining_percent.is_some() {
+        entry.meter.weekly_remaining_percent = reported.weekly_remaining_percent;
+    }
+    if reported.reset_at.is_some() {
+        entry.meter.session_reset_at = reported.reset_at.clone();
+    }
+    if reported.weekly_reset_at.is_some() {
+        entry.meter.weekly_reset_at = reported.weekly_reset_at.clone();
+    }
+    entry.last_checked_at = Some(reported.updated_at);
+
+    // Also register sibling providers seen in available_models on the same Chrome profile
+    if let Some(ref ms) = reported.available_models {
+        for sib in ["gemini", "claude", "deepseek"] {
+            let cnt = ms.iter().filter(|m| m.provider.eq_ignore_ascii_case(sib)).count();
+            if cnt == 0 || sib == prov {
+                continue;
+            }
+            let se = slot
+                .provider_accounts
+                .entry(sib.to_string())
+                .or_insert_with(|| crate::broker::models::ProviderAccountState {
+                    provider_id: sib.to_string(),
+                    auth_status: crate::broker::models::ProviderAuthStatus::Connected,
+                    enabled: true,
+                    plan_tier: None,
+                    active_model: ms
+                        .iter()
+                        .find(|m| m.provider.eq_ignore_ascii_case(sib) && m.selected)
+                        .map(|m| m.name.clone()),
+                    models_count: cnt,
+                    meter: crate::broker::models::UsageMeter {
+                        kind: if sib == "deepseek" {
+                            crate::broker::models::MeterKind::TrackedEstimate
+                        } else {
+                            crate::broker::models::MeterKind::ExactPercent
+                        },
+                        session_remaining_percent: None,
+                        weekly_remaining_percent: None,
+                        session_reset_at: None,
+                        weekly_reset_at: None,
+                        requests_last_1h: 0,
+                        requests_today: 0,
+                        est_input_tokens_today: 0,
+                        est_output_tokens_today: 0,
+                    },
+                    last_checked_at: Some(reported.updated_at),
+                });
+            se.models_count = cnt;
+            if se.auth_status == crate::broker::models::ProviderAuthStatus::Unknown {
+                se.auth_status = crate::broker::models::ProviderAuthStatus::Connected;
+            }
+        }
+    }
+}
+
     pub async fn record_quota_update(
         &self,
         slot_id: &str,
@@ -5957,6 +6080,7 @@ impl Broker {
             .get_mut(slot_id)
             .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
 
+        Self::sync_provider_account_from_quota(slot, &reported);
         let merged = merge_quota_report(slot.quota.as_ref(), reported, default_limit);
         slot.quota = Some(merged.clone());
         self.persist_quota_snapshot(&guard.slots);
@@ -5999,6 +6123,7 @@ impl Broker {
                 slot.heap_mb = Some(h);
             }
             if let Some(q) = quota {
+                Self::sync_provider_account_from_quota(slot, &q);
                 let merged = merge_quota_report(slot.quota.as_ref(), q, default_limit);
                 slot.quota = Some(merged);
             }
@@ -7008,6 +7133,17 @@ pub fn compute_pool_catalog(
                         continue;
                     }
                     let mp = m.provider.trim().to_ascii_lowercase();
+                    // Defense in depth: strip polluted Claude menu entries cached from older builds
+                    if mp == "claude" {
+                        let nl = m.name.to_ascii_lowercase();
+                        if nl.contains("opens in new tab")
+                            || nl.contains("more models")
+                            || nl.contains("for complex work")
+                            || nl == "effort"
+                        {
+                            continue;
+                        }
+                    }
                     if !mp.is_empty() && slot_providers_seen.insert(mp.clone()) {
                         let ep = active_providers.entry(mp).or_insert((0, 0));
                         ep.0 += 1;
@@ -7119,6 +7255,16 @@ pub fn compute_pool_catalog(
         }
     }
 
+    let has_versioned_claude = by_id.values().any(|m| {
+        m.provider.eq_ignore_ascii_case("claude")
+            && (m.name.contains(".5") || m.name.contains(".2") || m.name.contains(".7") || m.id.contains("-5-"))
+    });
+    if has_versioned_claude {
+        by_id.retain(|k, m| {
+            !(m.provider.eq_ignore_ascii_case("claude")
+                && matches!(k.as_str(), "claude:sonnet-4" | "claude:opus-4" | "claude:haiku"))
+        });
+    }
     let mut models: Vec<DiscoveredModel> = by_id.into_values().collect();
     let tier_rank = |m: &DiscoveredModel| -> u8 {
         match m.tier.as_deref() {

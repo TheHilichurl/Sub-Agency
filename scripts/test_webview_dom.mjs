@@ -296,8 +296,18 @@ sendMsg({
     slots_info: [],
   },
 });
-const dynBtns = Array.from(window.document.querySelectorAll("#popDynamicModels [data-model]")).map((b) => b.getAttribute("data-model"));
-assert.deepEqual(dynBtns, ["Neon", "Helium", "Claude Sonnet 4"], `Expected dynamic model buttons, got: ${JSON.stringify(dynBtns)}`);
+const gemBtns = Array.from(window.document.querySelectorAll("#popDynamicModels [data-model]")).map((b) => b.getAttribute("data-model"));
+assert.deepEqual(gemBtns, ["Neon", "Helium"], `Expected Gemini tab model cards, got: ${JSON.stringify(gemBtns)}`);
+const provTabs = Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab"));
+assert.ok(provTabs.length >= 2, `Expected provider tabs, got ${provTabs.length}`);
+const claudeTab = provTabs.find((t) => t.textContent.includes("Claude"));
+assert.ok(claudeTab, "Expected Claude provider tab");
+claudeTab.click();
+const claudeBtns = Array.from(window.document.querySelectorAll("#popDynamicModels [data-model]")).map((b) => b.getAttribute("data-model"));
+assert.deepEqual(claudeBtns, ["Claude Sonnet 4"], `Expected Claude tab model card, got: ${JSON.stringify(claudeBtns)}`);
+// Return to Gemini tab for subsequent assertions
+const gemTab = Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab")).find((t) => t.textContent.includes("Gemini"));
+if (gemTab) gemTab.click();
 const popOrchHintNow = window.document.getElementById("popOrchHint");
 assert.ok(popOrchHintNow && popOrchHintNow.textContent.includes("Worker: Helium"), `Expected legacy 4 Hydrogen resolved to Helium in hint, got: ${popOrchHintNow?.textContent}`);
 
@@ -333,10 +343,10 @@ sendMsg({
     slots_info: [],
   },
 });
-const secHdrs = Array.from(window.document.querySelectorAll("#popDynamicModels .pop-section-hdr")).map((el) => el.textContent);
-assert.ok(secHdrs.some((t) => t.includes("Google Gemini")), "Expected Google Gemini section header");
-assert.ok(secHdrs.some((t) => t.includes("Anthropic Claude")), "Expected Anthropic Claude section header");
-assert.ok(secHdrs.some((t) => t.includes("DeepSeek Chat")), "Expected DeepSeek Chat section header");
+const provTabTexts = Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab")).map((el) => el.textContent);
+assert.ok(provTabTexts.some((t) => t.includes("Gemini")), "Expected Gemini provider tab");
+assert.ok(provTabTexts.some((t) => t.includes("Claude")), "Expected Claude provider tab");
+assert.ok(provTabTexts.some((t) => t.includes("DeepSeek")), "Expected DeepSeek provider tab");
 
 // Select Helium -> MUST automatically restore sticky "High" effort remembered under Hydrogen/Helium!
 postedMessages.length = 0;
@@ -345,14 +355,17 @@ assert.equal(window.document.getElementById("effortLabel").textContent, "High", 
 const helMsg = postedMessages.find((m) => m.type === "setModelDirect");
 assert.ok(helMsg && helMsg.selected_model === "Helium" && helMsg.thinking_level === "High", `Expected Helium High direct config, got: ${JSON.stringify(helMsg)}`);
 
-// Select Claude Opus 4 -> Effort Strip MUST offer "Max" option specific to Claude Opus!
+// Switch to Claude tab and select Claude Opus 4 -> Effort Strip MUST offer "Max" option specific to Claude Opus!
+Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab")).find((t) => t.textContent.includes("Claude")).click();
 window.document.querySelector('#popDynamicModels [data-model="Claude Opus 4"]').click();
 const opusEffPills = Array.from(window.document.querySelectorAll("#popEffortStrip .pop-effort-pill")).map((b) => b.textContent);
 assert.ok(opusEffPills.includes("Max"), `Claude Opus effort strip should include Max, got: ${JSON.stringify(opusEffPills)}`);
 
-// Select DeepSeek R1 -> Effort anchor MUST hide cleanly because DeepSeek uses DeepThink toggle only!
+// Switch to DeepSeek tab and select DeepSeek R1 -> Effort anchor MUST hide cleanly + dedicated DeepThink & Search pills shown!
+Array.from(window.document.querySelectorAll("#popDynamicModels .prov-tab")).find((t) => t.textContent.includes("DeepSeek")).click();
 window.document.querySelector('#popDynamicModels [data-model="DeepSeek R1"]').click();
 assert.equal(window.document.getElementById("effortAnchor").style.display, "none", "DeepSeek R1 should hide effort dropdown");
+assert.ok(window.document.getElementById("dsSearchPill"), "Expected DeepSeek dedicated Search toggle pill");
 
 // Test K (v3.0.0): Non-purple accent neutralizes purple-onyx surface base + History drawer shows preview & delete button
 sendMsg({ type: "uiPrefs", prefs: { theme: "purple-onyx", accent: "#f59e0b" } });
