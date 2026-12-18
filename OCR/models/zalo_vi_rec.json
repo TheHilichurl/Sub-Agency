@@ -1,0 +1,18 @@
+{
+  "id": "zalo_vi_rec",
+  "onnx": "zalo_vi_rec.onnx",
+  "dict": "zalo_vi_dict.txt",
+  "input_names": [
+    "x",
+    "seg"
+  ],
+  "output_name": "fetch_name_0",
+  "height": 48,
+  "max_width": 1536,
+  "pad_multiple": 8,
+  "seg": "zeros [N, width/8] int32",
+  "norm": "pm1",
+  "blank_index": 0,
+  "space_at_end": true,
+  "note": "Zalo PP-OCRv6 modified rec; output [N,T,222] Softmax; vi+en"
+}

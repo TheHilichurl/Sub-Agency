@@ -1,0 +1,32 @@
+# OCR runtime third-party notices
+
+The Windows OCR runtime bundles the model files listed below. No Python or
+PaddlePaddle runtime is shipped.
+
+## PaddleOCR PP-OCRv6
+
+- Project: PaddleOCR -- https://github.com/PaddlePaddle/PaddleOCR
+- License: Apache License 2.0 --
+  https://github.com/PaddlePaddle/PaddleOCR/blob/main/LICENSE
+
+The bundled models derive from PP-OCRv6 and have been modified. Apache License
+2.0 section 4(b) requires that modification be stated. The detection model,
+recognition model, and recognition dictionary have been modified.
+
+These three files ship inside the encrypted container `zocr/models.zmdl`
+rather than as loose files, and the host decrypts them back byte for byte.
+The container is the shipped artifact, so it is the one recorded here.
+
+- Container file: `zocr/models.zmdl`, 23120538 bytes,
+  SHA-256 `258f39e4458fca2a4b427b7c0e7eac7e77858fc6559e641a74859a7fd21fd6ac`
+
+## Microsoft ONNX Runtime
+
+Retained because the MIT license requires its notice to accompany the binary,
+and no other file in this package carries it.
+
+- Project: ONNX Runtime -- https://github.com/microsoft/onnxruntime
+- Version: 1.30.0, Windows x64 CPU build
+- Runtime file: `onnxruntime.dll`, 16462648 bytes,
+  SHA-256 `7e39e2bdbba836d98071ef28620735ba36a47c554cf794585269aecc50fab0da`
+- License: MIT -- https://github.com/microsoft/onnxruntime/blob/main/LICENSE

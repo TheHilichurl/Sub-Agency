@@ -554,6 +554,25 @@ export class TabLifecycleController {
     await this.client.emitHeartbeat();
   }
 
+  public async cancelJob(jobId: string): Promise<void> {
+    if (this.client.getActiveJobId() !== jobId) {
+      return;
+    }
+    this.zeroDom.abortActive();
+    if (this.workerTabId !== null) {
+      try {
+        await this.tabs.sendMessage(this.workerTabId, {
+          type: "CANCEL_ACTIVE_JOB",
+          job_id: jobId,
+        });
+      } catch {
+        // ignore if content script absent
+      }
+    }
+    this.client.setState("IDLE", null);
+    await this.client.emitHeartbeat();
+  }
+
   public async closeSetupWindow(): Promise<void> {
     const tid = this.workerTabId;
     // Clear tracked IDs BEFORE closing so chrome.tabs.onRemoved never fires a false DOM_ERROR alert!

@@ -1,0 +1,14 @@
+{
+  "id": "ppocrv6_medium_rec",
+  "onnx": "ppocrv6_medium_rec.onnx",
+  "dict": "ppocrv6_medium_rec.dict.txt",
+  "input_name": "x",
+  "output_name": "fetch_name_0",
+  "height": 48,
+  "max_width": 1536,
+  "pad_multiple": 64,
+  "norm": "pm1",
+  "blank_index": 0,
+  "space_at_end": true,
+  "note": "PP-OCRv6_medium_rec official ONNX; output [N,T,18710] Softmax; zh/ja/en/Latin"
+}

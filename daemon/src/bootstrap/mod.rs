@@ -593,6 +593,87 @@ pub fn ensure_self_installed_exe(app_data_dir: &Path, current_exe: &Path) -> std
     Ok(target_exe)
 }
 
+fn find_sibling_ocr_dir(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    let mut candidates = vec![exe_dir.join("ocr"), exe_dir.join("OCR")];
+    if let Some(parent_dir) = exe_dir.parent() {
+        candidates.push(parent_dir.join("OCR"));
+        candidates.push(parent_dir.join("ocr"));
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("OrbitOCR.exe").is_file())
+}
+
+fn copy_file_if_changed(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let src_len = std::fs::metadata(src)?.len();
+    let needs_copy = match std::fs::metadata(dst) {
+        Ok(meta) => meta.len() != src_len,
+        Err(_) => true,
+    };
+    if !needs_copy {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst)?;
+    Ok(true)
+}
+
+fn copy_dir_files_if_changed(src_dir: &Path, dst_dir: &Path) -> std::io::Result<usize> {
+    let mut copied = 0usize;
+    std::fs::create_dir_all(dst_dir)?;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        if src_path.is_dir() {
+            copied += copy_dir_files_if_changed(&src_path, &dst_path)?;
+        } else if src_path.is_file() && copy_file_if_changed(&src_path, &dst_path)? {
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Mirrors sibling portable `OCR/` runtime files (OrbitOCR.exe, runtime DLLs, `models/`)
+/// into `<app_data_dir>/ocr` when launched from a cloned repo or unpacked release folder.
+pub fn sync_sibling_ocr_runtime(app_data_dir: &Path, exe_path: &Path) -> std::io::Result<usize> {
+    let Some(src_ocr_dir) = find_sibling_ocr_dir(exe_path) else {
+        return Ok(0);
+    };
+    let dst_ocr_dir = app_data_dir.join("ocr");
+    let canon_src = std::fs::canonicalize(&src_ocr_dir).unwrap_or_else(|_| src_ocr_dir.clone());
+    if dst_ocr_dir.is_dir() {
+        let canon_dst = std::fs::canonicalize(&dst_ocr_dir).unwrap_or_else(|_| dst_ocr_dir.clone());
+        if canon_src == canon_dst {
+            return Ok(0);
+        }
+    }
+
+    std::fs::create_dir_all(&dst_ocr_dir)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(&src_ocr_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_lower = name.to_string_lossy().to_ascii_lowercase();
+        if path.is_file()
+            && (name_lower == "orbitocr.exe"
+                || name_lower.ends_with(".dll")
+                || name_lower == "third_party_notices.txt")
+        {
+            if copy_file_if_changed(&path, &dst_ocr_dir.join(&name))? {
+                copied += 1;
+            }
+        } else if path.is_dir() && name_lower == "models" {
+            copied += copy_dir_files_if_changed(&path, &dst_ocr_dir.join("models"))?;
+        }
+    }
+    Ok(copied)
+}
+
 #[cfg(windows)]
 pub fn sync_windows_startup(exe_path: &Path, enabled: bool) -> std::io::Result<()> {
     use std::ffi::OsStr;
@@ -1004,6 +1085,7 @@ pub fn run_zero_touch_bootstrap(
         let _ = migrate_legacy_config_if_needed(app_data_dir);
     }
     let effective_exe = if !skip_host_provision && !has_override {
+        let _ = sync_sibling_ocr_runtime(app_data_dir, exe_path);
         ensure_self_installed_exe(app_data_dir, exe_path).unwrap_or_else(|_| exe_path.to_path_buf())
     } else {
         exe_path.to_path_buf()
@@ -1054,4 +1136,46 @@ pub fn run_zero_touch_bootstrap(
         mcp_patched_files,
         mcp_snippet_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_sibling_ocr_runtime;
+    use tempfile::TempDir;
+
+    #[test]
+    fn syncs_sibling_ocr_runtime_from_repo_layout() {
+        let repo = TempDir::new().unwrap();
+        let app_data = TempDir::new().unwrap();
+
+        let dist_dir = repo.path().join("dist");
+        let ocr_dir = repo.path().join("OCR");
+        let models_dir = ocr_dir.join("models");
+        let docs_dir = ocr_dir.join("docs");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&docs_dir).unwrap();
+
+        let fake_app = dist_dir.join("OrbitAgents_v2.4.0.exe");
+        std::fs::write(&fake_app, b"EXE").unwrap();
+        std::fs::write(ocr_dir.join("OrbitOCR.exe"), b"OCR").unwrap();
+        std::fs::write(ocr_dir.join("onnxruntime.dll"), b"DLL").unwrap();
+        std::fs::write(ocr_dir.join("THIRD_PARTY_NOTICES.txt"), b"NOTICE").unwrap();
+        std::fs::write(ocr_dir.join("OrbitOCR_v1.0.0.zip"), b"ZIP").unwrap();
+        std::fs::write(models_dir.join("det.onnx"), b"MODEL").unwrap();
+        std::fs::write(docs_dir.join("README.md"), b"DOC").unwrap();
+
+        let copied = sync_sibling_ocr_runtime(app_data.path(), &fake_app).unwrap();
+        assert_eq!(copied, 4);
+        assert!(app_data.path().join("ocr").join("OrbitOCR.exe").is_file());
+        assert!(app_data.path().join("ocr").join("onnxruntime.dll").is_file());
+        assert!(app_data.path().join("ocr").join("THIRD_PARTY_NOTICES.txt").is_file());
+        assert!(app_data.path().join("ocr").join("models").join("det.onnx").is_file());
+        assert!(!app_data.path().join("ocr").join("OrbitOCR_v1.0.0.zip").exists());
+        assert!(!app_data.path().join("ocr").join("docs").exists());
+
+        // Second sync should be an O(1) no-op when lengths match
+        let second = sync_sibling_ocr_runtime(app_data.path(), &fake_app).unwrap();
+        assert_eq!(second, 0);
+    }
 }

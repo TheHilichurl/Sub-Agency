@@ -445,3 +445,98 @@ test("selectModelDetailed supports Vietnamese Gemini 4 UI with pre-mounted uploa
   assert.equal(res.active_model, "Neon High");
   assert.equal(selectedLevel, "Cao");
 });
+
+test("v2.4.0 selectModelDetailed + discoverAvailableModels handle Hydrogen->Helium rename, fast_skip, and future renames", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html>
+    <html>
+      <body>
+        <bard-mode-switcher>
+          <button data-test-id="bard-mode-menu-button">
+            Helium High<mat-icon>keyboard_arrow_down</mat-icon>
+          </button>
+        </bard-mode-switcher>
+        <div class="cdk-overlay-container" id="overlay"></div>
+      </body>
+    </html>`);
+  const doc = dom.window.document;
+  const picker = doc.querySelector("button[data-test-id='bard-mode-menu-button']");
+  const overlay = doc.getElementById("overlay");
+  let pickerClicks = 0;
+
+  picker.addEventListener("click", () => {
+    pickerClicks++;
+    overlay.innerHTML = `
+      <div role="menu">
+        <button role="menuitem"><div>Auto</div><div>Adapts to your needs</div></button>
+        <button role="menuitem" id="opt-he" aria-checked="true"><div>Everyday help</div><div>Helium</div></button>
+        <button role="menuitem" id="opt-ne"><div>Deeper analysis</div><div>Neon</div></button>
+        <button role="menuitem" aria-haspopup="menu"><div>Thinking level</div><div>High</div></button>
+      </div>`;
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const { normalizeModelKey } = await import("../dist/lib/zeroDomClient.mjs");
+
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+
+  // 1) Legacy "4 Hydrogen (High)" request matches live "Helium High" button with 0ms fast_skip (0 menu clicks!)
+  const fastRes = await adapter.selectModelDetailed("4 Hydrogen (High)");
+  assert.equal(fastRes.ok, true);
+  assert.equal(fastRes.base_matched, true);
+  assert.equal(fastRes.effort_matched, true);
+  assert.equal(pickerClicks, 0, "Expected 0ms fast-skip without opening menu when Helium High is active");
+  assert.ok(fastRes.diag.includes("fast_skip=already_matched"));
+
+  // 2) Full dynamic menu discovery extracts clean names, subtitles & effort support (ignoring Thinking level row)
+  const catalog = await adapter.discoverAvailableModels(true);
+  assert.equal(catalog.length, 3);
+  assert.equal(catalog[0].name, "Auto");
+  assert.equal(catalog[0].tier, "auto");
+  assert.equal(catalog[1].name, "Helium");
+  assert.equal(catalog[1].subtitle, "Everyday help");
+  assert.equal(catalog[1].tier, "fast");
+  assert.equal(catalog[1].supports_effort, true);
+  assert.ok(catalog[1].aliases.includes("4 Hydrogen"));
+  assert.equal(catalog[2].name, "Neon");
+  assert.equal(catalog[2].subtitle, "Deeper analysis");
+  assert.equal(catalog[2].tier, "pro");
+
+  // 3) Future-proof positional tier fallback: even if Google renames Helium -> Lithium + changes subtitle completely
+  picker.innerHTML = `Neon High<mat-icon>keyboard_arrow_down</mat-icon>`;
+  overlay.innerHTML = "";
+  picker.onclick = null;
+  const dom2 = new JSDOM(`<!DOCTYPE html><html><body>
+    <bard-mode-switcher><button data-test-id="bard-mode-menu-button">Neon High</button></bard-mode-switcher>
+    <div class="cdk-overlay-container" id="overlay"></div>
+  </body></html>`);
+  const d2 = dom2.window.document;
+  const p2 = d2.querySelector("button[data-test-id='bard-mode-menu-button']");
+  const ov2 = d2.getElementById("overlay");
+  p2.addEventListener("click", () => {
+    ov2.innerHTML = `
+      <div role="menu">
+        <button role="menuitem"><div>Auto</div><div>Adapts to your needs</div></button>
+        <button role="menuitem" id="opt-li"><div>Quick assistant</div><div>Lithium</div></button>
+        <button role="menuitem" id="opt-ne"><div>Deeper analysis</div><div>Neon</div></button>
+        <button role="menuitem" aria-haspopup="menu"><div>Thinking level</div><div>High</div></button>
+      </div>`;
+    d2.getElementById("opt-li").addEventListener("click", () => {
+      p2.innerHTML = `Lithium High`;
+      ov2.innerHTML = "";
+    });
+  });
+  const ad2 = new DefaultDomAdapter(d2, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  const futureRes = await ad2.selectModelDetailed("4 Hydrogen (High)");
+  assert.equal(futureRes.ok, true);
+  assert.equal(futureRes.base_matched, true);
+  assert.equal(futureRes.active_model, "Lithium High");
+  assert.ok(futureRes.discovered_models?.some((m) => m.name === "Lithium" && m.tier === "fast"));
+
+  // 4) Zero-DOM header equivalence across Hydrogen <-> Helium <-> Everyday help
+  assert.equal(normalizeModelKey("4 Hydrogen (High)"), "4_hydrogen_high");
+  assert.equal(normalizeModelKey("Helium High"), "4_hydrogen_high");
+  assert.equal(normalizeModelKey("Helium Cao"), "4_hydrogen_high");
+  assert.equal(normalizeModelKey("Everyday help (Medium)"), "4_hydrogen_medium");
+});

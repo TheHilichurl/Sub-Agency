@@ -4113,9 +4113,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <span>Orchestrator</span>
           <div class="cfg-controls">
             <select id="cfgOrchModel" class="cfg-sel">
-              <option value="4 Neon">4 Neon</option>
-              <option value="4 Hydrogen">4 Hydrogen</option>
-              <option value="4 Carbon">4 Carbon</option>
+              <option value="Neon">Neon</option>
+              <option value="Helium">Helium</option>
+              <option value="Carbon">Carbon</option>
               <option value="Auto">Auto (Fallback)</option>
             </select>
             <select id="cfgOrchEffort" class="cfg-sel">
@@ -4129,9 +4129,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <span>Sub-Workers</span>
           <div class="cfg-controls">
             <select id="cfgWorkerModel" class="cfg-sel">
-              <option value="4 Hydrogen">4 Hydrogen</option>
-              <option value="4 Neon">4 Neon</option>
-              <option value="4 Carbon">4 Carbon</option>
+              <option value="Helium">Helium</option>
+              <option value="Neon">Neon</option>
+              <option value="Carbon">Carbon</option>
               <option value="Auto">Auto (Fallback)</option>
             </select>
             <select id="cfgWorkerEffort" class="cfg-sel">
@@ -4142,7 +4142,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           </div>
         </div>
         <div class="cfg-row">
-          <span>Auto-Fallback (Pro → Hydrogen → Auto)</span>
+          <span>Auto-Fallback (Pro → Fast → Auto)</span>
           <button id="cfgFallbackBtn" class="toggle-pill on">ON</button>
         </div>
         <div class="cfg-row">
@@ -4325,42 +4325,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
                 </div>
                 <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
               </button>
-              <button class="pop-item" data-model="4 Neon">
-                <div class="pop-item-left">
-                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-                  <span>Gemini 4 Neon</span>
-                  <span class="pop-tag">New</span>
-                </div>
-                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
-              </button>
-              <button class="pop-item" data-model="4 Hydrogen">
-                <div class="pop-item-left">
-                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-                  <span>Gemini 4 Hydrogen</span>
-                </div>
-                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
-              </button>
-              <button class="pop-item" id="carbonModelOpt" data-model="4 Carbon">
-                <div class="pop-item-left">
-                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-                  <span>Gemini 4 Carbon</span>
-                  <span class="pop-tag">Ultra</span>
-                </div>
-                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
-              </button>
-              <button class="pop-item" id="autoModelOpt" data-model="Auto">
-                <div class="pop-item-left">
-                  <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-                  <span>Gemini Auto</span>
-                  <span class="pop-tag">Fallback</span>
-                </div>
-                <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
-              </button>
+              <div id="popDynamicModels"></div>
               <div class="more-sep"></div>
               <button class="pop-item" id="popToggleFallback">
                 <div class="pop-item-stack">
                   <span>Auto-Fallback</span>
-                  <span class="pop-item-sub">Pro → Hydrogen → Auto</span>
+                  <span class="pop-item-sub">Pro → Fast → Auto</span>
                 </div>
                 <span id="popFallbackPill" class="menu-pill">ON</span>
               </button>
@@ -4452,16 +4422,139 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const qpText = document.getElementById("qpText");
   const popQuotaNote = document.getElementById("popQuotaNote");
 
-  // Custom Popover Controls State
+  const popDynamicModels = document.getElementById("popDynamicModels");
+  const SPARKLE_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>';
+  const CHECK_SVG = '<svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>';
+  const DEFAULT_AVAILABLE_MODELS = [
+    { id: "gemini:pro", provider: "gemini", name: "Neon", display_name: "Neon", subtitle: "Deeper analysis", tier: "pro", supports_effort: true, aliases: ["4 Neon", "Neon", "Deeper analysis"] },
+    { id: "gemini:fast", provider: "gemini", name: "Helium", display_name: "Helium", subtitle: "Everyday help", tier: "fast", supports_effort: true, aliases: ["Helium", "4 Hydrogen", "Hydrogen", "Everyday help"] },
+    { id: "gemini:ultra", provider: "gemini", name: "Carbon", display_name: "Carbon", subtitle: "Code & complex", tier: "ultra", supports_effort: false, aliases: ["4 Carbon", "Carbon"] },
+    { id: "gemini:auto", provider: "gemini", name: "Auto", display_name: "Auto", subtitle: "Adapts to your needs", tier: "auto", supports_effort: false, aliases: ["Auto", "Gemini Auto", "Tự động"] },
+  ];
+  let availableModels = DEFAULT_AVAILABLE_MODELS.slice();
+  let availableProviders = [{ id: "gemini", display_name: "Google Gemini" }];
+
+  function resolveSemanticTierJs(raw) {
+    const low = String(raw || "").toLowerCase().trim();
+    if (!low) return "custom";
+    if (/(helium|hydrogen|everyday|trợ giúp hằng ngày|hỗ trợ hằng ngày|hàng ngày|flash)/i.test(low)) return "fast";
+    if (/(neon|deeper|phân tích chuyên sâu|phân tích sâu|2\\.5 pro)/i.test(low)) return "pro";
+    if (/(carbon|code & complex|\\bultra\\b)/i.test(low)) return "ultra";
+    if (low === "auto" || low === "gemini auto" || low === "tự động" || low.startsWith("auto ") || low.startsWith("tự động ")) return "auto";
+    return "custom";
+  }
+
+  function resolveCatalogModel(raw) {
+    const base = String(raw || "").replace(/\\s*\\((?:low|medium|med|high|thấp|trung bình|cao)\\)\\s*$/i, "").trim();
+    if (!base) return null;
+    const low = base.toLowerCase();
+    let hit = availableModels.find((m) => String(m.name || "").toLowerCase() === low || String(m.id || "").toLowerCase() === low);
+    if (hit) return hit;
+    hit = availableModels.find((m) => Array.isArray(m.aliases) && m.aliases.some((a) => String(a).toLowerCase() === low));
+    if (hit) return hit;
+    const tier = resolveSemanticTierJs(base);
+    if (tier !== "custom") {
+      hit = availableModels.find((m) => m.tier === tier && m.provider === "gemini") || availableModels.find((m) => m.tier === tier);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function canonicalCatalogName(raw) {
+    const hit = resolveCatalogModel(raw);
+    return hit ? hit.name : String(raw || "").replace(/\\s*\\((?:low|medium|med|high|thấp|trung bình|cao)\\)\\s*$/i, "").trim();
+  }
+
+  function modelSupportsEffort(raw) {
+    const hit = resolveCatalogModel(raw);
+    if (hit) return Boolean(hit.supports_effort);
+    const tier = resolveSemanticTierJs(raw);
+    return tier === "fast" || tier === "pro";
+  }
+
+  function formatProviderPrefix(prov) {
+    if (prov === "claude") return "Claude";
+    if (prov === "deepseek") return "DeepSeek";
+    if (prov === "chatgpt") return "ChatGPT";
+    if (prov === "gemini") return "Gemini";
+    return prov || "AI";
+  }
+
+  function renderDynamicModels(caps) {
+    if (caps && Array.isArray(caps.available_models) && caps.available_models.length > 0) {
+      availableModels = caps.available_models;
+    }
+    if (caps && Array.isArray(caps.providers) && caps.providers.length > 0) {
+      availableProviders = caps.providers;
+    }
+    const multiProv = availableProviders.length > 1;
+    const filtered = availableModels.filter((m) => !(sessionMode === "task" && m.provider === "gemini" && m.tier === "ultra"));
+
+    if (popDynamicModels) {
+      popDynamicModels.innerHTML = "";
+      filtered.forEach((m) => {
+        const btn = document.createElement("button");
+        btn.className = "pop-item";
+        btn.setAttribute("data-model", m.name);
+        const provLabel = formatProviderPrefix(m.provider);
+        const titleTxt = multiProv || m.provider === "gemini" ? provLabel + " " + (m.display_name || m.name) : (m.display_name || m.name);
+        let tagHtml = "";
+        if (m.locked) tagHtml = '<span class="pop-tag">Upgrade</span>';
+        else if (m.tier === "ultra") tagHtml = '<span class="pop-tag">Ultra</span>';
+        else if (m.tier === "auto") tagHtml = '<span class="pop-tag">Fallback</span>';
+        else if (m.subtitle) tagHtml = '<span class="pop-tag">' + escHtml(m.subtitle) + "</span>";
+        btn.innerHTML = '<div class="pop-item-left">' + SPARKLE_SVG + "<span>" + escHtml(titleTxt) + "</span>" + tagHtml + "</div>" + CHECK_SVG;
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          agentMode = "single";
+          selectedModel = m.name;
+          pushModelConfig();
+          closeAllPopovers();
+        };
+        popDynamicModels.appendChild(btn);
+      });
+    }
+
+    const rebuildSelect = (selEl, currentVal, isWorker) => {
+      if (!selEl) return;
+      const list = isWorker
+        ? filtered.slice().sort((a, b) => (a.tier === "fast" ? -1 : b.tier === "fast" ? 1 : 0))
+        : filtered;
+      const resolvedCur = canonicalCatalogName(currentVal);
+      selEl.innerHTML = "";
+      let foundCur = false;
+      list.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.name;
+        const prefix = multiProv ? "[" + formatProviderPrefix(m.provider) + "] " : "";
+        opt.textContent = prefix + (m.display_name || m.name) + (m.subtitle && m.tier === "auto" ? " (Fallback)" : "");
+        if (m.name.toLowerCase() === resolvedCur.toLowerCase()) {
+          opt.selected = true;
+          foundCur = true;
+        }
+        selEl.appendChild(opt);
+      });
+      if (!foundCur && resolvedCur) {
+        const opt = document.createElement("option");
+        opt.value = resolvedCur;
+        opt.textContent = resolvedCur;
+        opt.selected = true;
+        selEl.appendChild(opt);
+      }
+    };
+    rebuildSelect(cfgOrchModel, orchModel, false);
+    rebuildSelect(cfgWorkerModel, workerModel, true);
+  }
+
   let agentMode = "orchestrator"; // "orchestrator" | "single"
   let sessionMode = "chat";       // "chat" | "task"
-  let selectedModel = "4 Neon";   // "4 Neon" | "4 Hydrogen" | "4 Carbon"
+  let selectedModel = "Neon";
   let selectedEffort = "Medium";  // "Low" | "Medium" | "High"
   let safetyMode = "turbo";       // "turbo" | "safe"
   let smartQuotaEnabled = true;
-  let orchModel = "4 Neon";
+  let orchModel = "Neon";
   let orchEffort = "High";
-  let workerModel = "4 Hydrogen";
+  let workerModel = "Helium";
   let workerEffort = "Medium";
   let manualSlotModels = false;
   let slotModelOverrides = {};
@@ -4479,7 +4572,6 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const modelBtn = document.getElementById("modelBtn");
   const modelPop = document.getElementById("modelPop");
   const modelLabel = document.getElementById("modelLabel");
-  const carbonModelOpt = document.getElementById("carbonModelOpt");
   const effortAnchor = document.getElementById("effortAnchor");
   const effortBtn = document.getElementById("effortBtn");
   const effortPop = document.getElementById("effortPop");
@@ -4797,21 +4889,21 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       el.classList.toggle("selected", el.getAttribute("data-session-mode") === sessionMode);
     });
 
-    if (sessionMode === "task" && selectedModel === "4 Carbon") {
-      selectedModel = "4 Neon";
+    if (sessionMode === "task" && resolveSemanticTierJs(selectedModel) === "ultra") {
+      selectedModel = canonicalCatalogName("Neon");
     }
-    carbonModelOpt.style.display = sessionMode === "task" ? "none" : "flex";
-    const activePickerValue = agentMode === "orchestrator" ? "Orchestrator" : selectedModel;
+    renderDynamicModels(lastCaps);
+    const activePickerValue = agentMode === "orchestrator" ? "Orchestrator" : canonicalCatalogName(selectedModel);
     modelLabel.textContent = activePickerValue;
     modelPop.querySelectorAll("[data-model]").forEach((el) => {
-      el.classList.toggle("selected", el.getAttribute("data-model") === activePickerValue);
+      const dm = el.getAttribute("data-model") || "";
+      el.classList.toggle("selected", dm === activePickerValue || (agentMode !== "orchestrator" && dm.toLowerCase() === activePickerValue.toLowerCase()));
     });
 
     const hideEffort =
       agentMode === "orchestrator" ||
       sessionMode === "task" ||
-      selectedModel === "4 Carbon" ||
-      selectedModel === "Auto";
+      !modelSupportsEffort(selectedModel);
     effortAnchor.style.display = hideEffort ? "none" : "inline-flex";
     effortLabel.textContent = selectedEffort === "Medium" ? "Med" : selectedEffort;
     effortPop.querySelectorAll("[data-effort]").forEach((el) => {
@@ -4834,7 +4926,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function syncOrchSummaryBadges() {
-    const fmtM = (m, e) => (m === "4 Carbon" || m === "Auto" ? m : m + " " + (e === "Medium" ? "Med" : e));
+    const fmtM = (m, e) => {
+      const cname = canonicalCatalogName(m);
+      return !modelSupportsEffort(cname) ? cname : cname + " " + (e === "Medium" ? "Med" : e);
+    };
     const oTxt = fmtM(orchModel, orchEffort);
     const wTxt = fmtM(workerModel, workerEffort);
     popOrchHint.textContent = manualSlotModels ? "Manual per-profile active" : "Lead: " + oTxt + " · Worker: " + wTxt;
@@ -4849,15 +4944,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (!s || low === "follow" || low === "follow_all" || low === "global") {
       return { base: "follow", effort: "Medium" };
     }
-    if (low === "auto" || low === "gemini auto" || low === "tự động") {
-      return { base: "Auto", effort: "Medium" };
-    }
-    let base = "4 Neon";
-    if (low.includes("hydrogen")) base = "4 Hydrogen";
-    else if (low.includes("carbon")) base = "4 Carbon";
+    const base = canonicalCatalogName(s) || s;
     let effort = "Medium";
-    if (low.includes("low")) effort = "Low";
-    else if (low.includes("high")) effort = "High";
+    if (low.includes("low") || low.includes("thấp")) effort = "Low";
+    else if (low.includes("high") || low.includes("cao")) effort = "High";
     return { base, effort };
   }
 
@@ -4870,13 +4960,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       manualSlotList.innerHTML = '<div class="cfg-note">No enabled Chrome profiles detected yet.</div>';
       return;
     }
-    const modelOpts = [
-      { v: "follow", l: "Follow All" },
-      { v: "4 Neon", l: "4 Neon" },
-      { v: "4 Hydrogen", l: "4 Hydrogen" },
-      { v: "4 Carbon", l: "4 Carbon" },
-      { v: "Auto", l: "Auto" },
-    ];
+    const modelOpts = [{ v: "follow", l: "Follow All" }];
+    availableModels.forEach((m) => {
+      modelOpts.push({ v: m.name, l: (availableProviders.length > 1 ? "[" + formatProviderPrefix(m.provider) + "] " : "") + (m.display_name || m.name) });
+    });
     const effOpts = [
       { v: "Low", l: "Low" },
       { v: "Medium", l: "Med" },
@@ -4917,7 +5004,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         selEff.appendChild(op);
       });
       const syncEffVis = () => {
-        const show = selModel.value === "4 Neon" || selModel.value === "4 Hydrogen";
+        const show = selModel.value !== "follow" && modelSupportsEffort(selModel.value);
         selEff.style.display = show ? "inline-block" : "none";
       };
       syncEffVis();
@@ -5024,14 +5111,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function openOrchModal() {
     closeAllPopovers();
+    renderDynamicModels(lastCaps);
     if (cfgQueueMode) cfgQueueMode.value = queueMode;
     if (cfgSafetyMode) cfgSafetyMode.value = safetyMode;
-    cfgOrchModel.value = orchModel;
+    cfgOrchModel.value = canonicalCatalogName(orchModel);
     cfgOrchEffort.value = orchEffort;
-    cfgWorkerModel.value = workerModel;
+    cfgWorkerModel.value = canonicalCatalogName(workerModel);
     cfgWorkerEffort.value = workerEffort;
-    cfgOrchEffort.style.display = (cfgOrchModel.value === "4 Carbon" || cfgOrchModel.value === "Auto") ? "none" : "inline-block";
-    cfgWorkerEffort.style.display = (cfgWorkerModel.value === "4 Carbon" || cfgWorkerModel.value === "Auto") ? "none" : "inline-block";
+    cfgOrchEffort.style.display = modelSupportsEffort(cfgOrchModel.value) ? "inline-block" : "none";
+    cfgWorkerEffort.style.display = modelSupportsEffort(cfgWorkerModel.value) ? "inline-block" : "none";
     draftManualMode = manualSlotModels;
     draftFallback = smartQuotaEnabled;
     draftQuotaReset = quotaAutoResetEnabled;
@@ -5165,8 +5253,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     });
   }
 
-  cfgOrchModel.onchange = () => { cfgOrchEffort.style.display = (cfgOrchModel.value === "4 Carbon" || cfgOrchModel.value === "Auto") ? "none" : "inline-block"; };
-  cfgWorkerModel.onchange = () => { cfgWorkerEffort.style.display = (cfgWorkerModel.value === "4 Carbon" || cfgWorkerModel.value === "Auto") ? "none" : "inline-block"; };
+  cfgOrchModel.onchange = () => { cfgOrchEffort.style.display = modelSupportsEffort(cfgOrchModel.value) ? "inline-block" : "none"; };
+  cfgWorkerModel.onchange = () => { cfgWorkerEffort.style.display = modelSupportsEffort(cfgWorkerModel.value) ? "inline-block" : "none"; };
   cfgManualToggle.onclick = () => {
     draftManualMode = !draftManualMode;
     cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
@@ -5226,7 +5314,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       const base = sel.value || "follow";
       if (base === "follow") {
         nextSlots[sid] = "follow";
-      } else if (base === "Auto" || base === "4 Carbon") {
+      } else if (!modelSupportsEffort(base)) {
         nextSlots[sid] = base;
       } else {
         const effSel = manualSlotList.querySelector('select[data-slot-effort="' + sid.replace(/"/g, '\\"') + '"]');
@@ -5311,8 +5399,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   });
   document.getElementById("popRefreshBtn").onclick = (e) => {
     e.stopPropagation();
-    qpText.textContent = "...";
-    vscode.postMessage({ type: "refreshStatus" });
+    qpText.textContent = "↻";
+    vscode.postMessage({ type: "refreshQuota" });
   };
 
   function renderActiveFlags() {
@@ -5363,7 +5451,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       return;
     }
     const byModel = caps.quota_by_model || {};
-    const entry = byModel[selectedModel] || caps.active_model_quota || null;
+    const curHit = resolveCatalogModel(selectedModel);
+    let entry = byModel[selectedModel] || (curHit && byModel[curHit.name]) || null;
+    if (!entry && curHit && Array.isArray(curHit.aliases)) {
+      for (const al of curHit.aliases) {
+        if (byModel[al]) { entry = byModel[al]; break; }
+      }
+    }
+    if (!entry) entry = caps.active_model_quota || null;
     if (!entry || typeof entry.avg_remaining_percent !== "number") {
       qpText.textContent = "--%";
       qpFill.style.width = "0%";
@@ -6850,13 +6945,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       if (msg.online && msg.caps) {
         lastCaps = msg.caps;
         dotEl.classList.add("on");
+        renderDynamicModels(msg.caps);
         if (Date.now() >= modelSyncLockUntil) {
           if (msg.caps.gemini_mode === "task" || msg.caps.gemini_mode === "chat") {
             sessionMode = msg.caps.gemini_mode;
           }
-          if (msg.caps.orchestrator_model) orchModel = msg.caps.orchestrator_model;
+          if (msg.caps.orchestrator_model) orchModel = canonicalCatalogName(msg.caps.orchestrator_model) || msg.caps.orchestrator_model;
           if (msg.caps.orchestrator_effort) orchEffort = msg.caps.orchestrator_effort;
-          if (msg.caps.worker_model) workerModel = msg.caps.worker_model;
+          if (msg.caps.worker_model) workerModel = canonicalCatalogName(msg.caps.worker_model) || msg.caps.worker_model;
           if (msg.caps.worker_effort) workerEffort = msg.caps.worker_effort;
           if (typeof msg.caps.manual_slot_models === "boolean") {
             manualSlotModels = msg.caps.manual_slot_models;
@@ -6869,12 +6965,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               ? msg.caps.orchestrator_model + (msg.caps.orchestrator_effort ? " (" + msg.caps.orchestrator_effort + ")" : "")
               : (msg.caps.selected_model || msg.caps.active_model || "")
           );
-          const rawLow = rawModel.trim().toLowerCase();
-          if (rawLow === "auto" || rawLow === "gemini auto" || rawLow.startsWith("auto ") || rawLow === "tự động") {
-            selectedModel = "Auto";
-          } else if (rawLow.includes("hydrogen")) selectedModel = "4 Hydrogen";
-          else if (rawLow.includes("carbon")) selectedModel = "4 Carbon";
-          else if (rawLow.includes("neon")) selectedModel = "4 Neon";
+          const resolvedSel = canonicalCatalogName(rawModel);
+          if (resolvedSel) selectedModel = resolvedSel;
           if (/\\(low\\)/i.test(rawModel)) selectedEffort = "Low";
           else if (/\\(medium\\)/i.test(rawModel)) selectedEffort = "Medium";
           else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
@@ -6905,9 +6997,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               bgPill.classList.remove("show");
             }
           }
-          syncControlLabels();
-          syncOrchSummaryBadges();
         }
+        syncControlLabels();
+        syncOrchSummaryBadges();
         if (msg.caps.app_version) {
           verTag.textContent = "v" + msg.caps.app_version + "${winBadge}";
           menuVerNote.textContent = "OrbitAgents v" + msg.caps.app_version;

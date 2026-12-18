@@ -177,6 +177,10 @@ pub enum DaemonToExtMessage {
         #[serde(default)]
         allow_open_tab: Option<bool>,
     },
+    #[serde(rename = "DISCOVER_MODELS")]
+    DiscoverModels { slot_id: String },
+    #[serde(rename = "CANCEL_JOB")]
+    CancelJob { slot_id: String, job_id: String },
     #[serde(rename = "SET_MODEL")]
     SetModel {
         slot_id: String,

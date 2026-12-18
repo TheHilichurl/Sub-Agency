@@ -68,6 +68,7 @@ fn make_phase5_config(drive_dir: &std::path::Path) -> Arc<ConfigManager> {
             slot_id: "slot_worker_01".into(),
             profile_directory: "Profile 1".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,

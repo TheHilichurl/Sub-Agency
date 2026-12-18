@@ -4,7 +4,8 @@ use crate::bootstrap::{
     run_zero_touch_bootstrap, save_install_root, sync_global_auto_mcp_rule, sync_windows_startup,
     validate_c_drive_folder, McpPatchResult, ProfileExtensionReadiness,
 };
-use crate::broker::models::{Envelope, QuotaStatus, SlotRuntime, SlotState};
+use crate::broker::compute_pool_catalog;
+use crate::broker::models::{DiscoveredModel, Envelope, ProviderSummary, QuotaStatus, SlotRuntime, SlotState};
 use crate::config::{
     ArchitectMode, ConfigManager, GeminiSessionMode, LoadBalancingMode, SlotDefinition,
     SlotsConfig, StorageMode, WorkerWriteMode,
@@ -23,11 +24,66 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-pub const CHAT_MODELS: &[&str] = &["Auto", "4 Hydrogen", "4 Neon", "4 Carbon"];
-pub const TASK_MODELS: &[&str] = &["Auto", "4 Hydrogen", "4 Neon"];
+pub const CHAT_MODELS: &[&str] = &["Auto", "Helium", "Neon", "Carbon"];
+pub const TASK_MODELS: &[&str] = &["Auto", "Helium", "Neon"];
 pub const AVAILABLE_MODELS: &[&str] = CHAT_MODELS;
 pub const AVAILABLE_THINKING_LEVELS: &[&str] = &["Low", "Medium", "High"];
 pub const AVAILABLE_ROLES: &[&str] = &["coder", "architect", "debugger", "reviewer"];
+
+fn match_discovered_model<'a>(
+    catalog: &'a [DiscoveredModel],
+    raw: &str,
+    provider_hint: Option<&str>,
+) -> Option<&'a DiscoveredModel> {
+    let base = raw.split('(').next().unwrap_or(raw).trim();
+    if base.is_empty() {
+        return None;
+    }
+    let tier = crate::config::SystemConfig::resolve_semantic_tier(base);
+    // Exact name/id match first (scoped by provider hint if given)
+    if let Some(m) = catalog.iter().find(|m| {
+        provider_hint.map(|p| m.provider == p).unwrap_or(true)
+            && (m.name.eq_ignore_ascii_case(base) || m.id.eq_ignore_ascii_case(base))
+    }) {
+        return Some(m);
+    }
+    // Alias match (e.g. legacy "4 Hydrogen" -> live "Helium")
+    if let Some(m) = catalog.iter().find(|m| {
+        provider_hint.map(|p| m.provider == p).unwrap_or(true)
+            && m.aliases.iter().any(|a| a.eq_ignore_ascii_case(base))
+    }) {
+        return Some(m);
+    }
+    // Semantic tier match (e.g. "Hydrogen High" -> live "fast" model in same provider)
+    if tier != "custom" {
+        if let Some(m) = catalog.iter().find(|m| {
+            provider_hint.map(|p| m.provider == p).unwrap_or(true)
+                && m.tier.as_deref() == Some(tier)
+        }) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn format_catalog_entry_label(m: &DiscoveredModel, multi_provider: bool) -> String {
+    let prov_prefix = if multi_provider {
+        match m.provider.as_str() {
+            "gemini" => "[Gemini] ",
+            "claude" => "[Claude] ",
+            "deepseek" => "[DeepSeek] ",
+            "chatgpt" => "[ChatGPT] ",
+            _ => "[Web] ",
+        }
+    } else {
+        ""
+    };
+    let name = if m.display_name.is_empty() { &m.name } else { &m.display_name };
+    match m.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => format!("{prov_prefix}{sub} • {name}"),
+        None => format!("{prov_prefix}{name}"),
+    }
+}
 
 // Purple Onyx Palette
 const BG_ONYX: egui::Color32 = egui::Color32::from_rgb(10, 9, 16);
@@ -171,6 +227,8 @@ pub struct BridgeSnapshot {
     pub effective_model: String,
     pub manual_slot_models: bool,
     pub slot_models: std::collections::BTreeMap<String, String>,
+    pub available_models: Vec<DiscoveredModel>,
+    pub providers: Vec<ProviderSummary>,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
     pub auto_mcp_delegation: bool,
@@ -260,6 +318,9 @@ impl BridgeUiService {
                 (r, dp, cd)
             }
         };
+        let slots_map: std::collections::BTreeMap<String, SlotRuntime> =
+            slots.iter().map(|s| (s.slot_id.clone(), s.clone())).collect();
+        let (available_models, providers) = compute_pool_catalog(&slots_map, &rt_cfg.slots.slots);
         let effective_model = sys.effective_global_model();
         BridgeSnapshot {
             master_switch: sys.master_switch,
@@ -282,6 +343,8 @@ impl BridgeUiService {
             effective_model,
             manual_slot_models: sys.manual_slot_models,
             slot_models: sys.slot_models,
+            available_models,
+            providers,
             asset_diet_enabled: sys.asset_diet_enabled,
             auto_launch_chrome: sys.auto_launch_chrome,
             auto_mcp_delegation: sys.auto_mcp_delegation,
@@ -447,10 +510,8 @@ impl BridgeUiService {
     pub fn set_gemini_session_mode(&self, mode: GeminiSessionMode) -> Result<(), String> {
         let mut sys = self.config.get().system;
         sys.gemini_session_mode = mode;
-        if mode == GeminiSessionMode::Task
-            && !sys.selected_model.eq_ignore_ascii_case("4 hydrogen")
-            && !sys.selected_model.eq_ignore_ascii_case("4 neon")
-        {
+        let cur_tier = crate::config::SystemConfig::resolve_semantic_tier(&sys.selected_model);
+        if mode == GeminiSessionMode::Task && cur_tier != "fast" && cur_tier != "pro" {
             sys.selected_model = "4 Neon".to_string();
         }
         sys.slot_models.clear();
@@ -1831,48 +1892,59 @@ impl RunningState {
                                         }
 
                                         ui.add_space(4.0);
+                                        let multi_prov = self.snapshot.providers.len() > 1;
+                                        let active_prov_lbl = if multi_prov {
+                                            "Active AI Model:"
+                                        } else {
+                                            "Gemini Model:"
+                                        };
                                         ui.label(
                                             egui::RichText::new(if self.snapshot.manual_slot_models {
                                                 "Default Fallback Model:"
                                             } else {
-                                                "Gemini Model:"
+                                                active_prov_lbl
                                             })
                                             .small()
                                             .color(TEXT_MUTED),
                                         );
-                                        let allowed_models = match self.snapshot.gemini_session_mode {
-                                            GeminiSessionMode::Chat => CHAT_MODELS,
-                                            GeminiSessionMode::Task => TASK_MODELS,
-                                        };
-                                        let mut chosen_model = if allowed_models
+                                        let allowed_catalog: Vec<DiscoveredModel> = self
+                                            .snapshot
+                                            .available_models
                                             .iter()
-                                            .any(|m| m.eq_ignore_ascii_case(&self.snapshot.selected_model))
-                                        {
-                                            self.snapshot.selected_model.clone()
-                                        } else {
-                                            "4 Neon".to_string()
-                                        };
-                                        let model_display = |m: &str| -> &'static str {
-                                            match m {
-                                                "Auto" => "Auto • Fast / Free Fallback",
-                                                "4 Hydrogen" => "Everyday help • 4 Hydrogen",
-                                                "4 Carbon" => "Code & complex • 4 Carbon (Ultra)",
-                                                _ => "Deeper analysis • 4 Neon",
-                                            }
-                                        };
+                                            .filter(|m| {
+                                                !(self.snapshot.gemini_session_mode == GeminiSessionMode::Task
+                                                    && m.provider == "gemini"
+                                                    && m.tier.as_deref() == Some("ultra"))
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        let matched_cur = match_discovered_model(
+                                            &allowed_catalog,
+                                            &self.snapshot.selected_model,
+                                            None,
+                                        );
+                                        let mut chosen_model = matched_cur
+                                            .map(|m| m.name.clone())
+                                            .or_else(|| allowed_catalog.first().map(|m| m.name.clone()))
+                                            .unwrap_or_else(|| self.snapshot.selected_model.clone());
+                                        let prev_resolved_model = chosen_model.clone();
+                                        let selected_label = match_discovered_model(&allowed_catalog, &chosen_model, None)
+                                            .map(|m| format_catalog_entry_label(m, multi_prov))
+                                            .unwrap_or_else(|| chosen_model.clone());
                                         egui::ComboBox::from_id_salt("global_model_combo")
                                             .width(inner_w)
-                                            .selected_text(model_display(&chosen_model))
+                                            .selected_text(selected_label)
                                             .show_ui(ui, |ui| {
-                                                for m in allowed_models {
+                                                for m in &allowed_catalog {
+                                                    let lbl = format_catalog_entry_label(m, multi_prov);
                                                     ui.selectable_value(
                                                         &mut chosen_model,
-                                                        (*m).to_string(),
-                                                        model_display(m),
+                                                        m.name.clone(),
+                                                        lbl,
                                                     );
                                                 }
                                             });
-                                        if chosen_model != self.snapshot.selected_model {
+                                        if chosen_model != prev_resolved_model {
                                             match self.svc.set_selected_model_and_effort(
                                                 &chosen_model,
                                                 &self.snapshot.thinking_level,
@@ -1886,9 +1958,16 @@ impl RunningState {
                                             }
                                         }
 
+                                        let chosen_supports_effort = match_discovered_model(&allowed_catalog, &chosen_model, None)
+                                            .map(|m| m.supports_effort)
+                                            .unwrap_or_else(|| {
+                                                matches!(
+                                                    crate::config::SystemConfig::resolve_semantic_tier(&chosen_model),
+                                                    "fast" | "pro"
+                                                )
+                                            });
                                         if self.snapshot.gemini_session_mode == GeminiSessionMode::Chat
-                                            && (chosen_model.eq_ignore_ascii_case("4 neon")
-                                                || chosen_model.eq_ignore_ascii_case("4 hydrogen"))
+                                            && chosen_supports_effort
                                         {
                                             ui.add_space(4.0);
                                             ui.label(
@@ -3142,6 +3221,17 @@ impl RunningState {
                                                                     .small()
                                                                     .color(TEXT_MUTED),
                                                             );
+                                                            let slot_prov = s
+                                                                .quota
+                                                                .as_ref()
+                                                                .and_then(|q| q.provider.as_deref())
+                                                                .unwrap_or("gemini");
+                                                            let slot_catalog: Vec<&DiscoveredModel> = self
+                                                                .snapshot
+                                                                .available_models
+                                                                .iter()
+                                                                .filter(|m| m.provider == slot_prov)
+                                                                .collect();
                                                             let cur_raw = self
                                                                 .snapshot
                                                                 .slot_models
@@ -3151,23 +3241,24 @@ impl RunningState {
                                                             let cur_lower = cur_raw.trim().to_ascii_lowercase();
                                                             let mut cur_base = if cur_lower.is_empty()
                                                                 || cur_lower == "follow"
+                                                                || cur_lower == "follow_all"
                                                                 || cur_lower == "global"
                                                             {
                                                                 "Follow All".to_string()
-                                                            } else if cur_lower == "auto" || cur_lower == "tự động" {
-                                                                "Auto".to_string()
-                                                            } else if cur_lower.contains("hydrogen") {
-                                                                "4 Hydrogen".to_string()
-                                                            } else if cur_lower.contains("carbon") {
-                                                                "4 Carbon".to_string()
+                                                            } else if let Some(m) = match_discovered_model(
+                                                                &self.snapshot.available_models,
+                                                                cur_raw,
+                                                                Some(slot_prov),
+                                                            ) {
+                                                                m.name.clone()
                                                             } else {
-                                                                "4 Neon".to_string()
+                                                                cur_raw.split('(').next().unwrap_or(cur_raw).trim().to_string()
                                                             };
-                                                            let mut cur_eff = if cur_lower.contains("low") {
+                                                            let mut cur_eff = if cur_lower.contains("low") || cur_lower.contains("thấp") {
                                                                 "Low".to_string()
-                                                            } else if cur_lower.contains("medium") || cur_lower.contains("med") {
+                                                            } else if cur_lower.contains("medium") || cur_lower.contains("med") || cur_lower.contains("trung bình") {
                                                                 "Medium".to_string()
-                                                            } else if cur_lower.contains("high") {
+                                                            } else if cur_lower.contains("high") || cur_lower.contains("cao") {
                                                                 "High".to_string()
                                                             } else {
                                                                 self.snapshot.thinking_level.clone()
@@ -3179,12 +3270,24 @@ impl RunningState {
                                                                 .width(136.0)
                                                                 .selected_text(&cur_base)
                                                                 .show_ui(ui, |ui| {
-                                                                    for opt in ["Follow All", "Auto", "4 Hydrogen", "4 Neon", "4 Carbon"] {
-                                                                        ui.selectable_value(&mut cur_base, opt.to_string(), opt);
+                                                                    ui.selectable_value(&mut cur_base, "Follow All".to_string(), "Follow All");
+                                                                    for m in &slot_catalog {
+                                                                        ui.selectable_value(&mut cur_base, m.name.clone(), &m.name);
                                                                     }
                                                                 });
 
-                                                            let needs_effort = cur_base == "4 Hydrogen" || cur_base == "4 Neon";
+                                                            let needs_effort = if cur_base == "Follow All" {
+                                                                false
+                                                            } else {
+                                                                match_discovered_model(&self.snapshot.available_models, &cur_base, Some(slot_prov))
+                                                                    .map(|m| m.supports_effort)
+                                                                    .unwrap_or_else(|| {
+                                                                        matches!(
+                                                                            crate::config::SystemConfig::resolve_semantic_tier(&cur_base),
+                                                                            "fast" | "pro"
+                                                                        )
+                                                                    })
+                                                            };
                                                             if needs_effort {
                                                                 ui.label(
                                                                     egui::RichText::new("Effort:")
@@ -3204,7 +3307,7 @@ impl RunningState {
                                                             if cur_base != prev_base || (needs_effort && cur_eff != prev_eff) {
                                                                 let new_val: Option<String> = if cur_base == "Follow All" {
                                                                     None
-                                                                } else if cur_base == "Auto" || cur_base == "4 Carbon" {
+                                                                } else if !needs_effort {
                                                                     Some(cur_base.clone())
                                                                 } else {
                                                                     Some(format!("{cur_base} ({cur_eff})"))

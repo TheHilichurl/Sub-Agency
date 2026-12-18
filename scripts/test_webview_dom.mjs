@@ -269,6 +269,38 @@ sendMsg({
 const liveHdrNow = window.document.querySelector(".live-acc-hdr");
 assert.ok(liveHdrNow && liveHdrNow.textContent.includes("Checking Windows desktop layout"), `Expected live thinking headline, got: ${liveHdrNow?.textContent}`);
 
+// Test I (v2.4.0): Dynamic Model Catalog Discovery (Hydrogen -> Helium + Multi-Provider Claude/DeepSeek)
+sendMsg({
+  type: "status",
+  online: true,
+  caps: {
+    app_version: "2.4.0",
+    selected_model: "4 Hydrogen (High)",
+    orchestrator_model: "Neon",
+    orchestrator_effort: "High",
+    worker_model: "4 Hydrogen",
+    worker_effort: "Medium",
+    providers: [
+      { id: "gemini", display_name: "Google Gemini", enabled_slots: 2, online_slots: 2, models_count: 3 },
+      { id: "claude", display_name: "Anthropic Claude", enabled_slots: 1, online_slots: 1, models_count: 1 },
+    ],
+    available_models: [
+      { id: "gemini:pro", provider: "gemini", name: "Neon", display_name: "Neon", subtitle: "Deeper analysis", tier: "pro", supports_effort: true, aliases: ["4 Neon", "Neon"] },
+      { id: "gemini:fast", provider: "gemini", name: "Helium", display_name: "Helium", subtitle: "Everyday help", tier: "fast", supports_effort: true, aliases: ["Helium", "4 Hydrogen", "Hydrogen"] },
+      { id: "claude:sonnet-4", provider: "claude", name: "Claude Sonnet 4", display_name: "Claude Sonnet 4", subtitle: "Balanced coding", tier: "pro", supports_effort: true, aliases: [] },
+    ],
+    quota_by_model: {
+      Helium: { model_family: "Helium", avg_remaining_percent: 96, slots_counted: 2 },
+    },
+    total_slots: 3,
+    slots_info: [],
+  },
+});
+const dynBtns = Array.from(window.document.querySelectorAll("#popDynamicModels [data-model]")).map((b) => b.getAttribute("data-model"));
+assert.deepEqual(dynBtns, ["Neon", "Helium", "Claude Sonnet 4"], `Expected dynamic model buttons, got: ${JSON.stringify(dynBtns)}`);
+const popOrchHintNow = window.document.getElementById("popOrchHint");
+assert.ok(popOrchHintNow && popOrchHintNow.textContent.includes("Worker: Helium"), `Expected legacy 4 Hydrogen resolved to Helium in hint, got: ${popOrchHintNow?.textContent}`);
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 8/8 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 9/9 assertions OK, 0 runtime errors)`);
 process.exit(0);

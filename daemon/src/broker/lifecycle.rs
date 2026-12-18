@@ -274,6 +274,8 @@ mod tests {
                 weekly_reset_at: None,
                 plan_tier: Some("Gemini Pro".to_string()),
                 active_model: Some("4 Hydrogen".to_string()),
+                provider: Some("gemini".to_string()),
+                available_models: None,
                 raw_label: None,
                 source: "test".to_string(),
                 learned_model_header: None,

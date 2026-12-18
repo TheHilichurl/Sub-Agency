@@ -233,6 +233,44 @@ impl Default for SystemConfig {
 }
 
 impl SystemConfig {
+    pub fn resolve_semantic_tier(raw: &str) -> &'static str {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return "custom";
+        }
+        if lower.contains("helium")
+            || lower.contains("hydrogen")
+            || lower.contains("everyday")
+            || lower.contains("trợ giúp hằng ngày")
+            || lower.contains("hỗ trợ hằng ngày")
+            || lower.contains("hàng ngày")
+            || lower.contains("hằng ngày")
+            || lower == "flash"
+        {
+            return "fast";
+        }
+        if lower.contains("neon")
+            || lower.contains("deeper")
+            || lower.contains("phân tích chuyên sâu")
+            || lower.contains("phân tích sâu")
+            || lower.contains("2.5 pro")
+        {
+            return "pro";
+        }
+        if lower.contains("carbon") || lower.contains("code & complex") || lower == "ultra" {
+            return "ultra";
+        }
+        if lower == "auto"
+            || lower == "gemini auto"
+            || lower == "tự động"
+            || lower.starts_with("auto ")
+            || lower.starts_with("tự động ")
+        {
+            return "auto";
+        }
+        "custom"
+    }
+
     pub fn is_follow_policy_value(raw: &str) -> bool {
         let c = raw.trim();
         c.is_empty()
@@ -242,8 +280,7 @@ impl SystemConfig {
     }
 
     pub fn is_auto_tier_model(raw: &str) -> bool {
-        let lower = raw.trim().to_ascii_lowercase();
-        lower == "auto" || lower == "gemini auto" || lower == "tự động"
+        Self::resolve_semantic_tier(raw) == "auto"
     }
 
     pub fn format_model_with_effort(
@@ -256,32 +293,70 @@ impl SystemConfig {
         if Self::is_auto_tier_model(base) {
             return "Auto".to_string();
         }
+        let tier = Self::resolve_semantic_tier(base);
         if mode == GeminiSessionMode::Task {
-            if base.to_ascii_lowercase().contains("hydrogen") {
-                return "4 Hydrogen".to_string();
-            }
-            return "4 Neon".to_string();
+            return match tier {
+                "fast" => {
+                    if base.to_ascii_lowercase().contains("helium") {
+                        "Helium".to_string()
+                    } else {
+                        "4 Hydrogen".to_string()
+                    }
+                }
+                "pro" => {
+                    if base.eq_ignore_ascii_case("neon") {
+                        "Neon".to_string()
+                    } else {
+                        "4 Neon".to_string()
+                    }
+                }
+                _ => {
+                    if base.is_empty() {
+                        "4 Neon".to_string()
+                    } else {
+                        base.split('(').next().unwrap_or(base).trim().to_string()
+                    }
+                }
+            };
         }
-        // If caller already passed a full string like "4 Neon (High)", preserve it cleanly
+        // If caller already passed a full string like "4 Neon (High)" or "Helium (High)", preserve it cleanly
         if base.contains('(') && base.contains(')') {
             return base.to_string();
         }
-        if base.eq_ignore_ascii_case("4 neon") || base.eq_ignore_ascii_case("neon") {
-            return if !lvl.is_empty() {
-                format!("4 Neon ({lvl})")
+        if tier == "ultra" {
+            return if base.eq_ignore_ascii_case("carbon") {
+                "Carbon".to_string()
+            } else if base.eq_ignore_ascii_case("4 carbon") {
+                "4 Carbon".to_string()
             } else {
-                "4 Neon".to_string()
+                base.to_string()
             };
         }
-        if base.eq_ignore_ascii_case("4 hydrogen") || base.eq_ignore_ascii_case("hydrogen") {
-            return if !lvl.is_empty() {
-                format!("4 Hydrogen ({lvl})")
+        if tier == "fast" {
+            let clean = if base.eq_ignore_ascii_case("hydrogen") || base.eq_ignore_ascii_case("4 hydrogen") {
+                "4 Hydrogen"
+            } else if base.eq_ignore_ascii_case("helium") || base.eq_ignore_ascii_case("4 helium") {
+                "Helium"
             } else {
-                "4 Hydrogen".to_string()
+                base
+            };
+            return if !lvl.is_empty() {
+                format!("{clean} ({lvl})")
+            } else {
+                clean.to_string()
             };
         }
-        if base.eq_ignore_ascii_case("4 carbon") || base.eq_ignore_ascii_case("carbon") {
-            return "4 Carbon".to_string();
+        if tier == "pro" {
+            let clean = if base.eq_ignore_ascii_case("neon") || base.eq_ignore_ascii_case("4 neon") {
+                if base.eq_ignore_ascii_case("neon") { "Neon" } else { "4 Neon" }
+            } else {
+                base
+            };
+            return if !lvl.is_empty() {
+                format!("{clean} ({lvl})")
+            } else {
+                clean.to_string()
+            };
         }
         if base.is_empty() {
             return if !lvl.is_empty() {

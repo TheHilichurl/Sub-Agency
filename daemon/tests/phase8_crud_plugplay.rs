@@ -119,6 +119,7 @@ fn setup_test_broker(
             slot_id: "slot_worker_1".into(),
             profile_directory: "Default".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,
@@ -160,16 +161,15 @@ async fn test_autonomous_crud_multiturn_verify_and_rollback() {
         .dispatch_blindbox_specs(
             None,
             vec![DispatchTaskSpec {
-                base: DispatchTaskInput {
+                verify_cmd: Some(verify_cmd.into()),
+                auto_release_lock: Some(true),
+                ..DispatchTaskSpec::from(DispatchTaskInput {
                     role: "coder".into(),
                     instruction: "Create src/created.txt and update src/existing.txt".into(),
                     read_files: vec![],
                     write_files: vec!["src/**".into()],
                     priority: None,
-                },
-                apply_mode: None,
-                verify_cmd: Some(verify_cmd.into()),
-                auto_release_lock: Some(true),
+                })
             }],
             None,
             Some(ws.to_path_buf()),
@@ -248,7 +248,7 @@ STATUS=BAD_TOKEN
                 prompt_text,
                 ..
             } => {
-                assert!(prompt_text.contains("VERIFY COMMAND FAILED"));
+                assert!(prompt_text.contains("AUTO-VERIFY FAILED"));
                 slot_id
             }
             other => panic!("expected verify auto-fix followup, got {other:?}"),

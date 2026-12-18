@@ -81,12 +81,14 @@ fn make_slots_cfg(count: usize) -> Arc<ConfigManager> {
     sys.jitter_max_ms = 0;
     sys.idle_ttl_sec = 0;
     sys.heap_recycle_threshold_mb = 200;
+    sys.zero_dom_mode = false;
 
     let slots = (1..=count)
         .map(|i| SlotDefinition {
             slot_id: format!("slot_worker_0{i}"),
             profile_directory: format!("Profile {i}"),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,
@@ -108,6 +110,7 @@ fn launcher_enforces_shared_profile_size_and_zero_cdp() {
         slot_id: "s1".into(),
         profile_directory: "Profile 1".into(),
         role: "coder".into(),
+        provider: "gemini".into(),
         proxy_url: None,
         priority: 10,
         enabled: true,

@@ -7,9 +7,11 @@
  * without refactoring the Local Daemon, Blindbox XML Protocol, or VS Code UI.
  */
 
-import { JobResultKind, QuotaInfo } from "./protocol";
+import { DiscoveredModel, JobResultKind, QuotaInfo } from "./protocol";
 
 export type ProviderId = "gemini" | "claude" | "deepseek" | "chatgpt" | "custom";
+export type SemanticModelTier = "auto" | "fast" | "pro" | "ultra" | "custom";
+export type EffortLevel = "low" | "medium" | "high";
 
 export interface ProviderSpec {
   id: ProviderId;
@@ -52,7 +54,7 @@ export const PROVIDER_REGISTRY: Readonly<Record<Exclude<ProviderId, "custom">, P
     planned: false,
     supportsZeroDom: true,
     supportsThinkingStream: true,
-    defaultModels: ["4 Neon", "4 Hydrogen", "4 Carbon", "Auto"],
+    defaultModels: ["Helium", "Neon", "Carbon", "Auto"],
   },
   claude: {
     id: "claude",
@@ -63,7 +65,7 @@ export const PROVIDER_REGISTRY: Readonly<Record<Exclude<ProviderId, "custom">, P
     planned: true,
     supportsZeroDom: true,
     supportsThinkingStream: true,
-    defaultModels: ["Claude Opus 4", "Claude Sonnet 4", "Claude Haiku"],
+    defaultModels: ["Claude Sonnet 4", "Claude Opus 4", "Claude Haiku"],
   },
   deepseek: {
     id: "deepseek",
@@ -89,9 +91,140 @@ export const PROVIDER_REGISTRY: Readonly<Record<Exclude<ProviderId, "custom">, P
   },
 };
 
+export function resolveSemanticTier(raw?: string | null): SemanticModelTier {
+  const c = (raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!c) return "custom";
+  if (
+    /\b(helium|hydrogen|everyday help|everyday|flash)\b/i.test(c) ||
+    c.includes("trợ giúp hằng ngày") ||
+    c.includes("hỗ trợ hằng ngày") ||
+    c.includes("trợ giúp hàng ngày") ||
+    c.includes("hàng ngày") ||
+    c.includes("hằng ngày")
+  ) {
+    return "fast";
+  }
+  if (
+    /\b(neon|deeper analysis|deeper|2\.5 pro)\b/i.test(c) ||
+    c.includes("phân tích chuyên sâu") ||
+    c.includes("phân tích sâu")
+  ) {
+    return "pro";
+  }
+  if (
+    /\b(carbon|ultra|code\s*&\s*complex)\b/i.test(c) ||
+    c.includes("lập trình")
+  ) {
+    return "ultra";
+  }
+  if (
+    c === "auto" ||
+    c === "gemini auto" ||
+    c === "tự động" ||
+    c.startsWith("auto ") ||
+    c.startsWith("tự động ") ||
+    (c.includes("auto") && c.includes("adapts")) ||
+    c.includes("thích ứng")
+  ) {
+    return "auto";
+  }
+  if (/\bpro\b/i.test(c) && !/\bpro\s+plan\b/i.test(c)) {
+    return "pro";
+  }
+  return "custom";
+}
+
+export function parseModelEffort(raw?: string | null): EffortLevel | null {
+  const s = (raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  if (/\(low\)|\blow\b|thấp|fast and efficient|nhanh và hiệu quả/i.test(s)) {
+    return "low";
+  }
+  if (/\(medium\)|\(med\)|\bmedium\b|\bmed\b|trung bình|balanced depth|cân bằng/i.test(s)) {
+    return "medium";
+  }
+  if (/\(high\)|\bhigh\b|\bcao\b|extra thorough|kỹ lưỡng|rất kỹ/i.test(s)) {
+    return "high";
+  }
+  return null;
+}
+
+export function canonicalEffortLabel(effort: EffortLevel | null): string | null {
+  if (effort === "low") return "Low";
+  if (effort === "medium") return "Medium";
+  if (effort === "high") return "High";
+  return null;
+}
+
+export function canonicalAliasesForTier(tier: SemanticModelTier): string[] {
+  switch (tier) {
+    case "auto":
+      return ["Auto", "Gemini Auto", "Tự động", "Adapts to your needs"];
+    case "fast":
+      return ["Helium", "4 Hydrogen", "Hydrogen", "Everyday help", "Trợ giúp hằng ngày"];
+    case "pro":
+      return ["Neon", "4 Neon", "Deeper analysis", "Phân tích chuyên sâu", "Phân tích sâu"];
+    case "ultra":
+      return ["Carbon", "4 Carbon", "Code & complex"];
+    default:
+      return [];
+  }
+}
+
+export function buildCanonicalModelSlug(provider: ProviderId, name: string, tier: SemanticModelTier): string {
+  if (provider === "gemini" && tier !== "custom") {
+    return `gemini:${tier}`;
+  }
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `${provider}:${slug || "model"}`;
+}
+
+export function stripEffortSuffix(raw: string): string {
+  return raw
+    .replace(/\s*\((?:low|medium|med|high|thấp|trung bình|cao)\)\s*$/i, "")
+    .replace(/\s+(?:low|medium|med|high|thấp|trung bình|cao)\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function buildDefaultDiscoveredModel(
+  provider: ProviderId,
+  rawName: string,
+  opts: { subtitle?: string | null; supportsEffort?: boolean; selected?: boolean; locked?: boolean } = {}
+): DiscoveredModel {
+  const cleanName = stripEffortSuffix(rawName) || rawName.trim();
+  const tier = resolveSemanticTier(cleanName);
+  const supportsEffort =
+    opts.supportsEffort ?? (tier === "fast" || tier === "pro");
+  return {
+    id: buildCanonicalModelSlug(provider, cleanName, tier),
+    provider,
+    name: cleanName,
+    display_name: cleanName,
+    subtitle: opts.subtitle ?? (
+      tier === "fast"
+        ? "Everyday help"
+        : tier === "pro"
+          ? "Deeper analysis"
+          : tier === "auto"
+            ? "Adapts to your needs"
+            : null
+    ),
+    tier,
+    supports_effort: supportsEffort,
+    efforts: supportsEffort ? ["Low", "Medium", "High"] : [],
+    aliases: canonicalAliasesForTier(tier),
+    locked: opts.locked ?? false,
+    selected: opts.selected ?? false,
+  };
+}
+
 export function detectProviderFromUrl(url?: string | null): ProviderId {
   const lower = (url || "").trim().toLowerCase();
-  if (!lower || lower.includes("gemini.google.com")) return "gemini";
+  if (!lower || lower.startsWith("about:") || lower.includes("gemini.google.com")) return "gemini";
   if (lower.includes("claude.ai")) return "claude";
   if (lower.includes("deepseek.com")) return "deepseek";
   if (lower.includes("chatgpt.com") || lower.includes("chat.openai.com")) return "chatgpt";

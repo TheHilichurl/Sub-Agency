@@ -1,8 +1,20 @@
 import {
   AlertReason,
+  DiscoveredModel,
   DomHealthReport,
   ExternalSelectorConfig,
 } from "../shared/protocol";
+import {
+  buildCanonicalModelSlug,
+  buildDefaultDiscoveredModel,
+  canonicalAliasesForTier,
+  detectProviderFromUrl,
+  parseModelEffort,
+  ProviderId,
+  resolveSemanticTier,
+  SemanticModelTier,
+  stripEffortSuffix,
+} from "../shared/provider";
 
 export interface DomSelectorProfile {
   inputSelector: string;
@@ -178,6 +190,7 @@ export interface ModelSelectResult {
   effort_matched: boolean;
   downgraded_to_auto?: boolean;
   fallback_reason?: string | null;
+  discovered_models?: DiscoveredModel[];
   diag: string;
 }
 
@@ -190,7 +203,11 @@ export function isAutoModelLabel(raw: string | null | undefined): boolean {
     c === "tự động" ||
     c.startsWith("auto ") ||
     c.startsWith("tự động ") ||
-    (c.includes("auto") && !c.includes("hydrogen") && !c.includes("neon") && !c.includes("carbon"))
+    (c.includes("auto") &&
+      !c.includes("hydrogen") &&
+      !c.includes("helium") &&
+      !c.includes("neon") &&
+      !c.includes("carbon"))
   );
 }
 
@@ -216,6 +233,239 @@ function isModelOptionLockedOrExhausted(el: HTMLElement, text: string): boolean 
 
 const MATERIAL_LIGATURE_RE =
   /\b(keyboard_arrow_down|keyboard_arrow_up|expand_more|expand_less|arrow_drop_down|arrow_drop_up|chevron_right|check|done)\b/gi;
+
+const SUBTITLE_PHRASE_RE =
+  /^(adapts to your needs|everyday help|deeper analysis|code\s*&\s*complex|trợ giúp hằng ngày|hỗ trợ hằng ngày|trợ giúp hàng ngày|phân tích chuyên sâu|phân tích sâu|tự động thích ứng|extra thorough|balanced depth|fast and efficient)/i;
+const THINKING_MENU_RE =
+  /thinking level|mức độ tư duy|mức độ suy nghĩ|mức độ suy luận|mức độ lập luận|cấp độ tư duy|cấp độ suy luận|mức độ|cấp độ/i;
+const BADGE_ONLY_RE = /^(new|mới|beta|preview|upgrade|nâng cấp)$/i;
+
+function extractElementTextLines(el: HTMLElement): string[] {
+  const lines: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      const cleaned = (node.textContent ?? "")
+        .replace(MATERIAL_LIGATURE_RE, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (cleaned && !BADGE_ONLY_RE.test(cleaned)) {
+        lines.push(cleaned);
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const elem = node as HTMLElement;
+    const tag = elem.tagName?.toUpperCase() ?? "";
+    if (tag === "MAT-ICON" || tag === "SVG" || elem.getAttribute("aria-hidden") === "true") {
+      return;
+    }
+    for (const child of Array.from(elem.childNodes)) {
+      walk(child);
+    }
+  };
+  walk(el);
+  const deduped: string[] = [];
+  for (const line of lines) {
+    if (deduped.length === 0 || deduped[deduped.length - 1] !== line) {
+      deduped.push(line);
+    }
+  }
+  if (deduped.length === 1) {
+    const single = deduped[0];
+    const subM = single.match(
+      /(adapts to your needs|everyday help|deeper analysis|code\s*&\s*complex|trợ giúp hằng ngày|hỗ trợ hằng ngày|trợ giúp hàng ngày|phân tích chuyên sâu|phân tích sâu|tự động thích ứng)/i
+    );
+    if (subM && subM[1] && single.length > subM[1].length + 1) {
+      const sub = subM[1].trim();
+      const rest = single.replace(subM[1], "").replace(/\s+/g, " ").trim();
+      if (rest) return [rest, sub];
+    }
+  }
+  return deduped;
+}
+
+function isElementSelectedOption(el: HTMLElement): boolean {
+  if (
+    el.getAttribute("aria-checked") === "true" ||
+    el.getAttribute("aria-selected") === "true" ||
+    el.getAttribute("aria-current") === "true" ||
+    el.classList.contains("selected")
+  ) {
+    return true;
+  }
+  const icons = el.querySelectorAll<HTMLElement>("mat-icon");
+  for (const ic of Array.from(icons)) {
+    if (ic.style?.display === "none" || ic.style?.visibility === "hidden" || ic.style?.opacity === "0") {
+      continue;
+    }
+    const txt = (ic.textContent ?? "").trim().toLowerCase();
+    const attr = (ic.getAttribute("fonticon") ?? ic.getAttribute("data-mat-icon-name") ?? "").toLowerCase();
+    if (txt === "check" || txt === "check_circle" || txt === "done" || attr === "check" || attr === "check_circle" || attr === "done") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractCatalogFromMenuItems(
+  options: HTMLElement[],
+  provider: ProviderId = "gemini"
+): { models: DiscoveredModel[]; hasThinkingSubmenu: boolean } {
+  let hasThinkingSubmenu = false;
+  const parsedRaw: Array<{
+    el: HTMLElement;
+    title: string;
+    subtitle: string | null;
+    rawCombined: string;
+    tier: SemanticModelTier;
+    locked: boolean;
+    selected: boolean;
+  }> = [];
+
+  for (const opt of options) {
+    const rawCombined = extractCleanButtonText(opt);
+    if (!rawCombined) continue;
+    const low = rawCombined.toLowerCase();
+    const hasSubmenuAttr = opt.getAttribute("aria-haspopup") === "menu";
+    const isThinking =
+      THINKING_MENU_RE.test(low) &&
+      !low.includes("hydrogen") &&
+      !low.includes("helium") &&
+      !low.includes("neon") &&
+      !low.includes("carbon");
+    if (isThinking || (hasSubmenuAttr && /thinking|tư duy|suy luận/i.test(low))) {
+      hasThinkingSubmenu = true;
+      continue;
+    }
+    if (
+      /^(low|medium|high|thấp|trung bình|cao)\b/i.test(low) &&
+      /(fast and efficient|balanced depth|extra thorough|nhanh và hiệu quả|cân bằng|kỹ lưỡng)/i.test(low)
+    ) {
+      hasThinkingSubmenu = true;
+      continue;
+    }
+    if (
+      /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos|thinking level|mức độ)/i.test(
+        low
+      )
+    ) {
+      continue;
+    }
+
+    const lines = extractElementTextLines(opt);
+    let title = rawCombined;
+    let subtitle: string | null = null;
+    if (lines.length >= 2) {
+      if (SUBTITLE_PHRASE_RE.test(lines[0]) && !SUBTITLE_PHRASE_RE.test(lines[1])) {
+        subtitle = lines[0];
+        title = lines[1];
+      } else if (SUBTITLE_PHRASE_RE.test(lines[1])) {
+        title = lines[0];
+        subtitle = lines[1];
+      } else {
+        const w0 = lines[0].split(/\s+/).length;
+        const w1 = lines[1].split(/\s+/).length;
+        if ((w1 === 1 && w0 >= 2) || (w0 > w1 + 1 && w1 <= 3)) {
+          subtitle = lines[0];
+          title = lines.slice(1).join(" ").trim();
+        } else {
+          title = lines[0];
+          subtitle = lines.slice(1).join(" · ").trim();
+        }
+      }
+    }
+    // Strip trailing effort suffix while keeping clean model label (e.g. "Helium", "Neon", "4 Neon")
+    const cleanDisplay = stripEffortSuffix(title).trim() || title;
+    const tier = resolveSemanticTier(`${cleanDisplay} ${subtitle ?? ""}`);
+    parsedRaw.push({
+      el: opt,
+      title: cleanDisplay,
+      subtitle,
+      rawCombined,
+      tier,
+      locked: isModelOptionLockedOrExhausted(opt, rawCombined),
+      selected: isElementSelectedOption(opt),
+    });
+  }
+
+  // Positional fallback tier assignment for Gemini menus if a tier was renamed to an unrecognized word/subtitle!
+  let nonAutoIdx = 0;
+  const standardGeminiLook =
+    provider === "gemini" &&
+    parsedRaw.some((p) => p.tier === "auto" || p.tier === "pro" || p.tier === "fast" || hasThinkingSubmenu);
+  const models: DiscoveredModel[] = [];
+  const seenIds = new Set<string>();
+
+  for (const item of parsedRaw) {
+    let tier = item.tier;
+    if (tier !== "auto") {
+      if (tier === "custom" && standardGeminiLook) {
+        if (nonAutoIdx === 0) tier = "fast";
+        else if (nonAutoIdx === 1) tier = "pro";
+        else if (nonAutoIdx === 2) tier = "ultra";
+      }
+      nonAutoIdx++;
+    }
+    const id = buildCanonicalModelSlug(provider, item.title, tier);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    const supportsEffort =
+      provider === "gemini"
+        ? tier !== "auto" && tier !== "ultra" && (hasThinkingSubmenu || tier === "fast" || tier === "pro")
+        : false;
+    models.push({
+      id,
+      provider,
+      name: item.title,
+      display_name: item.title,
+      subtitle: item.subtitle,
+      tier,
+      supports_effort: supportsEffort,
+      efforts: supportsEffort ? ["Low", "Medium", "High"] : [],
+      aliases: canonicalAliasesForTier(tier),
+      locked: item.locked,
+      selected: item.selected,
+    });
+  }
+
+  return { models, hasThinkingSubmenu };
+}
+
+export function scrapePassiveModelsFromDom(
+  doc: Document,
+  cfg: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS
+): DiscoveredModel[] {
+  const provider = detectProviderFromUrl(doc.location?.href);
+  const menuSelectors = [
+    ...(cfg.modelOptionSelectors ?? DEFAULT_EXTERNAL_SELECTORS.modelOptionSelectors ?? []),
+    '.cdk-overlay-container [role="menuitem"]',
+    '.cdk-overlay-container [role="menuitemradio"]',
+    '.cdk-overlay-container button',
+  ]
+    .filter((s) => s.trim().length > 0)
+    .join(", ");
+
+  const overlayEls = menuSelectors
+    ? Array.from(doc.querySelectorAll<HTMLElement>(menuSelectors))
+    : [];
+  if (overlayEls.length > 0) {
+    const { models } = extractCatalogFromMenuItems(overlayEls, provider);
+    if (models.length > 0) return models;
+  }
+
+  // Fallback when menu is closed: extract live model name cleanly from the active picker button!
+  const pickerSelectors =
+    cfg.modelPickerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.modelPickerSelectors ?? [];
+  const picker = findModelPickerElement(doc, pickerSelectors);
+  if (picker) {
+    const btnText = extractCleanButtonText(picker);
+    if (btnText) {
+      const m = buildDefaultDiscoveredModel(provider, btnText, { selected: true });
+      return [m];
+    }
+  }
+  return [];
+}
 
 export function extractCleanButtonText(el: HTMLElement): string {
   const parts: string[] = [];
@@ -315,7 +565,7 @@ export function findModelPickerElement(
       txt.length > 0 &&
       txt.length <= 64 &&
       !/^gemini$/i.test(txt) &&
-      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*hydrogen|4?\s*neon|4?\s*carbon|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5)/i.test(
+      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*helium|4?\s*hydrogen|4?\s*neon|4?\s*carbon|helium|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5)/i.test(
         txt
       )
     ) {
@@ -339,6 +589,7 @@ export interface WorkerDomAdapter {
   getActiveModelName(): string | null;
   selectModel(targetModel: string): Promise<boolean>;
   selectModelDetailed?(targetModel: string): Promise<ModelSelectResult>;
+  discoverAvailableModels?(openMenuIfClosed?: boolean): Promise<DiscoveredModel[]>;
   selectSessionMode?(mode: "chat" | "task"): Promise<boolean>;
   tryAutoApproveTaskPrompt?(): boolean;
   tryDismissOnboardingOrConsentDialog?(): boolean;
@@ -890,7 +1141,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   private isModelOrThinkingItem(text: string): boolean {
     const c = text.toLowerCase().replace(/\s+/g, " ").trim();
     if (!c) return false;
-    return /(auto|tự động|hydrogen|neon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro)/i.test(
+    return /(auto|tự động|helium|hydrogen|neon|carbon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro)/i.test(
       c
     );
   }
@@ -1003,6 +1254,30 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     return res.ok;
   }
 
+  public async discoverAvailableModels(openMenuIfClosed = true): Promise<DiscoveredModel[]> {
+    const provider = detectProviderFromUrl(this.doc.location?.href);
+    let items = this.findMenuOptionItems();
+    const hadOpenMenu = items.some((el) => this.isModelOrThinkingItem(extractCleanButtonText(el)));
+    let openedHere = false;
+
+    if (!hadOpenMenu && openMenuIfClosed) {
+      const picker = this.findModelPickerButton();
+      if (picker) {
+        items = await this.openPickerAndWaitForMenu(picker);
+        openedHere = true;
+      }
+    }
+
+    const { models } = extractCatalogFromMenuItems(items, provider);
+    if (openedHere) {
+      this.closeOpenMenuOverlays();
+    }
+    if (models.length > 0) {
+      return models;
+    }
+    return scrapePassiveModelsFromDom(this.doc);
+  }
+
   public async selectModelDetailed(targetModel: string): Promise<ModelSelectResult> {
     const cleanTarget = targetModel.trim();
     const diagParts: string[] = [`target=${cleanTarget}`];
@@ -1019,32 +1294,12 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       };
     }
 
+    const provider = detectProviderFromUrl(this.doc.location?.href);
     const t = cleanTarget.toLowerCase();
-    let baseKind: "auto" | "hydrogen" | "neon" | "carbon" | "flash" | "thinking" | "pro" | "raw" =
-      "raw";
-    let effort: "low" | "medium" | "high" | null = null;
-
-    if (t === "auto" || t === "gemini auto" || t === "tự động") {
-      baseKind = "auto";
-    } else if (t.includes("hydrogen") || t.includes("everyday")) {
-      baseKind = "hydrogen";
-      if (t.includes("high")) effort = "high";
-      else if (t.includes("medium")) effort = "medium";
-      else if (t.includes("low")) effort = "low";
-    } else if (t.includes("neon") || t.includes("deeper")) {
-      baseKind = "neon";
-      if (t.includes("high")) effort = "high";
-      else if (t.includes("medium")) effort = "medium";
-      else if (t.includes("low")) effort = "low";
-    } else if (t.includes("carbon")) {
-      baseKind = "carbon";
-    } else if (t.includes("flash")) {
-      baseKind = "flash";
-    } else if (t.includes("thinking")) {
-      baseKind = "thinking";
-    } else if (t.includes("pro")) {
-      baseKind = "pro";
-    }
+    const targetTier: SemanticModelTier = resolveSemanticTier(cleanTarget);
+    const effort: "low" | "medium" | "high" | null = parseModelEffort(cleanTarget);
+    const cleanBaseTarget = stripEffortSuffix(cleanTarget).toLowerCase();
+    let discoveredModels: DiscoveredModel[] | undefined;
 
     const scoreBaseCandidate = (candidate: string): number => {
       const c = candidate.toLowerCase().replace(/\s+/g, " ").trim();
@@ -1056,63 +1311,28 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       ) {
         return 0;
       }
-      if (c === t) return 100;
-      if (baseKind === "auto") {
-        if (
-          c === "auto" ||
-          c === "tự động" ||
-          (c.includes("auto") && c.includes("adapts")) ||
-          c.includes("tự động")
-        ) {
-          return 98;
-        }
-        return 0;
+      if (c === t || (cleanBaseTarget && stripEffortSuffix(c).toLowerCase() === cleanBaseTarget)) {
+        return 100;
       }
-      if (baseKind === "hydrogen") {
-        if (
-          c.includes("hydrogen") ||
-          c.includes("everyday help") ||
-          c.includes("trợ giúp hằng ngày") ||
-          c.includes("hỗ trợ hằng ngày") ||
-          c.includes("hàng ngày")
-        ) {
-          return 96;
-        }
-        return 0;
-      }
-      if (baseKind === "neon") {
-        if (effort && c.includes("neon")) {
-          if (c.includes(effort) || (effort === "high" && c.includes("cao"))) return 98;
+      const candTier = resolveSemanticTier(c);
+      if (targetTier !== "custom" && candTier === targetTier) {
+        if (effort) {
           if (
-            c.includes("low") ||
-            c.includes("medium") ||
-            c.includes("high") ||
-            c.includes("thấp") ||
-            c.includes("trung bình") ||
-            c.includes("cao")
+            c.includes(effort) ||
+            (effort === "high" && /\bcao\b/.test(c)) ||
+            (effort === "medium" && c.includes("trung bình")) ||
+            (effort === "low" && c.includes("thấp"))
           ) {
+            return 98;
+          }
+          if (/\b(low|medium|med|high|thấp|trung bình|cao)\b/i.test(c)) {
             return 70;
           }
-          return 94;
         }
-        if (
-          c.includes("4 neon") ||
-          c.includes("deeper analysis") ||
-          c.includes("neon") ||
-          c.includes("phân tích chuyên sâu") ||
-          c.includes("phân tích sâu")
-        ) {
-          return 94;
-        }
-        return 0;
+        return targetTier === "auto" ? 98 : 96;
       }
-      if (baseKind === "carbon") return c.includes("carbon") ? 92 : 0;
-      if (baseKind === "flash") return c.includes("flash") || c.includes("nhanh") ? 85 : 0;
-      if (baseKind === "thinking") {
-        return c.includes("thinking") || c.includes("suy luận") ? 85 : 0;
-      }
-      if (baseKind === "pro") return c.includes("pro") ? 80 : 0;
-      return c.includes(t) ? 90 : 0;
+      if (cleanBaseTarget && c.includes(cleanBaseTarget)) return 90;
+      return c.includes(t) ? 88 : 0;
     };
 
     const scoreEffortCandidate = (
@@ -1126,7 +1346,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         c.includes("mức độ") ||
         c.includes("cấp độ") ||
         c.includes("hydrogen") ||
+        c.includes("helium") ||
         c.includes("neon") ||
+        c.includes("carbon") ||
         c.includes("everyday") ||
         c.includes("deeper") ||
         c.includes("phân tích") ||
@@ -1210,6 +1432,10 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     if (!baseMatched) {
       const options = await this.openPickerAndWaitForMenu(picker);
+      const { models: extractedCatalog } = extractCatalogFromMenuItems(options, provider);
+      if (extractedCatalog.length > 0) {
+        discoveredModels = extractedCatalog;
+      }
       const sample = options.slice(0, 6).map((o) => extractCleanButtonText(o).slice(0, 28));
       diagParts.push(`opts(${options.length})=[${sample.join("|")}]`);
       let bestOpt: HTMLElement | null = null;
@@ -1224,6 +1450,23 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           bestOptText = txt;
         }
       }
+      // Positional tier fallback: if Google renamed BOTH the model & subtitle (e.g. brand-new element name),
+      // match via the catalog slot's semantic tier (`fast` = 1st model after Auto, `pro` = 2nd, `ultra` = 3rd)!
+      if (!bestOpt && targetTier !== "custom" && extractedCatalog.length > 0) {
+        const posMatch = extractedCatalog.find((m) => m.tier === targetTier && !m.locked);
+        if (posMatch) {
+          for (const opt of options) {
+            const txt = extractCleanButtonText(opt);
+            if (txt.toLowerCase().includes(posMatch.name.toLowerCase())) {
+              bestOpt = opt;
+              bestOptText = txt;
+              bestScore = 88;
+              diagParts.push(`pos_tier_match=${posMatch.name}`);
+              break;
+            }
+          }
+        }
+      }
       const autoOpt = options.find((opt) => {
         const txt = extractCleanButtonText(opt);
         return isAutoModelLabel(txt) && !isModelOptionLockedOrExhausted(opt, txt);
@@ -1232,9 +1475,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         ? isModelOptionLockedOrExhausted(bestOpt, bestOptText)
         : false;
 
-      if (!bestOpt || (baseKind !== "auto" && bestLocked)) {
+      if (!bestOpt || (targetTier !== "auto" && bestLocked)) {
         // Free / Quota-exhausted Fallback Layer: gracefully switch to Auto / Tự động instead of failing!
-        if (baseKind !== "auto") {
+        if (targetTier !== "auto") {
           const reason = bestLocked ? "locked_or_quota_exhausted" : "model_unavailable_free_or_quota";
           diagParts.push(`fallback_auto=${reason}`);
           if (autoOpt) {
@@ -1254,6 +1497,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             effort_matched: false,
             downgraded_to_auto: true,
             fallback_reason: reason,
+            discovered_models: discoveredModels,
             diag: diagParts.join(";").slice(0, 380),
           };
         }
@@ -1265,6 +1509,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           picker_found: true,
           base_matched: false,
           effort_matched: false,
+          discovered_models: discoveredModels,
           diag: diagParts.join(";").slice(0, 380),
         };
       }
@@ -1274,7 +1519,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       await new Promise((r) => setTimeout(r, 160));
 
       // Post-click verification: detect if Gemini automatically forced a free/exhausted account back to Auto / Tự động
-      if (baseKind !== "auto") {
+      if (targetTier !== "auto") {
         const postClickModel = this.getActiveModelName();
         if (postClickModel && isAutoModelLabel(postClickModel)) {
           diagParts.push(`downgraded_post_click=${postClickModel}`);
@@ -1287,6 +1532,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             effort_matched: false,
             downgraded_to_auto: true,
             fallback_reason: "forced_to_auto_by_gemini",
+            discovered_models: discoveredModels,
             diag: diagParts.join(";").slice(0, 380),
           };
         }
@@ -1308,9 +1554,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       };
 
       const afterBaseText = (this.getActiveModelName() ?? current).toLowerCase();
+      const afterBaseTier = resolveSemanticTier(afterBaseText);
       if (
-        ((baseKind === "neon" && afterBaseText.includes("neon")) ||
-          (baseKind === "hydrogen" && afterBaseText.includes("hydrogen"))) &&
+        (targetTier === "custom" || afterBaseTier === targetTier) &&
         matchesEffortWord(afterBaseText, effort)
       ) {
         verifiedEffort = formatEffort(effort);
@@ -1323,24 +1569,16 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             if (
               !txt ||
               txt.includes("hydrogen") ||
+              txt.includes("helium") ||
               txt.includes("neon") ||
+              txt.includes("carbon") ||
               txt.includes("auto") ||
               txt.includes("tải tệp") ||
               txt.includes("upload")
             ) {
               return false;
             }
-            return (
-              txt.includes("thinking level") ||
-              txt.includes("mức độ tư duy") ||
-              txt.includes("mức độ suy nghĩ") ||
-              txt.includes("mức độ suy luận") ||
-              txt.includes("mức độ lập luận") ||
-              txt.includes("cấp độ tư duy") ||
-              txt.includes("cấp độ suy luận") ||
-              txt.includes("mức độ") ||
-              txt.includes("cấp độ")
-            );
+            return THINKING_MENU_RE.test(txt);
           });
 
         let menuItems = this.findMenuOptionItems();
@@ -1456,6 +1694,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       picker_found: true,
       base_matched: baseMatched,
       effort_matched: effortMatched,
+      discovered_models: discoveredModels,
       diag: diagParts.join(";").slice(0, 380),
     };
   }

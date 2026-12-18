@@ -22,7 +22,14 @@ import {
   sanitizeLiveStreamPreview,
 } from "../shared/delimiter";
 import { JobResultKind, QuotaInfo } from "../shared/protocol";
-import { PROVIDER_REGISTRY, ProviderAdapter, ProviderSpec } from "../shared/provider";
+import {
+  buildCanonicalModelSlug,
+  parseModelEffort,
+  PROVIDER_REGISTRY,
+  ProviderAdapter,
+  ProviderSpec,
+  resolveSemanticTier,
+} from "../shared/provider";
 import {
   createWrbParseState,
   feedWrbStreamChunk,
@@ -80,15 +87,15 @@ export type ZeroDomResult =
 export function normalizeModelKey(raw?: string | null): string {
   const s = (raw ?? "").trim().toLowerCase().replace(/\s+/g, " ");
   if (!s || s === "follow" || s === "global") return "default";
-  if (s === "auto" || s === "gemini auto" || s === "tự động") return "auto";
-  const isLow = /\(low\)|\blow\b|thấp/i.test(s);
-  const isMed = /\(medium\)|\(med\)|\bmedium\b|trung bình/i.test(s);
-  const isHigh = /\(high\)|\bhigh\b|\bcao\b/i.test(s);
-  const effort = isLow ? "low" : isMed ? "medium" : isHigh ? "high" : "default";
-  if (s.includes("neon")) return `4_neon_${effort}`;
-  if (s.includes("hydrogen")) return `4_hydrogen_${effort}`;
-  if (s.includes("carbon")) return "4_carbon";
-  return s;
+  const tier = resolveSemanticTier(s);
+  const effort = parseModelEffort(s) ?? "default";
+  if (tier === "auto") return "auto";
+  // Keep `4_hydrogen_*` / `4_neon_*` / `4_carbon` canonical keys so existing Zero-DOM learned headers
+  // seamlessly transfer across Gemini model renames (e.g. Hydrogen -> Helium)!
+  if (tier === "fast") return `4_hydrogen_${effort}`;
+  if (tier === "pro") return `4_neon_${effort}`;
+  if (tier === "ultra") return "4_carbon";
+  return buildCanonicalModelSlug("gemini", s, "custom") + `_${effort}`;
 }
 
 export function extractSessionTokensFromHtml(html: string): GeminiSessionTokens | null {

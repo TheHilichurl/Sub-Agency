@@ -301,3 +301,47 @@ test("v1.1.3: waitForCompletion fast-fails silent submit drop (net=idle, inLen=0
   assert.ok(outcome.alert.detail.includes("Silent submit drop"), outcome.alert.detail);
   assert.ok(elapsed < 1500, `expected fast-fail < 1500ms, got ${elapsed}ms`);
 });
+
+test("v2.4.0 injectAndSubmitPrompt NEVER clicks mutated in-place Stop button during slow Angular submit transition", async () => {
+  const { injectAndSubmitPrompt } = await import("../dist/lib/contentPipeline.mjs");
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <main>
+        <div class="input-area-container">
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+          <button class="send-button" aria-label="Gửi tin nhắn" type="button">Send</button>
+        </div>
+      </main>
+    </body></html>`,
+    { url: "https://gemini.google.com/app" }
+  );
+  const doc = dom.window.document;
+  const btn = doc.querySelector("button.send-button");
+  const inp = doc.querySelector(".ql-editor");
+  let stopClicks = 0;
+  let sendClicks = 0;
+
+  btn.addEventListener("click", () => {
+    if (btn.classList.contains("stop")) {
+      stopClicks++;
+      return;
+    }
+    sendClicks++;
+    // Simulate delayed Angular morph at 440ms (after prompt injected, right before retry check)
+    setTimeout(() => {
+      btn.classList.add("stop");
+      btn.setAttribute("aria-label", "Dừng phản hồi");
+      inp.textContent = "";
+    }, 440);
+  });
+
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  await injectAndSubmitPrompt(adapter, "Hello Helium", dom.window);
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(sendClicks, 1, "Send should be clicked exactly once");
+  assert.equal(stopClicks, 0, "Stop button must NEVER be clicked by Attempt 2 stale fallback");
+});

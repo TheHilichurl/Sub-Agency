@@ -443,7 +443,7 @@ export async function waitForCompletion(
 
       // Self-healing guard: if after 8s we never saw streaming and prompt text is still stuck inside
       // the composer input (even if an old response exists on the page), retry submit once at 8s & fail fast at 22s!
-      if (!streaming && !hasEverStreamed && now - startedAt >= 8_000) {
+      if (!streaming && !hasEverStreamed && !netActive && !netDone && now - startedAt >= 8_000) {
         const inputEl = adapter.getInputElement();
         const stuckLen = inputEl
           ? (
@@ -857,6 +857,20 @@ export async function waitForCompletion(
           }
           lastObservedText = latestUnscoped;
           lastMutationAt = now;
+          return;
+        }
+        const stoppedBanner = (adapter.getResponseContainer().textContent ?? "").toLowerCase();
+        if (
+          stoppedBanner.includes("bạn đã dừng câu trả lời này") ||
+          stoppedBanner.includes("you stopped this response")
+        ) {
+          finish({
+            kind: "alert",
+            alert: {
+              reason: "DOM_ERROR",
+              detail: `Stream was stopped before any output arrived (stopped-response banner); ${opts.getDiag?.() ?? ""}`,
+            },
+          });
           return;
         }
       }

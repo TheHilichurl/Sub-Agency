@@ -199,6 +199,7 @@ async fn named_pipe_native_host_shim_roundtrip_and_chunked_dispatch() {
             slot_id: "slot_worker_01".into(),
             profile_directory: "Profile 1".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,
@@ -247,12 +248,13 @@ async fn named_pipe_native_host_shim_roundtrip_and_chunked_dispatch() {
     }
 
     // Dispatch large job -> must arrive as multiple DISPATCH_JOB_CHUNK frames (<600KB each)
+    let huge_instruction = format!("Inspect large payload:\n{}", "A".repeat(750_000));
     let _disp = broker
         .dispatch_blindbox(
             None,
             vec![blindbox_broker::broker::models::DispatchTaskInput {
                 role: "coder".into(),
-                instruction: "Inspect large file".into(),
+                instruction: huge_instruction,
                 read_files: vec!["src/large.txt".into()],
                 write_files: vec![],
                 priority: None,

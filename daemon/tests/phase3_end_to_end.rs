@@ -50,6 +50,7 @@ async fn phase3_mcp_to_compiled_extension_pipeline_end_to_end() {
             slot_id: "slot_worker_01".into(),
             profile_directory: "Profile 1".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,
@@ -139,7 +140,9 @@ sock.on("data", async (chunk) => {
         main.appendChild(reply);
         setTimeout(() => {
           const attached = doc.querySelector('input[type="file"]').files.length;
-          reply.textContent = `<blindbox_out job_id="${msg.job_id}" nonce="${msg.delimiter_nonce}">\nReviewed src/math.ts (attached=${attached})\n</blindbox_out>\n<blindbox_summary nonce="${msg.delimiter_nonce}">\n- Reviewed src/math.ts\n- Verified pure addition\n</blindbox_summary>`;
+          const inpVal = doc.querySelector('textarea[data-blindbox-input]').value || "";
+          const inlined = inpVal.includes("export function add(a: number, b: number): number") ? 1 : 0;
+          reply.textContent = `<blindbox_out job_id="${msg.job_id}" nonce="${msg.delimiter_nonce}">\nReviewed src/math.ts (inlined=${inlined}, attached=${attached})\n</blindbox_out>\n<blindbox_summary nonce="${msg.delimiter_nonce}">\n- Reviewed src/math.ts\n- Verified pure addition\n</blindbox_summary>`;
           stop.remove();
         }, 40);
       });
@@ -275,7 +278,7 @@ sendFrame({ type: "AUTH", token });
     assert_eq!(sc["checksum_sha256"], expected_sha);
     assert_eq!(
         String::from_utf8(artifact_disk).unwrap().trim(),
-        "Reviewed src/math.ts (attached=1)"
+        "Reviewed src/math.ts (inlined=1, attached=0)"
     );
 
     mcp_call(

@@ -4,10 +4,10 @@ pub mod models;
 use crate::blindbox::{BlindboxError, BlindboxPackager};
 use crate::broker::lifecycle::{new_slot_runtime, select_fair_slot};
 use crate::broker::models::{
-    ApplyMode, AwaitMode, AwaitResponse, CapabilitiesReport, DispatchResponse, DispatchTaskInput,
-    DispatchTaskSpec, DispatchedJobInfo, Envelope, JobStatus, QuotaInfo, QuotaStatus,
-    ReadSummaryResponse, RoleCapabilitySummary, SessionContextStats, SlotRuntime, SlotState,
-    TargetFiles,
+    ApplyMode, AwaitMode, AwaitResponse, CapabilitiesReport, DiscoveredModel, DispatchResponse,
+    DispatchTaskInput, DispatchTaskSpec, DispatchedJobInfo, Envelope, JobStatus, ProviderSummary,
+    QuotaInfo, QuotaStatus, ReadSummaryResponse, RoleCapabilitySummary, SessionContextStats,
+    SlotRuntime, SlotState, TargetFiles,
 };
 use crate::config::{ConfigManager, RuntimeConfig, StorageMode};
 use crate::crud::{self, CrudApplyReport};
@@ -106,6 +106,18 @@ pub trait WorkerTransport: Send + Sync {
         &'a self,
         _slot_id: &'a str,
         _allow_open_tab: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_discover_models<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_cancel_job<'a>(
+        &'a self,
+        _slot_id: &'a str,
+        _job_id: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -655,8 +667,10 @@ impl Broker {
         }
 
         let sys = self.config.get().system;
+        let slot_defs = self.config.get().slots.slots;
+        let (available_models, providers) = compute_pool_catalog(&guard.slots, &slot_defs);
         let selected_model = sys.effective_global_model();
-        let active_family = normalize_model_family(&selected_model);
+        let active_family = normalize_model_family_with_catalog(&selected_model, &available_models);
 
         // Model-scoped average quota aggregation (extensible to multiple model/provider families)
         let mut by_family_acc: BTreeMap<String, (f64, usize, u32, u32, bool)> = BTreeMap::new();
@@ -677,7 +691,7 @@ impl Broker {
                 let fam = q
                     .active_model
                     .as_deref()
-                    .map(normalize_model_family)
+                    .map(|m| normalize_model_family_with_catalog(m, &available_models))
                     .filter(|f| !f.is_empty())
                     .unwrap_or_else(|| active_family.clone());
                 (p, q.remaining_requests, q.limit_requests, fam)
@@ -791,6 +805,8 @@ impl Broker {
             slots_info,
             active_model_quota,
             quota_by_model,
+            available_models,
+            providers,
             total_slots,
             idle,
             busy,
@@ -1481,7 +1497,7 @@ impl Broker {
     pub async fn cancel_job(self: &Arc<Self>, job_ids: Vec<String>) -> Result<Vec<String>, BrokerError> {
         let mut cancelled = Vec::new();
         let mut all_ids_to_cancel: Vec<String> = Vec::new();
-        let mut slots_to_abort: Vec<String> = Vec::new();
+        let mut slots_to_abort: Vec<(String, String)> = Vec::new();
         {
             let mut guard = self.state.lock().await;
             let state = &mut *guard;
@@ -1549,8 +1565,8 @@ impl Broker {
                                 // Gently deprioritize the just-aborted Google account so an immediate
                                 // Direct Interrupt routes to another fresh account while Google winds down.
                                 slot.jobs_dispatched = slot.jobs_dispatched.saturating_add(3);
-                                if !slots_to_abort.contains(&slot_id) {
-                                    slots_to_abort.push(slot_id);
+                                if !slots_to_abort.iter().any(|(s, _)| s == &slot_id) {
+                                    slots_to_abort.push((slot_id, jid.clone()));
                                 }
                             }
                         }
@@ -1566,9 +1582,10 @@ impl Broker {
             }
         }
 
-        // Send RECYCLE_TAB BEFORE transitioning slots back to Idle / calling schedule_ready_jobs()
-        // so Native Messaging FIFO strictly orders RECYCLE_TAB before any subsequent DISPATCH_JOB!
-        for sid in &slots_to_abort {
+        // Send CANCEL_JOB & RECYCLE_TAB BEFORE transitioning slots back to Idle / calling schedule_ready_jobs()
+        // so Native Messaging FIFO strictly aborts & orders RECYCLE_TAB before any subsequent DISPATCH_JOB!
+        for (sid, jid) in &slots_to_abort {
+            let _ = self.transport.send_cancel_job(sid, jid).await;
             let _ = self
                 .transport
                 .send_recycle_tab(sid, RecycleMode::NewChat)
@@ -1576,7 +1593,7 @@ impl Broker {
         }
         if !slots_to_abort.is_empty() {
             let mut state = self.state.lock().await;
-            for sid in &slots_to_abort {
+            for (sid, _) in &slots_to_abort {
                 if let Some(slot) = state.slots.get_mut(sid) {
                     if slot.state == SlotState::Recycling && slot.active_job_id.is_none() {
                         slot.state = SlotState::Idle;
@@ -2342,10 +2359,10 @@ impl Broker {
                                 })
                                 .unwrap_or(false);
 
-                            let lower_m = eff_model.to_ascii_lowercase();
-                            let is_premium = lower_m.contains("neon") || lower_m.contains("carbon");
+                            let eff_tier = crate::config::SystemConfig::resolve_semantic_tier(&eff_model);
+                            let is_premium = eff_tier == "pro" || eff_tier == "ultra";
                             if is_premium {
-                                // Tier 1 Auto-Fallback: if ALL slots reporting this premium family are 0% / Exhausted -> step down to 4 Hydrogen
+                                // Tier 1 Auto-Fallback: if ALL slots reporting this premium family are 0% / Exhausted -> step down to fast tier (Helium / 4 Hydrogen)
                                 let target_fam = normalize_model_family(&eff_model);
                                 let mut family_reported = 0usize;
                                 let mut family_exhausted = 0usize;
@@ -2367,12 +2384,19 @@ impl Broker {
                                     }
                                 }
                                 if family_reported > 0 && family_exhausted == family_reported {
+                                    let slot_defs = self.config.get().slots.slots;
+                                    let (catalog, _) = compute_pool_catalog(&guard.slots, &slot_defs);
+                                    let fast_base = catalog
+                                        .iter()
+                                        .find(|m| m.provider == "gemini" && m.tier.as_deref() == Some("fast"))
+                                        .map(|m| m.name.as_str())
+                                        .unwrap_or("4 Hydrogen");
                                     eff_model = if cfg.system.gemini_session_mode
                                         == crate::config::GeminiSessionMode::Task
                                     {
-                                        "4 Hydrogen".to_string()
+                                        fast_base.to_string()
                                     } else {
-                                        "4 Hydrogen (Medium)".to_string()
+                                        format!("{fast_base} (Medium)")
                                     };
                                     let _ = self.events_tx.send(BrokerEvent::JobProgress {
                                         job_id: jid.clone(),
@@ -2386,20 +2410,20 @@ impl Broker {
                             }
 
                             // Tier 2 Auto-Fallback Layer: if chosen slot is Free/Exhausted/Auto-downgraded
-                            // OR all Hydrogen slots are exhausted -> seamlessly fall back to Gemini Auto!
-                            let cur_lower = eff_model.to_ascii_lowercase();
-                            if cur_lower != "auto" {
+                            // OR all fast-tier (Helium/Hydrogen) slots are exhausted -> seamlessly fall back to Gemini Auto!
+                            let cur_tier = crate::config::SystemConfig::resolve_semantic_tier(&eff_model);
+                            if cur_tier != "auto" {
                                 let mut hydro_reported = 0usize;
                                 let mut hydro_exhausted = 0usize;
-                                if cur_lower.contains("hydrogen") {
+                                if cur_tier == "fast" {
                                     for s in guard.slots.values().filter(|s| s.enabled) {
                                         if let Some(q) = s.quota.as_ref() {
-                                            let fam = q
+                                            let fam_tier = q
                                                 .active_model
                                                 .as_deref()
-                                                .map(normalize_model_family)
-                                                .unwrap_or_default();
-                                            if fam == "4 Hydrogen" {
+                                                .map(crate::config::SystemConfig::resolve_semantic_tier)
+                                                .unwrap_or("custom");
+                                            if fam_tier == "fast" {
                                                 hydro_reported += 1;
                                                 let is_zero = q.status == QuotaStatus::Exhausted
                                                     || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false);
@@ -4417,6 +4441,16 @@ impl Broker {
             }
         }
 
+        if let Some(exp) = expected_sha256 {
+            let actual_raw = crate::blindbox::compute_sha256_bytes(artifact);
+            if !actual_raw.eq_ignore_ascii_case(exp.trim()) {
+                tracing::warn!(job_id = %job_id, expected = %exp, actual = %actual_raw, "raw artifact checksum mismatch");
+                self.finish_job_with_error(slot_id, job_id, "OUTPUT_VERIFICATION_FAILED", should_recycle)
+                    .await;
+                return Ok(());
+            }
+        }
+
         let cleaned_artifact_owned: Option<Vec<u8>> = if override_artifact.is_none() {
             let goal_hint = {
                 let guard = self.state.lock().await;
@@ -4441,7 +4475,7 @@ impl Broker {
             .or(cleaned_artifact_owned.as_deref())
             .unwrap_or(artifact);
         let final_summary_str: &str = override_summary.as_deref().unwrap_or(summary);
-        let final_expected_sha = if override_artifact.is_some() {
+        let final_expected_sha = if override_artifact.is_some() || cleaned_artifact_owned.is_some() {
             None
         } else {
             expected_sha256
@@ -5200,20 +5234,33 @@ impl Broker {
                     })
                     .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(ref ps) = prev_slot {
+                    let has_healthy_alt = state.slots.values().any(|s| {
+                        s.enabled
+                            && s.slot_id != *ps
+                            && !matches!(s.state, SlotState::Quarantined)
+                    });
                     let carried_suffix = if carried_tools > 0 {
                         format!(" with {carried_tools} cached tool result(s)")
                     } else {
                         String::new()
                     };
+                    let err_txt = error_code.as_deref().unwrap_or("TRANSIENT");
+                    let detail = if has_healthy_alt {
+                        format!(
+                            "Auto-failover: slot {ps} interrupted ({err_txt}) — routing to another profile{carried_suffix} (attempt {next_attempt}/{})",
+                            job.max_retries
+                        )
+                    } else {
+                        format!(
+                            "Retrying on {ps} after transient {err_txt}{carried_suffix} (attempt {next_attempt}/{})",
+                            job.max_retries
+                        )
+                    };
                     let _ = self.events_tx.send(BrokerEvent::JobProgress {
                         job_id: job_id.to_string(),
                         session_id: sess_for_event,
-                        stage: "failover".into(),
-                        detail: format!(
-                            "Auto-failover: slot {ps} failed ({}) — re-routing to healthy profile{carried_suffix} (attempt {next_attempt}/{})",
-                            error_code.as_deref().unwrap_or("TRANSIENT"),
-                            job.max_retries
-                        ),
+                        stage: if has_healthy_alt { "failover".into() } else { "retry".into() },
+                        detail,
                     });
                 }
                 if let Some(j) = state.jobs.get_mut(job_id) {
@@ -5638,6 +5685,7 @@ impl Broker {
         };
         let mut probed = 0usize;
         for sid in &connected_ids {
+            let _ = self.transport.send_discover_models(sid).await;
             if self.transport.send_probe_quota(sid, true).await.is_ok() {
                 probed += 1;
             }
@@ -5942,6 +5990,8 @@ pub fn compute_estimated_quota(
         weekly_reset_at: existing.and_then(|e| e.weekly_reset_at.clone()),
         plan_tier: existing.and_then(|e| e.plan_tier.clone()),
         active_model: existing.and_then(|e| e.active_model.clone()),
+        provider: existing.and_then(|e| e.provider.clone()),
+        available_models: existing.and_then(|e| e.available_models.clone()),
         source: "usage_estimate".to_string(),
         raw_label: Some(format!("{remaining}/{limit} est. remaining")),
         learned_model_header: None,
@@ -5952,26 +6002,27 @@ pub fn compute_estimated_quota(
 
 fn normalize_model_header_key(raw: &str) -> String {
     let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() || s == "follow" || s == "global" {
+    if crate::config::SystemConfig::is_follow_policy_value(&s) {
         return "default".to_string();
     }
-    if s == "auto" || s == "gemini auto" || s == "tự động" {
+    let tier = crate::config::SystemConfig::resolve_semantic_tier(&s);
+    if tier == "auto" {
         return "auto".to_string();
     }
     let effort = if s.contains("(low)") || s.split_whitespace().any(|w| w == "low") || s.contains("thấp") {
         "low"
-    } else if s.contains("(medium)") || s.contains("(med)") || s.split_whitespace().any(|w| w == "medium") || s.contains("trung bình") {
+    } else if s.contains("(medium)") || s.contains("(med)") || s.split_whitespace().any(|w| w == "medium" || w == "med") || s.contains("trung bình") {
         "medium"
     } else if s.contains("(high)") || s.split_whitespace().any(|w| w == "high" || w == "cao") {
         "high"
     } else {
         "default"
     };
-    if s.contains("neon") {
+    if tier == "pro" {
         format!("4_neon_{effort}")
-    } else if s.contains("hydrogen") {
+    } else if tier == "fast" {
         format!("4_hydrogen_{effort}")
-    } else if s.contains("carbon") {
+    } else if tier == "ultra" {
         "4_carbon".to_string()
     } else {
         s
@@ -6040,6 +6091,11 @@ fn merge_quota_report(
         if out.active_model.is_none() {
             out.active_model = existing.and_then(|e| e.active_model.clone());
         }
+        out.provider = out.provider.or_else(|| existing.and_then(|e| e.provider.clone()));
+        out.available_models = merge_slot_available_models(
+            existing.and_then(|e| e.available_models.as_deref()),
+            out.available_models.as_deref(),
+        );
         let real_limit = tier_aware_quota_limit(
             out.plan_tier.as_deref(),
             out.active_model.as_deref(),
@@ -6104,6 +6160,11 @@ fn merge_quota_report(
                 if reported.active_model.is_some() {
                     kept.active_model = reported.active_model;
                 }
+                kept.provider = reported.provider.or(kept.provider);
+                kept.available_models = merge_slot_available_models(
+                    kept.available_models.as_deref(),
+                    reported.available_models.as_deref(),
+                );
                 return kept;
             }
         }
@@ -6120,6 +6181,11 @@ fn merge_quota_report(
         if reported.active_model.is_some() {
             est.active_model = reported.active_model;
         }
+        est.provider = reported.provider.or(est.provider);
+        est.available_models = merge_slot_available_models(
+            est.available_models.as_deref(),
+            reported.available_models.as_deref(),
+        );
         let tier_tag = est.plan_tier.as_deref().unwrap_or("Web OK");
         est.raw_label = Some(format!(
             "{tier_tag} • {prev_used}/{real_limit} used"
@@ -6153,8 +6219,411 @@ fn merge_quota_report(
         if out.active_model.is_none() {
             out.active_model = existing.and_then(|e| e.active_model.clone());
         }
+        out.provider = out.provider.or_else(|| existing.and_then(|e| e.provider.clone()));
+        out.available_models = merge_slot_available_models(
+            existing.and_then(|e| e.available_models.as_deref()),
+            out.available_models.as_deref(),
+        );
         out
     }
+}
+
+fn merge_slot_available_models(
+    existing: Option<&[DiscoveredModel]>,
+    incoming: Option<&[DiscoveredModel]>,
+) -> Option<Vec<DiscoveredModel>> {
+    match (existing, incoming) {
+        (_, Some(inc)) if inc.len() >= 2 => Some(inc.to_vec()),
+        (Some(prev), Some(inc)) if !inc.is_empty() && !prev.is_empty() => {
+            let mut merged = prev.to_vec();
+            for item in inc {
+                if let Some(slot) = merged.iter_mut().find(|m| {
+                    m.id == item.id
+                        || (item.tier.is_some() && m.tier == item.tier && m.provider == item.provider)
+                }) {
+                    if !item.name.is_empty() {
+                        slot.name = item.name.clone();
+                        slot.display_name = if item.display_name.is_empty() {
+                            item.name.clone()
+                        } else {
+                            item.display_name.clone()
+                        };
+                    }
+                    if item.subtitle.is_some() {
+                        slot.subtitle = item.subtitle.clone();
+                    }
+                    slot.selected = item.selected;
+                } else {
+                    merged.push(item.clone());
+                }
+            }
+            Some(merged)
+        }
+        (Some(prev), _) => Some(prev.to_vec()),
+        (None, Some(inc)) if !inc.is_empty() => Some(inc.to_vec()),
+        _ => None,
+    }
+}
+
+fn provider_display_name(provider: &str) -> String {
+    match provider {
+        "gemini" => "Google Gemini".to_string(),
+        "claude" => "Anthropic Claude".to_string(),
+        "deepseek" => "DeepSeek Chat".to_string(),
+        "chatgpt" => "OpenAI ChatGPT".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn default_provider_models_for(provider: &str) -> Vec<DiscoveredModel> {
+    match provider {
+        "gemini" => vec![
+            DiscoveredModel {
+                id: "gemini:pro".into(),
+                provider: "gemini".into(),
+                name: "Neon".into(),
+                display_name: "Neon".into(),
+                subtitle: Some("Deeper analysis".into()),
+                tier: Some("pro".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                aliases: vec!["4 Neon".into(), "Neon".into(), "Deeper analysis".into()],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "gemini:fast".into(),
+                provider: "gemini".into(),
+                name: "Helium".into(),
+                display_name: "Helium".into(),
+                subtitle: Some("Everyday help".into()),
+                tier: Some("fast".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                aliases: vec!["Helium".into(), "4 Hydrogen".into(), "Hydrogen".into(), "Everyday help".into()],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "gemini:ultra".into(),
+                provider: "gemini".into(),
+                name: "Carbon".into(),
+                display_name: "Carbon".into(),
+                subtitle: Some("Code & complex".into()),
+                tier: Some("ultra".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["4 Carbon".into(), "Carbon".into()],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "gemini:auto".into(),
+                provider: "gemini".into(),
+                name: "Auto".into(),
+                display_name: "Auto".into(),
+                subtitle: Some("Adapts to your needs".into()),
+                tier: Some("auto".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["Auto".into(), "Gemini Auto".into(), "Tự động".into()],
+                locked: false,
+                selected: false,
+            },
+        ],
+        "claude" => vec![
+            DiscoveredModel {
+                id: "claude:sonnet-4".into(),
+                provider: "claude".into(),
+                name: "Claude Sonnet 4".into(),
+                display_name: "Claude Sonnet 4".into(),
+                subtitle: Some("Balanced coding & reasoning".into()),
+                tier: Some("pro".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                aliases: vec!["Claude Sonnet".into(), "Sonnet 4".into()],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "claude:opus-4".into(),
+                provider: "claude".into(),
+                name: "Claude Opus 4".into(),
+                display_name: "Claude Opus 4".into(),
+                subtitle: Some("Deep architecture & analysis".into()),
+                tier: Some("ultra".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["Claude Opus".into(), "Opus 4".into()],
+                locked: false,
+                selected: false,
+            },
+        ],
+        "deepseek" => vec![
+            DiscoveredModel {
+                id: "deepseek:r1".into(),
+                provider: "deepseek".into(),
+                name: "DeepSeek R1".into(),
+                display_name: "DeepSeek R1".into(),
+                subtitle: Some("Reasoning model".into()),
+                tier: Some("pro".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["R1".into(), "DeepSeek Reasoner".into()],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "deepseek:v3".into(),
+                provider: "deepseek".into(),
+                name: "DeepSeek V3".into(),
+                display_name: "DeepSeek V3".into(),
+                subtitle: Some("Fast general & code".into()),
+                tier: Some("fast".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["V3".into(), "DeepSeek Chat".into()],
+                locked: false,
+                selected: false,
+            },
+        ],
+        "chatgpt" => vec![
+            DiscoveredModel {
+                id: "chatgpt:gpt-5".into(),
+                provider: "chatgpt".into(),
+                name: "GPT-5".into(),
+                display_name: "GPT-5".into(),
+                subtitle: Some("Flagship OpenAI model".into()),
+                tier: Some("pro".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["GPT-5".into()],
+                locked: false,
+                selected: false,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub fn compute_pool_catalog(
+    slots: &BTreeMap<String, SlotRuntime>,
+    slot_defs: &[crate::config::SlotDefinition],
+) -> (Vec<DiscoveredModel>, Vec<ProviderSummary>) {
+    let mut active_providers: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut by_id: BTreeMap<String, DiscoveredModel> = BTreeMap::new();
+
+    for def in slot_defs.iter().filter(|d| d.enabled) {
+        let p = if !def.provider.trim().is_empty() {
+            def.provider.trim().to_ascii_lowercase()
+        } else {
+            crate::config::infer_provider_from_url(def.target_url.as_deref())
+        };
+        active_providers.entry(p).or_insert((0, 0));
+    }
+    if active_providers.is_empty() {
+        active_providers.insert("gemini".to_string(), (0, 0));
+    }
+
+    // First collect live models scraped from connected Chrome tabs / quota cache
+    for slot in slots.values().filter(|s| s.enabled) {
+        let slot_prov = slot
+            .quota
+            .as_ref()
+            .and_then(|q| q.provider.as_deref())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| crate::config::infer_provider_from_url(Some(&slot.target_url)));
+        let e = active_providers.entry(slot_prov.clone()).or_insert((0, 0));
+        e.0 += 1;
+        if slot.state != SlotState::Offline {
+            e.1 += 1;
+        }
+        if let Some(q) = &slot.quota {
+            if let Some(models) = &q.available_models {
+                for m in models {
+                    if m.name.trim().is_empty() {
+                        continue;
+                    }
+                    let key = if m.id.is_empty() {
+                        format!("{}:{}", m.provider, m.name.to_ascii_lowercase())
+                    } else {
+                        m.id.clone()
+                    };
+                    let entry = by_id.entry(key).or_insert_with(|| m.clone());
+                    // Prefer unlocked live entry & preserve any richer metadata
+                    if !m.locked {
+                        entry.locked = false;
+                    }
+                    if !m.name.is_empty() {
+                        entry.name = m.name.clone();
+                        entry.display_name = if m.display_name.is_empty() {
+                            m.name.clone()
+                        } else {
+                            m.display_name.clone()
+                        };
+                    }
+                    if m.subtitle.is_some() {
+                        entry.subtitle = m.subtitle.clone();
+                    }
+                    if m.supports_effort {
+                        entry.supports_effort = true;
+                        if !m.efforts.is_empty() {
+                            entry.efforts = m.efforts.clone();
+                        }
+                    }
+                    for al in &m.aliases {
+                        if !entry.aliases.iter().any(|x| x.eq_ignore_ascii_case(al)) {
+                            entry.aliases.push(al.clone());
+                        }
+                    }
+                    entry.selected = entry.selected || m.selected;
+                }
+            }
+            // Even before a full menu scan runs, infer live model name from button label (e.g. "Helium High" -> "Helium")
+            if let Some(act) = q.active_model.as_deref() {
+                let tier = crate::config::SystemConfig::resolve_semantic_tier(act);
+                let clean_live = strip_effort_suffix_rust(act);
+                if !clean_live.is_empty() {
+                    let slug = if slot_prov == "gemini" && tier != "custom" {
+                        format!("gemini:{tier}")
+                    } else {
+                        format!(
+                            "{}:{}",
+                            slot_prov,
+                            clean_live
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>()
+                        )
+                    };
+                    let entry = by_id.entry(slug.clone()).or_insert_with(|| DiscoveredModel {
+                        id: slug,
+                        provider: slot_prov.clone(),
+                        name: clean_live.clone(),
+                        display_name: clean_live.clone(),
+                        subtitle: match tier {
+                            "fast" => Some("Everyday help".into()),
+                            "pro" => Some("Deeper analysis".into()),
+                            "ultra" => Some("Code & complex".into()),
+                            "auto" => Some("Adapts to your needs".into()),
+                            _ => None,
+                        },
+                        tier: Some(tier.to_string()),
+                        supports_effort: slot_prov == "gemini" && (tier == "fast" || tier == "pro"),
+                        efforts: if slot_prov == "gemini" && (tier == "fast" || tier == "pro") {
+                            vec!["Low".into(), "Medium".into(), "High".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        aliases: match tier {
+                            "fast" => vec!["4 Hydrogen".into(), "Hydrogen".into(), "Helium".into()],
+                            "pro" => vec!["4 Neon".into(), "Neon".into()],
+                            "ultra" => vec!["4 Carbon".into(), "Carbon".into()],
+                            _ => Vec::new(),
+                        },
+                        locked: false,
+                        selected: false,
+                    });
+                    // Update name to exact live UI capitalization if tier matched seed (e.g. Helium beats "4 Hydrogen")
+                    if clean_live.to_ascii_lowercase().contains("helium") && entry.name == "4 Hydrogen" {
+                        entry.name = "Helium".into();
+                        entry.display_name = "Helium".into();
+                    }
+                }
+            }
+        }
+    }
+
+    // Backfill default entries per active provider only for tiers not already live-discovered
+    for prov in active_providers.keys() {
+        for def_m in default_provider_models_for(prov) {
+            let has_tier = by_id.values().any(|x| {
+                x.provider == def_m.provider
+                    && ((def_m.tier.is_some() && x.tier == def_m.tier) || x.id == def_m.id)
+            });
+            if !has_tier {
+                by_id.insert(def_m.id.clone(), def_m);
+            }
+        }
+    }
+
+    let mut models: Vec<DiscoveredModel> = by_id.into_values().collect();
+    let tier_rank = |m: &DiscoveredModel| -> u8 {
+        match m.tier.as_deref() {
+            Some("pro") => 0,
+            Some("fast") => 1,
+            Some("ultra") => 2,
+            Some("auto") => 4,
+            _ => 3,
+        }
+    };
+    models.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then_with(|| tier_rank(a).cmp(&tier_rank(b)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let providers: Vec<ProviderSummary> = active_providers
+        .into_iter()
+        .map(|(id, (enabled_slots, online_slots))| {
+            let models_count = models.iter().filter(|m| m.provider == id).count();
+            ProviderSummary {
+                display_name: provider_display_name(&id),
+                id,
+                enabled_slots,
+                online_slots,
+                models_count,
+            }
+        })
+        .collect();
+
+    (models, providers)
+}
+
+fn strip_effort_suffix_rust(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for suffix in [
+        "(low)", "(medium)", "(med)", "(high)", "(thấp)", "(trung bình)", "(cao)",
+        "low", "medium", "med", "high", "thấp", "trung bình", "cao",
+    ] {
+        let low = s.to_ascii_lowercase();
+        if low.ends_with(suffix) {
+            let cut = s.len() - suffix.len();
+            if cut == 0 || s.as_bytes()[cut - 1].is_ascii_whitespace() {
+                s = s[..cut].trim().to_string();
+                break;
+            }
+        }
+    }
+    if s.eq_ignore_ascii_case("gemini helium") {
+        return "Helium".to_string();
+    }
+    if s.eq_ignore_ascii_case("gemini neon") {
+        return "Neon".to_string();
+    }
+    s
+}
+
+fn normalize_model_family_with_catalog(raw: &str, catalog: &[DiscoveredModel]) -> String {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let tier = crate::config::SystemConfig::resolve_semantic_tier(clean);
+    if tier == "auto" {
+        return "Auto".to_string();
+    }
+    if matches!(tier, "fast" | "pro" | "ultra") {
+        if let Some(found) = catalog
+            .iter()
+            .find(|m| m.provider == "gemini" && m.tier.as_deref() == Some(tier))
+        {
+            return found.name.clone();
+        }
+    }
+    normalize_model_family(clean)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6173,22 +6642,22 @@ fn normalize_model_family(raw: &str) -> String {
         return String::new();
     }
     let lower = clean.to_ascii_lowercase();
-    if lower == "auto" || lower == "gemini auto" || lower == "tự động" || lower.starts_with("auto ") {
+    let tier = crate::config::SystemConfig::resolve_semantic_tier(&lower);
+    if tier == "auto" {
         "Auto".to_string()
-    } else if lower.contains("hydrogen") {
-        "4 Hydrogen".to_string()
-    } else if lower.contains("carbon") {
+    } else if tier == "fast" {
+        if lower.contains("helium") {
+            "Helium".to_string()
+        } else {
+            "4 Hydrogen".to_string()
+        }
+    } else if tier == "ultra" {
         "4 Carbon".to_string()
-    } else if lower.contains("neon") {
+    } else if tier == "pro" {
         "4 Neon".to_string()
     } else {
-        // Extensible for future custom model/provider links: strip trailing "(Effort)" suffix
-        clean
-            .split('(')
-            .next()
-            .unwrap_or(clean)
-            .trim()
-            .to_string()
+        // Extensible for future custom model/provider links: strip trailing "(Effort)" suffix without dropping custom names
+        strip_effort_suffix_rust(clean)
     }
 }
 
@@ -6250,11 +6719,11 @@ fn cap_subworker_model(
     if crate::config::SystemConfig::is_follow_policy_value(raw) {
         return None;
     }
-    let lower = raw.to_ascii_lowercase();
-    if crate::config::SystemConfig::is_auto_tier_model(raw) {
+    let tier = crate::config::SystemConfig::resolve_semantic_tier(raw);
+    if tier == "auto" {
         return Some("Auto".to_string());
     }
-    if lower.contains("carbon") && !sys_cfg.worker_model.to_ascii_lowercase().contains("carbon") {
+    if tier == "ultra" && crate::config::SystemConfig::resolve_semantic_tier(&sys_cfg.worker_model) != "ultra" {
         // Hard escalation ceiling for sub-agents: max 4 Neon (High)
         return Some(crate::config::SystemConfig::format_model_with_effort(
             "4 Neon",
@@ -6262,19 +6731,20 @@ fn cap_subworker_model(
             sys_cfg.gemini_session_mode,
         ));
     }
-    if lower.contains("neon") || lower.contains("hydrogen") || lower.contains("carbon") {
-        let effort = if lower.contains("low") {
+    let lower = raw.to_ascii_lowercase();
+    if matches!(tier, "fast" | "pro" | "ultra") {
+        let effort = if lower.contains("low") || lower.contains("thấp") {
             "Low"
-        } else if lower.contains("medium") || lower.contains("med") {
+        } else if lower.contains("medium") || lower.contains("med") || lower.contains("trung bình") {
             "Medium"
-        } else if lower.contains("high") {
+        } else if lower.contains("high") || lower.contains("cao") {
             "High"
         } else {
             sys_cfg.worker_effort.as_str()
         };
-        let base = if lower.contains("hydrogen") {
-            "4 Hydrogen"
-        } else if lower.contains("carbon") {
+        let base = if tier == "fast" {
+            if lower.contains("helium") { "Helium" } else { "4 Hydrogen" }
+        } else if tier == "ultra" {
             "4 Carbon"
         } else {
             "4 Neon"
@@ -6285,7 +6755,8 @@ fn cap_subworker_model(
             sys_cfg.gemini_session_mode,
         ));
     }
-    None
+    // Preserve custom / future multi-provider model names (e.g. Claude Sonnet 4, DeepSeek R1) cleanly!
+    Some(raw.to_string())
 }
 
 /// C5 (Optional): Checks whether a reported quota reset timestamp/duration has elapsed since `updated_at`.
@@ -6631,6 +7102,8 @@ mod v106_guard_tests {
             weekly_reset_at: None,
             plan_tier: Some("Gemini Free".into()),
             active_model: Some("Hydrogen High".into()),
+            provider: Some("gemini".into()),
+            available_models: None,
             source: "usage_estimate".into(),
             raw_label: Some("Gemini Free • 57/30 used".into()),
             learned_model_header: None,
@@ -6648,6 +7121,8 @@ mod v106_guard_tests {
             weekly_reset_at: Some("Dec 24 at 2:35 AM".into()),
             plan_tier: Some("Gemini Pro".into()),
             active_model: None,
+            provider: Some("gemini".into()),
+            available_models: None,
             source: "gemini_usage_page".into(),
             raw_label: Some("Pro • 5h: 100% left (0% used) • Wk: 97% left (3% used)".into()),
             learned_model_header: None,
@@ -6677,6 +7152,8 @@ mod v106_guard_tests {
             weekly_reset_at: None,
             plan_tier: Some("Gemini Free".into()),
             active_model: Some("4 Hydrogen (High)".into()),
+            provider: Some("gemini".into()),
+            available_models: None,
             source: "dom_clean".into(),
             raw_label: None,
             learned_model_header: None,
@@ -6708,5 +7185,82 @@ mod v106_guard_tests {
         // If user explicitly asked for stdout / exit code, preserve the fenced block.
         let preserved = sanitize_final_response_text(noisy_reply, "chạy lệnh và in stdout + exit code");
         assert!(preserved.contains("RUN_CMD: taskkill"), "Expected raw log kept when requested: {preserved}");
+    }
+
+    #[test]
+    fn test_v240_dynamic_model_catalog_and_helium_aliases() {
+        // 1) Alias continuity across Hydrogen <-> Helium <-> Everyday help
+        assert_eq!(normalize_model_header_key("4 Hydrogen (High)"), "4_hydrogen_high");
+        assert_eq!(normalize_model_header_key("Helium High"), "4_hydrogen_high");
+        assert_eq!(normalize_model_header_key("Helium Cao"), "4_hydrogen_high");
+        assert_eq!(normalize_model_header_key("Everyday help (Medium)"), "4_hydrogen_medium");
+        assert_eq!(crate::config::SystemConfig::resolve_semantic_tier("Helium Cao"), "fast");
+        assert_eq!(crate::config::SystemConfig::resolve_semantic_tier("Everyday help"), "fast");
+
+        // 2) Live catalog aggregation across mixed Gemini (Helium) and multi-provider (Claude) slots
+        let mut slots = BTreeMap::new();
+        let make_live = |id: &str, prov: &str, url: &str, act: &str, menu: Option<Vec<DiscoveredModel>>| SlotRuntime {
+            slot_id: id.into(),
+            profile_directory: id.into(),
+            role: "coder".into(),
+            priority: 1,
+            enabled: true,
+            proxy_url: None,
+            target_url: url.into(),
+            state: SlotState::Idle,
+            active_job_id: None,
+            active_role_label: None,
+            active_job_started_at: None,
+            tab_id: None,
+            heap_mb: None,
+            browser_pid: None,
+            last_heartbeat: Some(Utc::now()),
+            idle_since: Some(Utc::now()),
+            quarantine_reason: None,
+            jobs_dispatched: 0,
+            last_dispatched_at: None,
+            consecutive_failures: 0,
+            total_failures: 0,
+            total_successes: 0,
+            health_cooldown_until: None,
+            quota: Some(QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: Some(96.0),
+                weekly_remaining_percent: Some(97.0),
+                remaining_requests: Some(96),
+                limit_requests: Some(100),
+                used_in_window: 4,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: Some("Gemini Pro".into()),
+                active_model: Some(act.into()),
+                provider: Some(prov.into()),
+                available_models: menu,
+                source: "dom_clean".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                updated_at: Utc::now(),
+            }),
+        };
+        let s1 = make_live("slot_p2", "gemini", "https://gemini.google.com/app", "Helium High", None);
+        let s2 = make_live("slot_p3", "gemini", "https://gemini.google.com/app", "Helium Cao", None);
+        let claude_models = default_provider_models_for("claude");
+        let s3 = make_live("slot_claude", "claude", "https://claude.ai/new", "Claude Sonnet 4", Some(claude_models));
+        slots.insert(s1.slot_id.clone(), s1);
+        slots.insert(s2.slot_id.clone(), s2);
+        slots.insert(s3.slot_id.clone(), s3);
+
+        let (catalog, providers) = compute_pool_catalog(&slots, &[]);
+        assert!(providers.iter().any(|p| p.id == "gemini" && p.online_slots == 2));
+        assert!(providers.iter().any(|p| p.id == "claude" && p.online_slots == 1));
+        assert!(catalog.iter().any(|m| m.id == "gemini:fast" && m.name == "Helium"));
+        assert!(catalog.iter().any(|m| m.provider == "claude" && m.name == "Claude Sonnet 4"));
+
+        // 3) Unifies "Helium High", "Helium Cao", and "4 Hydrogen (High)" under the live catalog family "Helium"!
+        assert_eq!(normalize_model_family_with_catalog("Helium High", &catalog), "Helium");
+        assert_eq!(normalize_model_family_with_catalog("Helium Cao", &catalog), "Helium");
+        assert_eq!(normalize_model_family_with_catalog("4 Hydrogen (High)", &catalog), "Helium");
+        assert_eq!(normalize_model_family_with_catalog("Claude Sonnet 4", &catalog), "Claude Sonnet 4");
     }
 }

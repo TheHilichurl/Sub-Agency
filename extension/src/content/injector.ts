@@ -507,6 +507,25 @@ export async function injectAndSubmitPrompt(
     submitBtn = adapter.getSubmitButton();
   }
 
+  const isLikelyStopButton = (btn: HTMLButtonElement): boolean => {
+    if (btn.classList.contains("stop")) return true;
+    if (btn.querySelector('mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]')) {
+      return true;
+    }
+    const meta = (
+      (btn.getAttribute("aria-label") ?? "") +
+      " " +
+      (btn.getAttribute("mattooltip") ?? "") +
+      " " +
+      (btn.getAttribute("data-testid") ?? "") +
+      " " +
+      (btn.getAttribute("data-test-id") ?? "") +
+      " " +
+      (btn.className ?? "")
+    ).toLowerCase();
+    return /\b(stop|dừng|ngừng|cancel|abort)\b/i.test(meta);
+  };
+
   const promptSubmitted = (): boolean => {
     if (adapter.isStreaming()) return true;
     const cur =
@@ -528,7 +547,7 @@ export async function injectAndSubmitPrompt(
     btn.click();
   };
 
-  if (submitBtn && !isButtonDisabled(submitBtn)) {
+  if (submitBtn && !isButtonDisabled(submitBtn) && !isLikelyStopButton(submitBtn)) {
     // Clear any stray menu backdrop that could swallow pointer clicks on the Send button
     const strayBackdrop = submitBtn.ownerDocument?.querySelector<HTMLElement>(".cdk-overlay-backdrop");
     if (strayBackdrop) {
@@ -540,31 +559,39 @@ export async function injectAndSubmitPrompt(
     }
     // Attempt 1: realistic pointer/mouse + click sequence
     triggerRealisticClick(submitBtn);
-    const verify1 = Date.now() + 360;
+    const verify1 = Date.now() + 480;
     while (Date.now() < verify1) {
       if (promptSubmitted()) return;
-      await new Promise((r) => setTimeout(r, 90));
+      await new Promise((r) => setTimeout(r, 60));
     }
 
-    // Attempt 2: dismiss any late consent dialog, re-sync Angular form state & click refreshed submit button
+    // Attempt 2: dismiss any late consent dialog, re-sync Angular form state & click ONLY a fresh non-stop submit button
     if (!promptSubmitted()) {
       if (adapter.tryDismissOnboardingOrConsentDialog?.()) {
         await new Promise((r) => setTimeout(r, 200));
       }
+      if (promptSubmitted()) return;
       input.dispatchEvent(new win.Event("input", { bubbles: true }));
-      const retryBtn = adapter.getSubmitButton() ?? submitBtn;
-      if (retryBtn && !isButtonDisabled(retryBtn)) {
+      const retryBtn = adapter.getSubmitButton();
+      // CRITICAL: NEVER fall back to `?? submitBtn`! Gemini mutates the same `<button>` in-place into
+      // the Stop button once streaming starts, so clicking a stale `submitBtn` reference aborts the answer!
+      if (
+        retryBtn &&
+        !isButtonDisabled(retryBtn) &&
+        !isLikelyStopButton(retryBtn) &&
+        !adapter.isStreaming()
+      ) {
         retryBtn.focus?.();
         triggerRealisticClick(retryBtn);
       }
-      const verify2 = Date.now() + 360;
+      const verify2 = Date.now() + 420;
       while (Date.now() < verify2) {
         if (promptSubmitted()) return;
-        await new Promise((r) => setTimeout(r, 90));
+        await new Promise((r) => setTimeout(r, 70));
       }
     }
 
-    // Attempt 3: Enter & Ctrl+Enter nudge on the focused editor
+    // Attempt 3: Enter & Ctrl+Enter nudge on the focused editor (strictly skipped if already submitted/streaming)
     if (!promptSubmitted() && typeof win.KeyboardEvent === "function") {
       input.focus();
       for (const ctrlKey of [false, true]) {

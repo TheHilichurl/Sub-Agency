@@ -68,6 +68,25 @@ pub fn strip_win_extended_prefix(path: &Path) -> String {
         .to_string()
 }
 
+pub fn find_ocr_exe_near_exe(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    for rel in ["ocr\\OrbitOCR.exe", "OCR\\OrbitOCR.exe", "OrbitOCR.exe"] {
+        let p = exe_dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(parent_dir) = exe_dir.parent() {
+        for rel in ["OCR\\OrbitOCR.exe", "ocr\\OrbitOCR.exe"] {
+            let p = parent_dir.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 pub fn resolve_orbit_ocr_exe(workspace_root: Option<&Path>) -> Option<PathBuf> {
     if let Some(exe_env) = std::env::var_os("ORBIT_OCR_EXE") {
         let p = PathBuf::from(exe_env);
@@ -85,13 +104,8 @@ pub fn resolve_orbit_ocr_exe(workspace_root: Option<&Path>) -> Option<PathBuf> {
         }
     }
     if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(exe_dir) = cur_exe.parent() {
-            for rel in ["ocr\\OrbitOCR.exe", "OCR\\OrbitOCR.exe", "OrbitOCR.exe"] {
-                let p = exe_dir.join(rel);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
+        if let Some(found) = find_ocr_exe_near_exe(&cur_exe) {
+            return Some(found);
         }
     }
     if let Some(ws) = workspace_root {
@@ -104,7 +118,16 @@ pub fn resolve_orbit_ocr_exe(workspace_root: Option<&Path>) -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(saved_root) = crate::bootstrap::read_saved_install_root() {
+            for rel in ["ocr\\OrbitOCR.exe", "OCR\\OrbitOCR.exe"] {
+                let p = saved_root.join(rel);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
         for p_str in [
+            r"C:\OrbitAgents\ocr\OrbitOCR.exe",
             r"C:\SubAgentsBridge\ocr\OrbitOCR.exe",
             r"C:\Program Files\OrbitAgents\ocr\OrbitOCR.exe",
         ] {
@@ -414,6 +437,13 @@ mod tests {
         let resolved = resolve_orbit_ocr_exe(Some(dir.path()));
         // Either resolved via ORBIT_OCR_* / exe_dir if present globally, or workspace OCR
         assert!(resolved.is_some());
+
+        // Verify sibling <repo>/dist/OrbitAgents.exe -> <repo>/OCR/OrbitOCR.exe resolution
+        let dist_dir = dir.path().join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        let fake_app = dist_dir.join("OrbitAgents_v2.4.0.exe");
+        std::fs::write(&fake_app, b"MZ").unwrap();
+        assert_eq!(find_ocr_exe_near_exe(&fake_app).as_deref(), Some(fake_exe.as_path()));
     }
 
     #[tokio::test]

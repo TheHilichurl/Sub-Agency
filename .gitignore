@@ -1,34 +1,74 @@
-# Runtime & build artifacts
+# OrbitAgents / Blindbox Runtime & Agent Workspaces
 .blindbox/
+**/.blindbox/
 agent-workspace/
-daemon/target/
-extension/node_modules/
+**/agent-workspace/
+.orbitmcp.json
+quota_state.json
+chrome_user_data/
+*.pid
+
+# Rust / Cargo Build Artifacts (keep daemon/Cargo.lock tracked)
+**/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Node.js / TypeScript / Extension Build Artifacts
+node_modules/
 extension/dist/
-vscode-extension/node_modules/
-dist/
+vscode-extension/out/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.eslintcache
+
+# Release Binaries, Installers & Archives (keep dist/OrbitAgents_v*.exe and unpacked OCR/ runtime)
+dist/*
+!dist/OrbitAgents_v*.exe
+*.prev.exe
+*.stale.exe
 *.exe
+!dist/OrbitAgents_v*.exe
+!OCR/OrbitOCR.exe
+*.dll
+!OCR/*.dll
+!OCR/**/*.dll
+*.msi
 *.vsix
+*.zip
+*.7z
+!daemon/src/ocr/mod.rs
 
-# Local test fixtures, large dumps & scratch files
-data.json
-message.txt
-GameStructureAndDecompile_*.json
-_tmp_*
-
-# Private offline OCR runtime & proprietary models at repo root (local-only, never publish)
-/OCR/
-/ocr/
-OrbitOCR*.zip
-
-# Local secrets & machine-specific overrides
+# Secrets, Credentials & Machine-Specific Config Overrides
 .env
 .env.*
-config/slots.local.toml
-config/mcp_servers.local.json
+*.local.toml
+*.local.json
+config/mcp_servers.json
+*.pem
+*.key
 
-# Logs, backups & OS files
+# IDE Local State, Test Output, Logs & Temp Files
+.antigravity/
+.gemini/
+.cursor/
+.vscode/*
+!.vscode/extensions.json
+test-results/
+coverage/
+scratch/
+_tmp_*
 *.log
+*.jsonl
 *.tmp
 *.bak
+*.orig
+
+# OS Metadata
 .DS_Store
 Thumbs.db
+desktop.ini

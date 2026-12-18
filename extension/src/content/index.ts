@@ -8,7 +8,9 @@ import {
 } from "../shared/protocol";
 import { createNetTapHandle, waitForCompletion } from "./completionDetector";
 export { waitForCompletion } from "./completionDetector";
+export { injectAndSubmitPrompt } from "./injector";
 import { detectQuotaFromDocument } from "./quotaDetector";
+import { resolveSemanticTier } from "../shared/provider";
 import {
   DEFAULT_EXTERNAL_SELECTORS,
   DefaultDomAdapter,
@@ -86,6 +88,7 @@ function describeSubmitBtn(adapter: WorkerDomAdapter): string {
 }
 
 function retrySubmitClick(adapter: WorkerDomAdapter, win: Window & typeof globalThis): void {
+  if (adapter.isStreaming()) return;
   const inp = adapter.getInputElement();
   if (inp) {
     inp.focus();
@@ -121,7 +124,13 @@ function retrySubmitClick(adapter: WorkerDomAdapter, win: Window & typeof global
     }
   }
   const btn = adapter.getSubmitButton();
-  if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+  const isStopBtn = (b: HTMLButtonElement): boolean => {
+    if (b.classList.contains("stop")) return true;
+    if (b.querySelector('mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]')) return true;
+    const m = ((b.getAttribute("aria-label") ?? "") + " " + (b.className ?? "")).toLowerCase();
+    return /\b(stop|dừng|ngừng|cancel|abort)\b/i.test(m);
+  };
+  if (btn && !btn.disabled && btn.getAttribute("aria-disabled") !== "true" && !isStopBtn(btn) && !adapter.isStreaming()) {
     const MouseEv = win.MouseEvent ?? win.Event;
     for (const evName of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
       try {
@@ -132,7 +141,7 @@ function retrySubmitClick(adapter: WorkerDomAdapter, win: Window & typeof global
     }
     btn.click();
   }
-  if (inp && typeof win.KeyboardEvent === "function") {
+  if (!adapter.isStreaming() && inp && typeof win.KeyboardEvent === "function") {
     const enterInit: KeyboardEventInit = {
       key: "Enter",
       code: "Enter",
@@ -166,6 +175,11 @@ export async function executeWorkerJob(
   cmd: DispatchJobCommand,
   opts: ExecuteJobOptions = {}
 ): Promise<ContentJobResponse> {
+  // Abort any prior orphaned job wait loop in this tab immediately at entry so timers never collide
+  if (activeJobAbort) {
+    activeJobAbort.aborted = true;
+    activeJobAbort = null;
+  }
   const win = opts.win ?? (globalThis as unknown as Window & typeof globalThis);
   const adapter =
     opts.adapter ??
@@ -298,9 +312,9 @@ export async function executeWorkerJob(
     };
   }
 
-  // Cancel any orphaned prior waitForCompletion on this tab so duplicate timers never pile up
-  if (activeJobAbort) {
-    activeJobAbort.aborted = true;
+  // Cancel any orphaned prior waitForCompletion if another request entered concurrently
+  if (activeJobAbort !== null) {
+    (activeJobAbort as { aborted: boolean }).aborted = true;
   }
   const abortSignal = { aborted: false };
   activeJobAbort = abortSignal;
@@ -404,6 +418,10 @@ export async function executeFollowupTurn(
   cmd: FollowupPromptCommand,
   opts: ExecuteJobOptions = {}
 ): Promise<ContentJobResponse> {
+  if (activeJobAbort) {
+    activeJobAbort.aborted = true;
+    activeJobAbort = null;
+  }
   const win = opts.win ?? (globalThis as unknown as Window & typeof globalThis);
   const adapter =
     opts.adapter ??
@@ -505,8 +523,8 @@ export async function executeFollowupTurn(
     };
   }
 
-  if (activeJobAbort) {
-    activeJobAbort.aborted = true;
+  if (activeJobAbort !== null) {
+    (activeJobAbort as { aborted: boolean }).aborted = true;
   }
   const abortSignal = { aborted: false };
   activeJobAbort = abortSignal;
@@ -623,11 +641,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       const quota = detectQuotaFromDocument(document, activeSelectorConfig);
       if (quota.active_model) {
         const lowerModel = quota.active_model.toLowerCase();
-        if (lowerModel.includes("neon")) {
+        const curTier = resolveSemanticTier(quota.active_model);
+        if (curTier === "pro" || curTier === "fast") {
           if (
             lastVerifiedEffort &&
-            lastVerifiedEffort.baseKind === "neon" &&
-            !/(low|medium|high)/i.test(lowerModel)
+            lastVerifiedEffort.baseKind === curTier &&
+            !/(low|medium|high|thấp|trung bình|\bcao\b)/i.test(lowerModel)
           ) {
             quota.active_model = `${quota.active_model} (${lastVerifiedEffort.effort})`;
           }
@@ -664,6 +683,32 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       return false;
     }
 
+    if (message?.type === "CANCEL_ACTIVE_JOB") {
+      if (activeJobAbort) {
+        activeJobAbort.aborted = true;
+        activeJobAbort = null;
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message?.type === "DISCOVER_MODELS") {
+      const adapter = new DefaultDomAdapter(
+        document,
+        compileSelectorProfile(activeSelectorConfig)
+      );
+      void (async () => {
+        if (adapter.tryDismissOnboardingOrConsentDialog()) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const openMenu = message.open_menu !== false;
+        const models = await adapter.discoverAvailableModels(openMenu);
+        const active_model = adapter.getActiveModelName();
+        sendResponse({ ok: models.length > 0, models, active_model });
+      })();
+      return true;
+    }
+
     if (message?.type === "SET_MODEL" && typeof message.model === "string") {
       const adapter = new DefaultDomAdapter(
         document,
@@ -682,14 +727,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         }
         const res = await adapter.selectModelDetailed(message.model);
         if (res.verified_effort) {
-          const bk = message.model.toLowerCase().includes("hydrogen") ? "hydrogen" : "neon";
+          const bk = resolveSemanticTier(message.model);
           lastVerifiedEffort = { baseKind: bk, effort: res.verified_effort };
-        } else if (
-          res.downgraded_to_auto ||
-          (!message.model.toLowerCase().includes("neon") &&
-            !message.model.toLowerCase().includes("hydrogen"))
-        ) {
-          lastVerifiedEffort = null;
+        } else {
+          const bk = resolveSemanticTier(message.model);
+          if (res.downgraded_to_auto || (bk !== "pro" && bk !== "fast")) {
+            lastVerifiedEffort = null;
+          }
         }
         sendResponse(res);
       })();

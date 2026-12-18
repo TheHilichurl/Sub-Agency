@@ -146,6 +146,43 @@ pub enum QuotaStatus {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    #[serde(default = "default_provider_label")]
+    pub provider: String,
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub supports_effort: bool,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub selected: bool,
+}
+
+fn default_provider_label() -> String {
+    "gemini".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSummary {
+    pub id: String,
+    pub display_name: String,
+    pub enabled_slots: usize,
+    pub online_slots: usize,
+    pub models_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaInfo {
     pub status: QuotaStatus,
@@ -167,6 +204,10 @@ pub struct QuotaInfo {
     pub plan_tier: Option<String>,
     #[serde(default)]
     pub active_model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub available_models: Option<Vec<DiscoveredModel>>,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -333,6 +374,10 @@ pub struct CapabilitiesReport {
     pub active_model_quota: Option<ModelQuotaStats>,
     #[serde(default)]
     pub quota_by_model: BTreeMap<String, ModelQuotaStats>,
+    #[serde(default)]
+    pub available_models: Vec<DiscoveredModel>,
+    #[serde(default)]
+    pub providers: Vec<ProviderSummary>,
     pub total_slots: usize,
     pub idle: usize,
     pub busy: usize,

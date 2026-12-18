@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "2.1.0";
+export const EXTENSION_VERSION = "2.4.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -24,6 +24,20 @@ export type AlertReason =
 
 export type QuotaStatus = "OK" | "LOW" | "EXHAUSTED" | "UNKNOWN";
 
+export interface DiscoveredModel {
+  id: string;
+  provider: string;
+  name: string;
+  display_name: string;
+  subtitle?: string | null;
+  tier?: "auto" | "fast" | "pro" | "ultra" | "custom" | null;
+  supports_effort: boolean;
+  efforts: string[];
+  aliases: string[];
+  locked?: boolean;
+  selected?: boolean;
+}
+
 export interface QuotaInfo {
   status: QuotaStatus;
   remaining_percent: number | null;
@@ -35,6 +49,8 @@ export interface QuotaInfo {
   weekly_reset_at?: string | null;
   plan_tier: string | null;
   active_model?: string | null;
+  provider?: string | null;
+  available_models?: DiscoveredModel[] | null;
   source: string;
   raw_label: string | null;
   learned_model_header?: string | null;
@@ -257,6 +273,17 @@ export interface CloseSetupWindowCommand {
   slot_id: string;
 }
 
+export interface DiscoverModelsCommand {
+  type: "DISCOVER_MODELS";
+  slot_id: string;
+}
+
+export interface CancelJobCommand {
+  type: "CANCEL_JOB";
+  slot_id: string;
+  job_id: string;
+}
+
 export interface ErrorCommand {
   type: "ERROR";
   message: string;
@@ -271,6 +298,8 @@ export type DaemonToExtMessage =
   | RecycleTabCommand
   | HibernateTabCommand
   | ProbeQuotaCommand
+  | DiscoverModelsCommand
+  | CancelJobCommand
   | SetModelCommand
   | SetAssetDietCommand
   | UpdateSelectorsCommand

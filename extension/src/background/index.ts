@@ -1,4 +1,5 @@
-import { DaemonToExtMessage, EXTENSION_VERSION, QuotaInfo } from "../shared/protocol";
+import { DaemonToExtMessage, DiscoveredModel, EXTENSION_VERSION, QuotaInfo } from "../shared/protocol";
+import { detectProviderFromUrl } from "../shared/provider";
 import { parseUsagePageText } from "../content/quotaDetector";
 import { applyProfileProxy, NativeClient } from "./nativeClient";
 import { TabLifecycleController } from "./tabLifecycle";
@@ -48,6 +49,72 @@ let lastSyncDiag = "init";
 const syncingModelTabs = new Set<number>();
 const syncedTabModel = new Map<number, string>();
 const autoSyncAttempts = new Map<number, number>();
+const tabCatalogScanned = new Set<number>();
+let cachedAvailableModels: DiscoveredModel[] = [];
+
+function clearStaleJobWaitDiag(): void {
+  if (client?.getActiveJobId() === null && lastSyncDiag.startsWith("job_wait(")) {
+    lastSyncDiag = "idle_clean";
+  }
+}
+
+function mergeDiscoveredModels(
+  incoming?: DiscoveredModel[] | null,
+  activeLabel?: string | null
+): DiscoveredModel[] {
+  const byKey = new Map<string, DiscoveredModel>();
+  for (const m of cachedAvailableModels) {
+    byKey.set(m.id || `${m.provider}:${m.name.toLowerCase()}`, { ...m });
+  }
+  const hasFullIncoming = Array.isArray(incoming) && incoming.length >= 2;
+  if (hasFullIncoming && Array.isArray(incoming)) {
+    const incomingProv = incoming[0]?.provider || "gemini";
+    for (const entry of byKey.values()) {
+      if (entry.provider === incomingProv) {
+        entry.selected = false;
+      }
+    }
+  }
+  if (Array.isArray(incoming)) {
+    for (const m of incoming) {
+      if (!m || !m.name) continue;
+      const key = m.id || `${m.provider || "gemini"}:${m.name.toLowerCase()}`;
+      const prev = byKey.get(key);
+      // If passive single-model probe arrives, update name/selected without erasing previously scanned catalog siblings!
+      byKey.set(key, {
+        ...prev,
+        ...m,
+        subtitle: m.subtitle ?? prev?.subtitle ?? null,
+        supports_effort: m.supports_effort || Boolean(prev?.supports_effort),
+        efforts: m.efforts?.length ? m.efforts : (prev?.efforts ?? []),
+        aliases: m.aliases?.length ? m.aliases : (prev?.aliases ?? []),
+      });
+    }
+  }
+  if (activeLabel) {
+    const cleanAct = activeLabel.toLowerCase();
+    for (const entry of byKey.values()) {
+      if (hasFullIncoming && incoming!.some((m) => m.selected)) break;
+      const matchName = entry.name.toLowerCase();
+      entry.selected =
+        cleanAct.includes(matchName) ||
+        entry.aliases.some((a) => cleanAct.includes(a.toLowerCase()));
+    }
+  }
+  cachedAvailableModels = Array.from(byKey.values());
+  return cachedAvailableModels;
+}
+
+function enrichQuotaWithCatalog(q: QuotaInfo, fallbackProvider = "gemini"): QuotaInfo {
+  const merged = mergeDiscoveredModels(q.available_models, q.active_model);
+  if (!q.provider) {
+    q.provider = merged[0]?.provider ?? fallbackProvider;
+  }
+  if (merged.length > 0) {
+    q.available_models = merged;
+  }
+  return q;
+}
 
 async function findGeminiTabId(): Promise<{
   tabId: number | null;
@@ -186,6 +253,7 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
       active_model?: string | null;
       downgraded_to_auto?: boolean;
       fallback_reason?: string | null;
+      discovered_models?: DiscoveredModel[];
     } | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       setRes = (await chrome.tabs
@@ -204,6 +272,25 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
       }
     }
 
+    if (Array.isArray(setRes?.discovered_models) && setRes.discovered_models.length > 0) {
+      mergeDiscoveredModels(setRes.discovered_models, setRes.active_model);
+      tabCatalogScanned.add(tabId);
+    } else if (!tabCatalogScanned.has(tabId) && client?.getState() !== "BUSY") {
+      // One-time lightweight menu scan on a healthy non-BUSY tab discovers all live accessible models (e.g. Helium, Neon)
+      tabCatalogScanned.add(tabId);
+      try {
+        const dRes = (await chrome.tabs.sendMessage(tabId, {
+          type: "DISCOVER_MODELS",
+          open_menu: true,
+        })) as { models?: DiscoveredModel[]; active_model?: string | null } | undefined;
+        if (Array.isArray(dRes?.models) && dRes.models.length > 0) {
+          mergeDiscoveredModels(dRes.models, dRes.active_model);
+        }
+      } catch {
+        // ignore passive discovery errors
+      }
+    }
+
     await new Promise((r) => setTimeout(r, 300));
     lastSyncDiag = ("model_sync:" + (setRes?.diag ?? "no_response")).slice(0, 380);
     const q: QuotaInfo = (await queryTabQuota(tabId)) ?? {
@@ -214,11 +301,14 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
       used_in_window: 0,
       reset_at: null,
       plan_tier: null,
-      active_model: null,
+      active_model: setRes?.active_model ?? null,
+      provider: "gemini",
+      available_models: null,
       source: "dom_clean",
       raw_label: null,
       updated_at: new Date().toISOString(),
     };
+    enrichQuotaWithCatalog(q, "gemini");
     if (setRes?.downgraded_to_auto) {
       q.active_model = "Auto";
       if (
@@ -384,7 +474,7 @@ async function queryTabQuota(tabId: number | null): Promise<QuotaInfo | null> {
     const res = (await chrome.tabs.sendMessage(targetTabId, {
       type: "GET_QUOTA_METRICS",
     })) as { quota?: QuotaInfo } | undefined;
-    return res?.quota ?? null;
+    return res?.quota ? enrichQuotaWithCatalog(res.quota, "gemini") : null;
   } catch {
     return null;
   }
@@ -429,10 +519,56 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
         cmd.gemini_mode = activeGeminiMode;
       }
       await lifecycle.dispatchJob(cmd);
+      clearStaleJobWaitDiag();
       break;
     case "FOLLOWUP_PROMPT":
       await lifecycle.sendFollowupPrompt(cmd);
+      clearStaleJobWaitDiag();
       break;
+    case "CANCEL_JOB":
+      lastSyncDiag = "cancelled";
+      await lifecycle.cancelJob(cmd.job_id);
+      break;
+    case "DISCOVER_MODELS": {
+      const isBusy = client?.getState() === "BUSY";
+      const tid = lifecycle.getWorkerTabId();
+      if (!isBusy) {
+        const probe = tid !== null ? { tabId: tid } : await findGeminiTabId();
+        if (probe.tabId !== null) {
+          tabCatalogScanned.delete(probe.tabId);
+          try {
+            const dRes = (await chrome.tabs.sendMessage(probe.tabId, {
+              type: "DISCOVER_MODELS",
+              open_menu: true,
+            })) as { models?: DiscoveredModel[]; active_model?: string | null } | undefined;
+            if (Array.isArray(dRes?.models) && dRes.models.length > 0) {
+              mergeDiscoveredModels(dRes.models, dRes.active_model);
+              tabCatalogScanned.add(probe.tabId);
+            }
+          } catch {
+            // ignore discovery error on unloaded tab
+          }
+        }
+      }
+      const q = (await queryTabQuota(lifecycle.getWorkerTabId())) ?? {
+        status: "OK",
+        remaining_percent: null,
+        remaining_requests: null,
+        limit_requests: null,
+        used_in_window: 0,
+        reset_at: null,
+        plan_tier: null,
+        active_model: null,
+        provider: cachedAvailableModels[0]?.provider ?? "gemini",
+        available_models: cachedAvailableModels.length > 0 ? cachedAvailableModels : null,
+        source: "dom_clean",
+        raw_label: "model_catalog_scan",
+        updated_at: new Date().toISOString(),
+      };
+      enrichQuotaWithCatalog(q, detectProviderFromUrl(undefined));
+      client?.sendQuotaUpdate(q);
+      break;
+    }
     case "SET_MODEL": {
       activeSelectedModel = cmd.model;
       if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
@@ -569,15 +705,17 @@ async function bootstrap(): Promise<void> {
       }
     },
     getQuota: async () => {
+      clearStaleJobWaitDiag();
       // Read-only passive quota probe: NEVER open the model menu or clobber standby Worker models during heartbeat!
       const q = await queryTabQuota(lifecycle?.getWorkerTabId() ?? null);
       if (q) {
+        enrichQuotaWithCatalog(q, "gemini");
         if (!q.raw_label) {
           q.raw_label = lastSyncDiag.slice(0, 380);
         }
         return q;
       }
-      return {
+      const fallback: QuotaInfo = {
         status: "OK",
         remaining_percent: null,
         remaining_requests: null,
@@ -586,10 +724,13 @@ async function bootstrap(): Promise<void> {
         reset_at: null,
         plan_tier: null,
         active_model: null,
+        provider: cachedAvailableModels[0]?.provider ?? "gemini",
+        available_models: cachedAvailableModels.length > 0 ? cachedAvailableModels : null,
         source: "dom_clean",
         raw_label: lastSyncDiag.slice(0, 380),
         updated_at: new Date().toISOString(),
       };
+      return fallback;
     },
   });
 
@@ -598,6 +739,7 @@ async function bootstrap(): Promise<void> {
   chrome.tabs.onRemoved.addListener((closedTabId) => {
     syncedTabModel.delete(closedTabId);
     autoSyncAttempts.delete(closedTabId);
+    tabCatalogScanned.delete(closedTabId);
     lifecycle?.handleTabRemoved(closedTabId);
   });
 

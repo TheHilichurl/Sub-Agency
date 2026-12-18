@@ -404,9 +404,9 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
         .unwrap()
         .unwrap();
     match serde_json::from_slice::<DaemonToExtMessage>(&model_frame).unwrap() {
-        DaemonToExtMessage::SetModel { slot_id, model } => {
+        DaemonToExtMessage::SetModel { slot_id, model, .. } => {
             assert_eq!(slot_id, "slot_chrome_worker_alpha");
-            assert_eq!(model, "Gemini 2.5 Pro");
+            assert_eq!(model, "Gemini 2.5 Pro (Medium)");
         }
         other => panic!("expected SetModel, got {other:?}"),
     }
@@ -432,14 +432,20 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
         quota: QuotaInfo {
             status: QuotaStatus::Low,
             remaining_percent: Some(18.0),
+            weekly_remaining_percent: None,
             remaining_requests: Some(9),
             limit_requests: Some(50),
             used_in_window: 41,
             reset_at: Some("18:00".into()),
+            weekly_reset_at: None,
             plan_tier: Some("Gemini Pro".into()),
             active_model: Some("2.5 Pro".into()),
+            provider: Some("gemini".into()),
+            available_models: None,
             source: "dom_signal".into(),
             raw_label: Some("9/50 remaining".into()),
+            learned_model_header: None,
+            learned_model_endpoint: None,
             updated_at: Utc::now(),
         },
     })
@@ -457,7 +463,7 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
     assert_eq!(q.remaining_percent, Some(18.0));
     assert_eq!(q.active_model.as_deref(), Some("2.5 Pro"));
 
-    assert!(AVAILABLE_MODELS.contains(&"4 Neon"));
+    assert!(AVAILABLE_MODELS.contains(&"Neon"));
     let svc_neon = svc.clone();
     tokio::task::spawn_blocking(move || {
         svc_neon
@@ -511,6 +517,7 @@ async fn fair_round_robin_distributes_jobs_equally_across_all_accounts() {
     sys.cooldown_ms = 0;
     sys.load_balancing_mode = LoadBalancingMode::RoundRobin;
     sys.selected_model = "Gemini 2.5 Flash".into();
+    sys.worker_model = "Gemini 2.5 Flash".into();
 
     let slots = SlotsConfig {
         slots: (1..=3)
@@ -518,6 +525,7 @@ async fn fair_round_robin_distributes_jobs_equally_across_all_accounts() {
                 slot_id: format!("slot_rr_{i}"),
                 profile_directory: format!("Profile {i}"),
                 role: "coder".into(),
+                provider: "gemini".into(),
                 proxy_url: None,
                 priority: if i == 1 { 100 } else { 10 }, // Even with different priorities, RoundRobin must balance!
                 enabled: true,
@@ -656,6 +664,7 @@ async fn on_demand_auto_launch_triggers_for_offline_slot() {
             slot_id: "slot_auto_1".into(),
             profile_directory: "Worker_Auto".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,
@@ -816,7 +825,7 @@ async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
     assert!(tool_names.contains(&"scan_workspace"));
     assert!(tool_names.contains(&"apply_blindbox"));
     assert!(tool_names.contains(&"rollback_blindbox"));
-    assert_eq!(tool_names.len(), 10);
+    assert_eq!(tool_names.len(), 14);
 
     let caps_off = mcp_call_line(
         &mut s_in,
@@ -954,6 +963,7 @@ async fn register_slot_with_queued_job_sends_ack_before_wake_without_quarantine(
     let sys = SystemConfig {
         master_switch: true,
         auto_launch_chrome: false,
+        zero_dom_mode: false,
         ..SystemConfig::default()
     };
     let slots = SlotsConfig {
@@ -961,6 +971,7 @@ async fn register_slot_with_queued_job_sends_ack_before_wake_without_quarantine(
             slot_id: "slot_race_01".into(),
             profile_directory: "Profile 1".into(),
             role: "coder".into(),
+            provider: "gemini".into(),
             proxy_url: None,
             priority: 10,
             enabled: true,
@@ -1053,6 +1064,8 @@ fn round_robin_prioritizes_highest_remaining_usage_first() {
         target_url: "https://gemini.google.com/app".into(),
         state: SlotState::Idle,
         active_job_id: None,
+        active_role_label: None,
+        active_job_started_at: None,
         tab_id: Some(1),
         heap_mb: None,
         browser_pid: Some(1),
@@ -1061,53 +1074,55 @@ fn round_robin_prioritizes_highest_remaining_usage_first() {
         quarantine_reason: None,
         jobs_dispatched: dispatched,
         last_dispatched_at: None,
+        consecutive_failures: 0,
+        total_failures: 0,
+        total_successes: 0,
+        health_cooldown_until: None,
         quota: Some(QuotaInfo {
             status: QuotaStatus::Ok,
             remaining_percent: Some(pct),
+            weekly_remaining_percent: None,
             remaining_requests: Some(rem),
             limit_requests: Some(50),
             used_in_window: 50 - rem,
             reset_at: None,
+            weekly_reset_at: None,
             plan_tier: None,
             active_model: None,
+            provider: None,
+            available_models: None,
             source: "usage_estimate".into(),
             raw_label: None,
+            learned_model_header: None,
+            learned_model_endpoint: None,
             updated_at: Utc::now(),
         }),
     };
 
     let s_40 = make_slot("slot_low", 40.0, 20, 0);
     let s_95 = make_slot("slot_high", 95.0, 48, 0);
-    let s_70 = make_slot("slot_mid", 70.0, 35, 0);
+    let s_92 = make_slot("slot_mid", 92.0, 46, 0);
 
-    // Job 1 goes to highest remaining usage (95%)
-    let first = select_fair_slot([&s_40, &s_95, &s_70].into_iter(), "coder", LoadBalancingMode::PriorityFirst, false)
+    // Job 1 goes to highest remaining usage within top 90% band (95%)
+    let first = select_fair_slot([&s_40, &s_95, &s_92].into_iter(), "coder", LoadBalancingMode::PriorityFirst, false)
         .unwrap()
         .slot_id
         .clone();
     assert_eq!(first, "slot_high");
 
-    // Once slot_high has 1 dispatched job, Job 2 goes to 70% (second-highest remaining)
+    // Once slot_high has 1 dispatched job, Job 2 rotates intra-band to slot_mid (92%, same 90% band)
     let s_95_used = make_slot("slot_high", 95.0, 48, 1);
-    let second = select_fair_slot([&s_40, &s_95_used, &s_70].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
+    let second = select_fair_slot([&s_40, &s_95_used, &s_92].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
         .unwrap()
         .slot_id
         .clone();
     assert_eq!(second, "slot_mid");
 
-    // Once slot_mid also has 1, Job 3 goes to 40%
-    let s_70_used = make_slot("slot_mid", 70.0, 35, 1);
-    let third = select_fair_slot([&s_40, &s_95_used, &s_70_used].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
+    // Once both top-band slots have 1 dispatched job, lower 40% slot stays protected and top-band slot_high (95%) runs again
+    let s_92_used = make_slot("slot_mid", 92.0, 46, 1);
+    let third = select_fair_slot([&s_40, &s_95_used, &s_92_used].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
         .unwrap()
         .slot_id
         .clone();
-    assert_eq!(third, "slot_low");
-
-    // Next round starts again at highest remaining usage (slot_high)
-    let s_40_used = make_slot("slot_low", 40.0, 20, 1);
-    let fourth = select_fair_slot([&s_40_used, &s_95_used, &s_70_used].into_iter(), "coder", LoadBalancingMode::RoundRobin, false)
-        .unwrap()
-        .slot_id
-        .clone();
-    assert_eq!(fourth, "slot_high");
+    assert_eq!(third, "slot_high");
 }

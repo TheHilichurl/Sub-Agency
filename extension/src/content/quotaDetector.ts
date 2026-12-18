@@ -1,9 +1,11 @@
-import { ExternalSelectorConfig, QuotaInfo, QuotaStatus } from "../shared/protocol";
+import { DiscoveredModel, ExternalSelectorConfig, QuotaInfo, QuotaStatus } from "../shared/protocol";
+import { detectProviderFromUrl } from "../shared/provider";
 import {
   DEFAULT_EXTERNAL_SELECTORS,
   extractCleanButtonText,
   findModelPickerElement,
   isAutoModelLabel,
+  scrapePassiveModelsFromDom,
 } from "./domAdapter";
 
 const EXHAUSTED_PATTERNS = [
@@ -425,6 +427,13 @@ export function detectQuotaFromDocument(
 ): QuotaInfo {
   const planTier = detectPlanTier(doc, cfg);
   const activeModel = detectActiveModel(doc, cfg);
+  const provider = detectProviderFromUrl(doc.location?.href);
+  let passiveModels: DiscoveredModel[] = [];
+  try {
+    passiveModels = scrapePassiveModelsFromDom(doc, cfg);
+  } catch {
+    passiveModels = [];
+  }
 
   // Authoritative real usage page: https://gemini.google.com/usage
   const pathStr = doc.location?.pathname ?? "";
@@ -436,6 +445,8 @@ export function detectQuotaFromDocument(
     const usageParsed = parseUsagePageText(bodyText, planTier);
     if (usageParsed) {
       usageParsed.active_model = activeModel;
+      usageParsed.provider = provider;
+      if (passiveModels.length > 0) usageParsed.available_models = passiveModels;
       return usageParsed;
     }
   }
@@ -452,6 +463,8 @@ export function detectQuotaFromDocument(
     const parsed = parseQuotaFromText(txt, planTier);
     if (parsed) {
       parsed.active_model = activeModel;
+      parsed.provider = provider;
+      if (passiveModels.length > 0) parsed.available_models = passiveModels;
       return parsed;
     }
   }
@@ -465,6 +478,8 @@ export function detectQuotaFromDocument(
     reset_at: null,
     plan_tier: planTier,
     active_model: activeModel,
+    provider,
+    available_models: passiveModels.length > 0 ? passiveModels : null,
     source: "dom_clean",
     raw_label: null,
     updated_at: new Date().toISOString(),
