@@ -8,7 +8,10 @@ import {
   buildCanonicalModelSlug,
   buildDefaultDiscoveredModel,
   canonicalAliasesForTier,
+  canonicalEffortLabel,
+  defaultEffortsForModel,
   detectProviderFromUrl,
+  EffortLevel,
   parseModelEffort,
   ProviderId,
   resolveSemanticTier,
@@ -38,6 +41,10 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     'rich-textarea div.ql-editor[contenteditable="true"]',
     'div.ql-editor[role="textbox"]',
     "rich-textarea textarea",
+    'div.ProseMirror[contenteditable="true"][data-testid="chat-input"]',
+    'div.ProseMirror[contenteditable="true"]',
+    'textarea[placeholder*="DeepSeek" i]',
+    "#chat-input",
     'div[contenteditable="true"][role="textbox"]',
     "textarea[data-blindbox-input]",
     "textarea",
@@ -45,6 +52,7 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
   submitSelectors: [
     "button.send-button:not(.stop)",
     'button[aria-label="Send message"]',
+    'button[aria-label="Send Message"]',
     'button[aria-label="Gửi tin nhắn"]',
     'button[aria-label*="Send" i]',
     'button[aria-label*="Gửi" i]',
@@ -81,6 +89,10 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     "model-response message-content",
     "model-response .model-response-text",
     "message-content .markdown",
+    '[data-testid="assistant-message"]',
+    ".font-claude-response",
+    ".font-claude-message",
+    ".ds-markdown",
     '[data-blindbox-message="assistant"]',
     '[data-message-author-role="assistant"]',
     ".assistant-message",
@@ -142,6 +154,8 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
   modelPickerSelectors: [
     'button[data-test-id="bard-mode-menu-button"]',
     "bard-mode-switcher button",
+    'button[data-testid="model-selector-dropdown"]',
+    'button[data-testid*="model" i]',
     'button[aria-haspopup="menu"][aria-label*="model" i]',
     "[data-blindbox-model-picker]",
   ],
@@ -409,10 +423,11 @@ export function extractCatalogFromMenuItems(
     const id = buildCanonicalModelSlug(provider, item.title, tier);
     if (seenIds.has(id)) continue;
     seenIds.add(id);
+    const defaultEfforts = defaultEffortsForModel(provider, tier, item.title);
     const supportsEffort =
       provider === "gemini"
         ? tier !== "auto" && tier !== "ultra" && (hasThinkingSubmenu || tier === "fast" || tier === "pro")
-        : false;
+        : defaultEfforts.length > 0;
     models.push({
       id,
       provider,
@@ -421,7 +436,7 @@ export function extractCatalogFromMenuItems(
       subtitle: item.subtitle,
       tier,
       supports_effort: supportsEffort,
-      efforts: supportsEffort ? ["Low", "Medium", "High"] : [],
+      efforts: supportsEffort ? defaultEfforts : [],
       aliases: canonicalAliasesForTier(tier),
       locked: item.locked,
       selected: item.selected,
@@ -429,6 +444,38 @@ export function extractCatalogFromMenuItems(
   }
 
   return { models, hasThinkingSubmenu };
+}
+
+export function extractEffortLabelsFromMenuItems(items: HTMLElement[]): string[] {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+  for (const el of items) {
+    const raw = extractCleanButtonText(el);
+    if (!raw) continue;
+    const low = raw.toLowerCase();
+    if (
+      low.includes("thinking level") ||
+      low.includes("mức độ") ||
+      low.includes("cấp độ") ||
+      low.includes("hydrogen") ||
+      low.includes("helium") ||
+      low.includes("neon") ||
+      low.includes("carbon") ||
+      low.includes("claude") ||
+      low.includes("deepseek") ||
+      /\bauto\b/i.test(low)
+    ) {
+      continue;
+    }
+    const firstLine = extractElementTextLines(el)[0] ?? raw;
+    const parsed = parseModelEffort(firstLine) ?? parseModelEffort(raw);
+    const canon = canonicalEffortLabel(parsed);
+    if (canon && !seen.has(canon)) {
+      seen.add(canon);
+      labels.push(canon);
+    }
+  }
+  return labels;
 }
 
 export function scrapePassiveModelsFromDom(
@@ -555,9 +602,9 @@ export function findModelPickerElement(
     }
   }
 
-  // Fallback: scan visible Gemini 4 mode/model pill buttons near composer or header
+  // Fallback: scan visible Gemini / Claude / DeepSeek mode/model pill buttons near composer or header
   const candidates = doc.querySelectorAll<HTMLElement>(
-    'button[aria-haspopup="menu"], bard-mode-switcher button, .input-area-container button, header button'
+    'button[aria-haspopup="menu"], bard-mode-switcher button, .input-area-container button, header button, fieldset button, form button'
   );
   for (const btn of candidates) {
     const txt = extractCleanButtonText(btn);
@@ -565,7 +612,7 @@ export function findModelPickerElement(
       txt.length > 0 &&
       txt.length <= 64 &&
       !/^gemini$/i.test(txt) &&
-      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*helium|4?\s*hydrogen|4?\s*neon|4?\s*carbon|helium|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5)/i.test(
+      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*helium|4?\s*hydrogen|4?\s*neon|4?\s*carbon|helium|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5|claude|sonnet|opus|haiku|deepseek)/i.test(
         txt
       )
     ) {
@@ -816,8 +863,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
-        meta
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|switch model|đổi mô hình|bard-mode-menu|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
+        meta + " " + extractCleanButtonText(btn).toLowerCase()
       );
     };
 
@@ -856,9 +903,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     }
 
     // 2. Smart Positional Fallback: locate the rightmost visible enabled action button inside/near the prompt box
-    //    (reliably finds Gemini 4's round blue ↑ button regardless of icon/aria-label changes!)
+    //    (reliably finds Gemini 4 / DeepSeek round ↑ send buttons regardless of icon/aria-label changes!)
     if (composerRoot) {
-      const btns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>("button")).filter(
+      const btns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>('button, div[role="button"]')).filter(
         (b) => !isExcludedAction(b) && isVisible(b) && !isDisabled(b)
       );
       if (btns.length > 0) {
@@ -944,21 +991,40 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   }
 
   public getLatestResponseText(expectedNonce?: string): string {
-    const items = this.doc.querySelectorAll<HTMLElement>(this.profile.responseItemSelector);
+    const userTurns = this.doc.querySelectorAll<HTMLElement>(
+      'user-query, [data-turn-role="user"], [data-message-author-role="user"], [data-testid="user-message"]'
+    );
+    const lastUserTurn = userTurns.length > 0 ? userTurns[userTurns.length - 1] : null;
+    const isBeforeLastUserTurn = (el: HTMLElement): boolean => {
+      if (!lastUserTurn || el === lastUserTurn) return false;
+      try {
+        // DOCUMENT_POSITION_PRECEDING (2) means `el` appears earlier in the DOM than `lastUserTurn`
+        return Boolean(lastUserTurn.compareDocumentPosition(el) & 2);
+      } catch {
+        return false;
+      }
+    };
+
+    const items = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(this.profile.responseItemSelector)
+    ).filter((el) => !el.closest("model-thoughts, thoughts-container, response-thoughts, [data-turn-role='user'], user-query"));
     if (items.length > 0) {
       if (expectedNonce && expectedNonce.trim().length > 0) {
         const needle = expectedNonce.trim();
         for (let i = items.length - 1; i >= 0; i--) {
+          if (isBeforeLastUserTurn(items[i])) break;
           const candidate = extractResponsePreservingCode(items[i]);
           if (candidate.includes(needle)) {
             return candidate;
           }
         }
       }
-      const last = items[items.length - 1];
-      const text = extractResponsePreservingCode(last);
-      if (text.trim().length > 0) {
-        return text;
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (isBeforeLastUserTurn(items[i])) break;
+        const text = extractResponsePreservingCode(items[i]);
+        if (text.trim().length > 0) {
+          return text;
+        }
       }
     }
 
@@ -1079,6 +1145,26 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const latestTurn = findBestTurn(null);
     if (latestTurn) {
       return extractResponsePreservingCode(latestTurn);
+    }
+
+    // Pass 3 (Plain-text/Markdown assistant turn rescue on any Gemini/Claude/DeepSeek layout):
+    // Even if response has zero XML tags and responseItemSelector missed custom container names, extract
+    // the latest non-empty assistant bubble after the last user query.
+    const fallbackTurns = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        'model-response, [data-turn-role="model"], [data-message-author-role="assistant"], [data-testid="assistant-message"], .font-claude-response, .font-claude-message, .ds-markdown, .markdown-main-panel, message-content'
+      )
+    );
+    for (let i = fallbackTurns.length - 1; i >= 0; i--) {
+      const el = fallbackTurns[i];
+      if (isBeforeLastUserTurn(el)) break;
+      const raw = el.textContent ?? "";
+      if (raw.trim().length === 0 || isPromptBubbleOrEditor(el, raw)) continue;
+      if (el.closest("model-thoughts, thoughts-container, response-thoughts")) continue;
+      const extracted = extractResponsePreservingCode(el);
+      if (extracted.trim().length > 0) {
+        return extracted;
+      }
     }
 
     return "";
@@ -1242,7 +1328,43 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     el.click();
   }
 
+  private findDeepSeekDeepThinkButton(): HTMLElement | null {
+    const btns = this.doc.querySelectorAll<HTMLElement>('button, [role="button"]');
+    for (const btn of btns) {
+      if (btn.closest("header, nav")) continue;
+      const txt = extractCleanButtonText(btn).toLowerCase();
+      if (/\b(deepthink|r1|suy nghĩ sâu)\b/i.test(txt) && txt.length <= 40) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  private isDeepThinkSelected(btn: HTMLElement | null): boolean {
+    if (!btn) return false;
+    if (
+      btn.getAttribute("aria-pressed") === "true" ||
+      btn.getAttribute("aria-checked") === "true" ||
+      btn.getAttribute("aria-selected") === "true" ||
+      btn.getAttribute("data-state") === "checked" ||
+      btn.getAttribute("data-state") === "on"
+    ) {
+      return true;
+    }
+    const cls = (btn.className ?? "").toLowerCase();
+    return /\b(selected|active|checked|ds-toggle-button--selected)\b/.test(cls);
+  }
+
   public getActiveModelName(): string | null {
+    const provider = detectProviderFromUrl(this.doc.location?.href);
+    if (provider === "deepseek") {
+      const url = (this.doc.location?.href ?? "").toLowerCase();
+      if (url.includes("/sign_in") || url.includes("/login") || !this.getInputElement()) {
+        return null;
+      }
+      const deepThinkBtn = this.findDeepSeekDeepThinkButton();
+      return this.isDeepThinkSelected(deepThinkBtn) ? "DeepSeek R1" : "DeepSeek V3";
+    }
     const picker = this.findModelPickerButton();
     if (!picker) return null;
     const raw = extractCleanButtonText(picker);
@@ -1255,7 +1377,118 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   }
 
   public async discoverAvailableModels(openMenuIfClosed = true): Promise<DiscoveredModel[]> {
-    const provider = detectProviderFromUrl(this.doc.location?.href);
+    const url = (this.doc.location?.href ?? "").toLowerCase();
+    const provider = detectProviderFromUrl(url);
+    if (provider === "deepseek") {
+      if (url.includes("/sign_in") || url.includes("/login") || !this.getInputElement()) {
+        return [];
+      }
+      const deepThinkBtn = this.findDeepSeekDeepThinkButton();
+      const r1Selected = this.isDeepThinkSelected(deepThinkBtn);
+      return [
+        {
+          id: "deepseek:v3",
+          provider: "deepseek",
+          name: "DeepSeek V3",
+          display_name: "DeepSeek V3",
+          subtitle: "DeepSeek Chat (Fast)",
+          tier: "fast",
+          supports_effort: false,
+          efforts: [],
+          aliases: ["V3", "DeepSeek Chat", "DeepSeek V3"],
+          locked: false,
+          selected: !r1Selected,
+        },
+        {
+          id: "deepseek:r1",
+          provider: "deepseek",
+          name: "DeepSeek R1",
+          display_name: "DeepSeek R1",
+          subtitle: "DeepThink Reasoning",
+          tier: "pro",
+          supports_effort: false,
+          efforts: [],
+          aliases: ["R1", "DeepThink", "DeepSeek Reasoner", "DeepSeek R1"],
+          locked: false,
+          selected: r1Selected,
+        },
+      ];
+    }
+    if (provider === "claude") {
+      if (url.includes("/login") || url.includes("/onboarding") || !this.getInputElement()) {
+        return [];
+      }
+      let items = this.findMenuOptionItems();
+      const picker = this.findModelPickerButton();
+      let openedHere = false;
+      if (items.length === 0 && openMenuIfClosed && picker) {
+        items = await this.openPickerAndWaitForMenu(picker);
+        openedHere = true;
+      }
+      const { models } = extractCatalogFromMenuItems(items, "claude");
+      const claudeCtrl = this.detectClaudeEffortControls();
+      if (openedHere) {
+        this.closeOpenMenuOverlays();
+      }
+      const applyClaudeEffortMeta = (list: DiscoveredModel[]): DiscoveredModel[] =>
+        list.map((m) => {
+          const isHaiku = m.name.toLowerCase().includes("haiku") || m.tier === "fast";
+          if (isHaiku) {
+            return { ...m, supports_effort: false, efforts: [] };
+          }
+          if (claudeCtrl.efforts.length > 0) {
+            return { ...m, supports_effort: true, efforts: claudeCtrl.efforts };
+          }
+          return m;
+        });
+      if (models.length > 0) {
+        return applyClaudeEffortMeta(models);
+      }
+      const activeClaude = (picker ? extractCleanButtonText(picker) : "") || "Claude Sonnet 4";
+      const actLow = activeClaude.toLowerCase();
+      return applyClaudeEffortMeta([
+        {
+          id: "claude:sonnet-4",
+          provider: "claude",
+          name: actLow.includes("sonnet") ? activeClaude : "Claude Sonnet 4",
+          display_name: actLow.includes("sonnet") ? activeClaude : "Claude Sonnet 4",
+          subtitle: "Balanced coding & reasoning",
+          tier: "pro",
+          supports_effort: true,
+          efforts: defaultEffortsForModel("claude", "pro", "Claude Sonnet 4"),
+          aliases: ["Claude Sonnet", "Sonnet 4", activeClaude],
+          locked: false,
+          selected: !actLow.includes("opus") && !actLow.includes("haiku"),
+        },
+        {
+          id: "claude:opus-4",
+          provider: "claude",
+          name: actLow.includes("opus") ? activeClaude : "Claude Opus 4",
+          display_name: actLow.includes("opus") ? activeClaude : "Claude Opus 4",
+          subtitle: "Deep architecture & analysis",
+          tier: "ultra",
+          supports_effort: true,
+          efforts: defaultEffortsForModel("claude", "ultra", "Claude Opus 4"),
+          aliases: ["Claude Opus", "Opus 4"],
+          locked: false,
+          selected: actLow.includes("opus"),
+        },
+        {
+          id: "claude:haiku",
+          provider: "claude",
+          name: actLow.includes("haiku") ? activeClaude : "Claude Haiku",
+          display_name: actLow.includes("haiku") ? activeClaude : "Claude Haiku",
+          subtitle: "Fast everyday responses",
+          tier: "fast",
+          supports_effort: false,
+          efforts: [],
+          aliases: ["Claude Haiku", "Haiku"],
+          locked: false,
+          selected: actLow.includes("haiku"),
+        },
+      ]);
+    }
+
     let items = this.findMenuOptionItems();
     const hadOpenMenu = items.some((el) => this.isModelOrThinkingItem(extractCleanButtonText(el)));
     let openedHere = false;
@@ -1268,7 +1501,18 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
-    const { models } = extractCatalogFromMenuItems(items, provider);
+    const { models, hasThinkingSubmenu } = extractCatalogFromMenuItems(items, provider);
+    if (provider === "gemini" && models.length > 0 && openMenuIfClosed && hasThinkingSubmenu) {
+      const liveEfforts = await this.scrapeGeminiThinkingEfforts(items);
+      if (liveEfforts.length > 0) {
+        for (const m of models) {
+          if (m.selected && m.tier !== "auto" && m.tier !== "ultra") {
+            m.supports_effort = true;
+            m.efforts = liveEfforts;
+          }
+        }
+      }
+    }
     if (openedHere) {
       this.closeOpenMenuOverlays();
     }
@@ -1276,6 +1520,101 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       return models;
     }
     return scrapePassiveModelsFromDom(this.doc);
+  }
+
+  private detectClaudeEffortControls(): {
+    efforts: string[];
+    buttonsByLabel: Map<string, HTMLElement>;
+    thinkingToggle: HTMLElement | null;
+  } {
+    const buttonsByLabel = new Map<string, HTMLElement>();
+    const efforts: string[] = [];
+    let thinkingToggle: HTMLElement | null = null;
+    const candidates = Array.from(
+      this.doc.querySelectorAll<HTMLElement>(
+        '[data-testid*="effort" i] button, [data-testid*="thinking" i], button[aria-label*="thinking" i], [role="radiogroup"] button, [role="menuitem"], [role="option"], button'
+      )
+    );
+    for (const el of candidates) {
+      if (el.closest("nav, header")) continue;
+      const aria = (el.getAttribute("aria-label") ?? "").toLowerCase();
+      const testId = (el.getAttribute("data-testid") ?? "").toLowerCase();
+      const txt = extractCleanButtonText(el);
+      const low = txt.toLowerCase();
+      if (
+        !thinkingToggle &&
+        (testId.includes("thinking") ||
+          aria.includes("extended thinking") ||
+          aria.includes("thinking") ||
+          /^extended(?:\s+thinking)?$/i.test(low))
+      ) {
+        thinkingToggle = el;
+      }
+      if (txt.length > 0 && txt.length <= 28 && !/claude|sonnet|opus|haiku/i.test(low)) {
+        const eff = parseModelEffort(txt);
+        const canon = canonicalEffortLabel(eff);
+        if (
+          canon &&
+          (eff === "minimal" || eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh" || eff === "max")
+        ) {
+          if (!buttonsByLabel.has(canon)) {
+            buttonsByLabel.set(canon, el);
+            efforts.push(canon);
+          }
+        }
+      }
+    }
+    if (efforts.length >= 2) {
+      return { efforts, buttonsByLabel, thinkingToggle };
+    }
+    if (thinkingToggle) {
+      return { efforts: ["Standard", "Extended"], buttonsByLabel, thinkingToggle };
+    }
+    return { efforts: [], buttonsByLabel, thinkingToggle: null };
+  }
+
+  private async scrapeGeminiThinkingEfforts(items: HTMLElement[]): Promise<string[]> {
+    const thinkingItem = items.find((el) => {
+      const txt = extractCleanButtonText(el).toLowerCase();
+      if (
+        !txt ||
+        txt.includes("hydrogen") ||
+        txt.includes("helium") ||
+        txt.includes("neon") ||
+        txt.includes("carbon") ||
+        txt.includes("auto") ||
+        txt.includes("tải tệp") ||
+        txt.includes("upload")
+      ) {
+        return false;
+      }
+      return THINKING_MENU_RE.test(txt);
+    });
+    if (!thinkingItem) return [];
+    let found = extractEffortLabelsFromMenuItems(this.findMenuOptionItems());
+    if (found.length >= 2) return found;
+
+    const win = this.doc.defaultView as (Window & typeof globalThis) | null;
+    const MouseEv =
+      win?.MouseEvent ??
+      (globalThis as unknown as { MouseEvent?: typeof MouseEvent }).MouseEvent ??
+      win?.Event ??
+      globalThis.Event;
+    for (const evName of ["pointerenter", "mouseenter", "mouseover"]) {
+      try {
+        thinkingItem.dispatchEvent(new MouseEv(evName, { bubbles: true }));
+      } catch {
+        // ignore hover errors
+      }
+    }
+    thinkingItem.click();
+    const dl = Date.now() + 320;
+    while (Date.now() < dl) {
+      found = extractEffortLabelsFromMenuItems(this.findMenuOptionItems());
+      if (found.length >= 2) return found;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    return extractEffortLabelsFromMenuItems(this.findMenuOptionItems());
   }
 
   public async selectModelDetailed(targetModel: string): Promise<ModelSelectResult> {
@@ -1296,10 +1635,95 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     const provider = detectProviderFromUrl(this.doc.location?.href);
     const t = cleanTarget.toLowerCase();
+    if (provider === "deepseek") {
+      const wantR1 = /\b(r1|deepthink|reasoner)\b/i.test(t);
+      const deepThinkBtn = this.findDeepSeekDeepThinkButton();
+      const curR1 = this.isDeepThinkSelected(deepThinkBtn);
+      if (deepThinkBtn && wantR1 !== curR1) {
+        this.triggerUserClick(deepThinkBtn);
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const afterName = this.getActiveModelName() ?? (wantR1 ? "DeepSeek R1" : "DeepSeek V3");
+      return {
+        ok: true,
+        active_model: afterName,
+        verified_effort: null,
+        picker_found: Boolean(deepThinkBtn),
+        base_matched: true,
+        effort_matched: true,
+        discovered_models: await this.discoverAvailableModels(false),
+        diag: `deepseek_toggle(wantR1=${wantR1},after=${afterName})`,
+      };
+    }
     const targetTier: SemanticModelTier = resolveSemanticTier(cleanTarget);
-    const effort: "low" | "medium" | "high" | null = parseModelEffort(cleanTarget);
+    const effort: EffortLevel | null = parseModelEffort(cleanTarget);
     const cleanBaseTarget = stripEffortSuffix(cleanTarget).toLowerCase();
     let discoveredModels: DiscoveredModel[] | undefined;
+
+    if (provider === "claude") {
+      const picker = this.findModelPickerButton();
+      let baseMatchedClaude = false;
+      let effortMatchedClaude = !effort;
+      let verifiedEffortClaude: string | null = null;
+      if (picker) {
+        const curName = extractCleanButtonText(picker).toLowerCase();
+        if (cleanBaseTarget && curName.includes(cleanBaseTarget)) {
+          baseMatchedClaude = true;
+        } else {
+          const opts = await this.openPickerAndWaitForMenu(picker);
+          let bestOpt: HTMLElement | null = null;
+          let bestS = 0;
+          for (const opt of opts) {
+            const ot = extractCleanButtonText(opt).toLowerCase();
+            if (!ot) continue;
+            if (cleanBaseTarget && ot.includes(cleanBaseTarget)) {
+              bestOpt = opt;
+              bestS = 100;
+              break;
+            }
+            if ((ot.includes("opus") && t.includes("opus")) || (ot.includes("sonnet") && t.includes("sonnet")) || (ot.includes("haiku") && t.includes("haiku"))) {
+              bestOpt = opt;
+              bestS = 90;
+            }
+          }
+          if (bestOpt && bestS > 0) {
+            this.triggerUserClick(bestOpt);
+            baseMatchedClaude = true;
+            await new Promise((r) => setTimeout(r, 140));
+          }
+        }
+      }
+      if (effort) {
+        const ctrl = this.detectClaudeEffortControls();
+        const canon = canonicalEffortLabel(effort);
+        const btn = canon ? ctrl.buttonsByLabel.get(canon) : undefined;
+        if (btn) {
+          this.triggerUserClick(btn);
+          effortMatchedClaude = true;
+          verifiedEffortClaude = canon;
+        } else if (ctrl.thinkingToggle && (effort === "extended" || effort === "standard")) {
+          const isOn = this.isDeepThinkSelected(ctrl.thinkingToggle);
+          const wantOn = effort === "extended";
+          if (isOn !== wantOn) {
+            this.triggerUserClick(ctrl.thinkingToggle);
+          }
+          effortMatchedClaude = true;
+          verifiedEffortClaude = wantOn ? "Extended" : "Standard";
+        }
+      }
+      this.closeOpenMenuOverlays();
+      const afterClaude = this.getActiveModelName();
+      return {
+        ok: baseMatchedClaude || Boolean(afterClaude),
+        active_model: afterClaude,
+        verified_effort: verifiedEffortClaude,
+        picker_found: Boolean(picker),
+        base_matched: baseMatchedClaude,
+        effort_matched: effortMatchedClaude,
+        discovered_models: await this.discoverAvailableModels(false),
+        diag: `claude_select(target=${cleanBaseTarget},effort=${verifiedEffortClaude ?? "none"})`,
+      };
+    }
 
     const scoreBaseCandidate = (candidate: string): number => {
       const c = candidate.toLowerCase().replace(/\s+/g, " ").trim();
@@ -1337,7 +1761,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     const scoreEffortCandidate = (
       candidate: string,
-      level: "low" | "medium" | "high"
+      level: EffortLevel
     ): number => {
       const c = candidate.toLowerCase().replace(/\s+/g, " ").trim();
       if (
@@ -1356,6 +1780,23 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         /\bauto\b/.test(c)
       ) {
         return 0;
+      }
+      if (level === "minimal") {
+        return c.startsWith("minimal") || c.includes("tối thiểu") ? 98 : 0;
+      }
+      if (level === "xhigh") {
+        return c.startsWith("xhigh") || c.includes("x-high") || c.includes("extra high") || c.includes("cực cao")
+          ? 98
+          : 0;
+      }
+      if (level === "max") {
+        return c.startsWith("max") || c.includes("tối đa") ? 98 : 0;
+      }
+      if (level === "extended") {
+        return c.includes("extended") ? 98 : 0;
+      }
+      if (level === "standard") {
+        return c.startsWith("standard") ? 98 : 0;
       }
       if (level === "low") {
         return c.startsWith("low") ||
@@ -1376,6 +1817,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           : c.includes("medium") || c.includes("trung bình")
             ? 85
             : 0;
+      }
+      if (c.includes("xhigh") || c.includes("x-high") || c.includes("extra high")) {
+        return 0;
       }
       return c.startsWith("high") ||
         c.startsWith("cao") ||
@@ -1407,11 +1851,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const current = extractCleanButtonText(picker);
     diagParts.push(`picker=${pickerTag}[${pickerTestId}]`, `before=${current}`);
 
-    const formatEffortName = (lvl: "low" | "medium" | "high"): string =>
-      lvl === "high" ? "High" : lvl === "medium" ? "Medium" : "Low";
-    const pickerHasEffort = Boolean(
-      effort && current && new RegExp(`\\b(${effort}|${effort === "high" ? "cao" : effort === "medium" ? "trung bình" : "thấp"})\\b`, "i").test(current)
-    );
+    const formatEffortName = (lvl: EffortLevel): string =>
+      canonicalEffortLabel(lvl) ?? "Medium";
+    const pickerHasEffort = Boolean(effort && current && parseModelEffort(current) === effort);
     let baseMatched = Boolean(current && scoreBaseCandidate(current) >= 94);
     let effortMatched = !effort || (baseMatched && pickerHasEffort);
     let verifiedEffort: string | null = effort && baseMatched && pickerHasEffort ? formatEffortName(effort) : null;
@@ -1541,17 +1983,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       diagParts.push("base=already");
     }
 
-    // Step 2: Select Thinking level (Low / Medium / High) if requested and not already matched on picker
+    // Step 2: Select Thinking level if requested and not already matched on picker
     if (effort && !effortMatched) {
-      const formatEffort = (lvl: "low" | "medium" | "high"): string =>
-        lvl === "high" ? "High" : lvl === "medium" ? "Medium" : "Low";
+      const formatEffort = (lvl: EffortLevel): string =>
+        canonicalEffortLabel(lvl) ?? "Medium";
 
-      const matchesEffortWord = (txt: string, lvl: "low" | "medium" | "high"): boolean => {
-        if (txt.includes(lvl)) return true;
-        if (lvl === "low") return txt.includes("thấp");
-        if (lvl === "medium") return txt.includes("trung bình");
-        return /\bcao\b/.test(txt) || txt.includes("kỹ lưỡng");
-      };
+      const matchesEffortWord = (txt: string, lvl: EffortLevel): boolean =>
+        parseModelEffort(txt) === lvl;
 
       const afterBaseText = (this.getActiveModelName() ?? current).toLowerCase();
       const afterBaseTier = resolveSemanticTier(afterBaseText);
@@ -1721,8 +2159,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
   private findBestEffortOption(
     options: HTMLElement[],
-    effort: "low" | "medium" | "high",
-    scorer: (c: string, lvl: "low" | "medium" | "high") => number
+    effort: EffortLevel,
+    scorer: (c: string, lvl: EffortLevel) => number
   ): HTMLElement | null {
     let best: HTMLElement | null = null;
     let bestScore = 0;
@@ -1865,10 +2303,21 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     /^(?:plaintext|text|txt|lua|luau|json|jsonc|javascript|js|jsx|typescript|ts|tsx|python|py|rust|rs|go|golang|java|kotlin|swift|c|cpp|c\+\+|csharp|c#|cs|bash|sh|shell|zsh|powershell|ps1|cmd|bat|html|htm|css|scss|less|xml|svg|yaml|yml|toml|ini|sql|graphql|markdown|md|diff|dockerfile|docker|makefile|cmake|nginx|http|regex|protobuf|proto|ruby|rb|php|perl|r|dart|elixir|haskell|scala|zig|nim|solidity|glsl|hlsl|wgsl|csv|tsv)$/i;
   const CODE_SNIPPET_LABEL_RE = /^(?:code\s*snippet|đoạn\s*mã|snippet)$/i;
 
-  // Prefer the inner message-content / markdown body when present so we skip Gemini header/thought/action chrome
-  const contentRoot =
-    root.querySelector<HTMLElement>("message-content, .model-response-text, .markdown-main-panel") ??
-    root;
+  // Prefer the longest non-empty inner message-content / markdown body (never lock onto an empty skeleton placeholder!)
+  const innerPanels = Array.from(
+    root.querySelectorAll<HTMLElement>(
+      'message-content, .model-response-text, .markdown-main-panel, [data-testid="assistant-message"], .font-claude-response, .font-claude-message, .ds-markdown'
+    )
+  ).filter((el) => !el.closest("model-thoughts, thoughts-container, response-thoughts"));
+  let contentRoot: HTMLElement = root;
+  let bestPanelLen = 0;
+  for (const panel of innerPanels) {
+    const len = (panel.textContent ?? "").trim().length;
+    if (len > bestPanelLen) {
+      bestPanelLen = len;
+      contentRoot = panel;
+    }
+  }
 
   const isSkippedEl = (el: HTMLElement): boolean => {
     const tag = el.tagName?.toUpperCase() ?? "";
@@ -2219,7 +2668,19 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
   };
 
   walk(contentRoot);
-  return normalizeExtractedMarkdown(out);
+  const normalized = normalizeExtractedMarkdown(out);
+  if (!normalized) {
+    const rawText = (
+      (contentRoot as HTMLElement & { innerText?: string }).innerText ??
+      contentRoot.textContent ??
+      root.textContent ??
+      ""
+    ).trim();
+    if (rawText) {
+      return rawText;
+    }
+  }
+  return normalized;
 }
 
 export function normalizeExtractedMarkdown(raw: string): string {

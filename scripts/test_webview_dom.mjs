@@ -301,6 +301,59 @@ assert.deepEqual(dynBtns, ["Neon", "Helium", "Claude Sonnet 4"], `Expected dynam
 const popOrchHintNow = window.document.getElementById("popOrchHint");
 assert.ok(popOrchHintNow && popOrchHintNow.textContent.includes("Worker: Helium"), `Expected legacy 4 Hydrogen resolved to Helium in hint, got: ${popOrchHintNow?.textContent}`);
 
+// Test J (v2.5.0): Grouped Provider Headers, Per-Model Effort Matrix, and Sticky Effort Memory (Hydrogen/Helium High)
+sendMsg({
+  type: "uiPrefs",
+  prefs: {
+    effortByModel: { "gemini:fast": "High", "gemini:pro": "Low" },
+  },
+});
+sendMsg({
+  type: "status",
+  online: true,
+  caps: {
+    app_version: "2.5.0",
+    selected_model: "Neon (Low)",
+    orchestrator_model: "Neon",
+    orchestrator_effort: "High",
+    worker_model: "Helium",
+    worker_effort: "Medium",
+    providers: [
+      { id: "gemini", display_name: "Google Gemini", enabled_slots: 1, online_slots: 1, models_count: 2 },
+      { id: "claude", display_name: "Anthropic Claude", enabled_slots: 1, online_slots: 1, models_count: 2 },
+      { id: "deepseek", display_name: "DeepSeek Chat", enabled_slots: 1, online_slots: 1, models_count: 2 },
+    ],
+    available_models: [
+      { id: "gemini:pro", provider: "gemini", name: "Neon", display_name: "Neon", subtitle: "Deeper analysis", tier: "pro", supports_effort: true, efforts: ["Low", "Medium", "High"], aliases: [] },
+      { id: "gemini:fast", provider: "gemini", name: "Helium", display_name: "Helium", subtitle: "Everyday help", tier: "fast", supports_effort: true, efforts: ["Low", "Medium", "High"], aliases: ["4 Hydrogen"] },
+      { id: "claude:opus-4", provider: "claude", name: "Claude Opus 4", display_name: "Claude Opus 4", subtitle: "Deep architecture", tier: "ultra", supports_effort: true, efforts: ["Low", "Medium", "High", "Max"], aliases: [] },
+      { id: "deepseek:r1", provider: "deepseek", name: "DeepSeek R1", display_name: "DeepSeek R1", subtitle: "DeepThink Reasoning", tier: "pro", supports_effort: false, efforts: [], aliases: [] },
+    ],
+    total_slots: 1,
+    slots_info: [],
+  },
+});
+const secHdrs = Array.from(window.document.querySelectorAll("#popDynamicModels .pop-section-hdr")).map((el) => el.textContent);
+assert.ok(secHdrs.some((t) => t.includes("Google Gemini")), "Expected Google Gemini section header");
+assert.ok(secHdrs.some((t) => t.includes("Anthropic Claude")), "Expected Anthropic Claude section header");
+assert.ok(secHdrs.some((t) => t.includes("DeepSeek Chat")), "Expected DeepSeek Chat section header");
+
+// Select Helium -> MUST automatically restore sticky "High" effort remembered under Hydrogen/Helium!
+postedMessages.length = 0;
+window.document.querySelector('#popDynamicModels [data-model="Helium"]').click();
+assert.equal(window.document.getElementById("effortLabel").textContent, "High", "Helium should restore sticky High effort");
+const helMsg = postedMessages.find((m) => m.type === "setModelDirect");
+assert.ok(helMsg && helMsg.selected_model === "Helium" && helMsg.thinking_level === "High", `Expected Helium High direct config, got: ${JSON.stringify(helMsg)}`);
+
+// Select Claude Opus 4 -> Effort Strip MUST offer "Max" option specific to Claude Opus!
+window.document.querySelector('#popDynamicModels [data-model="Claude Opus 4"]').click();
+const opusEffPills = Array.from(window.document.querySelectorAll("#popEffortStrip .pop-effort-pill")).map((b) => b.textContent);
+assert.ok(opusEffPills.includes("Max"), `Claude Opus effort strip should include Max, got: ${JSON.stringify(opusEffPills)}`);
+
+// Select DeepSeek R1 -> Effort anchor MUST hide cleanly because DeepSeek uses DeepThink toggle only!
+window.document.querySelector('#popDynamicModels [data-model="DeepSeek R1"]').click();
+assert.equal(window.document.getElementById("effortAnchor").style.display, "none", "DeepSeek R1 should hide effort dropdown");
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 9/9 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 10/10 assertions OK, 0 runtime errors)`);
 process.exit(0);

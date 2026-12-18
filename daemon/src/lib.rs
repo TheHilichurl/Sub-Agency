@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_WINDOW_TITLE: &str = concat!("OrbitAgents v", env!("CARGO_PKG_VERSION"));
 

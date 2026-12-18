@@ -77,6 +77,40 @@ export interface ExecuteJobOptions {
 let activeSelectorConfig: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS;
 let lastVerifiedEffort: { baseKind: string; effort: string } | null = null;
 let activeJobAbort: { aborted: boolean } | null = null;
+let isDedicatedWorkerMarked = false;
+
+function enableDedicatedWorkerTitleTag(): void {
+  if (isDedicatedWorkerMarked || typeof document === "undefined") return;
+  isDedicatedWorkerMarked = true;
+  const tag = " [OrbitWorker]";
+  const applyTag = () => {
+    try {
+      if (!document.title.includes("[OrbitWorker]")) {
+        document.title = `${document.title || "OrbitAgents"}${tag}`;
+      }
+    } catch {
+      // ignore title write errors
+    }
+  };
+  applyTag();
+  try {
+    const titleEl = document.querySelector("title") ?? document.head ?? document.documentElement;
+    if (titleEl && typeof MutationObserver !== "undefined") {
+      const obs = new MutationObserver(() => applyTag());
+      obs.observe(titleEl, { childList: true, characterData: true, subtree: true });
+    }
+  } catch {
+    // ignore observer error
+  }
+}
+
+try {
+  if (typeof window !== "undefined" && (window.location?.hash ?? "").includes("orbit_worker=1")) {
+    enableDedicatedWorkerTitleTag();
+  }
+} catch {
+  // ignore
+}
 
 function describeSubmitBtn(adapter: WorkerDomAdapter): string {
   const b = adapter.getSubmitButton();
@@ -655,6 +689,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         }
       }
       sendResponse({ quota });
+      return false;
+    }
+
+    if (message?.type === "MARK_WORKER_WINDOW") {
+      enableDedicatedWorkerTitleTag();
+      sendResponse({ ok: true });
       return false;
     }
 

@@ -264,3 +264,84 @@ test("TabLifecycleController waits for slow-loading Gemini tab & DOM hydration b
     client.stop();
   }
 });
+
+test("TabLifecycleController isolates dedicated worker window and NEVER closes personal Chrome tabs or windows", async () => {
+  const sent = [];
+  let msgCb = null;
+  const client = new NativeClient({
+    profileDir: "Default",
+    connectNative: () => ({
+      postMessage(m) {
+        sent.push(m);
+      },
+      disconnect() {},
+      onMessage: { addListener(cb) { msgCb = cb; } },
+      onDisconnect: { addListener() {} },
+    }),
+    onCommand: async () => {},
+  });
+  client.start();
+  try {
+    msgCb({
+      type: "REGISTER_ACK",
+      slot_id: "slot_iso_01",
+      role: "coder",
+      proxy_url: null,
+      target_url: "https://gemini.google.com/app",
+      heartbeat_interval_sec: 60,
+    });
+
+    const removedTabs = [];
+    const removedWindows = [];
+    const createdWindows = [];
+    // Window 1 = User's normal Chrome window with personal Gemini, Claude & DeepSeek tabs
+    // Window 99 = Isolated worker window created by OrbitAgents
+    const allTabs = [
+      { id: 1, windowId: 1, url: "https://gemini.google.com/app/personal_chat", status: "complete" },
+      { id: 2, windowId: 1, url: "https://claude.ai/chat/abc", status: "complete" },
+      { id: 3, windowId: 1, url: "https://chat.deepseek.com/", status: "complete" },
+      { id: 4, windowId: 1, url: "chrome://newtab/", status: "complete" },
+    ];
+    const fakeTabs = {
+      async get(tabId) {
+        return allTabs.find((t) => t.id === tabId) ?? { id: tabId, windowId: 99, status: "complete", url: "https://gemini.google.com/app#orbit_worker=1" };
+      },
+      async create(props) {
+        const t = { id: 901, windowId: 99, url: props.url, status: "complete", active: true };
+        allTabs.push(t);
+        return t;
+      },
+      async update(tabId, props) {
+        return { id: tabId, windowId: 99, url: props.url ?? "https://gemini.google.com/app#orbit_worker=1", status: "complete" };
+      },
+      async reload() {},
+      async discard() {},
+      async remove(tabId) { removedTabs.push(tabId); },
+      async sendMessage() { return { ok: true, missing_anchors: [], checked_anchors: { input: true } }; },
+      async query() { return allTabs; },
+      onUpdated: { addListener() {}, removeListener() {} },
+    };
+    const fakeWindows = {
+      async create(props) {
+        createdWindows.push(props);
+        const t = { id: 900, windowId: 99, url: props.url, status: "complete", active: true };
+        allTabs.push(t);
+        return { id: 99, tabs: [t] };
+      },
+      async remove(winId) { removedWindows.push(winId); },
+    };
+
+    const controller = new TabLifecycleController(client, fakeTabs, fakeWindows);
+    await controller.wakeTab("https://gemini.google.com/app");
+
+    assert.equal(createdWindows.length, 1, "Must launch dedicated worker window instead of hijacking user window 1");
+    assert.ok(createdWindows[0].url.includes("orbit_worker=1"), "Worker URL must carry #orbit_worker=1 marker");
+    assert.deepEqual(removedTabs, [], "Personal Chrome tabs (1..4) must NEVER be removed");
+
+    await controller.closeSetupWindow();
+    assert.deepEqual(removedWindows, [99], "closeSetupWindow must ONLY remove OrbitAgents window 99, never window 1");
+    assert.deepEqual(removedTabs, [], "Personal Chrome tabs must remain untouched");
+  } finally {
+    client.stop();
+  }
+});

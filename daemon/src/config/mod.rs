@@ -138,6 +138,8 @@ pub struct SystemConfig {
     pub zero_dom_mode: bool,
     pub auto_mcp_delegation: bool,
     pub slot_models: BTreeMap<String, String>,
+    #[serde(default)]
+    pub model_efforts: BTreeMap<String, String>,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
     pub default_slot_quota_limit: u32,
@@ -200,6 +202,7 @@ impl Default for SystemConfig {
             zero_dom_mode: true,
             auto_mcp_delegation: true,
             slot_models: BTreeMap::new(),
+            model_efforts: BTreeMap::new(),
             asset_diet_enabled: true,
             auto_launch_chrome: true,
             default_slot_quota_limit: 50,
@@ -283,6 +286,68 @@ impl SystemConfig {
         Self::resolve_semantic_tier(raw) == "auto"
     }
 
+    pub fn canonical_effort_label(raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "xhigh" || lower == "x-high" || lower == "extra high" || lower == "cực cao" {
+            return "XHigh".to_string();
+        }
+        if lower == "minimal" || lower == "tối thiểu" {
+            return "Minimal".to_string();
+        }
+        if lower == "max" || lower == "tối đa" {
+            return "Max".to_string();
+        }
+        if lower == "extended" || lower == "extended thinking" {
+            return "Extended".to_string();
+        }
+        if lower == "standard" {
+            return "Standard".to_string();
+        }
+        if lower == "med" || lower == "medium" || lower == "trung bình" {
+            return "Medium".to_string();
+        }
+        if lower == "low" || lower == "thấp" {
+            return "Low".to_string();
+        }
+        if lower == "high" || lower == "cao" {
+            return "High".to_string();
+        }
+        raw.trim().to_string()
+    }
+
+    pub fn strip_effort_tag(raw: &str) -> String {
+        let mut s = raw.split('(').next().unwrap_or(raw).trim().to_string();
+        for suffix in [
+            "xhigh", "x-high", "extra high", "minimal", "medium", "med", "high", "low", "max",
+            "extended", "standard", "cực cao", "tối thiểu", "trung bình", "thấp", "cao", "tối đa",
+        ] {
+            let low = s.to_ascii_lowercase();
+            if low.ends_with(suffix) {
+                let cut = s.len() - suffix.len();
+                if cut == 0 || s.as_bytes()[cut - 1].is_ascii_whitespace() {
+                    s = s[..cut].trim().to_string();
+                    break;
+                }
+            }
+        }
+        s
+    }
+
+    /// Canonical effort memory key so Gemini model renames (`Hydrogen` -> `Helium`) share
+    /// the exact same remembered thinking level (`gemini:fast`), while Neon, Auto, Claude,
+    /// and DeepSeek each keep their own independent sticky effort!
+    pub fn canonical_model_memory_key(raw: &str) -> String {
+        let clean = Self::strip_effort_tag(raw);
+        let tier = Self::resolve_semantic_tier(&clean);
+        match tier {
+            "fast" => "gemini:fast".to_string(),
+            "pro" => "gemini:pro".to_string(),
+            "ultra" => "gemini:ultra".to_string(),
+            "auto" => "gemini:auto".to_string(),
+            _ => clean.to_ascii_lowercase(),
+        }
+    }
+
     pub fn format_model_with_effort(
         base_raw: &str,
         effort_raw: &str,
@@ -364,6 +429,14 @@ impl SystemConfig {
             } else {
                 "4 Neon".to_string()
             };
+        }
+        let lower_base = base.to_ascii_lowercase();
+        let is_claude_with_effort = (lower_base.contains("claude")
+            || lower_base.contains("sonnet")
+            || lower_base.contains("opus"))
+            && !lower_base.contains("haiku");
+        if is_claude_with_effort && !lvl.is_empty() {
+            return format!("{base} ({lvl})");
         }
         base.to_string()
     }
@@ -755,5 +828,18 @@ mod tests {
 
         cfg.slots.slots[1].profile_directory = "Profile 2".into();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn canonical_model_memory_key_unifies_hydrogen_and_helium_and_formats_custom() {
+        assert_eq!(SystemConfig::canonical_model_memory_key("4 Hydrogen (High)"), "gemini:fast");
+        assert_eq!(SystemConfig::canonical_model_memory_key("Helium"), "gemini:fast");
+        assert_eq!(SystemConfig::canonical_model_memory_key("Neon Medium"), "gemini:pro");
+        assert_eq!(SystemConfig::canonical_model_memory_key("Claude Opus 4 (Max)"), "claude opus 4");
+
+        let claude_fmt = SystemConfig::format_model_with_effort("Claude Opus 4", "Max", GeminiSessionMode::Chat);
+        assert_eq!(claude_fmt, "Claude Opus 4 (Max)");
+        let deepseek_fmt = SystemConfig::format_model_with_effort("DeepSeek R1", "High", GeminiSessionMode::Chat);
+        assert_eq!(deepseek_fmt, "DeepSeek R1");
     }
 }

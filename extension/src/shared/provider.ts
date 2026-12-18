@@ -11,7 +11,15 @@ import { DiscoveredModel, JobResultKind, QuotaInfo } from "./protocol";
 
 export type ProviderId = "gemini" | "claude" | "deepseek" | "chatgpt" | "custom";
 export type SemanticModelTier = "auto" | "fast" | "pro" | "ultra" | "custom";
-export type EffortLevel = "low" | "medium" | "high";
+export type EffortLevel =
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "extended"
+  | "standard";
 
 export interface ProviderSpec {
   id: ProviderId;
@@ -61,9 +69,9 @@ export const PROVIDER_REGISTRY: Readonly<Record<Exclude<ProviderId, "custom">, P
     displayName: "Anthropic Claude",
     baseUrl: "https://claude.ai/new",
     urlPatterns: ["*://claude.ai/*"],
-    enabled: false,
-    planned: true,
-    supportsZeroDom: true,
+    enabled: true,
+    planned: false,
+    supportsZeroDom: false,
     supportsThinkingStream: true,
     defaultModels: ["Claude Sonnet 4", "Claude Opus 4", "Claude Haiku"],
   },
@@ -72,8 +80,8 @@ export const PROVIDER_REGISTRY: Readonly<Record<Exclude<ProviderId, "custom">, P
     displayName: "DeepSeek Chat",
     baseUrl: "https://chat.deepseek.com/",
     urlPatterns: ["*://chat.deepseek.com/*"],
-    enabled: false,
-    planned: true,
+    enabled: true,
+    planned: false,
     supportsZeroDom: false,
     supportsThinkingStream: true,
     defaultModels: ["DeepSeek R1", "DeepSeek V3"],
@@ -137,6 +145,21 @@ export function resolveSemanticTier(raw?: string | null): SemanticModelTier {
 export function parseModelEffort(raw?: string | null): EffortLevel | null {
   const s = (raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!s) return null;
+  if (/\((?:x-?high|extra\s*high)\)|\b(x-?high|extra\s*high|cực\s*cao)\b/i.test(s)) {
+    return "xhigh";
+  }
+  if (/\(minimal\)|\b(minimal|tối\s*thiểu)\b/i.test(s)) {
+    return "minimal";
+  }
+  if (/\(max\)|\b(max|tối\s*đa)\b/i.test(s)) {
+    return "max";
+  }
+  if (/\(extended(?:\s*thinking)?\)|\bextended(?:\s*thinking)?\b/i.test(s)) {
+    return "extended";
+  }
+  if (/\(standard\)|\bstandard\b/i.test(s)) {
+    return "standard";
+  }
   if (/\(low\)|\blow\b|thấp|fast and efficient|nhanh và hiệu quả/i.test(s)) {
     return "low";
   }
@@ -150,10 +173,51 @@ export function parseModelEffort(raw?: string | null): EffortLevel | null {
 }
 
 export function canonicalEffortLabel(effort: EffortLevel | null): string | null {
-  if (effort === "low") return "Low";
-  if (effort === "medium") return "Medium";
-  if (effort === "high") return "High";
-  return null;
+  switch (effort) {
+    case "minimal":
+      return "Minimal";
+    case "low":
+      return "Low";
+    case "medium":
+      return "Medium";
+    case "high":
+      return "High";
+    case "xhigh":
+      return "XHigh";
+    case "max":
+      return "Max";
+    case "extended":
+      return "Extended";
+    case "standard":
+      return "Standard";
+    default:
+      return null;
+  }
+}
+
+export function defaultEffortsForModel(
+  provider: ProviderId,
+  tier: SemanticModelTier,
+  cleanName?: string
+): string[] {
+  const lowName = (cleanName ?? "").toLowerCase();
+  if (provider === "deepseek") {
+    return [];
+  }
+  if (provider === "claude") {
+    if (tier === "fast" || lowName.includes("haiku")) return [];
+    if (tier === "ultra" || lowName.includes("opus")) {
+      return ["Low", "Medium", "High", "Max"];
+    }
+    return ["Low", "Medium", "High"];
+  }
+  if (provider === "gemini") {
+    if (tier === "auto" || tier === "ultra") return [];
+    if (tier === "fast" || tier === "pro") {
+      return ["Low", "Medium", "High"];
+    }
+  }
+  return [];
 }
 
 export function canonicalAliasesForTier(tier: SemanticModelTier): string[] {
@@ -184,8 +248,14 @@ export function buildCanonicalModelSlug(provider: ProviderId, name: string, tier
 
 export function stripEffortSuffix(raw: string): string {
   return raw
-    .replace(/\s*\((?:low|medium|med|high|thấp|trung bình|cao)\)\s*$/i, "")
-    .replace(/\s+(?:low|medium|med|high|thấp|trung bình|cao)\s*$/i, "")
+    .replace(
+      /\s*\((?:minimal|low|medium|med|high|x-?high|extra\s*high|max|extended|standard|tối\s*thiểu|thấp|trung bình|cao|cực\s*cao|tối\s*đa)\)\s*$/i,
+      ""
+    )
+    .replace(
+      /\s+(?:minimal|low|medium|med|high|x-?high|max|extended|standard|thấp|trung bình|cao)\s*$/i,
+      ""
+    )
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -193,12 +263,18 @@ export function stripEffortSuffix(raw: string): string {
 export function buildDefaultDiscoveredModel(
   provider: ProviderId,
   rawName: string,
-  opts: { subtitle?: string | null; supportsEffort?: boolean; selected?: boolean; locked?: boolean } = {}
+  opts: {
+    subtitle?: string | null;
+    supportsEffort?: boolean;
+    efforts?: string[];
+    selected?: boolean;
+    locked?: boolean;
+  } = {}
 ): DiscoveredModel {
   const cleanName = stripEffortSuffix(rawName) || rawName.trim();
   const tier = resolveSemanticTier(cleanName);
-  const supportsEffort =
-    opts.supportsEffort ?? (tier === "fast" || tier === "pro");
+  const efforts = opts.efforts ?? defaultEffortsForModel(provider, tier, cleanName);
+  const supportsEffort = opts.supportsEffort ?? efforts.length > 0;
   return {
     id: buildCanonicalModelSlug(provider, cleanName, tier),
     provider,
@@ -215,7 +291,7 @@ export function buildDefaultDiscoveredModel(
     ),
     tier,
     supports_effort: supportsEffort,
-    efforts: supportsEffort ? ["Low", "Medium", "High"] : [],
+    efforts: supportsEffort ? efforts : [],
     aliases: canonicalAliasesForTier(tier),
     locked: opts.locked ?? false,
     selected: opts.selected ?? false,

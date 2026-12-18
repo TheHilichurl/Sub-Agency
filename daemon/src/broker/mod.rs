@@ -802,6 +802,7 @@ impl Broker {
             worker_effort: sys.worker_effort.clone(),
             manual_slot_models: sys.manual_slot_models,
             slot_models: sys.slot_models.clone(),
+            model_efforts: sys.model_efforts.clone(),
             slots_info,
             active_model_quota,
             quota_by_model,
@@ -1872,29 +1873,36 @@ impl Broker {
         let mut updated_hide: Option<(bool, i32, i32)> = None;
         let mut sys = self.config.get().system;
 
+        let mut explicit_effort = thinking_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::config::SystemConfig::canonical_effort_label);
+
         if let Some(m) = selected_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             // Auto-split combined "4 Hydrogen (Low)" when thinking_level wasn't passed separately
-            if thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            if explicit_effort.is_none() {
                 if let (Some(lp), Some(rp)) = (m.rfind('('), m.rfind(')')) {
                     if rp > lp && rp + 1 == m.len() {
                         let base = m[..lp].trim();
                         let eff = m[lp + 1..rp].trim();
+                        let canon_eff = crate::config::SystemConfig::canonical_effort_label(eff);
                         if !base.is_empty()
                             && matches!(
-                                eff.to_ascii_lowercase().as_str(),
-                                "low" | "medium" | "med" | "high"
+                                canon_eff.to_ascii_lowercase().as_str(),
+                                "minimal"
+                                    | "low"
+                                    | "medium"
+                                    | "high"
+                                    | "xhigh"
+                                    | "max"
+                                    | "extended"
+                                    | "standard"
                             )
                         {
                             sys.selected_model = base.to_string();
-                            sys.thinking_level = if eff.eq_ignore_ascii_case("med") {
-                                "Medium".to_string()
-                            } else {
-                                let mut ch = eff.chars();
-                                match ch.next() {
-                                    Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str().to_ascii_lowercase()),
-                                    None => eff.to_string(),
-                                }
-                            };
+                            sys.thinking_level = canon_eff.clone();
+                            explicit_effort = Some(canon_eff);
                             updated_model = true;
                         } else {
                             sys.selected_model = m.to_string();
@@ -1912,10 +1920,29 @@ impl Broker {
                 sys.selected_model = m.to_string();
                 updated_model = true;
             }
+            if explicit_effort.is_none() {
+                let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
+                if let Some(saved_eff) = sys.model_efforts.get(&mkey).cloned() {
+                    if !saved_eff.trim().is_empty() {
+                        sys.thinking_level = saved_eff;
+                    }
+                }
+            }
         }
-        if let Some(t) = thinking_level.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            sys.thinking_level = t.to_string();
+        if let Some(t) = explicit_effort {
+            sys.thinking_level = t.clone();
+            let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
+            if !mkey.is_empty() && mkey != "gemini:auto" && mkey != "gemini:ultra" {
+                sys.model_efforts.insert(mkey, t);
+            }
             updated_model = true;
+        } else if updated_model && !sys.selected_model.trim().is_empty() && !sys.thinking_level.trim().is_empty() {
+            let mkey = crate::config::SystemConfig::canonical_model_memory_key(&sys.selected_model);
+            if !mkey.is_empty() && mkey != "gemini:auto" && mkey != "gemini:ultra" {
+                sys.model_efforts
+                    .entry(mkey)
+                    .or_insert_with(|| sys.thinking_level.clone());
+            }
         }
         if let Some(gm) = gemini_mode.as_deref().map(str::trim) {
             if gm.eq_ignore_ascii_case("task") {
@@ -2004,6 +2031,8 @@ impl Broker {
         }
         Ok(serde_json::json!({
             "selected_model": snapshot.system.effective_global_model(),
+            "thinking_level": snapshot.system.thinking_level,
+            "model_efforts": snapshot.system.model_efforts,
             "gemini_mode": snapshot.system.gemini_session_mode.as_str(),
             "orchestrator_model": snapshot.system.effective_orchestrator_model(),
             "worker_model": snapshot.system.effective_worker_model(),
@@ -5551,17 +5580,12 @@ impl Broker {
                 }
             }
         }
-        let auto_close_idle =
-            self.current_launcher().can_launch() && self.config.get().system.auto_launch_chrome;
         for sid in to_hibernate {
             let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                 slot_id: sid.clone(),
                 state: SlotState::Hibernated,
             });
             let _ = self.transport.send_hibernate_tab(&sid).await;
-            if auto_close_idle {
-                let _ = self.transport.send_close_setup_window(&sid).await;
-            }
         }
     }
 
@@ -6331,7 +6355,7 @@ fn default_provider_models_for(provider: &str) -> Vec<DiscoveredModel> {
                 selected: false,
             },
         ],
-        "claude" => vec![
+                "claude" => vec![
             DiscoveredModel {
                 id: "claude:sonnet-4".into(),
                 provider: "claude".into(),
@@ -6352,9 +6376,22 @@ fn default_provider_models_for(provider: &str) -> Vec<DiscoveredModel> {
                 display_name: "Claude Opus 4".into(),
                 subtitle: Some("Deep architecture & analysis".into()),
                 tier: Some("ultra".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into(), "Max".into()],
+                aliases: vec!["Claude Opus".into(), "Opus 4".into()],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "claude:haiku".into(),
+                provider: "claude".into(),
+                name: "Claude Haiku".into(),
+                display_name: "Claude Haiku".into(),
+                subtitle: Some("Fast everyday responses".into()),
+                tier: Some("fast".into()),
                 supports_effort: false,
                 efforts: vec![],
-                aliases: vec!["Claude Opus".into(), "Opus 4".into()],
+                aliases: vec!["Claude Haiku".into(), "Haiku".into()],
                 locked: false,
                 selected: false,
             },
@@ -6433,6 +6470,8 @@ pub fn compute_pool_catalog(
             .and_then(|q| q.provider.as_deref())
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| crate::config::infer_provider_from_url(Some(&slot.target_url)));
+        let mut slot_providers_seen = std::collections::BTreeSet::new();
+        slot_providers_seen.insert(slot_prov.clone());
         let e = active_providers.entry(slot_prov.clone()).or_insert((0, 0));
         e.0 += 1;
         if slot.state != SlotState::Offline {
@@ -6443,6 +6482,14 @@ pub fn compute_pool_catalog(
                 for m in models {
                     if m.name.trim().is_empty() {
                         continue;
+                    }
+                    let mp = m.provider.trim().to_ascii_lowercase();
+                    if !mp.is_empty() && slot_providers_seen.insert(mp.clone()) {
+                        let ep = active_providers.entry(mp).or_insert((0, 0));
+                        ep.0 += 1;
+                        if slot.state != SlotState::Offline {
+                            ep.1 += 1;
+                        }
                     }
                     let key = if m.id.is_empty() {
                         format!("{}:{}", m.provider, m.name.to_ascii_lowercase())
@@ -6585,8 +6632,11 @@ pub fn compute_pool_catalog(
 fn strip_effort_suffix_rust(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     for suffix in [
-        "(low)", "(medium)", "(med)", "(high)", "(thấp)", "(trung bình)", "(cao)",
-        "low", "medium", "med", "high", "thấp", "trung bình", "cao",
+        "(xhigh)", "(x-high)", "(extra high)", "(minimal)", "(max)", "(extended)", "(standard)",
+        "(low)", "(medium)", "(med)", "(high)", "(cực cao)", "(tối thiểu)", "(tối đa)",
+        "(thấp)", "(trung bình)", "(cao)",
+        "xhigh", "x-high", "extra high", "minimal", "max", "extended", "standard",
+        "low", "medium", "med", "high", "cực cao", "tối thiểu", "tối đa", "thấp", "trung bình", "cao",
     ] {
         let low = s.to_ascii_lowercase();
         if low.ends_with(suffix) {
@@ -7262,5 +7312,25 @@ mod v106_guard_tests {
         assert_eq!(normalize_model_family_with_catalog("Helium Cao", &catalog), "Helium");
         assert_eq!(normalize_model_family_with_catalog("4 Hydrogen (High)", &catalog), "Helium");
         assert_eq!(normalize_model_family_with_catalog("Claude Sonnet 4", &catalog), "Claude Sonnet 4");
+
+        // 4) Single Chrome profile logged into Gemini + Claude + DeepSeek surfaces ALL providers!
+        let mut shared_menu = default_provider_models_for("gemini");
+        shared_menu.extend(default_provider_models_for("claude"));
+        shared_menu.extend(default_provider_models_for("deepseek"));
+        let mut shared_map = BTreeMap::new();
+        let s_shared = make_live(
+            "slot_shared",
+            "gemini",
+            "https://gemini.google.com/app",
+            "Helium High",
+            Some(shared_menu),
+        );
+        shared_map.insert(s_shared.slot_id.clone(), s_shared);
+        let (shared_cat, shared_provs) = compute_pool_catalog(&shared_map, &[]);
+        assert!(shared_provs.iter().any(|p| p.id == "gemini" && p.online_slots == 1));
+        assert!(shared_provs.iter().any(|p| p.id == "claude" && p.online_slots == 1));
+        assert!(shared_provs.iter().any(|p| p.id == "deepseek" && p.online_slots == 1));
+        assert!(shared_cat.iter().any(|m| m.id == "deepseek:r1" && !m.supports_effort));
+        assert!(shared_cat.iter().any(|m| m.id == "claude:opus-4" && m.efforts.contains(&"Max".to_string())));
     }
 }

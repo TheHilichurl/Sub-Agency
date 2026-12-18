@@ -318,6 +318,18 @@ impl BridgeUiService {
                 (r, dp, cd)
             }
         };
+        let mut readiness = readiness;
+        for r in &mut readiness {
+            if let Some(live) = slots
+                .iter()
+                .find(|s| s.slot_id == r.slot_id || s.profile_directory == r.profile_directory)
+            {
+                if live.state != SlotState::Offline && !r.installed {
+                    r.installed = true;
+                    r.status_label = "Ready (Connected)".to_string();
+                }
+            }
+        }
         let slots_map: std::collections::BTreeMap<String, SlotRuntime> =
             slots.iter().map(|s| (s.slot_id.clone(), s.clone())).collect();
         let (available_models, providers) = compute_pool_catalog(&slots_map, &rt_cfg.slots.slots);
@@ -837,9 +849,35 @@ impl BridgeUiService {
             "{base_clean}#subagents_profile={}",
             url_encode_component(profile_directory.trim())
         );
-        // v1.4.2 Multi-Provider Profile Setup: open Gemini + Claude + DeepSeek in ONE Chrome window
-        // (ChatGPT intentionally excluded) so the user can freely sign in & configure all accounts at once.
-        let mut urls: Vec<String> = Vec::with_capacity(4);
+        // v2.5.0 Multi-Provider Profile Setup: open Setup Guide + Extensions (if needed) +
+        // Gemini + Claude + DeepSeek in ONE Chrome window so users configure all accounts cleanly.
+        let mut urls: Vec<String> = Vec::with_capacity(5);
+        let guide_path = if self.bridge_root.join("setup-guide.html").is_file() {
+            Some(self.bridge_root.join("setup-guide.html"))
+        } else {
+            let cfg_guide = self.bridge_root.join("config").join("setup-guide.html");
+            if cfg_guide.is_file() {
+                Some(cfg_guide)
+            } else {
+                None
+            }
+        };
+        if let Some(gp) = guide_path {
+            let ext_str = self.extension_dir().to_string_lossy().replace("\\\\?\\", "");
+            let mut path_str = gp.to_string_lossy().replace("\\\\?\\", "").replace('\\', "/");
+            path_str = path_str.replace(' ', "%20").replace('#', "%23");
+            let file_url = if path_str.starts_with('/') {
+                format!("file://{path_str}")
+            } else {
+                format!("file:///{path_str}")
+            };
+            let installed_flag = if ext_installed { "1" } else { "0" };
+            urls.push(format!(
+                "{file_url}?ext={}&profile={}&installed={installed_flag}",
+                url_encode_component(&ext_str),
+                url_encode_component(profile_directory.trim()),
+            ));
+        }
         if !ext_installed {
             urls.push("chrome://extensions".to_string());
         }
@@ -1664,10 +1702,10 @@ impl eframe::App for SubAgentsBridgeApp {
                     return;
                 }
 
-                if st.last_refresh.elapsed() >= std::time::Duration::from_secs(1) {
+                if st.last_refresh.elapsed() >= std::time::Duration::from_secs(2) {
                     st.reload_now();
                 }
-                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                ctx.request_repaint_after(std::time::Duration::from_secs(2));
 
                 st.render_dashboard(ctx, &self.control);
                 None

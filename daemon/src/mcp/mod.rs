@@ -95,6 +95,50 @@ struct ScanWorkspaceArgs {
     max_entries: usize,
 }
 
+fn clean_win_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+pub(crate) fn resolve_job_artifact_path(
+    raw_ref: &str,
+    workspace: Option<&PathBuf>,
+    job_id: &str,
+    leaf_file: &str,
+) -> String {
+    let trimmed = raw_ref.trim();
+    if !trimmed.is_empty() {
+        let raw_path = std::path::Path::new(trimmed);
+        if raw_path.is_absolute() {
+            return clean_win_path(raw_path);
+        }
+        if let Some(ws) = workspace {
+            let candidate = ws.join(raw_path);
+            if candidate.exists() {
+                return clean_win_path(&candidate);
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let candidate = cwd.join(raw_path);
+            if candidate.exists() {
+                return clean_win_path(&candidate);
+            }
+        }
+    }
+    if let Some(ws) = workspace {
+        for base in [".blindbox", "agent-workspace"] {
+            let candidate = ws.join(base).join("jobs").join(job_id).join("output").join(leaf_file);
+            if candidate.exists() {
+                return clean_win_path(&candidate);
+            }
+        }
+        if !trimmed.is_empty() {
+            return clean_win_path(&ws.join(trimmed));
+        }
+    }
+    trimmed.to_string()
+}
+
 fn default_scan_depth() -> usize {
     4
 }
@@ -209,6 +253,8 @@ struct SpawnAgentsArgs {
     wait: bool,
     #[serde(default = "default_spawn_timeout")]
     timeout_sec: u64,
+    #[serde(default)]
+    include_output: bool,
 }
 
 fn default_spawn_timeout() -> u64 {
@@ -348,6 +394,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "batch_id": { "type": "string" },
                     "wait": { "type": "boolean" },
                     "timeout_sec": { "type": "integer", "minimum": 1 },
+                    "include_output": { "type": "boolean" },
                     "agents": {
                         "type": "array",
                         "minItems": 1,
@@ -1139,7 +1186,34 @@ async fn dispatch_tool_call(
                     } else {
                         broker.inspect_job_diffs(session_workspace.clone(), &bids).await
                     };
-                    compact_completed.push(json!({
+                    let out_abs = resolve_job_artifact_path(
+                        &e.output_ref,
+                        session_workspace.as_ref(),
+                        &e.job_id,
+                        "artifact.md",
+                    );
+                    let sum_abs = resolve_job_artifact_path(
+                        &e.summary_ref,
+                        session_workspace.as_ref(),
+                        &e.job_id,
+                        "summary.txt",
+                    );
+                    let mut summary_text = e
+                        .summary_preview
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if summary_text.is_empty() {
+                        if let Ok(rs) = broker.read_summary(&e.job_id).await {
+                            summary_text = rs.summary.trim().to_string();
+                        } else if !sum_abs.is_empty() {
+                            if let Ok(raw) = std::fs::read_to_string(&sum_abs) {
+                                summary_text = raw.trim().to_string();
+                            }
+                        }
+                    }
+                    let mut item = json!({
                         "job_id": e.job_id,
                         "status": e.status,
                         "assigned_slot_id": e.assigned_slot_id,
@@ -1148,10 +1222,28 @@ async fn dispatch_tool_call(
                         "backup_ids": bids,
                         "file_diffs": file_diffs,
                         "verify_status": e.verify_status,
-                        "summary": e.summary_preview.as_deref().unwrap_or(""),
-                        "output_ref": e.output_ref,
+                        "summary": summary_text,
+                        "summary_ref": sum_abs,
+                        "output_ref": out_abs,
                         "tool_turns": e.tool_turns,
-                    }));
+                    });
+                    if args.include_output && !out_abs.is_empty() {
+                        if let Ok(raw_out) = std::fs::read_to_string(&out_abs) {
+                            let capped = if raw_out.len() > 262_144 {
+                                let mut cut = 262_144;
+                                while cut > 0 && !raw_out.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                raw_out[..cut].to_string()
+                            } else {
+                                raw_out
+                            };
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("output_text".to_string(), json!(capped));
+                            }
+                        }
+                    }
+                    compact_completed.push(item);
                 }
                 let compact_failed: Vec<Value> = awaited
                     .failed
@@ -1188,5 +1280,32 @@ async fn dispatch_tool_call(
             }
         }
         unknown => Err((-32601, format!("Unknown tool: {unknown}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_job_artifact_path_maps_relative_output_ref_to_workspace_abs() {
+        let dir = std::env::temp_dir().join(format!("orbit_mcp_abs_test_{}", ulid::Ulid::new()));
+        let out_file = dir.join(".blindbox").join("jobs").join("job_test_1").join("output").join("artifact.md");
+        std::fs::create_dir_all(out_file.parent().unwrap()).unwrap();
+        std::fs::write(&out_file, "hello world").unwrap();
+
+        let resolved = resolve_job_artifact_path(
+            ".blindbox/jobs/job_test_1/output/artifact.md",
+            Some(&dir),
+            "job_test_1",
+            "artifact.md",
+        );
+        assert!(std::path::Path::new(&resolved).is_absolute());
+        assert!(std::path::Path::new(&resolved).exists());
+
+        let fallback = resolve_job_artifact_path("", Some(&dir), "job_test_1", "artifact.md");
+        assert!(std::path::Path::new(&fallback).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

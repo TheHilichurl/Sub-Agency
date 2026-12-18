@@ -166,6 +166,7 @@ const DEFAULT_UI_PREFS = {
   showVerify: false,
   notifyOnComplete: true,
   notifySound: true,
+  effortByModel: {},
 };
 
 function getImageMimeForExt(fileName) {
@@ -316,25 +317,59 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 910000, opts = {}) {
   });
 }
 
-function readFullJobOutput(job) {
-  let fullText = "";
-  const outRef = job && job.output_ref ? String(job.output_ref) : "";
-  if (outRef && fs.existsSync(outRef)) {
+function readFirstExistingUtf8(candidates) {
+  for (const c of candidates) {
+    if (!c) continue;
     try {
-      fullText = fs.readFileSync(outRef, "utf8").trim();
+      if (fs.existsSync(c)) {
+        const txt = fs.readFileSync(c, "utf8").trim();
+        if (txt) return txt;
+      }
     } catch {
-      fullText = "";
+      // try next candidate
     }
   }
-  let fullSummary = job && job.summary ? String(job.summary).trim() : "";
-  const sumRef = job && job.summary_ref ? String(job.summary_ref) : "";
-  if (sumRef && fs.existsSync(sumRef)) {
-    try {
-      const s = fs.readFileSync(sumRef, "utf8").trim();
-      if (s.length > fullSummary.length) fullSummary = s;
-    } catch {
-      // keep inline summary
+  return "";
+}
+
+function readFullJobOutput(job, wsRoot) {
+  let fullText = job && job.output_text ? String(job.output_text).trim() : "";
+  const jobId = job && job.job_id ? String(job.job_id).trim() : "";
+  const outRef = job && job.output_ref ? String(job.output_ref).trim() : "";
+  const rootDir = wsRoot || getWorkspaceRoot();
+  const bridgeFound = resolveOrbitExePath();
+  const bridgeDir = bridgeFound && bridgeFound.dataDir ? bridgeFound.dataDir : "";
+  if (!fullText) {
+    const outCandidates = [];
+    if (outRef) {
+      outCandidates.push(outRef);
+      if (rootDir && !path.isAbsolute(outRef)) outCandidates.push(path.resolve(rootDir, outRef));
+      if (bridgeDir && !path.isAbsolute(outRef)) outCandidates.push(path.resolve(bridgeDir, outRef));
     }
+    if (jobId && rootDir) {
+      outCandidates.push(path.join(rootDir, ".blindbox", "jobs", jobId, "output", "artifact.md"));
+      outCandidates.push(path.join(rootDir, "agent-workspace", "jobs", jobId, "output", "artifact.md"));
+    }
+    if (jobId && bridgeDir) {
+      outCandidates.push(path.join(bridgeDir, ".blindbox", "jobs", jobId, "output", "artifact.md"));
+    }
+    fullText = readFirstExistingUtf8(outCandidates);
+  }
+  let fullSummary = job && job.summary ? String(job.summary).trim() : "";
+  const sumRef = job && job.summary_ref ? String(job.summary_ref).trim() : "";
+  const sumCandidates = [];
+  if (sumRef) {
+    sumCandidates.push(sumRef);
+    if (rootDir && !path.isAbsolute(sumRef)) sumCandidates.push(path.resolve(rootDir, sumRef));
+    if (bridgeDir && !path.isAbsolute(sumRef)) sumCandidates.push(path.resolve(bridgeDir, sumRef));
+  }
+  if (jobId && rootDir) {
+    sumCandidates.push(path.join(rootDir, ".blindbox", "jobs", jobId, "output", "summary.txt"));
+    sumCandidates.push(path.join(rootDir, "agent-workspace", "jobs", jobId, "output", "summary.txt"));
+  }
+  const diskSummary = readFirstExistingUtf8(sumCandidates);
+  if (diskSummary.length > fullSummary.length) {
+    fullSummary = diskSummary;
   }
 
   const cleanNoise = (s) =>
@@ -1688,7 +1723,7 @@ class OrbitChatSession {
 
       const runRes = await callOrbitPipe(
         "spawn_agents",
-        { wait: true, timeout_sec: 900, agents: [agentSpec] },
+        { wait: true, timeout_sec: 900, include_output: true, agents: [agentSpec] },
         910000,
         {
           streamProgress: true,
@@ -1742,9 +1777,10 @@ class OrbitChatSession {
       if (myRunId !== this._runSeq || this._disposed) return;
       this._activeSocket = null;
 
+      const wsRoot = getWorkspaceRoot();
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const enrichedCompleted = (runRes.completed || []).map((job, idx) => {
-        const extracted = readFullJobOutput(job);
+        const extracted = readFullJobOutput(job, wsRoot);
         return {
           ...job,
           task_name: isOrches ? "Lead Orchestrator" : `Single Agent ${idx + 1}`,
@@ -1753,7 +1789,6 @@ class OrbitChatSession {
         };
       });
 
-      const wsRoot = getWorkspaceRoot();
       const changeStats = collectChangeStats(wsRoot, enrichedCompleted);
       const backupIds = [];
       const fileDiffs = [];
@@ -3773,8 +3808,85 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     flex-direction: column;
     gap: 2px;
   }
-  .popover.model-popover { min-width: 242px; }
-  .popover.effort-popover { min-width: 138px; }
+  .popover.model-popover {
+    width: 326px;
+    max-width: calc(100vw - 24px);
+    max-height: min(74vh, 520px);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    padding: 7px;
+  }
+  .popover.effort-popover { min-width: 158px; }
+  .pop-section-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 9px 3px;
+    font-size: 10.2px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .pop-section-badge {
+    font-size: 9.6px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-soft);
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .pop-effort-bar {
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    margin: 5px 2px 3px;
+    padding: 7px 8px;
+    border-radius: 9px;
+    background: rgba(var(--accent-rgb), 0.08);
+    border: 1px solid rgba(var(--accent-rgb), 0.24);
+  }
+  .pop-effort-bar.show { display: flex; }
+  .pop-effort-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.4px;
+    color: var(--text-soft);
+    font-weight: 600;
+  }
+  .pop-effort-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+  .pop-effort-pill {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 3.5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text-soft);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .pop-effort-pill:hover { color: #fff; border-color: var(--border-strong); }
+  .pop-effort-pill.active {
+    background: rgba(var(--accent-rgb), 0.28);
+    border-color: var(--accent-soft);
+    color: #fff;
+    font-weight: 600;
+  }
+  .pop-eff-chip {
+    font-size: 9.8px;
+    color: var(--text-soft);
+    background: rgba(255, 255, 255, 0.07);
+    border-radius: 5px;
+    padding: 1px 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
   .popover.show { display: flex; animation: popIn 0.12s ease-out; }
   @keyframes popIn {
     from { opacity: 0; transform: translateY(4px); }
@@ -3825,16 +3937,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     gap: 8px;
     min-width: 0;
   }
-  .pop-item-stack { display: flex; flex-direction: column; gap: 1px; }
-  .pop-item-sub { font-size: 10.6px; color: var(--muted); font-weight: 400; }
+  .pop-item-stack { display: flex; flex-direction: column; gap: 1.5px; min-width: 0; flex: 1; }
+  .pop-item-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+  .pop-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  .pop-item-sub { font-size: 10.6px; color: var(--muted); font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pop-tag {
-    font-size: 10px;
+    font-size: 9.8px;
     font-weight: 600;
     color: var(--accent-soft);
     background: rgba(var(--accent-rgb), 0.18);
     border: 1px solid rgba(var(--accent-rgb), 0.32);
     border-radius: 999px;
     padding: 1px 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .pop-check {
     width: 14px;
@@ -4309,23 +4425,24 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             </button>
             <div id="modelPop" class="popover model-popover">
               <div class="pop-hdr">
-                <span>Model</span>
-                <button id="popRefreshBtn" class="pop-refresh" title="Refresh Quota">
+                <span>Model → Effort</span>
+                <button id="popRefreshBtn" class="pop-refresh" title="Refresh Models &amp; Quota">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
                 </button>
               </div>
               <button class="pop-item selected" data-model="Orchestrator">
                 <div class="pop-item-stack">
-                  <div class="pop-item-left">
-                    <svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>
-                    <span>Orchestrator</span>
+                  <div class="pop-item-title-row">
+                    <svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.7 7.5 10 10.2M17.3 7.5 14 10.2M12 15v3"/></svg>
+                    <span class="pop-item-name">Orchestrator</span>
                     <span class="pop-tag">Multi</span>
                   </div>
-                  <span id="popOrchHint" class="pop-item-sub">Lead: 4 Neon High · Worker: 4 Hydrogen High</span>
+                  <span id="popOrchHint" class="pop-item-sub">Lead: Neon High · Worker: Helium High</span>
                 </div>
                 <svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>
               </button>
               <div id="popDynamicModels"></div>
+              <div id="popEffortStrip" class="pop-effort-bar"></div>
               <div class="more-sep"></div>
               <button class="pop-item" id="popToggleFallback">
                 <div class="pop-item-stack">
@@ -4423,16 +4540,49 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const popQuotaNote = document.getElementById("popQuotaNote");
 
   const popDynamicModels = document.getElementById("popDynamicModels");
+  const popEffortStrip = document.getElementById("popEffortStrip");
   const SPARKLE_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>';
+  const CLAUDE_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#e07a5f" stroke-width="2.1" stroke-linecap="round"><path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5 4.2 16.5"/></svg>';
+  const DEEPSEEK_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15c2.5-3 6-4.5 9.5-4.5 3 0 5.5 1.2 8.5 3.5-2 3-5.2 5-9.5 5C7 19 4.5 17.4 3 15z"/><path d="M14 10.5c.8-2.2 2.4-3.7 4.5-4.5-.2 2.1.4 3.5 1.5 4.8"/><circle cx="8.5" cy="14" r="0.9" fill="#60a5fa"/></svg>';
+  const ORCH_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.7 7.5 10 10.2M17.3 7.5 14 10.2M12 15v3"/></svg>';
+  function providerIconSvg(prov) {
+    if (prov === "claude") return CLAUDE_SVG;
+    if (prov === "deepseek") return DEEPSEEK_SVG;
+    if (prov === "orchestrator") return ORCH_SVG;
+    return SPARKLE_SVG;
+  }
   const CHECK_SVG = '<svg class="pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M20 6L9 17l-5-5"/></svg>';
   const DEFAULT_AVAILABLE_MODELS = [
-    { id: "gemini:pro", provider: "gemini", name: "Neon", display_name: "Neon", subtitle: "Deeper analysis", tier: "pro", supports_effort: true, aliases: ["4 Neon", "Neon", "Deeper analysis"] },
-    { id: "gemini:fast", provider: "gemini", name: "Helium", display_name: "Helium", subtitle: "Everyday help", tier: "fast", supports_effort: true, aliases: ["Helium", "4 Hydrogen", "Hydrogen", "Everyday help"] },
-    { id: "gemini:ultra", provider: "gemini", name: "Carbon", display_name: "Carbon", subtitle: "Code & complex", tier: "ultra", supports_effort: false, aliases: ["4 Carbon", "Carbon"] },
-    { id: "gemini:auto", provider: "gemini", name: "Auto", display_name: "Auto", subtitle: "Adapts to your needs", tier: "auto", supports_effort: false, aliases: ["Auto", "Gemini Auto", "Tự động"] },
+    { id: "gemini:pro", provider: "gemini", name: "Neon", display_name: "Neon", subtitle: "Deeper analysis", tier: "pro", supports_effort: true, efforts: ["Low", "Medium", "High"], aliases: ["4 Neon", "Neon", "Deeper analysis"] },
+    { id: "gemini:fast", provider: "gemini", name: "Helium", display_name: "Helium", subtitle: "Everyday help", tier: "fast", supports_effort: true, efforts: ["Low", "Medium", "High"], aliases: ["Helium", "4 Hydrogen", "Hydrogen", "Everyday help"] },
+    { id: "gemini:ultra", provider: "gemini", name: "Carbon", display_name: "Carbon", subtitle: "Code & complex", tier: "ultra", supports_effort: false, efforts: [], aliases: ["4 Carbon", "Carbon"] },
+    { id: "gemini:auto", provider: "gemini", name: "Auto", display_name: "Auto", subtitle: "Adapts to your needs", tier: "auto", supports_effort: false, efforts: [], aliases: ["Auto", "Gemini Auto", "Tự động"] },
   ];
   let availableModels = DEFAULT_AVAILABLE_MODELS.slice();
   let availableProviders = [{ id: "gemini", display_name: "Google Gemini" }];
+  let effortByModel = {};
+  let lastStatusRenderSig = "";
+
+  function stripEffortTagJs(raw) {
+    return String(raw || "")
+      .replace(/\\s*\\((?:minimal|low|medium|med|high|x-?high|extra\\s*high|max|extended|standard|tối\\s*thiểu|thấp|trung bình|cao|cực\\s*cao|tối\\s*đa)\\)\\s*$/i, "")
+      .replace(/\\s+(?:minimal|low|medium|med|high|x-?high|max|extended|standard|thấp|trung bình|cao)\\s*$/i, "")
+      .trim();
+  }
+
+  function normalizeEffortLabelJs(raw) {
+    const low = String(raw || "").toLowerCase().trim();
+    if (!low) return "";
+    if (low === "xhigh" || low === "x-high" || low === "extra high" || low === "cực cao") return "XHigh";
+    if (low === "minimal" || low === "tối thiểu") return "Minimal";
+    if (low === "max" || low === "tối đa") return "Max";
+    if (low === "extended" || low === "extended thinking") return "Extended";
+    if (low === "standard") return "Standard";
+    if (low === "low" || low === "thấp") return "Low";
+    if (low === "med" || low === "medium" || low === "trung bình") return "Medium";
+    if (low === "high" || low === "cao") return "High";
+    return String(raw || "").trim();
+  }
 
   function resolveSemanticTierJs(raw) {
     const low = String(raw || "").toLowerCase().trim();
@@ -4445,7 +4595,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   function resolveCatalogModel(raw) {
-    const base = String(raw || "").replace(/\\s*\\((?:low|medium|med|high|thấp|trung bình|cao)\\)\\s*$/i, "").trim();
+    const base = stripEffortTagJs(raw);
     if (!base) return null;
     const low = base.toLowerCase();
     let hit = availableModels.find((m) => String(m.name || "").toLowerCase() === low || String(m.id || "").toLowerCase() === low);
@@ -4462,14 +4612,77 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function canonicalCatalogName(raw) {
     const hit = resolveCatalogModel(raw);
-    return hit ? hit.name : String(raw || "").replace(/\\s*\\((?:low|medium|med|high|thấp|trung bình|cao)\\)\\s*$/i, "").trim();
+    return hit ? hit.name : stripEffortTagJs(raw);
+  }
+
+  function canonicalModelMemoryKeyJs(raw) {
+    const base = stripEffortTagJs(raw);
+    const tier = resolveSemanticTierJs(base);
+    if (tier === "fast") return "gemini:fast";
+    if (tier === "pro") return "gemini:pro";
+    if (tier === "ultra") return "gemini:ultra";
+    if (tier === "auto") return "gemini:auto";
+    const hit = resolveCatalogModel(base);
+    if (hit && hit.id) return String(hit.id).toLowerCase();
+    return base.toLowerCase();
+  }
+
+  function getModelEfforts(raw) {
+    const hit = resolveCatalogModel(raw);
+    if (hit) {
+      if (!hit.supports_effort) return [];
+      if (Array.isArray(hit.efforts) && hit.efforts.length > 0) return hit.efforts.slice();
+      if (hit.provider === "claude") {
+        if (String(hit.name || "").toLowerCase().includes("haiku")) return [];
+        if (String(hit.name || "").toLowerCase().includes("opus") || hit.tier === "ultra") {
+          return ["Low", "Medium", "High", "Max"];
+        }
+        return ["Low", "Medium", "High"];
+      }
+      if (hit.provider === "deepseek") return [];
+      return ["Low", "Medium", "High"];
+    }
+    const low = String(raw || "").toLowerCase();
+    if (low.includes("deepseek") || low.includes("haiku")) return [];
+    const tier = resolveSemanticTierJs(raw);
+    if (tier === "auto" || tier === "ultra") return [];
+    if (low.includes("opus")) return ["Low", "Medium", "High", "Max"];
+    if (tier === "fast" || tier === "pro" || low.includes("claude") || low.includes("sonnet")) {
+      return ["Low", "Medium", "High"];
+    }
+    return [];
   }
 
   function modelSupportsEffort(raw) {
-    const hit = resolveCatalogModel(raw);
-    if (hit) return Boolean(hit.supports_effort);
-    const tier = resolveSemanticTierJs(raw);
-    return tier === "fast" || tier === "pro";
+    return getModelEfforts(raw).length > 0;
+  }
+
+  function resolveStickyEffortForModel(modelName, explicitPreferred) {
+    const allowed = getModelEfforts(modelName);
+    if (allowed.length === 0) return "";
+    const key = canonicalModelMemoryKeyJs(modelName);
+    const saved = normalizeEffortLabelJs(explicitPreferred || effortByModel[key] || "");
+    if (saved) {
+      const hit = allowed.find((x) => String(x).toLowerCase() === saved.toLowerCase());
+      if (hit) return hit;
+    }
+    if (allowed.includes("Medium")) return "Medium";
+    if (allowed.includes("Extended")) return "Extended";
+    return allowed[0];
+  }
+
+  function rememberEffortForModel(modelName, effort) {
+    const norm = normalizeEffortLabelJs(effort);
+    const allowed = getModelEfforts(modelName);
+    const key = canonicalModelMemoryKeyJs(modelName);
+    if (!key || !norm || allowed.length === 0) return;
+    const matched = allowed.find((x) => String(x).toLowerCase() === norm.toLowerCase());
+    if (!matched) return;
+    if (effortByModel[key] !== matched) {
+      effortByModel = { ...effortByModel, [key]: matched };
+      uiPrefs = { ...uiPrefs, effortByModel };
+      vscode.postMessage({ type: "saveUiPrefs", prefs: { effortByModel } });
+    }
   }
 
   function formatProviderPrefix(prov) {
@@ -4480,6 +4693,77 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     return prov || "AI";
   }
 
+  function providerSectionTitle(prov) {
+    if (prov === "gemini") return "Google Gemini";
+    if (prov === "claude") return "Anthropic Claude";
+    if (prov === "deepseek") return "DeepSeek Chat";
+    if (prov === "chatgpt") return "OpenAI ChatGPT";
+    return prov || "Other Models";
+  }
+
+  function shortModelBadge(m) {
+    if (m.locked) return "Upgrade";
+    if (m.tier === "ultra") return "Ultra";
+    if (m.tier === "auto") return "Auto";
+    if (m.provider === "deepseek" && m.tier === "pro") return "Reasoning";
+    if (m.provider === "deepseek") return "Chat";
+    if (m.tier === "pro") return "Pro";
+    if (m.tier === "fast") return "Fast";
+    return "";
+  }
+
+  function renderEffortSelectors() {
+    const activeTarget = agentMode === "orchestrator" ? orchModel : selectedModel;
+    const allowed = agentMode === "orchestrator" || sessionMode === "task" ? [] : getModelEfforts(activeTarget);
+    if (popEffortStrip) {
+      popEffortStrip.innerHTML = "";
+      if (allowed.length > 0) {
+        popEffortStrip.classList.add("show");
+        const hdr = document.createElement("div");
+        hdr.className = "pop-effort-hdr";
+        hdr.innerHTML =
+          '<span>Thinking Effort · ' + escHtml(canonicalCatalogName(activeTarget)) + "</span>" +
+          '<span class="pop-section-badge">' + escHtml(allowed.length + " levels") + "</span>";
+        const pills = document.createElement("div");
+        pills.className = "pop-effort-pills";
+        allowed.forEach((lvl) => {
+          const p = document.createElement("button");
+          p.type = "button";
+          p.className = "pop-effort-pill" + (selectedEffort.toLowerCase() === lvl.toLowerCase() ? " active" : "");
+          p.textContent = lvl;
+          p.onclick = (e) => {
+            e.stopPropagation();
+            selectedEffort = lvl;
+            rememberEffortForModel(selectedModel, lvl);
+            pushModelConfig();
+          };
+          pills.appendChild(p);
+        });
+        popEffortStrip.appendChild(hdr);
+        popEffortStrip.appendChild(pills);
+      } else {
+        popEffortStrip.classList.remove("show");
+      }
+    }
+    if (effortPop) {
+      effortPop.innerHTML = "";
+      allowed.forEach((lvl) => {
+        const b = document.createElement("button");
+        b.className = "pop-item" + (selectedEffort.toLowerCase() === lvl.toLowerCase() ? " selected" : "");
+        b.setAttribute("data-effort", lvl);
+        b.innerHTML = "<span>" + escHtml(lvl) + "</span>" + CHECK_SVG;
+        b.onclick = (e) => {
+          e.stopPropagation();
+          selectedEffort = lvl;
+          rememberEffortForModel(selectedModel, lvl);
+          pushModelConfig();
+          closeAllPopovers();
+        };
+        effortPop.appendChild(b);
+      });
+    }
+  }
+
   function renderDynamicModels(caps) {
     if (caps && Array.isArray(caps.available_models) && caps.available_models.length > 0) {
       availableModels = caps.available_models;
@@ -4487,31 +4771,67 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (caps && Array.isArray(caps.providers) && caps.providers.length > 0) {
       availableProviders = caps.providers;
     }
-    const multiProv = availableProviders.length > 1;
+    const provInfoMap = new Map();
+    availableProviders.forEach((p) => { if (p && p.id) provInfoMap.set(p.id, p); });
     const filtered = availableModels.filter((m) => !(sessionMode === "task" && m.provider === "gemini" && m.tier === "ultra"));
 
     if (popDynamicModels) {
       popDynamicModels.innerHTML = "";
+      const provOrder = ["gemini", "claude", "deepseek", "chatgpt"];
+      const grouped = new Map();
       filtered.forEach((m) => {
-        const btn = document.createElement("button");
-        btn.className = "pop-item";
-        btn.setAttribute("data-model", m.name);
-        const provLabel = formatProviderPrefix(m.provider);
-        const titleTxt = multiProv || m.provider === "gemini" ? provLabel + " " + (m.display_name || m.name) : (m.display_name || m.name);
-        let tagHtml = "";
-        if (m.locked) tagHtml = '<span class="pop-tag">Upgrade</span>';
-        else if (m.tier === "ultra") tagHtml = '<span class="pop-tag">Ultra</span>';
-        else if (m.tier === "auto") tagHtml = '<span class="pop-tag">Fallback</span>';
-        else if (m.subtitle) tagHtml = '<span class="pop-tag">' + escHtml(m.subtitle) + "</span>";
-        btn.innerHTML = '<div class="pop-item-left">' + SPARKLE_SVG + "<span>" + escHtml(titleTxt) + "</span>" + tagHtml + "</div>" + CHECK_SVG;
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          agentMode = "single";
-          selectedModel = m.name;
-          pushModelConfig();
-          closeAllPopovers();
-        };
-        popDynamicModels.appendChild(btn);
+        const pid = m.provider || "gemini";
+        if (!grouped.has(pid)) grouped.set(pid, []);
+        grouped.get(pid).push(m);
+      });
+      const orderedProvs = Array.from(grouped.keys()).sort((a, b) => {
+        const ia = provOrder.indexOf(a);
+        const ib = provOrder.indexOf(b);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+      });
+      orderedProvs.forEach((pid) => {
+        const groupModels = grouped.get(pid) || [];
+        const info = provInfoMap.get(pid);
+        const sec = document.createElement("div");
+        sec.className = "pop-section-hdr";
+        const badgeText = info && info.enabled_slots > 0
+          ? info.online_slots + "/" + info.enabled_slots + " acc"
+          : (groupModels.some((x) => x.selected) ? "Live tab" : "Ready");
+        sec.innerHTML = "<span>" + escHtml(providerSectionTitle(pid)) + '</span><span class="pop-section-badge">' + escHtml(badgeText) + "</span>";
+        popDynamicModels.appendChild(sec);
+
+        groupModels.forEach((m) => {
+          const btn = document.createElement("button");
+          btn.className = "pop-item";
+          btn.setAttribute("data-model", m.name);
+          const titleTxt = m.display_name || m.name;
+          const badge = shortModelBadge(m);
+          const tagHtml = badge ? '<span class="pop-tag">' + escHtml(badge) + "</span>" : "";
+          const mEfforts = getModelEfforts(m.name);
+          const rememberedEff = mEfforts.length > 0 ? resolveStickyEffortForModel(m.name) : "";
+          const effChip = rememberedEff ? '<span class="pop-eff-chip">' + escHtml(rememberedEff === "Medium" ? "Med" : rememberedEff) + "</span>" : "";
+          const subText = m.subtitle || (mEfforts.length > 0 ? mEfforts.join(" · ") : (pid === "deepseek" ? "No thinking level selector" : ""));
+          const subHtml = subText ? '<span class="pop-item-sub">' + escHtml(subText) + "</span>" : "";
+          btn.innerHTML =
+            '<div class="pop-item-stack">' +
+            '<div class="pop-item-title-row">' + providerIconSvg(pid) + '<span class="pop-item-name">' + escHtml(titleTxt) + "</span>" + tagHtml + effChip + "</div>" +
+            subHtml +
+            "</div>" +
+            CHECK_SVG;
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            agentMode = "single";
+            selectedModel = m.name;
+            const restored = resolveStickyEffortForModel(m.name);
+            if (restored) {
+              selectedEffort = restored;
+              rememberEffortForModel(m.name, restored);
+            }
+            pushModelConfig();
+            closeAllPopovers();
+          };
+          popDynamicModels.appendChild(btn);
+        });
       });
     }
 
@@ -4521,12 +4841,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         ? filtered.slice().sort((a, b) => (a.tier === "fast" ? -1 : b.tier === "fast" ? 1 : 0))
         : filtered;
       const resolvedCur = canonicalCatalogName(currentVal);
+      const sig = list.map((m) => m.name + ":" + (m.display_name || "")).join("|") + "::" + resolvedCur;
+      if (selEl.getAttribute("data-render-sig") === sig) return;
+      selEl.setAttribute("data-render-sig", sig);
       selEl.innerHTML = "";
       let foundCur = false;
       list.forEach((m) => {
         const opt = document.createElement("option");
         opt.value = m.name;
-        const prefix = multiProv ? "[" + formatProviderPrefix(m.provider) + "] " : "";
+        const prefix = availableProviders.length > 1 ? "[" + formatProviderPrefix(m.provider) + "] " : "";
         opt.textContent = prefix + (m.display_name || m.name) + (m.subtitle && m.tier === "auto" ? " (Fallback)" : "");
         if (m.name.toLowerCase() === resolvedCur.toLowerCase()) {
           opt.selected = true;
@@ -4544,6 +4867,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     };
     rebuildSelect(cfgOrchModel, orchModel, false);
     rebuildSelect(cfgWorkerModel, workerModel, true);
+    renderEffortSelectors();
   }
 
   let agentMode = "orchestrator"; // "orchestrator" | "single"
@@ -4894,21 +5218,27 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
     renderDynamicModels(lastCaps);
     const activePickerValue = agentMode === "orchestrator" ? "Orchestrator" : canonicalCatalogName(selectedModel);
+    const activeProv = agentMode === "orchestrator" ? "orchestrator" : (resolveCatalogModel(selectedModel)?.provider || "gemini");
     modelLabel.textContent = activePickerValue;
+    if (modelBtn) {
+      const iconHost = modelBtn.querySelector(".sparkle-svg");
+      if (iconHost) iconHost.outerHTML = providerIconSvg(activeProv);
+    }
     modelPop.querySelectorAll("[data-model]").forEach((el) => {
       const dm = el.getAttribute("data-model") || "";
       el.classList.toggle("selected", dm === activePickerValue || (agentMode !== "orchestrator" && dm.toLowerCase() === activePickerValue.toLowerCase()));
     });
 
-    const hideEffort =
-      agentMode === "orchestrator" ||
-      sessionMode === "task" ||
-      !modelSupportsEffort(selectedModel);
-    effortAnchor.style.display = hideEffort ? "none" : "inline-flex";
-    effortLabel.textContent = selectedEffort === "Medium" ? "Med" : selectedEffort;
-    effortPop.querySelectorAll("[data-effort]").forEach((el) => {
-      el.classList.toggle("selected", el.getAttribute("data-effort") === selectedEffort);
-    });
+    const allowedEfforts =
+      agentMode === "orchestrator" || sessionMode === "task"
+        ? []
+        : getModelEfforts(selectedModel);
+    if (allowedEfforts.length > 0) {
+      selectedEffort = resolveStickyEffortForModel(selectedModel, selectedEffort);
+    }
+    effortAnchor.style.display = allowedEfforts.length === 0 ? "none" : "inline-flex";
+    effortLabel.textContent = selectedEffort === "Medium" ? "Med" : (selectedEffort || "Med");
+    renderEffortSelectors();
   }
 
   function pushModelConfig() {
@@ -4920,7 +5250,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       type: "setModelDirect",
       gemini_mode: sessionMode,
       selected_model: agentMode === "orchestrator" ? orchModel : selectedModel,
-      thinking_level: agentMode === "orchestrator" ? orchEffort : selectedEffort,
+      thinking_level: agentMode === "orchestrator"
+        ? orchEffort
+        : (getModelEfforts(selectedModel).length > 0 ? selectedEffort : ""),
     };
     vscode.postMessage(payload);
   }
@@ -5906,8 +6238,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
   let livePlanEl = null;
   let liveStreamEl = null;
+  let liveStreamDoneEl = null;
+  let liveStreamTailEl = null;
   let streamTargetText = "";
   let streamShownLen = 0;
+  let streamLastRenderedLen = -1;
+  let streamDoneOffset = 0;
   let streamThinkingChars = 0;
   let streamRafId = null;
   let streamLastPaintAt = 0;
@@ -5920,8 +6256,33 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
     streamTargetText = "";
     streamShownLen = 0;
+    streamLastRenderedLen = -1;
+    streamDoneOffset = 0;
     streamThinkingChars = 0;
+    liveStreamDoneEl = null;
+    liveStreamTailEl = null;
     subworkerCharMap = {};
+  }
+
+  function findSafeBlockSplit(text) {
+    // Freeze everything before the last \\n\\n OUTSIDE any fenced code block so streaming
+    // only re-parses the trailing active paragraph instead of O(N) full Markdown every frame!
+    let inFence = false;
+    let lastSafe = 0;
+    let i = 0;
+    while (i < text.length) {
+      const nl = text.indexOf("\\n", i);
+      const lineEnd = nl === -1 ? text.length : nl;
+      const line = text.slice(i, lineEnd);
+      if (line.trimStart().startsWith("\\x60\\x60\\x60")) {
+        inFence = !inFence;
+      } else if (!inFence && line === "" && i > 0) {
+        lastSafe = i + 1;
+      }
+      if (nl === -1) break;
+      i = nl + 1;
+    }
+    return lastSafe;
   }
 
   let liveStartedAt = 0;
@@ -6041,7 +6402,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     liveAccBodyEl = null;
     liveAccHdrLabelEl = null;
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
-    if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; }
+    if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; liveStreamDoneEl = null; liveStreamTailEl = null; }
     if (livePlanEl) {
       if (finalizePlan) {
         // Keep the completed Task Plan checklist visible above the final answer (like Antigravity!)
@@ -6084,7 +6445,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (!liveStreamEl) return;
     if (streamTargetText.length > 0) {
       const mode = uiPrefs.streamMode || "turbo";
-      const minIntervalMs = streamTargetText.length > 3500 ? 28 : (mode === "smooth" ? 16 : 7);
+      const minIntervalMs = streamTargetText.length > 2200 ? 45 : (mode === "smooth" ? 28 : 24);
       const dt = streamLastPaintAt > 0 ? (ts - streamLastPaintAt) : minIntervalMs;
       if (dt >= minIntervalMs || streamShownLen === 0) {
         streamLastPaintAt = ts;
@@ -6094,37 +6455,56 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         } else if (remaining > 0) {
           let step;
           if (mode === "smooth") {
-            // Smooth 60fps typewriter pacing
             if (remaining <= 45) {
-              step = Math.max(1, Math.min(3, Math.ceil(remaining * 0.14)));
+              step = Math.max(1, Math.min(4, Math.ceil(remaining * 0.16)));
             } else if (remaining <= 320) {
-              step = Math.max(3, Math.min(10, Math.ceil(remaining * 0.06)));
+              step = Math.max(4, Math.min(14, Math.ceil(remaining * 0.08)));
             } else {
-              step = Math.max(10, Math.min(28, Math.ceil(remaining * 0.09)));
+              step = Math.max(14, Math.min(42, Math.ceil(remaining * 0.12)));
             }
           } else {
-            // v1.4.0 Turbo 120fps+ delta-time normalized streamer (higher chars/frame, ultra-fluid on 120Hz/144Hz/240Hz)
-            const dtScale = Math.max(0.5, Math.min(2.5, dt / 8.33));
+            const dtScale = Math.max(0.8, Math.min(3.5, dt / 16.6));
             if (remaining <= 120) {
-              step = Math.max(8, Math.min(24, Math.ceil(remaining * 0.25 * dtScale)));
+              step = Math.max(10, Math.min(28, Math.ceil(remaining * 0.28 * dtScale)));
             } else if (remaining <= 650) {
-              step = Math.max(24, Math.min(72, Math.ceil(remaining * 0.16 * dtScale)));
+              step = Math.max(28, Math.min(84, Math.ceil(remaining * 0.18 * dtScale)));
             } else {
-              step = Math.max(64, Math.min(180, Math.ceil(remaining * 0.20 * dtScale)));
+              step = Math.max(72, Math.min(220, Math.ceil(remaining * 0.22 * dtScale)));
             }
           }
           streamShownLen = advanceWordAligned(streamTargetText, streamShownLen, step);
         }
-        const slice = streamTargetText.slice(0, streamShownLen);
-        liveStreamEl.innerHTML =
-          '<div class="md-body">' + renderMarkdown(slice) + '<span class="stream-cursor"></span></div>';
-        scrollBottom(false);
+        if (streamShownLen !== streamLastRenderedLen) {
+          streamLastRenderedLen = streamShownLen;
+          if (!liveStreamDoneEl || !liveStreamTailEl) {
+            liveStreamEl.innerHTML = '<div class="md-body"><div class="live-done"></div><div class="live-tail"></div></div>';
+            liveStreamDoneEl = liveStreamEl.querySelector(".live-done");
+            liveStreamTailEl = liveStreamEl.querySelector(".live-tail");
+            streamDoneOffset = 0;
+          }
+          const slice = streamTargetText.slice(0, streamShownLen);
+          const safeSplit = findSafeBlockSplit(slice);
+          if (safeSplit < streamDoneOffset) {
+            streamDoneOffset = 0;
+            liveStreamDoneEl.innerHTML = "";
+          }
+          if (safeSplit > streamDoneOffset && safeSplit > 0) {
+            liveStreamDoneEl.innerHTML = renderMarkdown(slice.slice(0, safeSplit));
+            streamDoneOffset = safeSplit;
+          }
+          const tailSlice = slice.slice(streamDoneOffset);
+          liveStreamTailEl.innerHTML = renderMarkdown(tailSlice) + '<span class="stream-cursor"></span>';
+          scrollBottom(false);
+        }
       }
       if (streamShownLen < streamTargetText.length) {
         streamRafId = requestAnimationFrame(paintLiveStreamFrame);
       }
     } else if (streamThinkingChars > 0) {
       liveStreamEl.innerHTML = "";
+      liveStreamDoneEl = null;
+      liveStreamTailEl = null;
+      streamDoneOffset = 0;
     }
   }
 
@@ -6942,73 +7322,117 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const msg = event.data;
     if (msg.type === "status") {
       if (typeof msg.title === "string") convTitleEl.textContent = msg.title;
+      const statusSig = JSON.stringify({
+        online: Boolean(msg.online),
+        v: msg.caps?.app_version || "",
+        sel: msg.caps?.selected_model || "",
+        am: msg.caps?.active_model || "",
+        om: msg.caps?.orchestrator_model || "",
+        oe: msg.caps?.orchestrator_effort || "",
+        wm: msg.caps?.worker_model || "",
+        we: msg.caps?.worker_effort || "",
+        gm: msg.caps?.gemini_mode || "",
+        me: msg.caps?.model_efforts || null,
+        mods: msg.caps?.available_models || null,
+        provs: msg.caps?.providers || null,
+        qbm: msg.caps?.quota_by_model || null,
+        amq: msg.caps?.active_model_quota || null,
+        tot: msg.caps?.total_slots || 0,
+        man: msg.caps?.manual_slot_models || false,
+        sm: msg.caps?.slot_models || null,
+        bg: (msg.caps?.bg_processes || []).length,
+        sqr: msg.caps?.smart_quota_routing,
+        ser: msg.caps?.smart_effort_routing,
+        qar: msg.caps?.quota_auto_reset_tracker,
+        ave: msg.caps?.auto_verify_edits,
+        zd: msg.caps?.zero_dom_mode,
+        scg: msg.caps?.safe_cmd_gate,
+      });
       if (msg.online && msg.caps) {
         lastCaps = msg.caps;
         dotEl.classList.add("on");
-        renderDynamicModels(msg.caps);
-        if (Date.now() >= modelSyncLockUntil) {
-          if (msg.caps.gemini_mode === "task" || msg.caps.gemini_mode === "chat") {
-            sessionMode = msg.caps.gemini_mode;
+        if (statusSig !== lastStatusRenderSig) {
+          lastStatusRenderSig = statusSig;
+          if (msg.caps.model_efforts && typeof msg.caps.model_efforts === "object" && Date.now() >= modelSyncLockUntil) {
+            const mergedEff = { ...msg.caps.model_efforts, ...effortByModel };
+            for (const [k, v] of Object.entries(msg.caps.model_efforts)) {
+              if (!effortByModel[k] && v) mergedEff[k] = v;
+            }
+            effortByModel = mergedEff;
           }
-          if (msg.caps.orchestrator_model) orchModel = canonicalCatalogName(msg.caps.orchestrator_model) || msg.caps.orchestrator_model;
-          if (msg.caps.orchestrator_effort) orchEffort = msg.caps.orchestrator_effort;
-          if (msg.caps.worker_model) workerModel = canonicalCatalogName(msg.caps.worker_model) || msg.caps.worker_model;
-          if (msg.caps.worker_effort) workerEffort = msg.caps.worker_effort;
-          if (typeof msg.caps.manual_slot_models === "boolean") {
-            manualSlotModels = msg.caps.manual_slot_models;
-          }
-          if (msg.caps.slot_models && typeof msg.caps.slot_models === "object") {
-            slotModelOverrides = { ...msg.caps.slot_models };
-          }
-          const rawModel = String(
-            agentMode === "orchestrator" && msg.caps.orchestrator_model
-              ? msg.caps.orchestrator_model + (msg.caps.orchestrator_effort ? " (" + msg.caps.orchestrator_effort + ")" : "")
-              : (msg.caps.selected_model || msg.caps.active_model || "")
-          );
-          const resolvedSel = canonicalCatalogName(rawModel);
-          if (resolvedSel) selectedModel = resolvedSel;
-          if (/\\(low\\)/i.test(rawModel)) selectedEffort = "Low";
-          else if (/\\(medium\\)/i.test(rawModel)) selectedEffort = "Medium";
-          else if (/\\(high\\)/i.test(rawModel)) selectedEffort = "High";
-          if (typeof msg.caps.smart_quota_routing === "boolean") {
-            syncSmartQuotaUi(msg.caps.smart_quota_routing);
-          }
-          if (typeof msg.caps.smart_effort_routing === "boolean") {
-            smartEffortEnabled = msg.caps.smart_effort_routing;
-          }
-          if (typeof msg.caps.quota_auto_reset_tracker === "boolean") {
-            quotaAutoResetEnabled = msg.caps.quota_auto_reset_tracker;
-          }
-          if (typeof msg.caps.auto_verify_edits === "boolean") {
-            autoVerifyEnabled = msg.caps.auto_verify_edits;
-          }
-          if (typeof msg.caps.zero_dom_mode === "boolean") {
-            zeroDomEnabled = msg.caps.zero_dom_mode;
-          }
-          if (typeof msg.caps.safe_cmd_gate === "boolean") {
-            safeCmdGateEnabled = msg.caps.safe_cmd_gate;
-          }
-          if (bgPill) {
-            const runningBg = (msg.caps.bg_processes || []).filter((p) => p && p.running);
-            if (runningBg.length > 0) {
-              bgPill.textContent = "⚙ " + runningBg.length + " bg ×";
-              bgPill.classList.add("show");
+          renderDynamicModels(msg.caps);
+          if (Date.now() >= modelSyncLockUntil) {
+            if (msg.caps.gemini_mode === "task" || msg.caps.gemini_mode === "chat") {
+              sessionMode = msg.caps.gemini_mode;
+            }
+            if (msg.caps.orchestrator_model) orchModel = canonicalCatalogName(msg.caps.orchestrator_model) || msg.caps.orchestrator_model;
+            if (msg.caps.orchestrator_effort) orchEffort = msg.caps.orchestrator_effort;
+            if (msg.caps.worker_model) workerModel = canonicalCatalogName(msg.caps.worker_model) || msg.caps.worker_model;
+            if (msg.caps.worker_effort) workerEffort = msg.caps.worker_effort;
+            if (typeof msg.caps.manual_slot_models === "boolean") {
+              manualSlotModels = msg.caps.manual_slot_models;
+            }
+            if (msg.caps.slot_models && typeof msg.caps.slot_models === "object") {
+              slotModelOverrides = { ...msg.caps.slot_models };
+            }
+            const rawModel = String(
+              agentMode === "orchestrator" && msg.caps.orchestrator_model
+                ? msg.caps.orchestrator_model + (msg.caps.orchestrator_effort ? " (" + msg.caps.orchestrator_effort + ")" : "")
+                : (msg.caps.selected_model || msg.caps.active_model || "")
+            );
+            const resolvedSel = canonicalCatalogName(rawModel);
+            if (resolvedSel) selectedModel = resolvedSel;
+            const parsedFromRaw = normalizeEffortLabelJs((rawModel.match(/\\(([^)]+)\\)\\s*$/) || [])[1] || "");
+            if (parsedFromRaw && getModelEfforts(selectedModel).some((x) => x.toLowerCase() === parsedFromRaw.toLowerCase())) {
+              selectedEffort = parsedFromRaw;
+              rememberEffortForModel(selectedModel, parsedFromRaw);
             } else {
-              bgPill.classList.remove("show");
+              const restored = resolveStickyEffortForModel(selectedModel);
+              if (restored) selectedEffort = restored;
+            }
+            if (typeof msg.caps.smart_quota_routing === "boolean") {
+              syncSmartQuotaUi(msg.caps.smart_quota_routing);
+            }
+            if (typeof msg.caps.smart_effort_routing === "boolean") {
+              smartEffortEnabled = msg.caps.smart_effort_routing;
+            }
+            if (typeof msg.caps.quota_auto_reset_tracker === "boolean") {
+              quotaAutoResetEnabled = msg.caps.quota_auto_reset_tracker;
+            }
+            if (typeof msg.caps.auto_verify_edits === "boolean") {
+              autoVerifyEnabled = msg.caps.auto_verify_edits;
+            }
+            if (typeof msg.caps.zero_dom_mode === "boolean") {
+              zeroDomEnabled = msg.caps.zero_dom_mode;
+            }
+            if (typeof msg.caps.safe_cmd_gate === "boolean") {
+              safeCmdGateEnabled = msg.caps.safe_cmd_gate;
+            }
+            if (bgPill) {
+              const runningBg = (msg.caps.bg_processes || []).filter((p) => p && p.running);
+              if (runningBg.length > 0) {
+                bgPill.textContent = "⚙ " + runningBg.length + " bg ×";
+                bgPill.classList.add("show");
+              } else {
+                bgPill.classList.remove("show");
+              }
             }
           }
+          syncControlLabels();
+          syncOrchSummaryBadges();
+          if (msg.caps.app_version) {
+            verTag.textContent = "v" + msg.caps.app_version + "${winBadge}";
+            menuVerNote.textContent = "OrbitAgents v" + msg.caps.app_version;
+          }
+          renderModelQuota(msg.caps);
         }
-        syncControlLabels();
-        syncOrchSummaryBadges();
-        if (msg.caps.app_version) {
-          verTag.textContent = "v" + msg.caps.app_version + "${winBadge}";
-          menuVerNote.textContent = "OrbitAgents v" + msg.caps.app_version;
-        }
-        renderModelQuota(msg.caps);
       } else {
         lastCaps = null;
         dotEl.classList.remove("on");
-        renderModelQuota(null);
+        if (lastStatusRenderSig !== "offline") {
+          lastStatusRenderSig = "offline";
+          renderModelQuota(null);
+        }
       }
       if (Array.isArray(msg.customCommands)) {
         customSlashCommands = msg.customCommands;
@@ -7066,6 +7490,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         });
       }
     } else if (msg.type === "uiPrefs") {
+      if (msg.prefs && msg.prefs.effortByModel && typeof msg.prefs.effortByModel === "object") {
+        effortByModel = { ...effortByModel, ...msg.prefs.effortByModel };
+        const sticky = resolveStickyEffortForModel(selectedModel);
+        if (sticky && agentMode !== "orchestrator") {
+          selectedEffort = sticky;
+        }
+        syncControlLabels();
+      }
       applyUiPrefs(msg.prefs || {});
     } else if (msg.type === "singleFileReverted") {
       if (msg.ok && msg.path) {

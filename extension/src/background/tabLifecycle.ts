@@ -57,8 +57,34 @@ function expectedOriginOf(targetUrl: string): string | undefined {
   }
 }
 
+function withOrbitWorkerHash(url: string): string {
+  const clean = url.trim();
+  if (!clean || clean.startsWith("about:") || clean.startsWith("chrome:") || clean.includes("orbit_worker=1")) {
+    return clean;
+  }
+  const idx = clean.indexOf("#");
+  if (idx >= 0) {
+    const base = clean.slice(0, idx);
+    const hash = clean.slice(idx + 1);
+    return hash ? `${base}#${hash}&orbit_worker=1` : `${base}#orbit_worker=1`;
+  }
+  return `${clean}#orbit_worker=1`;
+}
+
+function resolveProviderTargetUrl(selectedModel: string | null | undefined, fallbackUrl: string): string {
+  const low = (selectedModel ?? "").trim().toLowerCase();
+  if (/\b(claude|sonnet|opus|haiku)\b/.test(low)) {
+    return "https://claude.ai/new";
+  }
+  if (/\b(deepseek|r1|v3|deepthink)\b/.test(low)) {
+    return "https://chat.deepseek.com/";
+  }
+  return fallbackUrl;
+}
+
 export class TabLifecycleController {
   private workerTabId: number | null = null;
+  private workerWindowId: number | null = null;
   private anchorTabId: number | null = null;
   private zeroDomMode = true;
   private readonly zeroDom: ZeroDomClient;
@@ -114,7 +140,6 @@ export class TabLifecycleController {
   public adoptOpenTab(tabId: number): void {
     if (this.workerTabId === null) {
       this.workerTabId = tabId;
-      void this.closeDuplicateWorkerTabs(tabId, "https://gemini.google.com");
       void this.ensureMainWorldNetTap(tabId);
       if (this.client.getState() === "HIBERNATED" || this.client.getState() === "OFFLINE") {
         this.client.setState("IDLE", null);
@@ -215,13 +240,16 @@ export class TabLifecycleController {
 
   private async closeDuplicateWorkerTabs(keepTabId: number, targetOrigin?: string): Promise<void> {
     if (!this.tabs.query || !this.tabs.remove) return;
+    // CRITICAL SAFETY RULE: NEVER touch or close tabs in the user's normal Chrome windows!
+    // Only clean up extra tabs inside OrbitAgents' own dedicated workerWindowId.
+    if (this.workerWindowId === null) return;
     try {
       const allTabs = await this.tabs.query({});
       for (const t of allTabs) {
         if (typeof t.id !== "number" || t.id === keepTabId) continue;
+        if (t.windowId !== this.workerWindowId) continue;
         const u = (t.url || t.pendingUrl || "").toLowerCase();
-        // Never close user's /usage monitor tab or Claude/DeepSeek setup tabs!
-        if (u.includes("/usage") || u.includes("claude.ai") || u.includes("deepseek.com")) {
+        if (u.includes("/usage") || u.includes("claude.ai") || u.includes("deepseek.com") || u.includes("setup-guide")) {
           continue;
         }
         const isDuplicate =
@@ -249,65 +277,59 @@ export class TabLifecycleController {
       this.client.setState("WAKING");
     }
 
+    const workerUrl = withOrbitWorkerHash(targetUrl);
     try {
-      const origin = expectedOriginOf(targetUrl);
+      const origin = expectedOriginOf(workerUrl);
       if (this.workerTabId !== null) {
         try {
-          await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
+          await this.tabs.update(this.workerTabId, { url: workerUrl, active: true });
         } catch {
           this.workerTabId = null;
-        }
-      }
-
-      if (this.workerTabId === null && this.tabs.query) {
-        try {
-          // Query ALL tabs (including pendingUrl & blank/newtab) so we NEVER open a duplicate tab!
-          const allTabs = await this.tabs.query({});
-          const exact = allTabs.find((t) => {
-            const u = t.url || t.pendingUrl || "";
-            return (
-              typeof t.id === "number" &&
-              origin &&
-              u.startsWith(origin) &&
-              !u.includes("/usage")
-            );
-          });
-          const reusable =
-            exact ??
-            allTabs.find((t) => {
-              const u = (t.url || t.pendingUrl || "").toLowerCase();
-              return (
-                typeof t.id === "number" &&
-                (u === "about:blank" || u.startsWith("chrome://newtab") || u === "")
-              );
-            });
-          if (reusable && typeof reusable.id === "number") {
-            this.workerTabId = reusable.id;
-            const curU = reusable.url || reusable.pendingUrl || "";
-            if (!origin || !curU.startsWith(origin)) {
-              await this.tabs.update(this.workerTabId, { url: targetUrl, active: true });
-            }
-          }
-        } catch {
-          // fallback below
+          this.workerWindowId = null;
         }
       }
 
       if (this.workerTabId === null) {
-        try {
-          const created = await this.tabs.create({ url: targetUrl, active: true });
-          this.workerTabId = created.id ?? null;
-        } catch (tabErr) {
-          if (this.windows) {
-            const win = await this.windows.create({
-              url: targetUrl,
-              focused: false,
-              width: 1280,
-              height: 720,
-            });
-            this.workerTabId = win?.tabs?.[0]?.id ?? null;
-          } else {
-            throw tabErr;
+        // Isolate background automation in its own Chrome window whenever `windows.create` is available
+        // so Setup windows & user's personal Gemini/Claude/DeepSeek Chrome windows are NEVER touched!
+        if (this.windows) {
+          const win = await this.windows.create({
+            url: workerUrl,
+            focused: false,
+            width: 1280,
+            height: 720,
+          });
+          this.workerWindowId = typeof win?.id === "number" ? win.id : null;
+          this.workerTabId = win?.tabs?.[0]?.id ?? null;
+        } else {
+          if (this.tabs.query) {
+            try {
+              const allTabs = await this.tabs.query({});
+              const reusable =
+                allTabs.find((t) => {
+                  const u = t.url || t.pendingUrl || "";
+                  return typeof t.id === "number" && origin && u.startsWith(origin) && !u.includes("/usage");
+                }) ??
+                allTabs.find((t) => {
+                  const u = (t.url || t.pendingUrl || "").toLowerCase();
+                  return typeof t.id === "number" && (u === "about:blank" || u.startsWith("chrome://newtab") || u === "");
+                });
+              if (reusable && typeof reusable.id === "number") {
+                this.workerTabId = reusable.id;
+                this.workerWindowId = typeof reusable.windowId === "number" ? reusable.windowId : null;
+                const curU = reusable.url || reusable.pendingUrl || "";
+                if (!origin || !curU.startsWith(origin)) {
+                  await this.tabs.update(this.workerTabId, { url: workerUrl, active: true });
+                }
+              }
+            } catch {
+              // fall through to tabs.create
+            }
+          }
+          if (this.workerTabId === null) {
+            const created = await this.tabs.create({ url: workerUrl, active: true });
+            this.workerTabId = created.id ?? null;
+            this.workerWindowId = typeof created.windowId === "number" ? created.windowId : null;
           }
         }
       }
@@ -317,7 +339,9 @@ export class TabLifecycleController {
         await this.waitForTabComplete(this.workerTabId, origin, 180_000, preserveBusyJobId);
 
         const loaded = await this.tabs.get(this.workerTabId);
-        // Clean up any anchor blank tab & bring conversation window to normal visible state
+        if (typeof loaded.windowId === "number") {
+          this.workerWindowId = loaded.windowId;
+        }
         if (this.anchorTabId !== null && this.anchorTabId !== this.workerTabId && this.tabs.remove) {
           const aid = this.anchorTabId;
           this.anchorTabId = null;
@@ -328,12 +352,11 @@ export class TabLifecycleController {
           }
         }
         try {
-          // Activate the worker tab silently WITHOUT calling windows.update({ state: "normal" }),
-          // because windows.update forces hidden/transparent Chrome worker windows back into view!
           await this.tabs.update(this.workerTabId, { active: true });
         } catch {
           // ignore non-critical tab activation error
         }
+        void this.tabs.sendMessage(this.workerTabId, { type: "MARK_WORKER_WINDOW" }).catch(() => {});
 
         if ((loaded.url ?? "").includes("accounts.google.com")) {
           const slotId = this.client.getSlotId();
@@ -574,39 +597,29 @@ export class TabLifecycleController {
   }
 
   public async closeSetupWindow(): Promise<void> {
+    // Strictly close ONLY OrbitAgents' own dedicated worker window/tab;
+    // NEVER scan global Chrome tabs or close the user's personal / Setup Chrome windows!
+    const wid = this.workerWindowId;
     const tid = this.workerTabId;
-    // Clear tracked IDs BEFORE closing so chrome.tabs.onRemoved never fires a false DOM_ERROR alert!
     this.workerTabId = null;
+    this.workerWindowId = null;
     this.anchorTabId = null;
     this.client.setState("HIBERNATED", null);
-    if (tid !== null) {
+    if (wid !== null && this.windows?.remove) {
       try {
-        const tab = await this.tabs.get(tid);
-        if (typeof tab.windowId === "number" && this.windows?.remove) {
-          await this.windows.remove(tab.windowId);
-          return;
-        }
+        await this.windows.remove(wid);
+        return;
       } catch {
-        // fall through to tab removal
+        // fall through
       }
+    }
+    if (tid !== null) {
       if (this.tabs.remove) {
         try {
           await this.tabs.remove(tid);
         } catch {
           // ignore
         }
-      }
-      return;
-    }
-    if (this.tabs.query && this.windows?.remove) {
-      try {
-        const tabs = await this.tabs.query({ url: "*://gemini.google.com/*" });
-        const wid = tabs[0]?.windowId;
-        if (typeof wid === "number") {
-          await this.windows.remove(wid);
-        }
-      } catch {
-        // ignore
       }
     }
   }
@@ -617,10 +630,13 @@ export class TabLifecycleController {
     // Fresh job dispatch always starts a clean Zero-DOM conversation (follow-up turns use sendFollowupPrompt)
     this.zeroDom.clearConversation();
 
-    // Zero-DOM Fast Lane: execute directly via authenticated Chrome fetch() with ~0 MB Renderer RAM!
-    // Automatically skips to hidden Native Tab whenever binary/media upload (PDF/images/video) is needed,
-    // Task mode is selected, or model header isn't learned yet — and ALWAYS falls back to Native Tab on any error!
+    const effectiveTargetUrl = resolveProviderTargetUrl(cmd.selected_model, cmd.target_url);
+    const isGeminiProvider = !effectiveTargetUrl.includes("claude.ai") && !effectiveTargetUrl.includes("deepseek.com");
+
+    // Zero-DOM Fast Lane: execute Gemini text turns via authenticated Chrome fetch() (~0 MB Renderer RAM).
+    // Automatically skips to isolated Worker Tab for binary/media upload, Task mode, or Claude/DeepSeek DOM providers!
     const useZeroDom =
+      isGeminiProvider &&
       (cmd.zero_dom_mode ?? this.zeroDomMode) &&
       cmd.gemini_mode !== "task" &&
       !hasBinaryMediaPayloads(cmd.context_payloads);
@@ -696,30 +712,33 @@ export class TabLifecycleController {
       this.client.sendLoadingStatus(cmd.job_id, "Loading Gemini tab (fallback)…");
     }
 
-    const targetOrigin = expectedOriginOf(cmd.target_url);
+    const routedUrl = withOrbitWorkerHash(effectiveTargetUrl);
+    const targetOrigin = expectedOriginOf(routedUrl);
     if (this.workerTabId === null) {
-      await this.wakeTab(cmd.target_url, cmd.job_id);
+      await this.wakeTab(routedUrl, cmd.job_id);
     } else {
       await this.closeDuplicateWorkerTabs(this.workerTabId, targetOrigin);
       try {
         const curTab = await this.tabs.get(this.workerTabId);
         const curUrl = curTab?.url || curTab?.pendingUrl || "";
-        // If existing tab is blank or not yet on Gemini, navigate & wait for full page load!
+        // If existing tab is blank or not yet on target provider, navigate & wait for full page load!
         if (!targetOrigin || !curUrl.startsWith(targetOrigin)) {
-          this.client.sendLoadingStatus(cmd.job_id, "Loading Gemini page…");
-          await this.tabs.update(this.workerTabId, { url: cmd.target_url, active: true });
+          this.client.sendLoadingStatus(cmd.job_id, "Loading AI worker page…");
+          await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
         } else if (curTab.status !== "complete") {
-          // Slow network: tab is STILL spinning on gemini.google.com — wait cleanly instead of failing!
+          // Slow network: tab is STILL spinning — wait cleanly instead of failing!
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
-        } else if (/\/app\/[a-zA-Z0-9_-]{4,}/.test(curUrl)) {
+        } else if (/\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/.test(curUrl)) {
           await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" }).catch(() => {});
           await new Promise((r) => setTimeout(r, 250));
         }
+        void this.tabs.sendMessage(this.workerTabId, { type: "MARK_WORKER_WINDOW" }).catch(() => {});
       } catch {
-        // Fallback: tab may have closed or failed to load — wake fresh tab
+        // Fallback: tab may have closed or failed to load — wake fresh isolated worker window
         this.workerTabId = null;
-        await this.wakeTab(cmd.target_url, cmd.job_id);
+        this.workerWindowId = null;
+        await this.wakeTab(routedUrl, cmd.job_id);
       }
     }
     if (this.workerTabId === null) {

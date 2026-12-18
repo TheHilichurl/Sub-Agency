@@ -369,6 +369,8 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub slot_models: BTreeMap<String, String>,
     #[serde(default)]
+    pub model_efforts: BTreeMap<String, String>,
+    #[serde(default)]
     pub slots_info: Vec<SlotModelSummary>,
     #[serde(default)]
     pub active_model_quota: Option<ModelQuotaStats>,

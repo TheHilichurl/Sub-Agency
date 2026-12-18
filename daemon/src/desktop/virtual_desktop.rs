@@ -43,6 +43,22 @@ pub struct VirtualDesktopProbeReport {
 pub struct VirtualDesktopManager;
 
 impl VirtualDesktopManager {
+    /// Strict window title matcher so hidden sweeps / window closing ONLY target
+    /// dedicated background `[OrbitWorker]` Chrome windows — never personal user Chrome
+    /// tabs (even if they open Gemini/Claude/DeepSeek) or Setup Chrome windows.
+    pub fn is_orbit_worker_window_title(title_lower: &str) -> bool {
+        if title_lower.is_empty()
+            || title_lower.contains("orbitagents")
+            || title_lower.contains("sub-agents_bridge")
+            || title_lower.contains("chrome setup guide")
+            || title_lower.contains("microsoft edge")
+            || title_lower.contains("microsoft\u{200b} edge")
+        {
+            return false;
+        }
+        title_lower.contains("[orbitworker]") || title_lower.starts_with("orbitworker")
+    }
+
     pub fn format_guid(g: &Guid) -> String {
         format!(
             "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}",
@@ -314,6 +330,16 @@ mod win32 {
         TRUE
     }
 
+    unsafe extern "system" fn enum_worker_pid_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut EnumState);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == state.target_pid && IsWindowVisible(hwnd) != 0 && is_gemini_worker_window(hwnd) {
+            state.hwnds.push(hwnd);
+        }
+        TRUE
+    }
+
     fn window_title_lower(hwnd: HWND) -> String {
         let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
@@ -359,21 +385,11 @@ mod win32 {
 
     fn is_gemini_worker_window(hwnd: HWND) -> bool {
         let title = window_title_lower(hwnd);
-        if title.is_empty()
-            || title.contains("orbitagents")
-            || title.contains("sub-agents_bridge")
-            || title.contains("microsoft edge")
-            || title.contains("microsoft\u{200b} edge")
-        {
+        if !super::VirtualDesktopManager::is_orbit_worker_window_title(&title) {
             return false;
         }
         let is_chrome_class = window_class_name(hwnd).eq_ignore_ascii_case("Chrome_WidgetWin_1");
-        if !is_chrome_class || !is_chrome_exe_window(hwnd) {
-            return false;
-        }
-        title.contains("gemini")
-            || title.contains("google ai")
-            || title.starts_with("about:blank")
+        is_chrome_class && is_chrome_exe_window(hwnd)
     }
 
     unsafe extern "system" fn enum_gemini_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -485,7 +501,10 @@ mod win32 {
             hwnds: Vec::new(),
         };
         unsafe {
-            EnumWindows(Some(enum_windows_cb), &mut state as *mut EnumState as LPARAM);
+            EnumWindows(
+                Some(enum_worker_pid_windows_cb),
+                &mut state as *mut EnumState as LPARAM,
+            );
         }
         let mut adjusted = 0usize;
         for &hwnd in &state.hwnds {
@@ -617,7 +636,10 @@ mod win32 {
             hwnds: Vec::new(),
         };
         unsafe {
-            EnumWindows(Some(enum_windows_cb), &mut state as *mut EnumState as LPARAM);
+            EnumWindows(
+                Some(enum_worker_pid_windows_cb),
+                &mut state as *mut EnumState as LPARAM,
+            );
         }
 
         let mut adjusted = 0usize;
@@ -823,5 +845,20 @@ mod win32 {
             windows,
             notes,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VirtualDesktopManager;
+
+    #[test]
+    fn orbit_worker_title_matcher_ignores_personal_and_setup_chrome() {
+        assert!(VirtualDesktopManager::is_orbit_worker_window_title("[orbitworker] google gemini - google chrome"));
+        assert!(VirtualDesktopManager::is_orbit_worker_window_title("[orbitworker] new session - claude"));
+        assert!(!VirtualDesktopManager::is_orbit_worker_window_title("google gemini - google chrome"));
+        assert!(!VirtualDesktopManager::is_orbit_worker_window_title("about:blank - google chrome"));
+        assert!(!VirtualDesktopManager::is_orbit_worker_window_title("orbitagents - chrome setup guide"));
+        assert!(!VirtualDesktopManager::is_orbit_worker_window_title("[orbitworker] orbitagents"));
     }
 }

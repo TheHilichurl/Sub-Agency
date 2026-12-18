@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { executeFollowupTurn, executeWorkerJob } from "../dist/lib/contentPipeline.mjs";
 import { computeSha256Hex } from "../dist/lib/delimiter.mjs";
+import { DefaultDomAdapter } from "../dist/lib/domAdapter.mjs";
 
 function createGeminiStyleDom(lang = "vi") {
   const sendLabel = lang === "vi" ? "Gửi tin nhắn" : "Send message";
@@ -344,4 +345,97 @@ test("v2.4.0 injectAndSubmitPrompt NEVER clicks mutated in-place Stop button dur
 
   assert.equal(sendClicks, 1, "Send should be clicked exactly once");
   assert.equal(stopClicks, 0, "Stop button must NEVER be clicked by Attempt 2 stale fallback");
+});
+
+test("v2.5.0 DefaultDomAdapter rescues non-empty sibling panel & plain-text responses (prevents empty 'Completed.' fallback)", () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <user-query><div class="query-text">phân tích cấu trúc thư mục</div></user-query>
+      <model-response>
+        <message-content></message-content>
+        <div class="markdown-main-panel"><p>Thư mục dự án gồm <code>daemon/</code>, <code>extension/</code> và <code>OCR/</code>.</p></div>
+      </model-response>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app/abc123" }
+  );
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const extracted = adapter.getLatestResponseText();
+  assert.ok(
+    extracted.includes("Thư mục dự án gồm") && extracted.includes("`OCR/`"),
+    `Expected actual DOM text when first message-content placeholder is empty, got: ${JSON.stringify(extracted)}`
+  );
+});
+
+test("v2.5.0 DefaultDomAdapter discovers DeepSeek V3/R1 (DeepThink) and Claude models + toggles DeepThink", async () => {
+  const dsDom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <form>
+        <textarea placeholder="Message DeepSeek"></textarea>
+        <button type="button" class="ds-toggle-button" aria-pressed="false">DeepThink</button>
+        <button type="button">Search</button>
+        <button type="button" aria-label="Send">↑</button>
+      </form>
+      <div class="ds-markdown"><p>Hello from DeepSeek V3</p></div>
+    </main></body></html>`,
+    { url: "https://chat.deepseek.com/" }
+  );
+  const dsDoc = dsDom.window.document;
+  const dtBtn = dsDoc.querySelector(".ds-toggle-button");
+  dtBtn.addEventListener("click", () => {
+    const cur = dtBtn.getAttribute("aria-pressed") === "true";
+    dtBtn.setAttribute("aria-pressed", cur ? "false" : "true");
+  });
+  const dsAdapter = new DefaultDomAdapter(dsDoc);
+  const dsModels = await dsAdapter.discoverAvailableModels(false);
+  assert.equal(dsModels.length, 2);
+  assert.equal(dsModels[0].provider, "deepseek");
+  assert.ok(dsModels.find((m) => m.name === "DeepSeek V3" && m.selected));
+
+  const switchRes = await dsAdapter.selectModelDetailed("DeepSeek R1");
+  assert.equal(switchRes.ok, true);
+  assert.equal(switchRes.active_model, "DeepSeek R1");
+
+  const claudeDom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <fieldset>
+        <div class="ProseMirror" contenteditable="true"></div>
+        <button data-testid="model-selector-dropdown" aria-haspopup="menu">Claude Sonnet 4</button>
+        <button aria-label="Send Message">Send</button>
+      </fieldset>
+      <div data-testid="assistant-message" class="font-claude-response"><p>Ready from Claude</p></div>
+    </main></body></html>`,
+    { url: "https://claude.ai/new" }
+  );
+  const claudeAdapter = new DefaultDomAdapter(claudeDom.window.document);
+  const claudeModels = await claudeAdapter.discoverAvailableModels(false);
+  assert.ok(claudeModels.length >= 2);
+  assert.equal(claudeModels[0].provider, "claude");
+  assert.ok(claudeModels.some((m) => /Sonnet/i.test(m.name) && m.selected));
+  assert.ok(claudeAdapter.getLatestResponseText().includes("Ready from Claude"));
+});
+
+test("v2.5.0 Per-provider effort matrix: Claude Opus (Max) vs Haiku (none) vs DeepSeek (none)", async () => {
+  const dsDom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <textarea placeholder="Message DeepSeek"></textarea>
+    </main></body></html>`,
+    { url: "https://chat.deepseek.com/" }
+  );
+  const dsAdapter = new DefaultDomAdapter(dsDom.window.document);
+  const dsModels = await dsAdapter.discoverAvailableModels(false);
+  assert.equal(dsModels.every((m) => m.supports_effort === false && m.efforts.length === 0), true);
+
+  const claudeDom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <div class="ProseMirror" contenteditable="true"></div>
+      <button data-testid="model-selector-dropdown" aria-haspopup="menu">Claude Opus 4</button>
+    </main></body></html>`,
+    { url: "https://claude.ai/new" }
+  );
+  const claudeAdapter = new DefaultDomAdapter(claudeDom.window.document);
+  const claudeModels = await claudeAdapter.discoverAvailableModels(false);
+  const opus = claudeModels.find((m) => /opus/i.test(m.name));
+  const haiku = claudeModels.find((m) => /haiku/i.test(m.name));
+  assert.ok(opus && opus.supports_effort && opus.efforts.includes("Max"), "Claude Opus should include Max effort");
+  assert.ok(haiku && !haiku.supports_effort && haiku.efforts.length === 0, "Claude Haiku should not expose efforts");
 });

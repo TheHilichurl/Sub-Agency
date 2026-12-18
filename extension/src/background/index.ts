@@ -85,15 +85,19 @@ function mergeDiscoveredModels(
         ...prev,
         ...m,
         subtitle: m.subtitle ?? prev?.subtitle ?? null,
-        supports_effort: m.supports_effort || Boolean(prev?.supports_effort),
-        efforts: m.efforts?.length ? m.efforts : (prev?.efforts ?? []),
+        supports_effort: hasFullIncoming ? m.supports_effort : (m.supports_effort || Boolean(prev?.supports_effort)),
+        efforts: m.efforts?.length
+          ? m.efforts
+          : (hasFullIncoming && !m.supports_effort ? [] : (prev?.efforts ?? [])),
         aliases: m.aliases?.length ? m.aliases : (prev?.aliases ?? []),
       });
     }
   }
   if (activeLabel) {
     const cleanAct = activeLabel.toLowerCase();
+    const targetProv = Array.isArray(incoming) && incoming[0]?.provider ? incoming[0].provider : null;
     for (const entry of byKey.values()) {
+      if (targetProv && entry.provider !== targetProv) continue;
       if (hasFullIncoming && incoming!.some((m) => m.selected)) break;
       const matchName = entry.name.toLowerCase();
       entry.selected =
@@ -103,6 +107,63 @@ function mergeDiscoveredModels(
   }
   cachedAvailableModels = Array.from(byKey.values());
   return cachedAvailableModels;
+}
+
+async function scanOpenProviderTabs(openGeminiMenu = false): Promise<void> {
+  if (!chrome.tabs?.query) return;
+  const patterns = [
+    "*://gemini.google.com/*",
+    "*://claude.ai/*",
+    "*://chat.deepseek.com/*",
+  ];
+  const seenTabIds = new Set<number>();
+  const scannedProviders = new Set<string>();
+  for (const pat of patterns) {
+    let tabs: chrome.tabs.Tab[] = [];
+    try {
+      tabs = await chrome.tabs.query({ url: pat });
+    } catch {
+      continue;
+    }
+    for (const t of tabs) {
+      const tid = t.id;
+      const u = (t.url ?? (t as { pendingUrl?: string }).pendingUrl ?? "").toLowerCase();
+      if (typeof tid !== "number" || seenTabIds.has(tid) || u.includes("/usage")) continue;
+      const prov = detectProviderFromUrl(u);
+      if (scannedProviders.has(prov)) continue;
+      seenTabIds.add(tid);
+      try {
+        const shouldOpenMenu = prov === "gemini" ? openGeminiMenu : false;
+        let dRes = (await chrome.tabs
+          .sendMessage(tid, { type: "DISCOVER_MODELS", open_menu: shouldOpenMenu })
+          .catch(() => undefined)) as
+          | { models?: DiscoveredModel[]; active_model?: string | null }
+          | undefined;
+        // Inject content.js passively if tab was already open before extension load/reload
+        if ((!dRes || !Array.isArray(dRes.models)) && chrome.scripting?.executeScript && t.status === "complete") {
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: tid },
+              files: ["dist/content.js"],
+            });
+            await new Promise((r) => setTimeout(r, 150));
+            dRes = (await chrome.tabs
+              .sendMessage(tid, { type: "DISCOVER_MODELS", open_menu: shouldOpenMenu })
+              .catch(() => undefined)) as typeof dRes;
+          } catch {
+            // ignore injection failure on protected tabs
+          }
+        }
+        if (Array.isArray(dRes?.models) && dRes.models.length > 0) {
+          mergeDiscoveredModels(dRes.models, dRes.active_model);
+          scannedProviders.add(prov);
+          tabCatalogScanned.add(tid);
+        }
+      } catch {
+        // ignore transient unloaded tab
+      }
+    }
+  }
 }
 
 function enrichQuotaWithCatalog(q: QuotaInfo, fallbackProvider = "gemini"): QuotaInfo {
@@ -205,8 +266,6 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
         return;
       }
     }
-
-    lifecycle?.adoptOpenTab(tabId);
 
     const deadline = Date.now() + 45_000;
     let contentReady = false;
@@ -531,24 +590,8 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       break;
     case "DISCOVER_MODELS": {
       const isBusy = client?.getState() === "BUSY";
-      const tid = lifecycle.getWorkerTabId();
       if (!isBusy) {
-        const probe = tid !== null ? { tabId: tid } : await findGeminiTabId();
-        if (probe.tabId !== null) {
-          tabCatalogScanned.delete(probe.tabId);
-          try {
-            const dRes = (await chrome.tabs.sendMessage(probe.tabId, {
-              type: "DISCOVER_MODELS",
-              open_menu: true,
-            })) as { models?: DiscoveredModel[]; active_model?: string | null } | undefined;
-            if (Array.isArray(dRes?.models) && dRes.models.length > 0) {
-              mergeDiscoveredModels(dRes.models, dRes.active_model);
-              tabCatalogScanned.add(probe.tabId);
-            }
-          } catch {
-            // ignore discovery error on unloaded tab
-          }
-        }
+        await scanOpenProviderTabs(true);
       }
       const q = (await queryTabQuota(lifecycle.getWorkerTabId())) ?? {
         status: "OK",
@@ -604,12 +647,32 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     case "PROBE_QUOTA": {
       const isBusy = client?.getState() === "BUSY";
       const allowOpenTab = cmd.allow_open_tab === true && !isBusy;
+      if (!isBusy) {
+        await scanOpenProviderTabs(false);
+      }
       const quota =
         (await probeRealGeminiUsagePage(allowOpenTab)) ??
         (await queryTabQuota(lifecycle.getWorkerTabId())) ??
         (await lifecycle.probeQuotaZeroDom());
       if (quota) {
+        enrichQuotaWithCatalog(quota, quota.provider ?? "gemini");
         client?.sendQuotaUpdate(quota);
+      } else if (cachedAvailableModels.length > 0) {
+        client?.sendQuotaUpdate({
+          status: "OK",
+          remaining_percent: null,
+          remaining_requests: null,
+          limit_requests: null,
+          used_in_window: 0,
+          reset_at: null,
+          plan_tier: null,
+          active_model: null,
+          provider: cachedAvailableModels[0]?.provider ?? "gemini",
+          available_models: cachedAvailableModels,
+          source: "dom_clean",
+          raw_label: "multi_provider_scan",
+          updated_at: new Date().toISOString(),
+        });
       }
       break;
     }
@@ -689,6 +752,15 @@ async function bootstrap(): Promise<void> {
           void ensureGeminiTabSynced(false);
         }, 3_000);
       }
+      setTimeout(() => {
+        if (client?.getState() !== "BUSY") {
+          void scanOpenProviderTabs(false).then(() => {
+            if (cachedAvailableModels.length > 0) {
+              void client?.emitHeartbeat();
+            }
+          });
+        }
+      }, 1_800);
     },
     onCommand: onDaemonCommand,
     getTabId: () => lifecycle?.getWorkerTabId() ?? null,
@@ -767,13 +839,36 @@ async function bootstrap(): Promise<void> {
     }
     if (
       changeInfo.status === "complete" &&
+      (fullUrl.includes("claude.ai") || fullUrl.includes("deepseek.com"))
+    ) {
+      // Automatically discover live logged-in models when user opens or signs into Claude / DeepSeek!
+      setTimeout(() => {
+        if (client?.getState() !== "BUSY") {
+          void scanOpenProviderTabs(false).then(() => {
+            if (cachedAvailableModels.length > 0) {
+              void client?.emitHeartbeat();
+            }
+          });
+        }
+      }, 1_600);
+      return;
+    }
+    if (
+      changeInfo.status === "complete" &&
       fullUrl.includes("gemini.google.com") &&
       !fullUrl.includes("/usage") &&
-      activeSelectedModel &&
-      !syncedTabModel.has(tabId) &&
       client?.getState() !== "BUSY"
     ) {
-      void ensureGeminiTabSynced(false);
+      if (tabId === lifecycle?.getWorkerTabId() && activeSelectedModel && !syncedTabModel.has(tabId)) {
+        void ensureGeminiTabSynced(false);
+      } else {
+        // Non-intrusive read-only scan of user's open Gemini tab (never hijack or click user tabs)
+        setTimeout(() => {
+          if (client?.getState() !== "BUSY") {
+            void scanOpenProviderTabs(false);
+          }
+        }, 1_400);
+      }
     }
   });
 

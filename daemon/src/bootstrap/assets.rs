@@ -9,6 +9,7 @@ pub const EXT_CONTENT_JS: &[u8] = include_bytes!("../../../extension/dist/conten
 pub const EXT_NET_TAP_JS: &[u8] = include_bytes!("../../../extension/dist/netTap.js");
 pub const CFG_SYSTEM_TOML: &[u8] = include_bytes!("../../../config/system.toml");
 pub const CFG_SELECTORS_JSON: &[u8] = include_bytes!("../../../config/selectors.json");
+pub const CFG_SETUP_GUIDE_HTML: &[u8] = include_bytes!("../../../config/setup-guide.html");
 
 pub const VSCODE_EXT_PACKAGE_JSON: &[u8] = include_bytes!("../../../vscode-extension/package.json");
 pub const VSCODE_EXT_ICON_SVG: &[u8] = include_bytes!("../../../vscode-extension/icon.svg");
@@ -70,6 +71,7 @@ pub fn extract_embedded_assets(app_data_dir: &Path) -> Result<AssetExtractReport
         ("extension/dist/content.js", EXT_CONTENT_JS),
         ("extension/dist/netTap.js", EXT_NET_TAP_JS),
         ("config/selectors.json", CFG_SELECTORS_JSON),
+        ("setup-guide.html", CFG_SETUP_GUIDE_HTML),
     ];
 
     for (rel, bytes) in managed_assets {

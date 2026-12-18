@@ -135,12 +135,13 @@ impl BrowserLauncher {
             args.push(format!("--load-extension={}", extension_dir.display()));
         }
         if sys.zero_dom_mode {
-            // Start parked on about:blank (~0 MB Renderer RAM); Zero-DOM uses direct fetch()
-            // and opens Gemini only on-demand for binary media upload or fallback!
-            args.push("about:blank".to_string());
+            // Start parked on a blank [OrbitWorker] document (~0 MB Renderer RAM) so the
+            // Win32 worker filter identifies ONLY dedicated worker windows and ignores personal Chrome.
+            args.push("data:text/html,%3Ctitle%3E%5BOrbitWorker%5D%3C/title%3E".to_string());
         } else if let Some(url) = &slot.target_url {
-            if !url.trim().is_empty() {
-                args.push(url.clone());
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                args.push(Self::with_orbit_worker_hash(trimmed));
             }
         }
         Self::validate_launch_args(&args)?;
@@ -183,6 +184,8 @@ impl BrowserLauncher {
             "--new-window".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
+            "--disable-fre".to_string(),
+            "--no-service-autorun".to_string(),
             "--hide-crash-restore-bubble".to_string(),
         ];
         for url in urls {
@@ -216,5 +219,17 @@ impl BrowserLauncher {
             }
         }
         Ok(children)
+    }
+
+    pub fn with_orbit_worker_hash(url: &str) -> String {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.contains("orbit_worker=") {
+            return trimmed.to_string();
+        }
+        if trimmed.contains('#') {
+            format!("{trimmed}&orbit_worker=1")
+        } else {
+            format!("{trimmed}#orbit_worker=1")
+        }
     }
 }

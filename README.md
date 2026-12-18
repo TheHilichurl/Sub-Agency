@@ -5,27 +5,27 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/Sub-Agency/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v2.4.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v2.4.0.exe) (`9.88 MB` · `SHA-256: 38868E0C5974BFB556EA15551FB63DC5BFCA05F6EB945586B56ABCEE3229FC30`)
-- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v2.4.0.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v2.5.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v2.5.0.exe) (`9.96 MB` · `SHA-256: DF4D2BBED301F4820D05F98B3ECD8A0844A3A5AC36F90D7469C51ACEA8B26A01`)
+- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v2.5.0.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
 
-## What's New in `v2.4.0`
+## What's New in `v2.5.0`
 
-- **Dynamic Multi-Provider Model Discovery & Semantic Alias Resolution:**
-  - Automatically scrapes live accessible models, subtitles, thinking-effort capabilities, and active provider tags (`Google Gemini` today, typed hooks ready for `Anthropic Claude`, `DeepSeek`, and `OpenAI ChatGPT`) directly from Chrome web sessions via `DISCOVER_MODELS` / `extractCatalogFromMenuItems`, pushing `available_models` and `providers` through Native Messaging → Local Daemon → Desktop UI (`egui`) and VS Code Sidebar (`renderDynamicModels`).
-  - Resilient semantic + positional tier matching (`resolveSemanticTier`: `fast` / `pro` / `ultra` / `auto`) keeps legacy aliases (e.g., `Hydrogen` ↔ `Helium` ↔ `Everyday help`) working with 0ms `fast_skip=already_matched` and Zero-DOM learned header reuse (`4_hydrogen_*`), while unifying fragmented model buckets in `quota_by_model` and adapting automatically to future web UI renames.
-- **Stop-Button Mutation Race & Failover Integrity Fix:**
-  - Fixed a subtle Angular DOM race in `injectAndSubmitPrompt` / `retrySubmitClick` where falling back to a stale `submitBtn` reference could click Gemini's in-place morphed `.stop` button (`"You stopped this response"` / false `DOM_ERROR`).
-  - Added immediate orphaned-turn cancellation (`activeJobAbort` + `CANCEL_JOB`), cleared stale `job_wait(...)` heartbeat diagnostics on idle/hibernate, fast-failed interrupted empty streams cleanly, and distinguished single-profile transient retries from multi-profile `Auto-failover`.
+- **Multi-Provider Live Discovery & Rich Model → Effort Picker:**
+  - Automatically scans logged-in tabs across **Google Gemini**, **Anthropic Claude** (`Sonnet 4` / `Opus 4` / `Haiku`), and **DeepSeek Chat** (`V3` / `R1 DeepThink`), grouping them inside a crisp provider-grouped VS Code popover with dedicated icons, live Thinking Effort scraping (`Minimal`/`Low`/`Med`/`High`/`XHigh`/`Max`), and hidden Effort controls for toggle-only models like DeepSeek/Auto/Haiku.
+  - Implements **Model-first, Effort-second** selection with sticky per-model effort memory (`model_efforts` in `system.toml` + VS Code `globalState`), preserving effort preferences seamlessly across Gemini tier renames (`Hydrogen` ↔ `Helium` under `gemini:fast`).
+- **`[OrbitWorker]` Window Isolation, Built-In `setup-guide.html` & Zero Empty Responses:**
+  - Embeds an interactive Chrome Setup Guide (`setup-guide.html` with 1-click Extension path copy) opened alongside `chrome://extensions`, Gemini, Claude, and DeepSeek; isolates hidden/idle sweeps strictly to `[OrbitWorker]` Chrome windows so Setup Chrome and personal browsing tabs stay completely untouched; recognizes connected slots immediately as `Ready (Connected)`.
+  - Fixed `"Completed."` empty-reply fallback via absolute `output_ref`/`summary_ref` + `output_text` delivery in MCP and sibling/plain-text DOM rescue, while boosting streaming responsiveness with incremental Markdown block splitting and polled UI memoization.
 
 ---
 
-## Core Architecture & Features (`v2.0.0` – `v2.4.0`)
+## Core Architecture & Features (`v2.0.0` – `v2.5.0`)
 
-- **Single Portable `.exe` (`9.88 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
+- **Single Portable `.exe` (`9.96 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
 - **Zero-DOM Turbo Fast Lane & Eco Chrome Hosting (`default: ON`):** Executes text turns over authenticated `fetch()` with ~0 MB renderer RAM, 0-quota `GET /app/<cid>` conversation reload recovery on stream drops, seamless fallback to hidden Native Chrome Tabs (`1280×720`) for PDF/image/office/video uploads, and single-process multi-profile Eco Chrome flags.
 - **Hybrid Image + Offline OCR Screen Channel (`<read_screen>` / `<screenshot mode="image|ocr|both">`):** Integrates optional local OCR sidecar (`ocr/OrbitOCR.exe --serve`, `180s` idle auto-shutdown) with `plain` or `blocks` bounding-box output, `lang`, `window`, `region`, and `scale` options (skipping image uploads in `mode="ocr"` so turns stay on Zero-DOM), falling back cleanly to native PowerShell capture when no OCR sidecar is installed.
 - **Lazy Tray GUI, Zero-Stutter FPS & Branded Notifications:** Defers borderless OpenGL `eframe` window creation in `--background` mode until opened from System Tray (0 frame-0 black window flashes), caches already-hidden Win32 Chrome `HWND` state, pauses idle GL/LSP polling, triggers native Win32 toast notifications + sound chime on completion, and persists VS Code `Keep All` / `✓` / `Undo` / `Commit` / `Apply staged` review controls across history reloads.
@@ -41,7 +41,7 @@
 
 ## Quick Start (End Users)
 
-1. **Standalone Download:** Download **[OrbitAgents_v2.4.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v2.4.0.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v2.4.0.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
+1. **Standalone Download:** Download **[OrbitAgents_v2.5.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v2.5.0.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v2.5.0.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
 2. Double-click to run and select your data folder (default `C:\OrbitAgents`). OrbitAgents automatically extracts the Chrome MV3 extension, registers Chrome Native Messaging, installs the VS Code extension, patches Antigravity MCP config, and mirrors sibling `OCR\` runtime files into `<data_dir>\ocr\` when present.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -62,17 +62,17 @@ Full illustrated guide: **https://thehilichurl.github.io/Sub-Agency/**
 git clone https://github.com/TheHilichurl/Sub-Agency.git
 cd Sub-Agency
 
-# 1. Run all Rust unit & integration tests (45 unit + 27 integration = 72 tests)
+# 1. Run all Rust unit & integration tests (48 unit + 27 integration = 75 tests)
 cargo test --manifest-path daemon\Cargo.toml
 
-# 2. Verify VS Code Webview DOM suite (9 assertions)
+# 2. Verify VS Code Webview DOM suite (10 assertions)
 node scripts\test_webview_dom.mjs
 
-# 3. Typecheck, bundle & test Extension MV3 (54 tests) + compile dist\OrbitAgents_v2.4.0.exe
+# 3. Typecheck, bundle & test Extension MV3 (58 tests) + compile dist\OrbitAgents_v2.5.0.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`54` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v2.4.0.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`58` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v2.5.0.exe`.
 
 ---
 
@@ -80,12 +80,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 
 ```text
 Sub-Agency/
-├── dist/                 # Ready-to-run portable executable (OrbitAgents_v2.4.0.exe)
+├── dist/                 # Ready-to-run portable executable (OrbitAgents_v2.5.0.exe)
 ├── OCR/                  # Unpacked OrbitOCR 1.0.0 sidecar (OrbitOCR.exe, ONNX Runtime DLLs, PP-OCRv6/ZaloRec models, C++ source & docs)
 ├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
 ├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Zero-DOM Service Worker)
 ├── vscode-extension/     # VS Code Sidebar & Multi-Window Chat Panel Extension (120fps+ Turbo Streamer)
-├── config/               # Generic template configs (system.toml, slots.toml, selectors.json, native_host_manifest.json)
+├── config/               # Generic template configs & setup-guide.html (system.toml, slots.toml, selectors.json, native_host_manifest.json)
 ├── scripts/              # Single-exe build, VS Code webview DOM verifier & packaging scripts
 ├── docs/                 # GitHub Pages showcase & visual user guide (docs/index.html)
 ├── README.md             # English documentation

@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OrbitAgents — Profile Setup Guide</title>
+  <style>
+    :root {
+      --bg: #0b0a12;
+      --surface: #151324;
+      --surface-2: #1f1b33;
+      --border: rgba(139, 92, 246, 0.28);
+      --accent: #8b5cf6;
+      --accent-soft: #c4b5fd;
+      --cyan: #60a5fa;
+      --ok: #34d399;
+      --amber: #f59e0b;
+      --text: #f3f1fb;
+      --muted: #9b95b5;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background:
+        radial-gradient(900px 420px at 15% -5%, rgba(139, 92, 246, 0.22), transparent 60%),
+        radial-gradient(700px 360px at 88% 5%, rgba(96, 165, 250, 0.14), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      line-height: 1.6;
+      padding: 32px 20px 60px;
+    }
+    .wrap { max-width: 860px; margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 24px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
+    .logo {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #2b1d52, #171426);
+      border: 1px solid var(--border);
+      display: grid; place-items: center;
+    }
+    .lang-btn {
+      background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 12px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 20px;
+    }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+      background: rgba(139, 92, 246, 0.16); color: var(--accent-soft);
+      border: 1px solid rgba(139, 92, 246, 0.32);
+    }
+    .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+    .badge.warn { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+    h1 { font-size: 24px; margin-bottom: 8px; }
+    .sub { color: var(--muted); font-size: 14px; }
+    .copy-card {
+      margin-top: 16px; background: #0e0c18; border: 1px solid rgba(96, 165, 250, 0.32);
+      border-radius: 12px; padding: 14px 16px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .path-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--cyan); font-weight: 700; }
+    .path-val {
+      font-family: Consolas, "Cascadia Mono", monospace;
+      font-size: 13px; color: #e9e4ff; word-break: break-all; margin-top: 2px;
+    }
+    .btn {
+      background: linear-gradient(135deg, #8b5cf6, #6d28d9);
+      color: #fff; border: none; border-radius: 9px;
+      padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { filter: brightness(1.08); }
+    .steps { display: grid; gap: 14px; margin-bottom: 20px; }
+    .step {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px 20px;
+      display: grid; grid-template-columns: 34px 1fr; gap: 14px;
+    }
+    .num {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: rgba(139, 92, 246, 0.22); border: 1px solid var(--border);
+      color: var(--accent-soft); font-weight: 800; display: grid; place-items: center;
+    }
+    .step h3 { font-size: 16px; margin-bottom: 6px; }
+    .step p, .step li { font-size: 13.5px; color: #d5d0e8; }
+    .step ul { margin-top: 8px; padding-left: 18px; display: grid; gap: 5px; }
+    code {
+      background: rgba(255, 255, 255, 0.08); padding: 1px 6px; border-radius: 5px;
+      font-family: Consolas, monospace; font-size: 12.5px; color: #e9d5ff;
+    }
+    .tabs-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px; margin-top: 10px;
+    }
+    .ai-chip {
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px; font-size: 13px;
+    }
+    .ai-chip strong { display: block; margin-bottom: 2px; color: #fff; }
+    .note-box {
+      background: rgba(52, 211, 153, 0.08); border: 1px solid rgba(52, 211, 153, 0.28);
+      border-radius: 12px; padding: 14px 18px; font-size: 13px; color: #d1fae5;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <div class="logo">
+          <svg width="20" height="20" viewBox="0 0 24 24">
+            <path fill="#a78bfa" d="M12 2c1 6.2 4.8 10 10 10-5.2 1-9 4.8-10 10-1-5.2-4.8-9-10-10 5.2-1 9-4.8 10-10z"/>
+          </svg>
+        </div>
+        <span>OrbitAgents Setup Guide</span>
+      </div>
+      <button id="langBtn" class="lang-btn">EN</button>
+    </div>
+
+    <section class="hero">
+      <div class="badge-row">
+        <span class="badge" id="profileBadge">Profile: Default</span>
+        <span class="badge warn" id="extBadge">Chrome Extension: Kiểm tra & Nạp 1 lần</span>
+      </div>
+      <h1 data-vi="Hướng dẫn Setup Profile Chrome đa nền tảng (3 bước nhanh)" data-en="Quick Chrome Profile & Multi-AI Setup (3 Easy Steps)">
+        Hướng dẫn Setup Profile Chrome đa nền tảng (3 bước nhanh)
+      </h1>
+      <p class="sub" data-vi="Cửa sổ này đã mở sẵn 3 tab AI Web (Gemini, Claude, DeepSeek) cùng tab Quản lý tiện ích Chrome. Cửa sổ sẽ không tự đóng hay tự ẩn — bạn cứ thao tác thoải mái." data-en="This window opened Gemini, Claude, DeepSeek, and Chrome Extensions tabs together. It will NEVER auto-close or hide while you sign in.">
+        Cửa sổ này đã mở sẵn 3 tab AI Web (Gemini, Claude, DeepSeek) cùng tab Quản lý tiện ích Chrome. Cửa sổ sẽ không tự đóng hay tự ẩn — bạn cứ thao tác thoải mái.
+      </p>
+
+      <div class="copy-card">
+        <div style="min-width:220px;flex:1;">
+          <div class="path-lbl" data-vi="Thư mục Chrome Extension đã giải nén sẵn" data-en="Extracted Chrome Extension Folder">
+            Thư mục Chrome Extension đã giải nén sẵn
+          </div>
+          <div class="path-val" id="extPathText">C:\OrbitAgents\extension</div>
+        </div>
+        <button id="copyExtBtn" class="btn" data-vi="Copy đường dẫn Extension" data-en="Copy Extension Path">
+          Copy đường dẫn Extension
+        </button>
+      </div>
+    </section>
+
+    <section class="steps">
+      <div class="step">
+        <div class="num">1</div>
+        <div>
+          <h3 data-vi="Nạp Blindbox Worker Sidecar Extension (chỉ cần 1 lần cho mỗi Chrome Profile mới)" data-en="Load the Unpacked OrbitAgents Chrome Extension (Once per Profile)">
+            Nạp Blindbox Worker Sidecar Extension (chỉ cần 1 lần cho mỗi Chrome Profile mới)
+          </h3>
+          <p data-vi="Chrome bản thương mại chính thức không cho phép app ngoài tự cài extension ngầm. Hãy làm nhanh trong tab chrome://extensions đã mở sẵn:" data-en="Commercial Google Chrome blocks silent third-party extension installs. Complete this 10-second step in the chrome://extensions tab next door:">
+            Chrome bản thương mại chính thức không cho phép app ngoài tự cài extension ngầm. Hãy làm nhanh trong tab <code>chrome://extensions</code> đã mở sẵn:
+          </p>
+          <ul>
+            <li data-vi="Bật công tắc Developer mode (Chế độ dành cho nhà phát triển) ở góc trên bên phải." data-en="Toggle Developer mode ON (top-right corner).">Bật công tắc <strong>Developer mode</strong> (Chế độ dành cho nhà phát triển) ở góc trên bên phải.</li>
+            <li data-vi="Bấm Load unpacked (Tải tiện ích đã giải nén) → bấm Ctrl+V để dán đường dẫn Extension (hoặc bấm nút Copy ở trên) → bấm Select Folder." data-en="Click Load unpacked → press Ctrl+V to paste the Extension path above → click Select Folder.">Bấm <strong>Load unpacked</strong> (Tải tiện ích đã giải nén) → bấm <code>Ctrl+V</code> để dán đường dẫn Extension (hoặc bấm nút Copy ở trên) → bấm <strong>Select Folder</strong>.</li>
+            <li data-vi="Sau khi nạp xong, nếu profile đã tồn tại từ trước thì không cần nạp lại." data-en="Once loaded, Chrome remembers it permanently for this profile.">Sau khi nạp xong, các lần mở lại sau không cần nạp lại nữa.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="num">2</div>
+        <div>
+          <h3 data-vi="Đăng nhập tài khoản trên 3 tab AI Web bên cạnh" data-en="Sign in on the 3 AI Web Tabs Next Door">
+            Đăng nhập tài khoản trên 3 tab AI Web bên cạnh
+          </h3>
+          <p data-vi="Chọn bất kỳ nền tảng nào bạn đang có tài khoản để gộp vào bể model & quota trong OrbitAgents:" data-en="Sign in to whichever providers you use — OrbitAgents automatically detects active models from open tabs:">
+            Chọn bất kỳ nền tảng nào bạn đang có tài khoản để gộp vào bể model & quota trong OrbitAgents:
+          </p>
+          <div class="tabs-grid">
+            <div class="ai-chip">
+              <strong>Google Gemini</strong>
+              <span data-vi="Hỗ trợ Zero-DOM siêu nhẹ, đọc 2 thanh quota 5h/Tuần, Helium / Neon / Carbon." data-en="Zero-DOM Fast Lane, live 5h/Weekly quota bars, Helium / Neon / Carbon.">Hỗ trợ Zero-DOM siêu nhẹ, đọc 2 thanh quota 5h/Tuần, Helium / Neon / Carbon.</span>
+            </div>
+            <div class="ai-chip">
+              <strong>Anthropic Claude</strong>
+              <span data-vi="Đăng nhập claude.ai — tự nhận Sonnet / Opus / Haiku từ trình chọn model." data-en="Sign in at claude.ai — auto-discovers Sonnet / Opus / Haiku.">Đăng nhập <code>claude.ai</code> — tự nhận Sonnet / Opus / Haiku từ trình chọn model.</span>
+            </div>
+            <div class="ai-chip">
+              <strong>DeepSeek Chat</strong>
+              <span data-vi="Đăng nhập chat.deepseek.com — tự nhận DeepSeek V3 & R1 (DeepThink)." data-en="Sign in at chat.deepseek.com — auto-discovers DeepSeek V3 & R1 (DeepThink).">Đăng nhập <code>chat.deepseek.com</code> — tự nhận DeepSeek V3 & R1 (DeepThink).</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="num">3</div>
+        <div>
+          <h3 data-vi="Hoàn tất & Đồng bộ Model trong App / VS Code" data-en="Verify [Ready] & Sync Models in OrbitAgents / VS Code">
+            Hoàn tất & Đồng bộ Model trong App / VS Code
+          </h3>
+          <ul>
+            <li data-vi="Sau khi đăng nhập xong ở tab Gemini / Claude / DeepSeek, giữ tab đó mở khoảng 2 giây để Extension quét xong danh mục model." data-en="Wait ~2 seconds after signing in on Gemini / Claude / DeepSeek so the extension captures your models.">Sau khi đăng nhập xong ở tab Gemini / Claude / DeepSeek, giữ tab đó mở khoảng 2 giây để Extension quét xong danh mục model.</li>
+            <li data-vi="Quay lại cửa sổ OrbitAgents Desktop (hoặc VS Code Ctrl+Alt+O) — trạng thái profile sẽ chuyển xanh [Ready] và hiển thị model các hãng." data-en="Switch back to OrbitAgents Desktop or VS Code (Ctrl+Alt+O) — your profile turns [Ready] and shows all detected models.">Quay lại cửa sổ OrbitAgents Desktop (hoặc VS Code <code>Ctrl+Alt+O</code>) — trạng thái profile sẽ chuyển xanh <code>[Ready]</code> và hiển thị model các hãng.</li>
+            <li data-vi="Bấm nút ↻ Refresh trong VS Code hoặc Desktop App bất cứ lúc nào sau khi bạn đăng nhập thêm Claude/DeepSeek." data-en="Click ↻ Refresh in VS Code or Desktop App anytime after logging into Claude/DeepSeek.">Bấm nút <strong>↻ Refresh</strong> trong VS Code hoặc Desktop App bất cứ lúc nào sau khi bạn đăng nhập thêm Claude/DeepSeek.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <div class="note-box" data-vi="🛡️ An toàn khi dùng Chrome cá nhân: OrbitAgents cô lập luồng chạy ngầm sang cửa sổ [OrbitWorker] riêng biệt. Khi bạn mở Chrome cá nhân để chat Gemini, Claude hoặc DeepSeek bình thường, ứng dụng sẽ KHÔNG bao giờ đóng nhầm tab, đóng cửa sổ hay ẩn trình duyệt của bạn." data-en="🛡️ Safe with your daily Chrome: OrbitAgents isolates background work in separate [OrbitWorker] windows. Your personal Chrome tabs and Setup windows will NEVER be closed or hidden while you browse.">
+      🛡️ <strong>An toàn khi dùng Chrome cá nhân:</strong> OrbitAgents cô lập luồng chạy ngầm sang cửa sổ <code>[OrbitWorker]</code> riêng biệt. Khi bạn mở Chrome cá nhân để chat Gemini, Claude hoặc DeepSeek bình thường, ứng dụng sẽ <strong>KHÔNG bao giờ</strong> đóng nhầm tab, đóng cửa sổ hay ẩn trình duyệt của bạn.
+    </div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const extPath = params.get("ext") || "C:\\OrbitAgents\\extension";
+    const profileDir = params.get("profile") || "Default";
+    const installed = params.get("installed") === "1";
+
+    const extEl = document.getElementById("extPathText");
+    if (extEl) extEl.textContent = extPath;
+
+    const profBadge = document.getElementById("profileBadge");
+    if (profBadge) profBadge.textContent = "Profile: " + profileDir;
+
+    const extBadge = document.getElementById("extBadge");
+    if (extBadge) {
+      if (installed) {
+        extBadge.className = "badge ok";
+        extBadge.textContent = "Chrome Extension: Installed ✓";
+      } else {
+        extBadge.className = "badge warn";
+        extBadge.textContent = "Chrome Extension: Needs Load Unpacked (Step 1)";
+      }
+    }
+
+    const copyBtn = document.getElementById("copyExtBtn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async () => {
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(extPath);
+          copied = true;
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = extPath;
+          document.body.appendChild(ta);
+          ta.select();
+          try { copied = document.execCommand("copy"); } catch {}
+          ta.remove();
+        }
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = copied ? "Copied! ✓" : "Select & Ctrl+C";
+        setTimeout(() => { copyBtn.textContent = orig; }, 1800);
+      });
+    }
+
+    let lang = "vi";
+    const langBtn = document.getElementById("langBtn");
+    if (langBtn) {
+      langBtn.addEventListener("click", () => {
+        lang = lang === "vi" ? "en" : "vi";
+        langBtn.textContent = lang === "vi" ? "EN" : "VI";
+        document.querySelectorAll("[data-vi][data-en]").forEach((el) => {
+          const v = el.getAttribute("data-" + lang);
+          if (v !== null) el.textContent = v;
+        });
+      });
+    }
+  </script>
+</body>
+</html>
