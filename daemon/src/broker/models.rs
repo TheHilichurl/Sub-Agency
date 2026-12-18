@@ -219,6 +219,62 @@ pub struct QuotaInfo {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProviderAuthStatus {
+    Unknown,
+    Connected,
+    LoginRequired,
+    RateLimited,
+    Quarantined,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MeterKind {
+    ExactPercent,
+    ExactCount,
+    TrackedEstimate,
+    Uncapped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageMeter {
+    pub kind: MeterKind,
+    #[serde(default)]
+    pub session_remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub weekly_remaining_percent: Option<f64>,
+    #[serde(default)]
+    pub session_reset_at: Option<String>,
+    #[serde(default)]
+    pub weekly_reset_at: Option<String>,
+    #[serde(default)]
+    pub requests_last_1h: u32,
+    #[serde(default)]
+    pub requests_today: u32,
+    #[serde(default)]
+    pub est_input_tokens_today: u64,
+    #[serde(default)]
+    pub est_output_tokens_today: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderAccountState {
+    pub provider_id: String,
+    pub auth_status: ProviderAuthStatus,
+    pub enabled: bool,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
+    pub models_count: usize,
+    pub meter: UsageMeter,
+    #[serde(default)]
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotRuntime {
     pub slot_id: String,
@@ -254,6 +310,8 @@ pub struct SlotRuntime {
     pub health_cooldown_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub quota: Option<QuotaInfo>,
+    #[serde(default)]
+    pub provider_accounts: BTreeMap<String, ProviderAccountState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +438,10 @@ pub struct CapabilitiesReport {
     pub available_models: Vec<DiscoveredModel>,
     #[serde(default)]
     pub providers: Vec<ProviderSummary>,
+    #[serde(default)]
+    pub provider_matrix: BTreeMap<String, BTreeMap<String, ProviderAccountState>>,
+    #[serde(default)]
+    pub context_compact_thresholds: BTreeMap<String, usize>,
     pub total_slots: usize,
     pub idle: usize,
     pub busy: usize,

@@ -354,6 +354,24 @@ assert.ok(opusEffPills.includes("Max"), `Claude Opus effort strip should include
 window.document.querySelector('#popDynamicModels [data-model="DeepSeek R1"]').click();
 assert.equal(window.document.getElementById("effortAnchor").style.display, "none", "DeepSeek R1 should hide effort dropdown");
 
+// Test K (v3.0.0): Non-purple accent neutralizes purple-onyx surface base + History drawer shows preview & delete button
+sendMsg({ type: "uiPrefs", prefs: { theme: "purple-onyx", accent: "#f59e0b" } });
+assert.equal(
+  window.document.documentElement.style.getPropertyValue("--surface").trim(),
+  "#16161a",
+  "Non-purple accent on default theme must neutralize purple surface tint"
+);
+sendMsg({
+  type: "historyList",
+  items: [
+    { sessionKey: "s1", title: "đọc cái này đi · 03:40", preview: "Phân tích xong rồi", updatedAt: Date.now(), count: 2 },
+  ],
+});
+assert.ok(window.document.querySelector("#historyDrawer .hist-item")?.textContent.includes("Phân tích xong rồi"), "History item should render preview snippet");
+postedMessages.length = 0;
+window.document.querySelector('#historyDrawer .hist-item button[title="Delete conversation"]').click();
+assert.ok(postedMessages.some((m) => m.type === "deleteHistoryItem" && m.sessionKey === "s1"), "Clicking delete must emit deleteHistoryItem");
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 10/10 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 11/11 assertions OK, 0 runtime errors)`);
 process.exit(0);

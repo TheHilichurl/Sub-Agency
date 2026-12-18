@@ -9004,6 +9004,172 @@ fn should_skip_scan_dir(name: &str) -> bool {
     )
 }
 
+/// Smart Output Budgeting: preserves error/diagnostic lines and head/tail context
+/// instead of blindly truncating the middle and losing the root cause.
+pub fn smart_truncate_output(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes || max_bytes < 256 {
+        return raw.to_string();
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() <= 20 {
+        let mut cut = max_bytes;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return format!("{}...\n[truncated {} bytes]", &raw[..cut], raw.len().saturating_sub(cut));
+    }
+    let is_priority = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        l.contains("error[E")
+            || l.contains("FAILED")
+            || l.contains("panicked at")
+            || low.contains("error:")
+            || low.contains("syntaxerror")
+            || low.contains("typeerror")
+            || low.contains("exception")
+            || low.contains("warning:")
+    };
+    let mut out = String::with_capacity(max_bytes.min(raw.len()));
+    let head_count = 10.min(lines.len());
+    for l in &lines[..head_count] {
+        out.push_str(l);
+        out.push('\n');
+    }
+    let mut omitted = 0usize;
+    let tail_start = lines.len().saturating_sub(12).max(head_count);
+    let mut err_lines = Vec::new();
+    for l in &lines[head_count..tail_start] {
+        if is_priority(l) && err_lines.len() < 25 {
+            err_lines.push(*l);
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 || !err_lines.is_empty() {
+        out.push_str(&format!("\n... [smart-omitted {omitted} log line(s); preserving {} error/warn line(s)] ...\n", err_lines.len()));
+        for el in err_lines {
+            if out.len() + el.len() + 256 > max_bytes {
+                break;
+            }
+            out.push_str(el);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    for l in &lines[tail_start..] {
+        if out.len() + l.len() + 32 > max_bytes {
+            break;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+fn check_cmd_available(bin: &str) -> bool {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Consolidated single-call workspace snapshot (< 4 KB) combining git status,
+/// top IDE diagnostics, active bg processes, and latest CRUD backup ID.
+pub fn workspace_snapshot(workspace_root: &Path, include: &str) -> serde_json::Value {
+    let inc = if include.trim().is_empty() {
+        "git,diag,bg,backups"
+    } else {
+        include
+    };
+    let wants = |k: &str| inc.split(',').any(|p| p.trim().eq_ignore_ascii_case(k) || p.trim() == "all");
+    let mut snap = serde_json::Map::new();
+    let root_str = workspace_root.to_string_lossy();
+    snap.insert(
+        "workspace_root".into(),
+        serde_json::json!(root_str.strip_prefix(r"\\?\").unwrap_or(&root_str)),
+    );
+
+    if wants("git") {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["status", "--short", "-b"]).current_dir(workspace_root);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let git_lines: Vec<String> = cmd
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .take(25)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        snap.insert("git_short".into(), serde_json::json!(git_lines));
+    }
+
+    if wants("diag") {
+        let diag_file = workspace_root
+            .join("agent-workspace")
+            .join("diagnostics")
+            .join("problems.json");
+        let top_diags: Vec<serde_json::Value> = std::fs::read_to_string(&diag_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.as_array().cloned())
+            .map(|arr| arr.into_iter().take(10).collect())
+            .unwrap_or_default();
+        snap.insert("diagnostics_top".into(), serde_json::json!(top_diags));
+    }
+
+    if wants("bg") {
+        snap.insert("bg_processes".into(), serde_json::json!(list_active_bg_processes()));
+    }
+
+    if wants("backups") {
+        let backups_dir = workspace_root.join("agent-workspace").join("backups");
+        let mut ids: Vec<String> = std::fs::read_dir(&backups_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        ids.sort();
+        snap.insert("latest_backup".into(), serde_json::json!(ids.last().cloned()));
+        snap.insert("backup_count".into(), serde_json::json!(ids.len()));
+    }
+
+    serde_json::Value::Object(snap)
+}
+
+/// Single-call readiness check for local toolchain, OCR sidecar, and Chrome detection.
+pub fn tool_health(workspace_root: &Path) -> serde_json::Value {
+    let ocr_ok = crate::ocr::is_ocr_available(Some(workspace_root));
+    let ocr_engine = crate::ocr::ocr_engine_label(Some(workspace_root));
+    let chrome_ok = crate::desktop::launcher::BrowserLauncher::detect_browser_executable("").is_ok();
+    serde_json::json!({
+        "ocr_available": ocr_ok,
+        "ocr_engine": ocr_engine,
+        "chrome_detected": chrome_ok,
+        "git_available": check_cmd_available("git"),
+        "node_available": check_cmd_available("node"),
+        "cargo_available": check_cmd_available("cargo"),
+        "python_available": check_cmd_available("python"),
+    })
+}
+
 pub fn scan_workspace(
     workspace_root: &Path,
     max_depth: usize,

@@ -238,6 +238,8 @@ struct SpawnAgentSpec {
     is_orchestrator: bool,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
 }
 
 fn default_spawn_role() -> String {
@@ -261,7 +263,7 @@ fn default_spawn_timeout() -> u64 {
     300
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents without CDP. Act as a Thin Orchestrator: call list_capabilities (and scan_workspace to map large repos in 1 call), then delegate coding/refactoring/debugging via spawn_agents(wait: true) with read_files, write_files (exact paths or globs like src/**), and verify_cmd. In autonomous_crud mode, Chrome workers apply CRUD directly via Daemon (with auto-backup & verify loop) and return compact receipts — do NOT re-read full generated files or re-emit code with write_file/edit_file. Use rollback_blindbox to revert any job.";
+const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents (Gemini, Claude, DeepSeek) without CDP. Act as a Thin Orchestrator: call list_capabilities (check provider_matrix & context_compact_thresholds), workspace_snapshot (git/diag/bg/backups < 4 KB), or tool_health, then delegate via spawn_agents(wait: true) with read_files, write_files (exact paths or globs), optional model/provider (strict same-provider failover unless you explicitly mix lead/worker), and verify_cmd. In autonomous_crud mode, review compact receipts rather than re-emitting worker code. Use rollback_blindbox to revert any job.";
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
@@ -312,6 +314,24 @@ pub fn mcp_tool_definitions() -> Value {
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 10 },
                     "max_entries": { "type": "integer", "minimum": 20, "maximum": 2000 }
                 }
+            }
+        },
+        {
+            "name": "workspace_snapshot",
+            "description": "Return a compact (< 4 KB) JSON snapshot combining git status, top diagnostics, active bg processes, and latest backup id in one call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include": { "type": "string", "description": "Comma-separated: git,diag,bg,backups,all" }
+                }
+            }
+        },
+        {
+            "name": "tool_health",
+            "description": "Check readiness of local toolchain (git, node, cargo, python, Chrome, OrbitOCR) in a single call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         },
         {
@@ -413,7 +433,8 @@ pub fn mcp_tool_definitions() -> Value {
                                 "auto_release_lock": { "type": "boolean" },
                                 "session_key": { "type": "string" },
                                 "is_orchestrator": { "type": "boolean" },
-                                "model_override": { "type": "string" }
+                                "model_override": { "type": "string" },
+                                "provider": { "type": "string", "enum": ["gemini", "claude", "deepseek"] }
                             }
                         }
                     }
@@ -940,6 +961,20 @@ async fn dispatch_tool_call(
                 .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
             Ok(crud::scan_workspace(&ws, args.max_depth, args.max_entries))
         }
+        "workspace_snapshot" => {
+            let inc = arguments
+                .get("include")
+                .and_then(|v| v.as_str())
+                .unwrap_or("git,diag,bg,backups");
+            let ws = session_workspace
+                .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
+            Ok(crud::workspace_snapshot(&ws, inc))
+        }
+        "tool_health" => {
+            let ws = session_workspace
+                .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
+            Ok(crud::tool_health(&ws))
+        }
         "apply_blindbox" => {
             let args: ApplyBlindboxArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
@@ -1112,6 +1147,14 @@ async fn dispatch_tool_call(
                     } else {
                         a.role.trim().to_string()
                     };
+                    let resolved_model_override = a.model.or_else(|| {
+                        match a.provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                            Some("claude") => Some("Claude Sonnet 4".to_string()),
+                            Some("deepseek") => Some("DeepSeek V3".to_string()),
+                            Some("gemini") => Some("Helium".to_string()),
+                            _ => None,
+                        }
+                    });
                     DispatchTaskSpec {
                         base: DispatchTaskInput {
                             role: clean_role.clone(),
@@ -1125,7 +1168,7 @@ async fn dispatch_tool_call(
                         auto_release_lock: a.auto_release_lock,
                         session_key: a.session_key,
                         is_orchestrator: a.is_orchestrator,
-                        model_override: a.model,
+                        model_override: resolved_model_override,
                         spawn_depth: 0,
                         role_badge: Some(clean_role),
                     }
@@ -1307,5 +1350,29 @@ mod tests {
         assert!(std::path::Path::new(&fallback).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v300_smart_truncate_workspace_snapshot_and_tool_health() {
+        let mut lines = Vec::new();
+        for i in 0..120 {
+            if i == 55 {
+                lines.push("error[E0308]: mismatched types in foo.rs".to_string());
+            } else {
+                lines.push(format!("info log line {i} padding padding padding padding padding"));
+            }
+        }
+        let big = lines.join("\n");
+        let trunc = crud::smart_truncate_output(&big, 1400);
+        assert!(trunc.contains("error[E0308]"), "smart_truncate_output must preserve error lines");
+        assert!(trunc.contains("smart-omitted"));
+
+        let snap = crud::workspace_snapshot(std::path::Path::new("."), "bg,backups");
+        assert!(snap.get("workspace_root").is_some());
+        assert!(snap.get("bg_processes").is_some());
+
+        let health = crud::tool_health(std::path::Path::new("."));
+        assert!(health.get("chrome_detected").is_some());
+        assert!(health.get("git_available").is_some());
     }
 }

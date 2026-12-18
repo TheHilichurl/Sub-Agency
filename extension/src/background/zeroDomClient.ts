@@ -195,7 +195,7 @@ export class ZeroDomClient implements ProviderAdapter {
   }
 
   public hasConversation(jobId: string): boolean {
-    return this.activeConversations.has(jobId) || this.lastConversationCtx !== null;
+    return this.activeConversations.has(jobId);
   }
 
   public getLastRequestedModel(): string | null {
@@ -357,7 +357,7 @@ export class ZeroDomClient implements ProviderAdapter {
   }
 
   public getConversationCid(jobId: string): string | null {
-    const ctx = this.activeConversations.get(jobId) ?? this.lastConversationCtx;
+    const ctx = this.activeConversations.get(jobId);
     const cid = ctx?.[0];
     return typeof cid === "string" && cid.trim().length > 2 ? cid.trim() : null;
   }
@@ -541,7 +541,7 @@ export class ZeroDomClient implements ProviderAdapter {
         qs.set("_reqid", String(this.reqCounter));
         qs.set("rt", "c");
 
-        const convCtx = this.activeConversations.get(params.jobId) ?? this.lastConversationCtx ?? null;
+        const convCtx = this.activeConversations.get(params.jobId) ?? null;
         const innerPayload = JSON.stringify([[params.promptText], null, convCtx]);
         const fReq = JSON.stringify([null, innerPayload]);
         const body = new URLSearchParams({

@@ -269,9 +269,9 @@ struct QueuedJobMeta {
     completion_audit_nudged: bool,
 }
 
-const SOFT_CONTEXT_TOKEN_BUDGET: usize = 48_000;
-const AUTO_COMPACT_PERCENT: f32 = 85.0;
-const AUTO_COMPACT_MAX_TURNS: u32 = 16;
+const SOFT_CONTEXT_TOKEN_BUDGET: usize = 512_000;
+const AUTO_COMPACT_PERCENT: f32 = 88.0;
+const AUTO_COMPACT_MAX_TURNS: u32 = 24;
 
 #[derive(Debug, Clone, Default)]
 struct SessionContextState {
@@ -289,15 +289,20 @@ struct SessionContextState {
 
 impl SessionContextState {
     fn to_stats(&self, session_key: &str) -> SessionContextStats {
+        self.to_stats_with_budget(session_key, SOFT_CONTEXT_TOKEN_BUDGET)
+    }
+
+    fn to_stats_with_budget(&self, session_key: &str, budget_tokens: usize) -> SessionContextStats {
+        let budget = budget_tokens.max(16_000);
         let est_tokens = self.est_chars / 4;
-        let char_pct = (est_tokens as f32 / SOFT_CONTEXT_TOKEN_BUDGET as f32) * 100.0;
+        let char_pct = (est_tokens as f32 / budget as f32) * 100.0;
         let turn_pct = (self.turns as f32 / AUTO_COMPACT_MAX_TURNS as f32) * 100.0;
         let context_percent = char_pct.max(turn_pct).clamp(0.0, 100.0);
         SessionContextStats {
             session_key: session_key.to_string(),
             turns: self.turns,
             est_tokens,
-            soft_budget_tokens: SOFT_CONTEXT_TOKEN_BUDGET,
+            soft_budget_tokens: budget,
             context_percent,
             compacted_count: self.compacted_count,
             auto_compacted: self.auto_compacted,
@@ -773,6 +778,99 @@ impl Broker {
             })
             .collect();
 
+        let mut provider_matrix: BTreeMap<
+            String,
+            BTreeMap<String, crate::broker::models::ProviderAccountState>,
+        > = BTreeMap::new();
+        for s in guard.slots.values().filter(|x| x.enabled) {
+            let mut per_prov = s.provider_accounts.clone();
+            let base_prov = s
+                .quota
+                .as_ref()
+                .and_then(|q| q.provider.as_deref())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| crate::config::infer_provider_from_url(Some(&s.target_url)));
+            let auth_base = if s.state == SlotState::Quarantined {
+                crate::broker::models::ProviderAuthStatus::Quarantined
+            } else if s.state != SlotState::Offline {
+                crate::broker::models::ProviderAuthStatus::Connected
+            } else {
+                crate::broker::models::ProviderAuthStatus::Unknown
+            };
+            per_prov.entry(base_prov.clone()).or_insert_with(|| {
+                crate::broker::models::ProviderAccountState {
+                    provider_id: base_prov.clone(),
+                    auth_status: auth_base,
+                    enabled: true,
+                    plan_tier: s.quota.as_ref().and_then(|q| q.plan_tier.clone()),
+                    active_model: s.quota.as_ref().and_then(|q| q.active_model.clone()),
+                    models_count: s
+                        .quota
+                        .as_ref()
+                        .and_then(|q| q.available_models.as_ref())
+                        .map(|ms| ms.iter().filter(|m| m.provider == base_prov).count())
+                        .unwrap_or(0),
+                    meter: crate::broker::models::UsageMeter {
+                        kind: if base_prov == "deepseek" {
+                            crate::broker::models::MeterKind::TrackedEstimate
+                        } else {
+                            crate::broker::models::MeterKind::ExactPercent
+                        },
+                        session_remaining_percent: s.quota.as_ref().and_then(|q| q.remaining_percent),
+                        weekly_remaining_percent: s.quota.as_ref().and_then(|q| q.weekly_remaining_percent),
+                        session_reset_at: s.quota.as_ref().and_then(|q| q.reset_at.clone()),
+                        weekly_reset_at: s.quota.as_ref().and_then(|q| q.weekly_reset_at.clone()),
+                        requests_last_1h: 0,
+                        requests_today: s.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0),
+                        est_input_tokens_today: 0,
+                        est_output_tokens_today: 0,
+                    },
+                    last_checked_at: s.quota.as_ref().map(|q| q.updated_at),
+                }
+            });
+            if let Some(models) = s.quota.as_ref().and_then(|q| q.available_models.as_ref()) {
+                for pid in ["claude", "deepseek"] {
+                    let count = models.iter().filter(|m| m.provider.eq_ignore_ascii_case(pid)).count();
+                    if count > 0 {
+                        per_prov.entry(pid.to_string()).or_insert_with(|| {
+                            crate::broker::models::ProviderAccountState {
+                                provider_id: pid.to_string(),
+                                auth_status: crate::broker::models::ProviderAuthStatus::Connected,
+                                enabled: true,
+                                plan_tier: None,
+                                active_model: models
+                                    .iter()
+                                    .find(|m| m.provider.eq_ignore_ascii_case(pid) && m.selected)
+                                    .map(|m| m.name.clone()),
+                                models_count: count,
+                                meter: crate::broker::models::UsageMeter {
+                                    kind: if pid == "deepseek" {
+                                        crate::broker::models::MeterKind::TrackedEstimate
+                                    } else {
+                                        crate::broker::models::MeterKind::ExactPercent
+                                    },
+                                    session_remaining_percent: None,
+                                    weekly_remaining_percent: None,
+                                    session_reset_at: None,
+                                    weekly_reset_at: None,
+                                    requests_last_1h: 0,
+                                    requests_today: 0,
+                                    est_input_tokens_today: 0,
+                                    est_output_tokens_today: 0,
+                                },
+                                last_checked_at: s.quota.as_ref().map(|q| q.updated_at),
+                            }
+                        });
+                    }
+                }
+            }
+            provider_matrix.insert(s.slot_id.clone(), per_prov);
+        }
+        let mut context_compact_thresholds = BTreeMap::new();
+        context_compact_thresholds.insert("gemini".to_string(), sys.compact_threshold_for_model("gemini"));
+        context_compact_thresholds.insert("deepseek".to_string(), sys.compact_threshold_for_model("deepseek"));
+        context_compact_thresholds.insert("claude".to_string(), sys.compact_threshold_for_model("claude"));
+
         CapabilitiesReport {
             app_version: crate::APP_VERSION.to_string(),
             app_active: true,
@@ -808,6 +906,8 @@ impl Broker {
             quota_by_model,
             available_models,
             providers,
+            provider_matrix,
+            context_compact_thresholds,
             total_slots,
             idle,
             busy,
@@ -4585,8 +4685,14 @@ impl Broker {
                                 ctx.recent_notes.drain(0..drain);
                             }
                         }
-                        let stats = ctx.to_stats(skey);
-                        if stats.context_percent >= AUTO_COMPACT_PERCENT
+                        let active_budget = self
+                            .config
+                            .get()
+                            .system
+                            .compact_threshold_for_model(&self.config.get().system.selected_model);
+                        let stats = ctx.to_stats_with_budget(skey, active_budget);
+                        if stats.est_tokens >= active_budget
+                            || stats.context_percent >= AUTO_COMPACT_PERCENT
                             || ctx.turns >= AUTO_COMPACT_MAX_TURNS
                         {
                             let rolling = ctx.build_rolling_summary(None);
@@ -5230,25 +5336,29 @@ impl Broker {
                 let mut sess_for_event: Option<String> = None;
                 let mut carried_tools: u32 = 0;
                 let next_attempt = job.attempt + 1;
+                let err_txt_check = error_code.as_deref().unwrap_or("TRANSIENT");
+                let is_header_prime = err_txt_check.eq_ignore_ascii_case("MODEL_HEADER_UNLEARNED");
                 let jd = state
                     .job_meta
                     .get_mut(job_id)
                     .map(|m| {
-                        // C3: Cross-profile Auto-Failover — remember the failing slot so the scheduler
-                        // routes this retry onto a DIFFERENT healthy Chrome profile!
-                        if let Some(ref ps) = prev_slot {
-                            m.failed_slots.insert(ps.clone());
+                        // C3: Cross-profile Auto-Failover — remember failing slot ONLY on real slot/transport errors.
+                        // `MODEL_HEADER_UNLEARNED` is a one-time header prime, NEVER a broken Chrome profile!
+                        if !is_header_prime {
+                            if let Some(ref ps) = prev_slot {
+                                m.failed_slots.insert(ps.clone());
+                            }
                         }
-                        // v1.1.3 Stateful Failover: preserve already-executed tool results in a fresh
-                        // instruction_failover_aN.md so the new healthy profile continues from Turn N+1
-                        // instead of re-reading all files from Turn 0!
+                        // Stateless Handoff Failover: ALWAYS wrap with compact Agent Role Contract +
+                        // explicit ALREADY-EXECUTED side-effect guard so a fresh Chrome account NEVER
+                        // forgets its identity ("Tôi chỉ là một mô hình ngôn ngữ") or re-runs PowerShell!
                         if !m.tool_checkpoints.is_empty() {
                             carried_tools = m.tool_checkpoint_count;
                             let base_inst = std::fs::read_to_string(&m.base_instruction_path)
                                 .unwrap_or_default();
                             let ckpt_body = m.tool_checkpoints.join("\n\n");
                             let failover_text = format!(
-                                "{base_inst}\n\n---\n[FAILOVER CHECKPOINT — ALREADY EXECUTED TOOLS ON PREVIOUS WORKER ({carried_tools} tool call(s))]\nThe previous worker already ran the tool calls below. Do NOT re-read the exact same line ranges or re-run completed writes; continue directly from these results and fulfill the user's request now:\n\n{ckpt_body}\n"
+                                "[SYSTEM HANDOFF — LOCAL WORKSPACE & PC AGENT]\nYou are OrbitAgents executing an ongoing task handed off from a previous worker tab. You DO have full access to local files, shell, and PC tools via `<blindbox_request>` / `<blindbox_ops>`. NEVER say you are just a language model.\n\n{base_inst}\n\n---\n[FAILOVER CHECKPOINT — ALREADY EXECUTED TOOLS ON PREVIOUS WORKER ({carried_tools} tool call(s))]\nThe previous worker ALREADY executed the tool calls below. DO NOT re-run completed shell/PowerShell/process-kill/file-write commands or re-read identical line ranges. Continue directly from these cached results and fulfill the user's request now:\n\n{ckpt_body}\n"
                             );
                             let failover_path = m
                                 .job_dir
@@ -5263,32 +5373,44 @@ impl Broker {
                     })
                     .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(ref ps) = prev_slot {
-                    let has_healthy_alt = state.slots.values().any(|s| {
-                        s.enabled
-                            && s.slot_id != *ps
-                            && !matches!(s.state, SlotState::Quarantined)
-                    });
+                    let has_healthy_alt = !is_header_prime
+                        && state.slots.values().any(|s| {
+                            s.enabled
+                                && s.slot_id != *ps
+                                && !matches!(s.state, SlotState::Quarantined)
+                        });
                     let carried_suffix = if carried_tools > 0 {
                         format!(" with {carried_tools} cached tool result(s)")
                     } else {
                         String::new()
                     };
                     let err_txt = error_code.as_deref().unwrap_or("TRANSIENT");
-                    let detail = if has_healthy_alt {
-                        format!(
-                            "Auto-failover: slot {ps} interrupted ({err_txt}) — routing to another profile{carried_suffix} (attempt {next_attempt}/{})",
-                            job.max_retries
+                    let (stage_lbl, detail) = if is_header_prime {
+                        (
+                            "loading".into(),
+                            format!("Priming model header cache once on {ps} (no failover)…"),
+                        )
+                    } else if has_healthy_alt {
+                        (
+                            "failover".into(),
+                            format!(
+                                "Auto-failover: slot {ps} interrupted ({err_txt}) — routing to another profile{carried_suffix} (attempt {next_attempt}/{})",
+                                job.max_retries
+                            ),
                         )
                     } else {
-                        format!(
-                            "Retrying on {ps} after transient {err_txt}{carried_suffix} (attempt {next_attempt}/{})",
-                            job.max_retries
+                        (
+                            "retry".into(),
+                            format!(
+                                "Retrying on {ps} after transient {err_txt}{carried_suffix} (attempt {next_attempt}/{})",
+                                job.max_retries
+                            ),
                         )
                     };
                     let _ = self.events_tx.send(BrokerEvent::JobProgress {
                         job_id: job_id.to_string(),
                         session_id: sess_for_event,
-                        stage: if has_healthy_alt { "failover".into() } else { "retry".into() },
+                        stage: stage_lbl,
                         detail,
                     });
                 }
@@ -6955,7 +7077,7 @@ fn extract_user_goal_and_language(instruction: &str) -> (String, String) {
 /// Detects when the model forgot the user's goal after a large [REQUESTED CONTEXT] tool turn
 /// and replied like a blank assistant acknowledging pasted materials.
 fn looks_like_context_amnesia(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_lowercase();
     let patterns = [
         "context ingested successfully",
         "here is a structured summary of the provided materials",
@@ -6963,6 +7085,14 @@ fn looks_like_context_amnesia(text: &str) -> bool {
         "i have reviewed the provided context. what would you like",
         "i've ingested the context",
         "please let me know what you would like me to do",
+        "chỉ là một mô hình ngôn ngữ",
+        "chi la mot mo hinh ngon ngu",
+        "không thể trợ giúp về điều đó",
+        "i'm just a language model",
+        "i am just a language model",
+        "i'm just a large language model",
+        "as an ai language model, i cannot",
+        "cannot help with that, as i'm only a language model",
     ];
     patterns.iter().any(|p| lower.contains(p))
 }
@@ -7292,6 +7422,7 @@ mod v106_guard_tests {
                 learned_model_endpoint: None,
                 updated_at: Utc::now(),
             }),
+            provider_accounts: BTreeMap::new(),
         };
         let s1 = make_live("slot_p2", "gemini", "https://gemini.google.com/app", "Helium High", None);
         let s2 = make_live("slot_p3", "gemini", "https://gemini.google.com/app", "Helium Cao", None);
@@ -7332,5 +7463,9 @@ mod v106_guard_tests {
         assert!(shared_provs.iter().any(|p| p.id == "deepseek" && p.online_slots == 1));
         assert!(shared_cat.iter().any(|m| m.id == "deepseek:r1" && !m.supports_effort));
         assert!(shared_cat.iter().any(|m| m.id == "claude:opus-4" && m.efforts.contains(&"Max".to_string())));
+
+        // 5) Vietnamese & English "just a language model" amnesia guard catches blank-acc failover replies
+        assert!(looks_like_context_amnesia("Tôi không thể trợ giúp về điều đó, vì tôi chỉ là một mô hình ngôn ngữ."));
+        assert!(looks_like_context_amnesia("I'm just a large language model and cannot access files."));
     }
 }

@@ -140,6 +140,12 @@ pub struct SystemConfig {
     pub slot_models: BTreeMap<String, String>,
     #[serde(default)]
     pub model_efforts: BTreeMap<String, String>,
+    #[serde(default = "default_compact_gemini_tokens")]
+    pub context_compact_gemini_tokens: usize,
+    #[serde(default = "default_compact_deepseek_tokens")]
+    pub context_compact_deepseek_tokens: usize,
+    #[serde(default = "default_compact_claude_tokens")]
+    pub context_compact_claude_tokens: usize,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
     pub default_slot_quota_limit: u32,
@@ -203,6 +209,9 @@ impl Default for SystemConfig {
             auto_mcp_delegation: true,
             slot_models: BTreeMap::new(),
             model_efforts: BTreeMap::new(),
+            context_compact_gemini_tokens: default_compact_gemini_tokens(),
+            context_compact_deepseek_tokens: default_compact_deepseek_tokens(),
+            context_compact_claude_tokens: default_compact_claude_tokens(),
             asset_diet_enabled: true,
             auto_launch_chrome: true,
             default_slot_quota_limit: 50,
@@ -480,6 +489,30 @@ impl SystemConfig {
         }
         self.effective_global_model()
     }
+
+    pub fn compact_threshold_for_model(&self, model_or_provider: &str) -> usize {
+        let low = model_or_provider.trim().to_ascii_lowercase();
+        let val = if low.contains("deepseek") || low.contains("r1") || low.contains("v3") {
+            self.context_compact_deepseek_tokens
+        } else if low.contains("claude") || low.contains("sonnet") || low.contains("opus") || low.contains("haiku") {
+            self.context_compact_claude_tokens
+        } else {
+            self.context_compact_gemini_tokens
+        };
+        val.clamp(16_000, 1_000_000)
+    }
+}
+
+fn default_compact_gemini_tokens() -> usize {
+    512_000
+}
+
+fn default_compact_deepseek_tokens() -> usize {
+    256_000
+}
+
+fn default_compact_claude_tokens() -> usize {
+    128_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -841,5 +874,10 @@ mod tests {
         assert_eq!(claude_fmt, "Claude Opus 4 (Max)");
         let deepseek_fmt = SystemConfig::format_model_with_effort("DeepSeek R1", "High", GeminiSessionMode::Chat);
         assert_eq!(deepseek_fmt, "DeepSeek R1");
+
+        let sys = SystemConfig::default();
+        assert_eq!(sys.compact_threshold_for_model("Helium"), 512_000);
+        assert_eq!(sys.compact_threshold_for_model("DeepSeek R1"), 256_000);
+        assert_eq!(sys.compact_threshold_for_model("Claude Opus 4"), 128_000);
     }
 }

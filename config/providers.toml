@@ -1,0 +1,33 @@
+# OrbitAgents Declarative Multi-Provider Registry (v3.0.0)
+# Focused on Google Gemini, Anthropic Claude, and DeepSeek Chat.
+# ChatGPT is intentionally excluded.
+
+[providers.gemini]
+display_name = "Google Gemini"
+base_url = "https://gemini.google.com/app"
+usage_url = "https://gemini.google.com/usage"
+domains = ["gemini.google.com"]
+meter_kind = "EXACT_PERCENT"
+compact_threshold_tokens = 512000
+supports_zero_dom = true
+enabled = true
+
+[providers.claude]
+display_name = "Anthropic Claude"
+base_url = "https://claude.ai/new"
+usage_url = "https://claude.ai/settings/usage"
+domains = ["claude.ai"]
+meter_kind = "EXACT_PERCENT"
+compact_threshold_tokens = 128000
+supports_zero_dom = false
+enabled = true
+
+[providers.deepseek]
+display_name = "DeepSeek Chat"
+base_url = "https://chat.deepseek.com/"
+usage_url = ""
+domains = ["chat.deepseek.com"]
+meter_kind = "TRACKED_ESTIMATE"
+compact_threshold_tokens = 256000
+supports_zero_dom = false
+enabled = true

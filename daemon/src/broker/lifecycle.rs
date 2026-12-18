@@ -219,6 +219,7 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
         total_successes: 0,
         health_cooldown_until: None,
         quota: None,
+        provider_accounts: Default::default(),
     }
 }
 
@@ -282,6 +283,7 @@ mod tests {
                 learned_model_endpoint: None,
                 updated_at: Utc::now(),
             }),
+            provider_accounts: Default::default(),
         }
     }
 

@@ -57,9 +57,11 @@ function expectedOriginOf(targetUrl: string): string | undefined {
   }
 }
 
+export const ORBIT_WORKER_PARK_URL = "data:text/html,%3Ctitle%3E%5BOrbitWorker%5D%3C/title%3E";
+
 function withOrbitWorkerHash(url: string): string {
   const clean = url.trim();
-  if (!clean || clean.startsWith("about:") || clean.startsWith("chrome:") || clean.includes("orbit_worker=1")) {
+  if (!clean || clean.startsWith("about:") || clean.startsWith("chrome:") || clean.startsWith("data:") || clean.includes("orbit_worker=1")) {
     return clean;
   }
   const idx = clean.indexOf("#");
@@ -502,16 +504,21 @@ export class TabLifecycleController {
     if (this.workerTabId !== null) {
       const oldTabId = this.workerTabId;
       try {
-        // Strictly keep ONLY 1 tab per profile AND destroy the old Gemini renderer process
-        // (tabs.update to about:blank retains ~350 MB in Chrome BFCache; create+remove frees it immediately!)
+        // Strictly keep ONLY 1 tab per worker window AND park on [OrbitWorker] title page
+        // so Win32 hide_sweep ALWAYS recognizes & hides it (never leaving "about:blank" visible!).
         if (this.tabs.remove) {
-          const blank = await this.tabs.create({ url: "about:blank", active: false });
-          this.workerTabId = blank.id ?? null;
+          const parkOpts: { url: string; active?: boolean; windowId?: number } = {
+            url: ORBIT_WORKER_PARK_URL,
+            active: false,
+          };
+          if (this.workerWindowId !== null) parkOpts.windowId = this.workerWindowId;
+          const parked = await this.tabs.create(parkOpts);
+          this.workerTabId = parked.id ?? null;
           if (this.workerTabId !== null && this.workerTabId !== oldTabId) {
             await this.tabs.remove(oldTabId);
           }
         } else {
-          await this.tabs.update(oldTabId, { url: "about:blank" });
+          await this.tabs.update(oldTabId, { url: ORBIT_WORKER_PARK_URL });
         }
         if (this.workerTabId !== null) {
           await this.closeDuplicateWorkerTabs(this.workerTabId, "https://gemini.google.com");
@@ -543,17 +550,22 @@ export class TabLifecycleController {
     this.client.setState("RECYCLING", null);
     if (this.zeroDomMode) {
       // Eco RAM: destroy the old Gemini renderer tab (bypassing Chrome's ~350 MB BFCache)
-      // while keeping 1 tiny about:blank anchor tab (~15 MB) so the profile window stays alive!
+      // while keeping 1 tiny [OrbitWorker] anchor tab (~0 MB) so the worker window stays hidden!
       const oldTabId = this.workerTabId;
       try {
         if (this.tabs.remove) {
-          const blank = await this.tabs.create({ url: "about:blank", active: false });
-          this.workerTabId = blank.id ?? null;
+          const parkOpts: { url: string; active?: boolean; windowId?: number } = {
+            url: ORBIT_WORKER_PARK_URL,
+            active: false,
+          };
+          if (this.workerWindowId !== null) parkOpts.windowId = this.workerWindowId;
+          const parked = await this.tabs.create(parkOpts);
+          this.workerTabId = parked.id ?? null;
           if (this.workerTabId !== null && this.workerTabId !== oldTabId) {
             await this.tabs.remove(oldTabId);
           }
         } else {
-          await this.tabs.update(oldTabId, { url: "about:blank" });
+          await this.tabs.update(oldTabId, { url: ORBIT_WORKER_PARK_URL });
         }
       } catch {
         this.workerTabId = null;

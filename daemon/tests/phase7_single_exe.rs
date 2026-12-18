@@ -825,7 +825,7 @@ async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
     assert!(tool_names.contains(&"scan_workspace"));
     assert!(tool_names.contains(&"apply_blindbox"));
     assert!(tool_names.contains(&"rollback_blindbox"));
-    assert_eq!(tool_names.len(), 14);
+    assert_eq!(tool_names.len(), 16);
 
     let caps_off = mcp_call_line(
         &mut s_in,
@@ -1097,6 +1097,7 @@ fn round_robin_prioritizes_highest_remaining_usage_first() {
             learned_model_endpoint: None,
             updated_at: Utc::now(),
         }),
+        provider_accounts: Default::default(),
     };
 
     let s_40 = make_slot("slot_low", 40.0, 20, 0);

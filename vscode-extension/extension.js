@@ -2,11 +2,28 @@ const vscode = require("vscode");
 const net = require("net");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
+const crypto = require("crypto");
 const cp = require("child_process");
 
 const PIPE_PATH = "\\\\.\\pipe\\blindbox_bridge_mcp";
 const MAX_ATTACHED_FILES = 10;
 const HISTORY_STORAGE_KEY = "orbitagents.savedConversations.v1";
+
+function resolveHistoryFilePath() {
+  const root = resolveOrbitInstallRoot() || path.join(os.homedir(), ".orbitagents");
+  const ws = String(getWorkspaceRoot() || "default").toLowerCase().replace(/\\/g, "/");
+  const wsHash = crypto.createHash("sha256").update(ws).digest("hex").slice(0, 16);
+  const dir = path.join(root, "history");
+  return { dir, filePath: path.join(dir, `${wsHash}.json`) };
+}
+
+function formatShortTimeHm(ts) {
+  const d = new Date(Number(ts || Date.now()));
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
 
 let activeManagerRef = null;
 
@@ -1479,14 +1496,24 @@ class OrbitChatSession {
         : "";
       const promptBody = historyPrefix ? `${historyPrefix}[USER PROMPT]\n${prompt}` : prompt;
 
-      // ALWAYS scan workspace on Turn 0 OR when hydrating into a fresh Chrome session after Direct Interrupt/Undo/Fork!
-      if (this._turnCount === 0 || shouldHydrateHistory) {
+      const shouldScanWorkspace = (() => {
+        if (attachedNow.length > 0) return true;
+        if (shouldHydrateHistory) return false;
+        const lowP = prompt.toLowerCase();
+        const isOsOrChatOnly =
+          /\b(tắt|đóng|mở|khởi động|chụp màn hình|kiểm tra ram|cpu|cửa sổ|ứng dụng|process|kill|close app|open app|screenshot|what windows|chào bạn|hello|hi|hey)\b/i.test(lowP) &&
+          !/[\\/]|(\.\w{1,6}\b)|\b(code|file|folder|repo|workspace|bug|build|test|git|css|html|js|ts|rs|lua|python|function|class|api|refactor|fix|upgrade|plan|md)\b/i.test(lowP);
+        return !isOsOrChatOnly;
+      })();
+
+      // Smart Intent Gate: scan workspace ONLY on workspace/code Turn 0 (skip OS control & pure chat!)
+      if (this._turnCount === 0 && shouldScanWorkspace) {
         this._post({ type: "busyProgress", stage: "scan", detail: "Scanning workspace..." });
         try {
           const scan = await callOrbitPipe(
             "scan_workspace",
             { max_depth: 3, max_entries: 160 },
-            20000
+            3500
           );
           if (scan && scan.tree_text) {
             fullTask = `${activeHeader}[WORKSPACE]\n${scan.tree_text}\n\n${historyPrefix ? promptBody : `[REQUEST]\n${prompt}`}`;
@@ -1496,7 +1523,9 @@ class OrbitChatSession {
         } catch {
           if (historyPrefix) fullTask = `${activeHeader}${promptBody}`;
         }
-      } else if (activeHeader) {
+      } else if (shouldHydrateHistory) {
+        fullTask = `${activeHeader}${promptBody}`;
+      } else if (activeHeader && shouldScanWorkspace) {
         fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
       }
 
@@ -1915,6 +1944,10 @@ class OrbitChatSession {
         await this._manager.applyDirectModelConfig({ smart_quota_routing: Boolean(msg.enabled) });
       } else if (msg.type === "openHistory") {
         await this.openHistoryConversation(msg.sessionKey);
+      } else if (msg.type === "deleteHistoryItem") {
+        await this._manager.deleteHistoryItem(msg.sessionKey);
+      } else if (msg.type === "renameHistoryItem") {
+        await this._manager.renameHistoryItem(msg.sessionKey, msg.title);
       } else if (msg.type === "clearHistory") {
         await this._manager.clearHistory();
       } else if (msg.type === "exportMarkdown") {
@@ -2074,31 +2107,114 @@ class OrbitChatManager {
     }
   }
 
+  _writeHistoryDisk(list) {
+    try {
+      const { dir, filePath } = resolveHistoryFilePath();
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 2, workspace: getWorkspaceRoot(), conversations: list }, null, 2), "utf8");
+      fs.renameSync(tmp, filePath);
+    } catch {
+      // keep fallback in workspaceState only if disk unavailable
+    }
+  }
+
   loadHistoryList() {
-    return this.context.workspaceState.get(HISTORY_STORAGE_KEY, []);
+    let diskList = [];
+    let hasDiskFile = false;
+    try {
+      const { filePath } = resolveHistoryFilePath();
+      if (fs.existsSync(filePath)) {
+        hasDiskFile = true;
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        if (Array.isArray(parsed)) diskList = parsed;
+        else if (parsed && Array.isArray(parsed.conversations)) diskList = parsed.conversations;
+      }
+    } catch {
+      diskList = [];
+    }
+    const legacy = this.context.workspaceState.get(HISTORY_STORAGE_KEY, []);
+    if (!hasDiskFile && Array.isArray(legacy) && legacy.length > 0) {
+      this._writeHistoryDisk(legacy);
+      return legacy;
+    }
+    if (Array.isArray(legacy) && legacy.length > 0) {
+      const seen = new Set(diskList.map((c) => c && c.sessionKey).filter(Boolean));
+      let merged = false;
+      for (const old of legacy) {
+        if (old && old.sessionKey && !seen.has(old.sessionKey)) {
+          diskList.push(old);
+          seen.add(old.sessionKey);
+          merged = true;
+        }
+      }
+      if (merged) {
+        diskList.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+        this._writeHistoryDisk(diskList.slice(0, 50));
+      }
+    }
+    return diskList;
   }
 
   summarizeHistory(list) {
-    return (list || []).map((c) => ({
-      sessionKey: c.sessionKey,
-      title: c.title || "Untitled Chat",
-      updatedAt: c.updatedAt || Date.now(),
-      count: (c.messages || []).length,
-    }));
+    return (list || []).map((c) => {
+      const msgs = Array.isArray(c.messages) ? c.messages : [];
+      const last = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+      const rawPrev = last ? (last.kind === "user" ? last.text : (last.markdown || "")) : "";
+      const preview = String(rawPrev || "").replace(/\s+/g, " ").trim().slice(0, 68);
+      return {
+        sessionKey: c.sessionKey,
+        title: c.title || "Untitled Chat",
+        preview,
+        updatedAt: c.updatedAt || Date.now(),
+        count: msgs.length,
+      };
+    });
   }
 
   async saveConversation(item) {
+    if (!item || !item.sessionKey || !Array.isArray(item.messages) || item.messages.length === 0) return;
     const list = [...this.loadHistoryList()];
-    const idx = list.findIndex((c) => c.sessionKey === item.sessionKey);
-    if (idx >= 0) list[idx] = item;
-    else list.unshift(item);
-    const trimmed = list.slice(0, 25);
-    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed);
+    const rawTitle = String(item.title || "Chat").trim();
+    const hasDupTitle = list.some((c) => c && c.sessionKey !== item.sessionKey && String(c.title || "").trim() === rawTitle);
+    const uniqueItem = hasDupTitle && !rawTitle.includes(" · ")
+      ? { ...item, title: `${rawTitle} · ${formatShortTimeHm(item.updatedAt)}` }
+      : { ...item, title: rawTitle };
+    const idx = list.findIndex((c) => c.sessionKey === uniqueItem.sessionKey);
+    if (idx >= 0) list[idx] = uniqueItem;
+    else list.unshift(uniqueItem);
+    list.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    const trimmed = list.slice(0, 50);
+    this._writeHistoryDisk(trimmed);
+    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed.slice(0, 20));
     const payload = { type: "historyList", items: this.summarizeHistory(trimmed) };
     for (const s of this.allSessions()) s._post(payload);
   }
 
+  async deleteHistoryItem(sessionKey) {
+    if (!sessionKey) return;
+    const trimmed = this.loadHistoryList().filter((c) => c && c.sessionKey !== sessionKey);
+    this._writeHistoryDisk(trimmed);
+    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed.slice(0, 20));
+    const payload = { type: "historyList", items: this.summarizeHistory(trimmed) };
+    for (const s of this.allSessions()) s._post(payload);
+  }
+
+  async renameHistoryItem(sessionKey, nextTitle) {
+    const clean = String(nextTitle || "").trim();
+    if (!sessionKey || !clean) return;
+    const list = [...this.loadHistoryList()];
+    const idx = list.findIndex((c) => c && c.sessionKey === sessionKey);
+    if (idx < 0) return;
+    list[idx] = { ...list[idx], title: clean.slice(0, 64) };
+    this._writeHistoryDisk(list);
+    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, list.slice(0, 20));
+    const payload = { type: "historyList", items: this.summarizeHistory(list) };
+    for (const s of this.allSessions()) s._post(payload);
+  }
+
   async clearHistory() {
+    this._writeHistoryDisk([]);
     await this.context.workspaceState.update(HISTORY_STORAGE_KEY, []);
     for (const s of this.allSessions()) s._post({ type: "historyList", items: [] });
     vscode.window.setStatusBarMessage("Cleared chat history", 1800);
@@ -3299,7 +3415,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .worker-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 0; }
 
   .md-body { color: var(--text); font-size: 13.6px; line-height: 1.66; word-break: break-word; }
-  .md-body h1, .md-body h2, .md-body h3 { margin: 14px 0 6px; font-weight: 600; color: #f6f4ff; line-height: 1.35; }
+  .md-body h1, .md-body h2, .md-body h3 { margin: 14px 0 6px; font-weight: 600; color: var(--text); line-height: 1.35; }
   .md-body h1 { font-size: 16px; }
   .md-body h2 { font-size: 14.6px; }
   .md-body h3 { font-size: 13.8px; color: var(--accent-soft); }
@@ -3630,7 +3746,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     height: 54px;
     border-radius: 10px;
     overflow: hidden;
-    border: 1px solid rgba(139, 92, 246, 0.45);
+    border: 1px solid var(--border-strong);
     background: var(--surface-2);
     flex-shrink: 0;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
@@ -3650,7 +3766,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     height: 18px;
     border-radius: 50%;
     border: 1px solid rgba(255, 255, 255, 0.22);
-    background: rgba(14, 12, 24, 0.86);
+    background: rgba(12, 12, 16, 0.86);
     color: #fff;
     font-size: 12px;
     line-height: 1;
@@ -3673,7 +3789,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     height: 74px;
     border-radius: 10px;
     object-fit: cover;
-    border: 1px solid rgba(139, 92, 246, 0.4);
+    border: 1px solid var(--border-strong);
     cursor: zoom-in;
     transition: transform 0.14s ease, border-color 0.14s ease;
   }
@@ -3681,7 +3797,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .img-lightbox {
     position: fixed;
     inset: 0;
-    background: rgba(8, 7, 16, 0.92);
+    background: rgba(0, 0, 0, 0.9);
     display: none;
     align-items: center;
     justify-content: center;
@@ -3694,7 +3810,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     max-width: 94vw;
     max-height: 90vh;
     border-radius: 12px;
-    border: 1px solid rgba(139, 92, 246, 0.5);
+    border: 1px solid var(--border-strong);
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
   }
 
@@ -4433,7 +4549,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               <button class="pop-item selected" data-model="Orchestrator">
                 <div class="pop-item-stack">
                   <div class="pop-item-title-row">
-                    <svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.7 7.5 10 10.2M17.3 7.5 14 10.2M12 15v3"/></svg>
+                    <svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="var(--accent-soft)" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.7 7.5 10 10.2M17.3 7.5 14 10.2M12 15v3"/></svg>
                     <span class="pop-item-name">Orchestrator</span>
                     <span class="pop-tag">Multi</span>
                   </div>
@@ -4544,7 +4660,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const SPARKLE_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24"><path fill="url(#gemGrad)" d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10z"/></svg>';
   const CLAUDE_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#e07a5f" stroke-width="2.1" stroke-linecap="round"><path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5 4.2 16.5"/></svg>';
   const DEEPSEEK_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15c2.5-3 6-4.5 9.5-4.5 3 0 5.5 1.2 8.5 3.5-2 3-5.2 5-9.5 5C7 19 4.5 17.4 3 15z"/><path d="M14 10.5c.8-2.2 2.4-3.7 4.5-4.5-.2 2.1.4 3.5 1.5 4.8"/><circle cx="8.5" cy="14" r="0.9" fill="#60a5fa"/></svg>';
-  const ORCH_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.7 7.5 10 10.2M17.3 7.5 14 10.2M12 15v3"/></svg>';
+  const ORCH_SVG = '<svg class="sparkle-svg" viewBox="0 0 24 24" fill="none" stroke="var(--accent-soft)" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="2"/><path d="M6.7 7.5 10 10.2M17.3 7.5 14 10.2M12 15v3"/></svg>';
   function providerIconSvg(prov) {
     if (prov === "claude") return CLAUDE_SVG;
     if (prov === "deepseek") return DEEPSEEK_SVG;
@@ -4975,6 +5091,21 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     document.documentElement.style.setProperty("--accent-soft", softHex);
     document.documentElement.style.setProperty("--border", "rgba(" + r + ", " + g + ", " + b + ", 0.22)");
     document.documentElement.style.setProperty("--border-strong", "rgba(" + r + ", " + g + ", " + b + ", 0.44)");
+    // Neutralize purple surface base when user picks a non-purple accent on default theme!
+    const isPurpleAccent = accentHex.toLowerCase() === "#8b5cf6" || accentHex.toLowerCase() === "#7c3aed" || accentHex.toLowerCase() === "#a855f7";
+    if (theme === "purple-onyx" && !isPurpleAccent) {
+      document.documentElement.style.setProperty("--bg", "#0e0e11");
+      document.documentElement.style.setProperty("--surface", "#16161a");
+      document.documentElement.style.setProperty("--surface-2", "#1e1e24");
+      document.documentElement.style.setProperty("--surface-3", "#282830");
+      document.documentElement.style.setProperty("--text", "#f2f2f5");
+      document.documentElement.style.setProperty("--text-soft", "#b4b4c0");
+      document.documentElement.style.setProperty("--muted", "#7b7b89");
+    } else {
+      ["--bg", "--surface", "--surface-2", "--surface-3", "--text", "--text-soft", "--muted"].forEach((k) => {
+        document.documentElement.style.removeProperty(k);
+      });
+    }
     document.body.classList.toggle("hide-quota", target.showQuota === false);
     document.body.classList.toggle("hide-spawn", target.showSpawn === false);
     document.body.classList.toggle("hide-version", target.showVersion === false);
@@ -7480,7 +7611,38 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         items.forEach((it) => {
           const row = document.createElement("div");
           row.className = "hist-item";
-          row.innerHTML = '<span class="hist-title">' + escHtml(it.title) + '</span><span class="hist-meta">' + formatRelTime(it.updatedAt) + "</span>";
+          const main = document.createElement("div");
+          main.style.cssText = "display:flex;flex-direction:column;min-width:0;flex:1;gap:2px;";
+          const top = document.createElement("div");
+          top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+          const tSpan = document.createElement("span");
+          tSpan.className = "hist-title";
+          tSpan.textContent = it.title || "Untitled Chat";
+          const timeSpan = document.createElement("span");
+          timeSpan.className = "hist-meta";
+          timeSpan.textContent = formatRelTime(it.updatedAt);
+          top.appendChild(tSpan);
+          top.appendChild(timeSpan);
+          main.appendChild(top);
+          if (it.preview) {
+            const pSpan = document.createElement("span");
+            pSpan.className = "hist-meta";
+            pSpan.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:0.78;";
+            pSpan.textContent = it.preview;
+            main.appendChild(pSpan);
+          }
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "hist-clear";
+          delBtn.textContent = "×";
+          delBtn.title = "Delete conversation";
+          delBtn.style.cssText = "padding:0 5px;font-size:13px;opacity:0.6;flex-shrink:0;";
+          delBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            vscode.postMessage({ type: "deleteHistoryItem", sessionKey: it.sessionKey });
+          };
+          row.appendChild(main);
+          row.appendChild(delBtn);
           row.onclick = () => {
             historyDrawer.classList.remove("show");
             historyBtn.classList.remove("active");
