@@ -511,11 +511,16 @@ impl NativeMessagingMultiplexer {
         }
     }
 
-    pub async fn request_quota_probe(&self, slot_id: &str) -> Result<(), String> {
+    pub async fn request_quota_probe(
+        &self,
+        slot_id: &str,
+        allow_open_tab: bool,
+    ) -> Result<(), String> {
         self.send_to_slot(
             slot_id,
             DaemonToExtMessage::ProbeQuota {
                 slot_id: slot_id.to_string(),
+                allow_open_tab: Some(allow_open_tab),
             },
         )
         .await
@@ -746,9 +751,13 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         })
     }
 
-    fn send_probe_quota<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn send_probe_quota<'a>(
+        &'a self,
+        slot_id: &'a str,
+        allow_open_tab: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
         let sid = slot_id.to_string();
-        Box::pin(async move { self.request_quota_probe(&sid).await })
+        Box::pin(async move { self.request_quota_probe(&sid, allow_open_tab).await })
     }
 
     fn send_set_model<'a>(

@@ -33,6 +33,107 @@ pub struct McpToolSpec {
     pub input_schema: Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct McpPresetSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub command: &'static str,
+    pub args: &'static [&'static str],
+    pub env_key: Option<&'static str>,
+    pub env_hint: &'static str,
+}
+
+pub fn recommended_mcp_presets() -> Vec<McpPresetSpec> {
+    vec![
+        McpPresetSpec {
+            id: "playwright",
+            title: "Playwright Browser QA",
+            description: "Inspect live web apps (DOM, console errors, network) — separate from Zero-CDP Chrome workers.",
+            command: "npx",
+            args: &["-y", "@playwright/mcp@latest"],
+            env_key: None,
+            env_hint: "",
+        },
+        McpPresetSpec {
+            id: "github",
+            title: "GitHub PR & Issues",
+            description: "Create PRs, inspect diffs, manage issues & repo reviews remotely.",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-github"],
+            env_key: Some("GITHUB_PERSONAL_ACCESS_TOKEN"),
+            env_hint: "ghp_... (GitHub PAT)",
+        },
+        McpPresetSpec {
+            id: "memory",
+            title: "Persistent Memory Graph",
+            description: "Structured knowledge graph & persistent state across sessions.",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-memory"],
+            env_key: None,
+            env_hint: "",
+        },
+        McpPresetSpec {
+            id: "fetch",
+            title: "Markdown Web Fetch",
+            description: "Clean web documentation & API schema fetcher.",
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-fetch"],
+            env_key: None,
+            env_hint: "",
+        },
+    ]
+}
+
+pub fn read_global_mcp_config_map() -> BTreeMap<String, McpServerConfig> {
+    let path = default_global_mcp_config_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<McpConfigFile>(&raw)
+        .map(|f| f.mcp_servers)
+        .unwrap_or_default()
+}
+
+pub fn toggle_global_mcp_preset(
+    preset_id: &str,
+    enable: bool,
+    env_val_opt: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(spec) = recommended_mcp_presets().into_iter().find(|p| p.id == preset_id) else {
+        return Err(format!("Unknown MCP preset '{preset_id}'"));
+    };
+    let path = ensure_default_mcp_config_file();
+    let mut map = read_global_mcp_config_map();
+    if enable {
+        let mut env = BTreeMap::new();
+        if let Some(k) = spec.env_key {
+            let clean_val = env_val_opt.unwrap_or("").trim();
+            if !clean_val.is_empty() {
+                env.insert(k.to_string(), clean_val.to_string());
+            } else if let Some(existing) = map.get(spec.id).and_then(|c| c.env.get(k)) {
+                env.insert(k.to_string(), existing.clone());
+            }
+        }
+        map.insert(
+            spec.id.to_string(),
+            McpServerConfig {
+                command: spec.command.to_string(),
+                args: spec.args.iter().map(|s| (*s).to_string()).collect(),
+                env,
+                cwd: None,
+                disabled: false,
+            },
+        );
+    } else if let Some(existing) = map.get_mut(spec.id) {
+        existing.disabled = true;
+    }
+    let out = serde_json::json!({ "mcpServers": map });
+    let pretty = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    std::fs::write(&path, pretty).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 pub fn default_global_mcp_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -627,6 +728,93 @@ impl McpClientHub {
         format!("\n--- MCP_READ_RESOURCE {server} '{clean_uri}' ERROR: {last_err} ---\n")
     }
 
+    /// v2.0.0 MCP Health Monitor: reports configured servers, alive/cold/dead status, handshake latency, and cached tool count.
+    pub async fn health_report_formatted(
+        &self,
+        workspace_root: &Path,
+        server_filter: Option<&str>,
+    ) -> String {
+        let servers = load_configured_servers(workspace_root);
+        if servers.is_empty() {
+            return "\n--- MCP_HEALTH: no external MCP servers configured ---\n".to_string();
+        }
+        let mut lines = Vec::new();
+        for (name, cfg) in &servers {
+            if let Some(f) = server_filter {
+                let fl = f.trim();
+                if !fl.is_empty() && !name.eq_ignore_ascii_case(fl) {
+                    continue;
+                }
+            }
+            let t0 = std::time::Instant::now();
+            match self.get_or_spawn(name, cfg, workspace_root).await {
+                Ok(sess) => {
+                    let proc = sess.lock().await;
+                    let ms = t0.elapsed().as_millis();
+                    let tools = proc.cached_tools.len();
+                    lines.push(format!(
+                        "- {name}: ALIVE ({ms}ms, {tools} cached tool(s), cmd=`{}`)",
+                        cfg.command
+                    ));
+                }
+                Err(e) => {
+                    let ms = t0.elapsed().as_millis();
+                    lines.push(format!("- {name}: DEAD ({ms}ms) — {e}"));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return format!(
+                "\n--- MCP_HEALTH: server '{}' not found ---\n",
+                server_filter.unwrap_or("")
+            );
+        }
+        format!("\n--- MCP_HEALTH ({} server(s)) ---\n{}\n", lines.len(), lines.join("\n"))
+    }
+
+    /// v2.0.0 MCP Reconnect: cleanly terminates and respawns one or all external MCP servers.
+    pub async fn reconnect_formatted(
+        &self,
+        workspace_root: &Path,
+        server_filter: Option<&str>,
+    ) -> String {
+        let servers = load_configured_servers(workspace_root);
+        if servers.is_empty() {
+            return "\n--- MCP_RECONNECT: no external MCP servers configured ---\n".to_string();
+        }
+        let mut lines = Vec::new();
+        for (name, cfg) in &servers {
+            if let Some(f) = server_filter {
+                let fl = f.trim();
+                if !fl.is_empty() && !fl.eq_ignore_ascii_case("all") && !name.eq_ignore_ascii_case(fl) {
+                    continue;
+                }
+            }
+            self.invalidate_session(workspace_root, name).await;
+            let t0 = std::time::Instant::now();
+            match self.get_or_spawn(name, cfg, workspace_root).await {
+                Ok(sess) => {
+                    let proc = sess.lock().await;
+                    let ms = t0.elapsed().as_millis();
+                    lines.push(format!(
+                        "- {name}: RECONNECTED ({ms}ms, {} tool(s))",
+                        proc.cached_tools.len()
+                    ));
+                }
+                Err(e) => {
+                    lines.push(format!("- {name}: RECONNECT FAILED — {e}"));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return format!(
+                "\n--- MCP_RECONNECT: server '{}' not found ---\n",
+                server_filter.unwrap_or("")
+            );
+        }
+        format!("\n--- MCP_RECONNECT ---\n{}\n", lines.join("\n"))
+    }
+
     pub async fn shutdown_all(&self) -> usize {
         let mut guard = self.sessions.lock().await;
         let drained: Vec<(String, Arc<Mutex<LiveMcpProcess>>)> = guard.drain().collect();
@@ -786,7 +974,22 @@ rl.on('line', (line) => {
             .await;
         assert!(called.contains("SUM=42"), "Expected SUM=42 in call: {called}");
 
+        let health = hub.health_report_formatted(ws, Some("math")).await;
+        assert!(health.contains("ALIVE"), "Expected ALIVE in health report: {health}");
+        assert!(health.contains("1 cached tool(s)"), "Expected 1 cached tool(s) in health report: {health}");
+
+        let reconn = hub.reconnect_formatted(ws, Some("math")).await;
+        assert!(reconn.contains("RECONNECTED"), "Expected RECONNECTED in reconnect: {reconn}");
+        let called2 = hub
+            .call_tool_formatted(ws, "math", "add_nums", r#"{"a":3,"b":4}"#)
+            .await;
+        assert!(called2.contains("SUM=7"), "Expected SUM=7 after reconnect: {called2}");
+
         let stopped = hub.shutdown_all().await;
         assert_eq!(stopped, 1);
+
+        let presets = recommended_mcp_presets();
+        assert_eq!(presets.len(), 4);
+        assert!(presets.iter().any(|p| p.id == "playwright"));
     }
 }

@@ -165,6 +165,7 @@ const DEFAULT_UI_PREFS = {
   showVersion: true,
   showVerify: false,
   notifyOnComplete: true,
+  notifySound: true,
 };
 
 function getImageMimeForExt(fileName) {
@@ -197,31 +198,8 @@ function buildImageThumbDataUrl(filePathOrName, base64Opt) {
   return null;
 }
 
-function fireWindowsDesktopNotification(title, body) {
-  if (process.platform !== "win32") return;
-  try {
-    const safeTitle = String(title || "OrbitAgents").replace(/'/g, "''").slice(0, 80);
-    const safeBody = String(body || "Task completed.").replace(/'/g, "''").replace(/[\r\n]+/g, " ").slice(0, 200);
-    const ps = [
-      "Add-Type -AssemblyName System.Windows.Forms;",
-      "Add-Type -AssemblyName System.Drawing;",
-      "$n = New-Object System.Windows.Forms.NotifyIcon;",
-      "$n.Icon = [System.Drawing.SystemIcons]::Information;",
-      "$n.BalloonTipIcon = 'Info';",
-      `$n.BalloonTipTitle = '${safeTitle}';`,
-      `$n.BalloonTipText = '${safeBody}';`,
-      "$n.Visible = $true;",
-      "$n.ShowBalloonTip(5000);",
-      "Start-Sleep -Milliseconds 5200;",
-      "$n.Dispose();",
-    ].join(" ");
-    const child = cp.spawn("powershell", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.unref();
-  } catch {}
+function fireWindowsDesktopNotification(_title, _body) {
+  // Handled natively in <1ms via OrbitAgents System Tray (Win32 Shell_NotifyIconW) — no powershell.exe spawn FPS drop!
 }
 
 function makeSessionKey() {
@@ -508,7 +486,47 @@ class OrbitChatSession {
     this._runSeq = 0;
     this._attachedFiles = [];
     this._recentTargetFiles = [];
+    this._needsHistoryHydration = false;
+    this._interruptedPrompt = null;
     this._disposed = false;
+  }
+
+  _buildRecentConversationBlock(priorMessages, interruptedPrompt) {
+    if (!Array.isArray(priorMessages) || priorMessages.length === 0) return "";
+    const recent = priorMessages.slice(-6);
+    const lines = [];
+    let totalChars = 0;
+    const maxTotal = 4600;
+    for (let i = 0; i < recent.length; i++) {
+      const m = recent[i];
+      const isLast = i === recent.length - 1;
+      const isInterruptedTail =
+        Boolean(interruptedPrompt) &&
+        isLast &&
+        m.kind === "user" &&
+        String(m.text || "").trim() === String(interruptedPrompt).trim();
+      const rawBody = m.kind === "user" ? String(m.text || "").trim() : String(m.markdown || "").trim();
+      if (!rawBody) continue;
+      const perMsgCap = isLast ? 2200 : m.kind === "assistant" ? 1000 : 500;
+      const clipped = rawBody.length > perMsgCap ? rawBody.slice(0, perMsgCap) + "…" : rawBody;
+      const roleTag = isInterruptedTail
+        ? "User (interrupted while AI was thinking — user sent the new message below to steer/reply)"
+        : m.kind === "user"
+          ? "User"
+          : "Assistant";
+      const entry = `${roleTag}: ${clipped}`;
+      if (totalChars + entry.length > maxTotal && lines.length > 0) {
+        // Always prioritize keeping the newest messages if budget tight
+        continue;
+      }
+      lines.push(entry);
+      totalChars += entry.length;
+    }
+    if (lines.length === 0) return "";
+    const hdr = interruptedPrompt
+      ? "[RECENT CONVERSATION — CONTINUED SEAMLESSLY AFTER DIRECT INTERRUPT (DO NOT greet as a brand-new chat; respond directly in context of the ongoing discussion and interrupted message)]"
+      : "[RECENT CONVERSATION — CONTINUED FROM PRIOR TURNS]";
+    return `${hdr}\n${lines.join("\n\n")}\n\n`;
   }
 
   get sessionKey() {
@@ -611,6 +629,8 @@ class OrbitChatSession {
     this._messages = [];
     this._attachedFiles = [];
     this._recentTargetFiles = [];
+    this._needsHistoryHydration = false;
+    this._interruptedPrompt = null;
     if (this._panel) {
       this._panel.title = this._windowNumber > 1 ? `OrbitAgents #${this._windowNumber}` : "OrbitAgents";
     }
@@ -630,6 +650,8 @@ class OrbitChatSession {
     this._conversationTitle = found.title || "";
     this._messages = Array.isArray(found.messages) ? [...found.messages] : [];
     this._turnCount = this._messages.filter((m) => m.kind === "assistant").length;
+    this._needsHistoryHydration = this._messages.length > 0;
+    this._interruptedPrompt = null;
     if (this._panel && this._conversationTitle) {
       this._panel.title = this._conversationTitle.slice(0, 26);
     }
@@ -662,8 +684,16 @@ class OrbitChatSession {
     const jobIds = Array.from(this._activeJobIds || []);
     if (this._activeJobIds) this._activeJobIds.clear();
     const oldSessionKey = this._sessionKey;
-    // Rotate session key immediately so the next prompt is NEVER blocked behind an aborting slot!
+    // Rotate session key immediately so the next prompt is NEVER blocked behind an aborting slot,
+    // AND flag history hydration so the fresh Chrome chat seamlessly inherits the ongoing conversation!
     this._sessionKey = makeSessionKey();
+    if (this._messages.length > 0) {
+      this._needsHistoryHydration = true;
+      const lastMsg = this._messages[this._messages.length - 1];
+      if (lastMsg && lastMsg.kind === "user" && lastMsg.text) {
+        this._interruptedPrompt = String(lastMsg.text).trim();
+      }
+    }
     if (this._activeSocket) {
       try {
         this._activeSocket.destroy();
@@ -902,25 +932,67 @@ class OrbitChatSession {
     }
   }
 
+  async _markReviewDiffsResolved(opts = {}) {
+    const markAll = Boolean(opts.all);
+    const pathSet = new Set(
+      Array.isArray(opts.paths) ? opts.paths.map((p) => String(p || "").trim()).filter(Boolean) : []
+    );
+    if (!markAll && pathSet.size === 0) return;
+    let changed = false;
+    for (const m of this._messages) {
+      if (!m || m.kind !== "assistant" || !Array.isArray(m.fileDiffs)) continue;
+      for (const d of m.fileDiffs) {
+        if (!d || !d.path) continue;
+        if (markAll || pathSet.has(d.path)) {
+          if (!d.reviewResolved) {
+            d.reviewResolved = true;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) {
+      await this._saveCurrentConversation();
+    }
+  }
+
+  _clearStagedPendingJobFromHistory(jobId) {
+    let changed = false;
+    for (const m of this._messages) {
+      if (!m || m.kind !== "assistant" || !Array.isArray(m.stagedPendingJobs)) continue;
+      const next = m.stagedPendingJobs.filter((id) => id !== jobId);
+      if (next.length !== m.stagedPendingJobs.length) {
+        m.stagedPendingJobs = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async handleApplyStaged(jobId) {
     if (!jobId) return;
     try {
       const rep = await callOrbitPipe("apply_blindbox", { job_id: jobId, dry_run: false }, 15000);
       await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000).catch(() => {});
       const appliedBid = (rep && rep.backup_id) || jobId;
+      let saved = this._clearStagedPendingJobFromHistory(jobId);
       for (let i = this._messages.length - 1; i >= 0; i--) {
         const m = this._messages[i];
         if (m.kind !== "assistant") continue;
         const ownsJob =
-          (Array.isArray(m.stagedPendingJobs) && m.stagedPendingJobs.includes(jobId)) ||
-          (Array.isArray(m.completed) && m.completed.some((j) => j && j.job_id === jobId));
+          (Array.isArray(m.backupIds) && m.backupIds.includes(appliedBid)) ||
+          (Array.isArray(m.completed) && m.completed.some((j) => j && j.job_id === jobId)) ||
+          saved;
         if (ownsJob) {
           if (!Array.isArray(m.backupIds)) m.backupIds = [];
           if (appliedBid && !m.backupIds.includes(appliedBid)) m.backupIds.push(appliedBid);
           if (jobId && !m.backupIds.includes(jobId)) m.backupIds.push(jobId);
-          await this._saveCurrentConversation();
+          saved = true;
           break;
         }
+      }
+      if (saved) {
+        await this._saveCurrentConversation();
       }
       this._post({
         type: "stagedActionResult",
@@ -944,6 +1016,9 @@ class OrbitChatSession {
     if (!jobId) return;
     try {
       await callOrbitPipe("release_lock", { job_ids: [jobId] }, 5000);
+      if (this._clearStagedPendingJobFromHistory(jobId)) {
+        await this._saveCurrentConversation();
+      }
       this._post({
         type: "stagedActionResult",
         ok: true,
@@ -1099,6 +1174,8 @@ class OrbitChatSession {
     this._messages = this._messages.slice(0, idx);
     this._turnCount = this._messages.filter((m) => m.kind === "assistant").length;
     this._sessionKey = makeSessionKey();
+    this._needsHistoryHydration = this._messages.length > 0;
+    this._interruptedPrompt = null;
     await this._saveCurrentConversation();
     callOrbitPipe("reset_session", { session_key: oldKey }, 4000).catch(() => {});
 
@@ -1127,6 +1204,8 @@ class OrbitChatSession {
     if (!newSession) return;
     newSession._messages = forkedHistory;
     newSession._turnCount = forkedHistory.filter((m) => m.kind === "assistant").length;
+    newSession._needsHistoryHydration = forkedHistory.length > 0;
+    newSession._interruptedPrompt = null;
     newSession._conversationTitle = (this._conversationTitle || "Forked Chat").slice(0, 28) + " (Fork)";
     if (newSession._panel) newSession._panel.title = newSession._conversationTitle.slice(0, 26);
     newSession._post({
@@ -1145,6 +1224,7 @@ class OrbitChatSession {
     try {
       cp.execFileSync("git", ["add", "-A"], { cwd: ws, stdio: "pipe", windowsHide: true });
       cp.execFileSync("git", ["commit", "-m", msg], { cwd: ws, stdio: "pipe", windowsHide: true });
+      await this._markReviewDiffsResolved({ all: true });
       this._post({ type: "gitCommitResult", ok: true, message: msg });
       vscode.window.setStatusBarMessage(`Committed: ${msg.slice(0, 48)}`, 3500);
     } catch (err) {
@@ -1166,6 +1246,7 @@ class OrbitChatSession {
         { backup_ids: [backupId], file_path: relPath },
         15000
       );
+      await this._markReviewDiffsResolved({ paths: [relPath] });
       this._post({
         type: "singleFileReverted",
         ok: true,
@@ -1235,6 +1316,9 @@ class OrbitChatSession {
     if (backupIds.length === 0) return;
     try {
       const res = await callOrbitPipe("rollback_blindbox", { backup_ids: backupIds }, 20000);
+      await this._markReviewDiffsResolved({
+        paths: diffs.map((d) => d && d.path).filter(Boolean),
+      });
       this._post({
         type: "allFilesReverted",
         ok: true,
@@ -1283,32 +1367,9 @@ class OrbitChatSession {
     const prompt = text.trim();
     if (!prompt) return;
 
-    // Auto-snapshot live VS Code Problems into agent-workspace/ide_diagnostics.json so AI <get_diagnostics /> sees live IDE errors!
-    try {
-      const ws = getWorkspaceRoot();
-      const diags = [];
-      for (const [uri, list] of vscode.languages.getDiagnostics()) {
-        if (!uri || uri.scheme !== "file") continue;
-        const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
-        if (rel.startsWith("..")) continue;
-        for (const d of list) {
-          if (d.severity > vscode.DiagnosticSeverity.Warning) continue;
-          diags.push({
-            file: rel,
-            line: d.range.start.line + 1,
-            col: d.range.start.character + 1,
-            severity: d.severity === vscode.DiagnosticSeverity.Error ? "error" : "warning",
-            source: d.source || "",
-            message: d.message,
-          });
-          if (diags.length >= 40) break;
-        }
-        if (diags.length >= 40) break;
-      }
-      const awDir = path.join(ws, "agent-workspace");
-      fs.mkdirSync(awDir, { recursive: true });
-      fs.writeFileSync(path.join(awDir, "ide_diagnostics.json"), JSON.stringify(diags, null, 2), "utf8");
-    } catch {}
+    // Auto-snapshot live VS Code Problems & Open Editors so AI <get_diagnostics /> and <open_editors /> see live IDE state!
+    writeWorkspaceDiagnosticsSnapshot();
+    writeWorkspaceOpenEditorsSnapshot();
 
     this._manager.markActiveSession(this);
     const myRunId = ++this._runSeq;
@@ -1324,6 +1385,12 @@ class OrbitChatSession {
         this._panel.title = this._conversationTitle.slice(0, 26);
       }
     }
+
+    const priorMessagesSnapshot = this._messages.slice();
+    const shouldHydrateHistory = this._needsHistoryHydration && priorMessagesSnapshot.length > 0;
+    const interruptedPromptSnapshot = this._interruptedPrompt;
+    this._needsHistoryHydration = false;
+    this._interruptedPrompt = null;
 
     const userMsg = {
       kind: "user",
@@ -1372,8 +1439,13 @@ class OrbitChatSession {
       const activeHeader =
         activeRel && !activeRel.startsWith("..") ? `[ACTIVE FILE]: ${activeRel}\n` : "";
 
-      // ALWAYS scan workspace on Turn 0 (both Orchestrator AND Direct models) so AI always sees exact project paths!
-      if (this._turnCount === 0) {
+      const historyPrefix = shouldHydrateHistory
+        ? this._buildRecentConversationBlock(priorMessagesSnapshot, interruptedPromptSnapshot)
+        : "";
+      const promptBody = historyPrefix ? `${historyPrefix}[USER PROMPT]\n${prompt}` : prompt;
+
+      // ALWAYS scan workspace on Turn 0 OR when hydrating into a fresh Chrome session after Direct Interrupt/Undo/Fork!
+      if (this._turnCount === 0 || shouldHydrateHistory) {
         this._post({ type: "busyProgress", stage: "scan", detail: "Scanning workspace..." });
         try {
           const scan = await callOrbitPipe(
@@ -1382,11 +1454,13 @@ class OrbitChatSession {
             20000
           );
           if (scan && scan.tree_text) {
-            fullTask = `${activeHeader}[WORKSPACE]\n${scan.tree_text}\n\n[REQUEST]\n${prompt}`;
-          } else if (activeHeader) {
-            fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
+            fullTask = `${activeHeader}[WORKSPACE]\n${scan.tree_text}\n\n${historyPrefix ? promptBody : `[REQUEST]\n${prompt}`}`;
+          } else if (activeHeader || historyPrefix) {
+            fullTask = `${activeHeader}${historyPrefix ? promptBody : `\n[REQUEST]\n${prompt}`}`;
           }
-        } catch {}
+        } catch {
+          if (historyPrefix) fullTask = `${activeHeader}${promptBody}`;
+        }
       } else if (activeHeader) {
         fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
       }
@@ -1750,12 +1824,12 @@ class OrbitChatSession {
       this._post({ type: "assistantResult", ...assistantPayload });
       await this._manager.pushStatusAll();
 
-      // v1.3.0 Antigravity-Style Task Completion Notification (VS Code Toast + Windows Desktop Balloon)
+      // Antigravity-Style Task Completion Notification (VS Code Toast + optional crisp Web Audio chime + Native Win32 Tray)
       try {
         const uiPrefs = this._manager.loadUiPrefs();
         const shouldNotify =
           uiPrefs.notifyOnComplete !== false &&
-          (elapsedSec >= 4 || !vscode.window.state.focused);
+          (elapsedSec >= 2 || !vscode.window.state.focused);
         if (shouldNotify) {
           const changedCount = fileDiffs.length;
           const shortTitle = this._conversationTitle || "Task";
@@ -1774,8 +1848,8 @@ class OrbitChatSession {
                 else void vscode.commands.executeCommand("orbitagents.chatView.focus");
               }
             });
-          if (!vscode.window.state.focused) {
-            fireWindowsDesktopNotification("OrbitAgents — Hoàn thành", detailStr);
+          if (uiPrefs.notifySound !== false) {
+            this._post({ type: "playCompletionChime" });
           }
         }
       } catch {}
@@ -1883,6 +1957,8 @@ class OrbitChatSession {
         await this.handleRevertSingleFile(msg.backupId, msg.path);
       } else if (msg.type === "revertAllFiles") {
         await this.handleRevertAllFiles(msg.diffs || []);
+      } else if (msg.type === "resolveReviewDiffs") {
+        await this._markReviewDiffsResolved({ all: msg.all, paths: msg.paths });
       } else if (msg.type === "applyCodeToEditor") {
         await this.handleApplyCodeToEditor(msg.code || "");
       } else if (msg.type === "runCodeInTerminal") {
@@ -2757,8 +2833,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     display: none;
     position: absolute;
     inset: 0;
-    background: rgba(9, 8, 14, 0.72);
-    backdrop-filter: blur(3px);
+    background: rgba(9, 8, 14, 0.84);
     z-index: 90;
     align-items: center;
     justify-content: center;
@@ -3571,8 +3646,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .img-lightbox {
     position: fixed;
     inset: 0;
-    background: rgba(8, 7, 16, 0.88);
-    backdrop-filter: blur(4px);
+    background: rgba(8, 7, 16, 0.92);
     display: none;
     align-items: center;
     justify-content: center;
@@ -4149,6 +4223,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <label class="tb-check"><input type="checkbox" id="cfgShowVersion" checked /> Version</label>
           <label class="tb-check"><input type="checkbox" id="cfgShowVerify" /> Verify Bar</label>
           <label class="tb-check"><input type="checkbox" id="cfgNotifyComplete" checked /> Notify on Complete</label>
+          <label class="tb-check"><input type="checkbox" id="cfgNotifySound" checked /> Chime Sound</label>
         </div>
       </div>
 
@@ -4429,6 +4504,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const cfgShowVersion = document.getElementById("cfgShowVersion");
   const cfgShowVerify = document.getElementById("cfgShowVerify");
   const cfgNotifyComplete = document.getElementById("cfgNotifyComplete");
+  const cfgNotifySound = document.getElementById("cfgNotifySound");
 
   let quotaAutoResetEnabled = false;
   let draftQuotaReset = false;
@@ -4533,6 +4609,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       e.stopPropagation();
       sessionDiffsMap.clear();
       renderReviewChangesBar();
+      vscode.postMessage({ type: "resolveReviewDiffs", all: true });
     };
 
     const undoAllB = document.createElement("button");
@@ -4619,6 +4696,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         e.stopPropagation();
         sessionDiffsMap.delete(d.path);
         renderReviewChangesBar();
+        vscode.postMessage({ type: "resolveReviewDiffs", paths: [d.path] });
       };
       const revB = document.createElement("button");
       revB.className = "rf-btn revert";
@@ -4994,6 +5072,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgShowVersion) cfgShowVersion.checked = uiPrefs.showVersion !== false;
     if (cfgShowVerify) cfgShowVerify.checked = Boolean(uiPrefs.showVerify);
     if (cfgNotifyComplete) cfgNotifyComplete.checked = uiPrefs.notifyOnComplete !== false;
+    if (cfgNotifySound) cfgNotifySound.checked = uiPrefs.notifySound !== false;
     draftAccent = uiPrefs.accent || "#8b5cf6";
     if (cfgAccentPicker) cfgAccentPicker.value = draftAccent;
     if (cfgAccentSwatches) {
@@ -5136,6 +5215,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       showVersion: cfgShowVersion ? cfgShowVersion.checked : true,
       showVerify: cfgShowVerify ? cfgShowVerify.checked : false,
       notifyOnComplete: cfgNotifyComplete ? cfgNotifyComplete.checked : true,
+      notifySound: cfgNotifySound ? cfgNotifySound.checked : true,
     };
     applyUiPrefs(nextPrefs);
     vscode.postMessage({ type: "saveUiPrefs", prefs: nextPrefs });
@@ -5775,11 +5855,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       if (closeIdx !== -1) s = s.slice(0, closeIdx);
     }
     // Truncate strictly before ANY internal XML protocol/tool tag (even unclosed or after prose!)
-    const tagRe = /<\\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|read_file|grep_search|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker)\\b/i;
+    const tagRe = /<\\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|read_(?:file|screen)|grep_search|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker|screenshot|ui_tree|gui_(?:action|wait_for)|open_app|desktop_windows)\\b/i;
     const hit = s.search(tagRe);
     if (hit !== -1) s = s.slice(0, hit);
     // Strip partial opening tag currently streaming at the tail (e.g. "<blindbox_" or "<file_")
-    s = s.replace(/<\\/?(?:blindbox|update_plan|file|read_file|grep_search|list_dir|find_files|run_cmd|spawn_worker|lsp|git|get_diagnostics|write_artifact|ask_user|mcp|bg|web|http|pool|save_memory|rollback)[a-z0-9_]*$/i, "");
+    s = s.replace(/<\\/?(?:blindbox|update_plan|file|read_(?:file|screen)|grep_search|list_dir|find_files|run_cmd|spawn_worker|lsp|git|get_diagnostics|write_artifact|ask_user|mcp|bg|web|http|pool|save_memory|rollback|screenshot|ui_tree|gui_|open_app|desktop_)[a-z0-9_]*$/i, "");
     return s.replace(/<\\/?blindbox_out\\b[^>]*>?/gi, "").trim();
   }
 
@@ -5909,7 +5989,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (!liveStreamEl) return;
     if (streamTargetText.length > 0) {
       const mode = uiPrefs.streamMode || "turbo";
-      const minIntervalMs = mode === "smooth" ? 16 : 7;
+      const minIntervalMs = streamTargetText.length > 3500 ? 28 : (mode === "smooth" ? 16 : 7);
       const dt = streamLastPaintAt > 0 ? (ts - streamLastPaintAt) : minIntervalMs;
       if (dt >= minIntervalMs || streamShownLen === 0) {
         streamLastPaintAt = ts;
@@ -6847,6 +6927,28 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         cfgAgentsMdPill.classList.toggle("safe", !activeAgents);
         cfgOpenAgentsMdBtn.textContent = activeAgents ? "Edit…" : "Create…";
       }
+    } else if (msg.type === "playCompletionChime") {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ac = new AudioCtx();
+          const now = ac.currentTime;
+          [[880, 0], [1174.66, 0.085]].forEach(([freq, offset]) => {
+            const osc = ac.createOscillator();
+            const gain = ac.createGain();
+            osc.type = "sine";
+            osc.frequency.setValueAtTime(freq, now + offset);
+            gain.gain.setValueAtTime(0.0001, now + offset);
+            gain.gain.exponentialRampToValueAtTime(0.055, now + offset + 0.015);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.19);
+            osc.connect(gain);
+            gain.connect(ac.destination);
+            osc.start(now + offset);
+            osc.stop(now + offset + 0.21);
+          });
+          setTimeout(() => { try { ac.close(); } catch {} }, 400);
+        }
+      } catch {}
     } else if (msg.type === "prefillPrompt") {
       promptEl.value = msg.text || "";
       promptEl.focus();
@@ -6891,7 +6993,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         if (m.kind === "user") renderUserMessage(m);
         else if (m.kind === "assistant") {
           renderAssistantTurn(m);
-          if (Array.isArray(m.fileDiffs)) ingestTurnDiffs(m.fileDiffs);
+          if (Array.isArray(m.fileDiffs)) {
+            ingestTurnDiffs(m.fileDiffs.filter((d) => d && !d.reviewResolved));
+          }
         }
       });
       renderReviewChangesBar();
@@ -7087,6 +7191,54 @@ function writeWorkspaceDiagnosticsSnapshot() {
   } catch {}
 }
 
+function writeWorkspaceOpenEditorsSnapshot() {
+  try {
+    const ws = getWorkspaceRoot();
+    if (!ws || !fs.existsSync(ws)) return;
+    const activeEd = vscode.window.activeTextEditor;
+    let activeFile = "";
+    let cursorLine = 0;
+    let cursorCol = 0;
+    let selectionText = "";
+    if (activeEd && activeEd.document && activeEd.document.uri && activeEd.document.uri.scheme === "file") {
+      const rel = path.relative(ws, activeEd.document.uri.fsPath).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..")) {
+        activeFile = rel;
+        cursorLine = activeEd.selection.active.line + 1;
+        cursorCol = activeEd.selection.active.character + 1;
+        if (!activeEd.selection.isEmpty) {
+          selectionText = activeEd.document.getText(activeEd.selection).slice(0, 600);
+        }
+      }
+    }
+    const seen = new Set();
+    const openTabs = [];
+    for (const grp of vscode.window.tabGroups?.all || []) {
+      for (const tab of grp.tabs || []) {
+        const uri = tab.input && tab.input.uri;
+        if (!uri || uri.scheme !== "file") continue;
+        const rel = path.relative(ws, uri.fsPath).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..") || seen.has(rel)) continue;
+        seen.add(rel);
+        openTabs.push({
+          path: rel,
+          isActive: !!tab.isActive && rel === activeFile,
+          isDirty: !!tab.isDirty,
+        });
+        if (openTabs.length >= 40) break;
+      }
+      if (openTabs.length >= 40) break;
+    }
+    const awDir = path.join(ws, "agent-workspace");
+    fs.mkdirSync(awDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(awDir, "ide_open_editors.json"),
+      JSON.stringify({ activeFile, cursorLine, cursorCol, selectionText, openTabs }, null, 2),
+      "utf8"
+    );
+  } catch {}
+}
+
 function discoverCustomSlashCommands(wsRoot) {
   const out = [];
   const seen = new Set();
@@ -7194,16 +7346,20 @@ function activate(context) {
   scheduleDiagSync();
   context.subscriptions.push(vscode.languages.onDidChangeDiagnostics(scheduleDiagSync));
 
-  // X3: Fast 90ms VS Code LSP Bridge poller for <lsp_definition> & <lsp_references>
+  // X3: Event-driven FileSystemWatcher for <lsp_definition> & <lsp_references> + gentle 1.2s backup (zero idle 90ms polling!)
   let lspBusy = false;
-  const lspPoller = setInterval(() => {
+  const triggerLspBridge = () => {
     if (lspBusy) return;
     lspBusy = true;
     void processPendingLspBridgeRequests().finally(() => {
       lspBusy = false;
     });
-  }, 90);
-  context.subscriptions.push({
+  };
+  const lspWatcher = vscode.workspace.createFileSystemWatcher("**/agent-workspace/lsp_bridge/*.req.json");
+  lspWatcher.onDidCreate(triggerLspBridge);
+  lspWatcher.onDidChange(triggerLspBridge);
+  const lspPoller = setInterval(triggerLspBridge, 1200);
+  context.subscriptions.push(lspWatcher, {
     dispose: () => {
       clearInterval(lspPoller);
       if (diagTimer) clearTimeout(diagTimer);

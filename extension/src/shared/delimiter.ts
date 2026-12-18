@@ -32,20 +32,29 @@ export interface WorkerPromptOptions {
 function buildContextualExtraTools(instructionBody: string): string {
   const low = (instructionBody || "").toLowerCase();
   const extras: string[] = [];
-  if (/\b(git|diff|commit|blame|branch|pr)\b|vừa sửa|thay đổi gần đây/.test(low)) {
-    extras.push(`git: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="40" />`);
+  if (/\b(test|tests|lint|format|clippy|eslint|vitest|jest|pytest|patch|diff|typecheck)\b|kiểm thử|chạy test|sửa nhỏ/.test(low)) {
+    extras.push(`test/lint: <run_tests filter="" target="" timeout_sec="120" /> | <lint_format path="" fix="false" /> | <patch_preview path="f"><search>...</search><replace>...</replace></patch_preview>`);
   }
-  if (/\b(screenshot|click|gui|window|desktop|clipboard|mouse|hotkey)\b|chụp màn hình|màn hình|nhấn chuột|mở app/.test(low)) {
-    extras.push(`pc_gui: <screenshot window="" /> | <desktop_windows /> | <open_app target="..." args="" /> | <gui_action action="click|type|hotkey|focus|scroll" x="" y="" text="" keys="" window="" /> | <clipboard_get /> | <clipboard_set text="..." />`);
+  if (/\b(git|diff|commit|blame|branch|pr|checkout)\b|vừa sửa|thay đổi gần đây/.test(low)) {
+    extras.push(`git: <git_status /> | <git_diff path="" /> | <git_log count="10" /> | <git_blame path="f" start_line="1" end_line="40" /> | <git_branches /> | <git_search_commits query="..." pickaxe="false" count="15" /> | <git_checkout_paths paths="a" />`);
+  }
+  if (/\b(tab|editor|open|cursor|selection|symbol|definition|references|function|struct|class)\b|đang mở|tìm hàm/.test(low)) {
+    extras.push(`lsp/ide: <open_editors /> | <symbol_search query="..." path="" limit="40" /> | <lsp_definition path="f" line="1" col="1" /> | <lsp_references path="f" line="1" col="1" />`);
+  }
+  if (/\b(screenshot|read_screen|ocr|click|gui|window|desktop|clipboard|mouse|hotkey|uia|tree|region)\b|chụp màn hình|đọc màn hình|đọc chữ|tìm chữ|nhấn chuột|mở app/.test(low)) {
+    extras.push(`pc_gui (OCR-first: use mode="ocr" with format="blocks" or find="..." to read text/get click coordinates with 0 image tokens; use mode="image" or "both" only when inspecting icons/layout/visual bugs): <read_screen mode="ocr|both|image" lang="vie+eng" format="plain|blocks" window="" region="x,y,w,h" scale="0.75" find="" image="" /> | <screenshot window="" region="x,y,w,h" scale="0.5|1.0" mode="image|ocr|both" lang="vie+eng" format="plain|blocks" find="" image="" /> | <desktop_windows /> | <ui_tree window="" max_nodes="60" /> | <gui_wait_for window="..." timeout_sec="15" /> | <open_app target="..." args="" /> | <gui_action action="click|double_click|right_click|type|hotkey|focus|scroll" x="" y="" text="" keys="" window="" delta="" /> | <clipboard_get /> | <clipboard_set text="..." />`);
   }
   if (/\b(http|https|url|web|search|fetch|api)\b|tra cứu|tìm trên mạng/.test(low)) {
     extras.push(`web: <web_search query="..." /> | <web_fetch url="..." /> | <http_request method="GET" url="..." />`);
   }
   if (/\bmcp\b/.test(low)) {
-    extras.push(`mcp: <mcp_list /> | <mcp_call server="s" tool="t">{}</mcp_call> | <mcp_read_resource server="s" uri="..." />`);
+    extras.push(`mcp: <mcp_list /> | <mcp_call server="s" tool="t">{}</mcp_call> | <mcp_read_resource server="s" uri="..." /> | <mcp_health server="" /> | <mcp_reconnect server="" />`);
   }
   if (/\b(server|daemon|port|dev server|localhost|background)\b/.test(low)) {
-    extras.push(`bg_proc: <bg_start id="srv" cmd="..." /> | <bg_logs id="srv" tail="40" /> | <bg_stop id="srv" />`);
+    extras.push(`bg_proc: <bg_start id="srv" cmd="..." /> | <bg_logs id="srv" tail="40" /> | <bg_status id="" /> | <bg_wait id="srv" port="3000" regex="..." timeout_sec="20" /> | <bg_stop id="srv" />`);
+  }
+  if (/\b(debug|debugger|breakpoint|dap|stack ?trace|step over|codelldb|debugpy)\b|gỡ lỗi|đặt breakpoint/.test(low)) {
+    extras.push(`debug (DAP): <debug_start adapter="python|node|rust" program="src/app.py" stop_on_entry="true" /> | <debug_breakpoint path="src/app.py" lines="12" /> | <debug_step action="continue|over|into|out" /> | <debug_inspect scope="both" /> | <debug_eval expr="..." /> | <debug_stop />`);
   }
   return extras.length > 0 ? `\nContextual tools:\n${extras.join("\n")}` : "";
 }
@@ -77,11 +86,12 @@ RULES:
 2) FILE-FIRST EDITS: Always write code changes to disk via <blindbox_ops> (never dump >120 lines in chat). Prefer <batch_replace> for mass renames/colors, <replace_lines> or <file_patch> for surgical edits.
 3) XML BRIDGE: You output XML tags; the local IDE executes them with auto-backup. Never claim you lack disk access or reply "Context ingested".
 4) FAST 4-PHASE LOOP: Batch parallel tool calls (emit ONLY <blindbox_request> with no preamble). Use <read_file ranges="..." /> or symbol="fn" on skeletons/large files, <query_data> or <run_script lang="node"> on >200 KB JSON/data (1-2 turns max), then apply complete edits + <syntax_check> / <audit_file>.
+5) CLEAN DIRECT REPLIES: For commands or direct actions (run_cmd, open/close app, UI clicks, quick edits), reply naturally in 1-3 crisp sentences confirming the outcome. NEVER mention internal XML tag names (<file_patch>, <run_cmd>, <grep_search>, <syntax_check>, <ui_tree>) or checker mechanics in chat, NEVER echo raw "RUN_CMD:" boxes unless the user asked for command logs, and NEVER append unrequested capability menus or trailing "Bạn muốn test gì tiếp?".
 
 Protocol (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
 Core: <read_file path="f" ranges="10-80" symbol="" /> | <grep_search query="a|b" path="." context_lines="2" /> | <list_dir path="." /> | <find_files glob="**" /> | <query_data path="data.json" mode="json_path|json_search|csv_filter" expr="" query="" /> | <run_script lang="node|python|powershell">code</run_script> | <run_cmd cmd="..." /> | <syntax_check path="f" /> | <audit_file path="f" query="" expect_zero="true" /> | <get_diagnostics /> | <update_plan steps="Step 1:in_progress|Step 2:pending" /> | <ask_user question="..." options="A (Recommended)|B" />
-More tool groups (call <tool_help group="git|lsp|web|pc_gui|mcp|bg_proc|fs" /> if needed): git, lsp, web, pc_gui, mcp, bg_proc, fs${contextualExtras}${subWorkerLine}
+More tool groups (call <tool_help group="test|git|lsp|debug|web|pc_gui|mcp|bg_proc|fs" /> if needed): test, git, lsp, debug, web, pc_gui, mcp, bg_proc, fs${contextualExtras}${subWorkerLine}
 </blindbox_request>
 2) Disk Edits (may combine with <blindbox_request> in 1 turn):
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
@@ -104,12 +114,12 @@ ${instructionBody}`;
         ? ` | <spawn_worker name="w1" role="coder|researcher|reviewer|tester" model="" read_files="a" write_files="b">subtask</spawn_worker>`
         : "";
     return `You are OrbitAgents, a senior software engineer connected to the user's local workspace (write scope: ${scopeList}).
-RULES: (1) Reply 100% in the user's exact language. (2) Write code changes onto disk via <blindbox_ops> (prefer <batch_replace>, <replace_lines>, <file_patch>; never dump >120 lines in chat). (3) Never claim you lack disk access. (4) Batch parallel tool calls (ONLY <blindbox_request> with no preamble); inspect >200 KB JSON with <query_data> / <run_script lang="node"> (1-2 turns max); verify edits with <syntax_check> / <audit_file>.
+RULES: (1) Reply 100% in the user's exact language. (2) Write code changes onto disk via <blindbox_ops> (prefer <batch_replace>, <replace_lines>, <file_patch>; never dump >120 lines in chat). (3) Never claim you lack disk access. (4) Batch parallel tool calls (ONLY <blindbox_request> with no preamble); inspect >200 KB JSON with <query_data> / <run_script lang="node"> (1-2 turns max); verify edits with <syntax_check> / <audit_file>. (5) Reply directly & cleanly: 1-3 crisp sentences for direct commands/actions, never reveal internal XML tag names in user prose, never echo raw "RUN_CMD:" boxes unless asked for logs, and never add unsolicited tool menus.
 
 Protocol (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
 Core: <read_file path="f" ranges="10-80" symbol="" /> | <grep_search query="q" path="." context_lines="2" /> | <list_dir path="." /> | <find_files glob="**" /> | <query_data path="data.json" mode="json_path|json_search|csv_filter" expr="" query="" /> | <run_script lang="node|python|powershell">code</run_script> | <run_cmd cmd="..." /> | <syntax_check path="f" /> | <audit_file path="f" query="" expect_zero="true" /> | <get_diagnostics /> | <update_plan steps="Step 1:in_progress|Step 2:pending" /> | <ask_user question="..." options="A|B" />${subWorkerLine}
-Extra groups via <tool_help group="git|lsp|web|pc_gui|mcp|bg_proc|fs" />: git, lsp, web, pc_gui, mcp, bg_proc, fs${contextualExtras}
+Extra groups via <tool_help group="test|git|lsp|debug|web|pc_gui|mcp|bg_proc|fs" />: test, git, lsp, debug, web, pc_gui, mcp, bg_proc, fs${contextualExtras}
 </blindbox_request>
 2) Edits (may combine with <blindbox_request> in 1 turn): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn">...</replace_lines><batch_replace path="rel/f"><sub from="old" to="new" /></batch_replace><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
@@ -122,6 +132,7 @@ ${instructionBody}`;
   return `You are OrbitAgents, a senior software engineer connected to the user's live local workspace.
 STRICT LANGUAGE RULE: Reply 100% in the exact same language as the user's request (e.g. Vietnamese -> Vietnamese, never drift to English). (job_id="${jobId}" nonce="${delimiterNonce}"):
 - Emit ONLY <blindbox_request> (no preamble) when calling tools; read 500-800 lines per slice and finish in 1-2 turns.
+- Reply cleanly in natural prose (1-3 crisp sentences for simple commands); never mention internal XML tool names, never echo raw RUN_CMD blocks unless asked, and never append unrequested capability menus.
 1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="600" /><grep_search query="q" path="f" /><lsp_references path="f" line="1" col="1" /><list_dir path="." /></blindbox_request>
 2) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-3 bullets</blindbox_summary>
 3) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
@@ -131,7 +142,7 @@ ${instructionBody}`;
 }
 
 const INTERNAL_STREAM_TAG_RE =
-  /<\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|read_file|grep_search|query_data|syntax_check|audit_file|run_script|system_info|process_list|read_playbooks|save_playbook|tool_help|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|screenshot|desktop_windows|open_app|gui_action|clipboard_(?:get|set)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker)\b/i;
+  /<\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|read_(?:file|screen|playbooks)|grep_search|query_data|syntax_check|audit_file|run_script|run_tests|lint_format|patch_preview|open_editors|symbol_search|debug_(?:start|breakpoint|step|inspect|eval|stop)|system_info|process_list|save_playbook|tool_help|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop|status|wait)|screenshot|desktop_windows|ui_tree|open_app|gui_(?:action|wait_for)|clipboard_(?:get|set)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource|health|reconnect)|pool_status|write_artifact|ask_user|spawn_worker)\b/i;
 
 const TRAILING_PARTIAL_INTERNAL_TAG_RE =
   /<\/?(?:b(?:l(?:i(?:n(?:d(?:b(?:o(?:x(?:_[a-z]*)?)?)?)?)?)?)?)?|u(?:p(?:d(?:a(?:t(?:e(?:_[a-z]*)?)?)?)?)?)?|f(?:i(?:l(?:e(?:_[a-z]*)?)?|n(?:d(?:_[a-z]*)?)?)?)?|r(?:e(?:a(?:d(?:_[a-z]*)?)?)?|o(?:l(?:l(?:b(?:a(?:c(?:k(?:_[a-z]*)?)?)?)?)?)?)?|u(?:n(?:_[a-z]*)?)?)?|g(?:r(?:e(?:p(?:_[a-z]*)?)?)?|i(?:t(?:_[a-z]*)?)?|e(?:t(?:_[a-z]*)?)?)?|s(?:p(?:a(?:w(?:n(?:_[a-z]*)?)?)?)?|a(?:v(?:e(?:_[a-z]*)?)?)?)?|l(?:i(?:s(?:t(?:_[a-z]*)?)?)?|s(?:p(?:_[a-z]*)?)?)?|w(?:r(?:i(?:t(?:e(?:_[a-z]*)?)?)?)?|e(?:b(?:_[a-z]*)?)?)?|a(?:s(?:k(?:_[a-z]*)?)?)?|m(?:c(?:p(?:_[a-z]*)?)?|k(?:d(?:i(?:r)?)?)?)?|b(?:g(?:_[a-z]*)?)?|c(?:o(?:p(?:y(?:_[a-z]*)?)?)?)?|h(?:t(?:t(?:p(?:_[a-z]*)?)?)?)?|p(?:o(?:o(?:l(?:_[a-z]*)?)?)?)?)$/i;
@@ -214,7 +225,7 @@ function normalizeSanitizedTags(raw: string): string {
     s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|sub|search|replace|read_file|list_dir|grep_search|query_data|syntax_check|audit_file|run_script|system_info|process_list|read_playbooks|save_playbook|tool_help|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|sub|search|replace|read_file|read_screen|list_dir|grep_search|query_data|syntax_check|audit_file|run_script|run_tests|lint_format|patch_preview|open_editors|symbol_search|debug_(?:start|breakpoint|step|inspect|eval|stop)|system_info|process_list|read_playbooks|save_playbook|tool_help|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource|health|reconnect)|save_memory|bg_(?:start|logs|stop|status|wait)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker|ui_tree|gui_(?:action|wait_for)|open_app|desktop_windows|screenshot|clipboard_(?:get|set))\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }
@@ -363,7 +374,7 @@ export function parseWorkerResponse(
       );
       const bareToolMatches = Array.from(
         normalized.matchAll(
-          /<(?:read_file|list_dir|grep_search|query_data|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|lsp_definition|lsp_references|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_output|bg_stop|screenshot|desktop_windows|open_app|gui_action|clipboard_get|clipboard_set|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<spawn_worker\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/spawn_worker>|<mcp_call\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/mcp_call>|<http_request\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/http_request>|<write_artifact\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/write_artifact>/gi
+          /<(?:read_file|read_screen|list_dir|grep_search|query_data|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|lsp_definition|lsp_references|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_output|bg_stop|screenshot|desktop_windows|open_app|gui_action|clipboard_get|clipboard_set|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<spawn_worker\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/spawn_worker>|<mcp_call\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/mcp_call>|<http_request\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/http_request>|<write_artifact\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/write_artifact>/gi
         )
       );
       if (bareToolMatches.length > 0) {

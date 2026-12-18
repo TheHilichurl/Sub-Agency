@@ -467,8 +467,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       break;
     case "PROBE_QUOTA": {
       const isBusy = client?.getState() === "BUSY";
+      const allowOpenTab = cmd.allow_open_tab === true && !isBusy;
       const quota =
-        (await probeRealGeminiUsagePage(!isBusy)) ??
+        (await probeRealGeminiUsagePage(allowOpenTab)) ??
         (await queryTabQuota(lifecycle.getWorkerTabId())) ??
         (await lifecycle.probeQuotaZeroDom());
       if (quota) {

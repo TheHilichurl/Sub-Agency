@@ -44,6 +44,11 @@ pub enum CrudOp {
         from: String,
         to: String,
     },
+    /// v2.0.0 External-Edit Conflict Guard: aborts atomic batch if file mtime changed outside IDE
+    AssertMtime {
+        path: String,
+        expected_mtime_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,9 +184,16 @@ pub enum WorkerContextRequest {
         model: Option<String>,
         task: String,
     },
-    /// v1.0.7 Windows PC Automation & Desktop Vision tools (Zero-CDP native Win32/PowerShell)
+    /// v1.0.7 Windows PC Automation & v2.3.0 Hybrid Image+OCR Desktop Vision tools
     Screenshot {
         window: Option<String>,
+        region: Option<(i32, i32, i32, i32)>,
+        scale_pct: Option<u8>,
+        mode: Option<String>,
+        lang: Option<String>,
+        format: Option<String>,
+        find: Option<String>,
+        image: Option<String>,
     },
     DesktopWindows,
     OpenApp {
@@ -239,6 +251,95 @@ pub enum WorkerContextRequest {
     /// v1.4.0 Lazy Tool Discovery: fetches exact XML usage for extended tool groups on demand
     ToolHelp {
         group: String,
+    },
+    /// v2.0.0 Native Test Runner, Linter/Formatter, Dry-Run Patch Preview, IDE Open Editors,
+    /// Workspace Symbol Search, Advanced Git, BG Observability, Windows UI Automation, & MCP Health
+    RunTests {
+        filter: Option<String>,
+        target: Option<String>,
+        timeout_sec: Option<u64>,
+    },
+    LintFormat {
+        path: Option<String>,
+        fix: bool,
+    },
+    PatchPreview {
+        path: String,
+        hunks: Vec<PatchHunk>,
+    },
+    OpenEditors,
+    SymbolSearch {
+        query: String,
+        path: Option<String>,
+        limit: usize,
+    },
+    GitBranches,
+    GitSearchCommits {
+        query: String,
+        pickaxe: bool,
+        count: usize,
+    },
+    GitCheckoutPaths {
+        paths: Vec<String>,
+    },
+    BgStatus {
+        id: Option<String>,
+    },
+    BgWait {
+        id: String,
+        port: Option<u16>,
+        regex: Option<String>,
+        timeout_sec: u64,
+    },
+    GuiWaitFor {
+        window: String,
+        timeout_sec: u64,
+    },
+    UiTree {
+        window: Option<String>,
+        max_nodes: usize,
+    },
+    McpHealth {
+        server: Option<String>,
+    },
+    McpReconnect {
+        server: Option<String>,
+    },
+    /// v2.1.0 Unified Debug Adapter Protocol (DAP) multi-language debugger tools
+    DebugStart {
+        session_id: String,
+        adapter: String,
+        adapter_cmd: Option<String>,
+        program: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+        port: Option<u16>,
+        stop_on_entry: bool,
+    },
+    DebugBreakpoint {
+        session_id: String,
+        path: String,
+        lines: Vec<usize>,
+        condition: Option<String>,
+    },
+    DebugStep {
+        session_id: String,
+        action: String,
+        thread_id: Option<i64>,
+    },
+    DebugInspect {
+        session_id: String,
+        scope: String,
+        frame_id: Option<i64>,
+        thread_id: Option<i64>,
+    },
+    DebugEval {
+        session_id: String,
+        expr: String,
+        frame_id: Option<i64>,
+    },
+    DebugStop {
+        session_id: String,
     },
 }
 
@@ -428,6 +529,51 @@ fn parse_attrs(attr_str: &str) -> BTreeMap<String, String> {
     map
 }
 
+fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte: 0x{b:02x}")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// v2.0.0 Escape-Proof Payload Decoder: unwraps `<![CDATA[...]]>` and optional `encoding="base64"`
+/// so HTML/XML/code payloads containing closing tags or `]]>` never corrupt the bridge parser.
+fn decode_xml_payload(raw: &str, encoding: Option<&str>) -> Result<String, String> {
+    if let Some(enc) = encoding {
+        if enc.trim().eq_ignore_ascii_case("base64") {
+            let bytes = decode_base64_simple(raw.trim())?;
+            return String::from_utf8(bytes)
+                .map_err(|_| "base64 payload is not valid UTF-8".to_string());
+        }
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("<![CDATA[") {
+        if let Some(inner) = rest.strip_suffix("]]>") {
+            return Ok(inner.to_string());
+        }
+    }
+    Ok(strip_single_outer_fence(raw))
+}
+
 fn strip_single_outer_fence(raw: &str) -> String {
     let mut s = raw;
     if let Some(rest) = s.strip_prefix("\r\n") {
@@ -555,9 +701,13 @@ fn parse_patch_hunks(inner: &str) -> Result<Vec<PatchHunk>, String> {
         };
         let r_end = r_start + r_end_rel;
 
+        let s_body = decode_xml_payload(&inner[s_start..s_end], None)
+            .unwrap_or_else(|_| strip_single_outer_fence(&inner[s_start..s_end]));
+        let r_body = decode_xml_payload(&inner[r_start..r_end], None)
+            .unwrap_or_else(|_| strip_single_outer_fence(&inner[r_start..r_end]));
         hunks.push(PatchHunk {
-            search: strip_edge_single_newline(&strip_single_outer_fence(&inner[s_start..s_end])),
-            replace: strip_edge_single_newline(&strip_single_outer_fence(&inner[r_start..r_end])),
+            search: strip_edge_single_newline(&s_body),
+            replace: strip_edge_single_newline(&r_body),
         });
         pos = r_end + "</replace>".len();
     }
@@ -607,6 +757,16 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                     .get("op")
                     .cloned()
                     .unwrap_or_else(|| "update".to_string());
+                let expected_mtime = attrs
+                    .get("expected_mtime")
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                if let Some(em) = expected_mtime {
+                    ops.push(CrudOp::AssertMtime {
+                        path: path.clone(),
+                        expected_mtime_ms: em,
+                    });
+                }
+                let encoding = attrs.get("encoding").map(String::as_str);
                 if is_self_closing {
                     ops.push(CrudOp::Write {
                         path,
@@ -620,7 +780,7 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                         return Err(format!("unclosed </file_write> for path '{path}'"));
                     };
                     let body_end = body_start + close_rel;
-                    let content = strip_single_outer_fence(&text[body_start..body_end]);
+                    let content = decode_xml_payload(&text[body_start..body_end], encoding)?;
                     ops.push(CrudOp::Write { path, op, content });
                     cursor = body_end + "</file_write>".len();
                 }
@@ -631,6 +791,15 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                 };
                 if is_self_closing {
                     return Err("<file_patch> cannot be self-closing".into());
+                }
+                if let Some(em) = attrs
+                    .get("expected_mtime")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    ops.push(CrudOp::AssertMtime {
+                        path: path.clone(),
+                        expected_mtime_ms: em,
+                    });
                 }
                 let body_start = gt_idx + 1;
                 let Some(close_rel) = text[body_start..].find("</file_patch>") else {
@@ -810,6 +979,7 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<pool_status",
         "<spawn_worker",
         "<screenshot",
+        "<read_screen",
         "<desktop_windows",
         "<open_app",
         "<gui_action",
@@ -824,6 +994,26 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
         "<read_playbooks",
         "<save_playbook",
         "<tool_help",
+        "<run_tests",
+        "<lint_format",
+        "<patch_preview",
+        "<open_editors",
+        "<symbol_search",
+        "<git_branches",
+        "<git_search_commits",
+        "<git_checkout_paths",
+        "<bg_status",
+        "<bg_wait",
+        "<gui_wait_for",
+        "<ui_tree",
+        "<mcp_health",
+        "<mcp_reconnect",
+        "<debug_start",
+        "<debug_breakpoint",
+        "<debug_step",
+        "<debug_inspect",
+        "<debug_eval",
+        "<debug_stop",
     ];
 
     while cursor < text.len() {
@@ -1342,13 +1532,76 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     });
                 }
             }
-            "<screenshot" => {
+            "<screenshot" | "<read_screen" => {
+                let is_read_screen = tag_name == "<read_screen";
                 let window = attrs
                     .get("window")
                     .or_else(|| attrs.get("title"))
                     .cloned()
                     .filter(|s| !s.trim().is_empty());
-                requests.push(WorkerContextRequest::Screenshot { window });
+                let region = attrs.get("region").and_then(|r| {
+                    let nums: Vec<i32> = r
+                        .split([',', ' ', 'x'])
+                        .filter(|s| !s.trim().is_empty())
+                        .filter_map(|s| s.trim().parse::<i32>().ok())
+                        .collect();
+                    if nums.len() == 4 && nums[2] > 4 && nums[3] > 4 {
+                        Some((nums[0], nums[1], nums[2], nums[3]))
+                    } else {
+                        None
+                    }
+                });
+                let scale_pct = attrs
+                    .get("scale")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                    .map(|v| (v.clamp(0.2, 1.0) * 100.0).round() as u8);
+                let lang = attrs
+                    .get("lang")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let format = attrs
+                    .get("format")
+                    .cloned()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "plain" | "blocks"));
+                let find = attrs
+                    .get("find")
+                    .or_else(|| attrs.get("query"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let image = attrs
+                    .get("image")
+                    .or_else(|| attrs.get("path"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let explicit_mode = attrs
+                    .get("mode")
+                    .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "text" | "ocr" => "ocr".to_string(),
+                        "image" | "img" => "image".to_string(),
+                        "both" | "hybrid" => "both".to_string(),
+                        other => other.to_string(),
+                    })
+                    .filter(|m| matches!(m.as_str(), "image" | "ocr" | "both"));
+                let mode = explicit_mode.or_else(|| {
+                    if image.is_some() {
+                        Some("ocr".to_string())
+                    } else if is_read_screen || format.is_some() || find.is_some() || lang.is_some() {
+                        Some("both".to_string())
+                    } else {
+                        None
+                    }
+                });
+                requests.push(WorkerContextRequest::Screenshot {
+                    window,
+                    region,
+                    scale_pct,
+                    mode,
+                    lang,
+                    format,
+                    find,
+                    image,
+                });
             }
             "<desktop_windows" => {
                 requests.push(WorkerContextRequest::DesktopWindows);
@@ -1587,6 +1840,361 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "all".to_string());
                 requests.push(WorkerContextRequest::ToolHelp { group });
+            }
+            "<run_tests" => {
+                let filter = attrs
+                    .get("filter")
+                    .or_else(|| attrs.get("query"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let target = attrs
+                    .get("target")
+                    .or_else(|| attrs.get("cmd"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let timeout_sec = attrs
+                    .get("timeout_sec")
+                    .or_else(|| attrs.get("timeout"))
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|t| t.clamp(10, 300));
+                requests.push(WorkerContextRequest::RunTests {
+                    filter,
+                    target,
+                    timeout_sec,
+                });
+            }
+            "<lint_format" => {
+                let path = attrs
+                    .get("path")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let fix = attrs
+                    .get("fix")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                    .unwrap_or(false);
+                requests.push(WorkerContextRequest::LintFormat { path, fix });
+            }
+            "<patch_preview" => {
+                if let Some(path) = attrs.get("path").cloned() {
+                    if !is_self_closing {
+                        let body_start = gt_idx + 1;
+                        if let Some(close_rel) = text[body_start..].find("</patch_preview>") {
+                            let body_end = body_start + close_rel;
+                            if let Ok(hunks) = parse_patch_hunks(&text[body_start..body_end]) {
+                                requests.push(WorkerContextRequest::PatchPreview { path, hunks });
+                            }
+                            cursor = body_end + "</patch_preview>".len();
+                            continue;
+                        }
+                    }
+                }
+            }
+            "<open_editors" => {
+                requests.push(WorkerContextRequest::OpenEditors);
+            }
+            "<symbol_search" => {
+                if let Some(query) = attrs
+                    .get("query")
+                    .or_else(|| attrs.get("name"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let path = attrs
+                        .get("path")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty());
+                    let limit = attrs
+                        .get("limit")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(40)
+                        .clamp(1, 120);
+                    requests.push(WorkerContextRequest::SymbolSearch { query, path, limit });
+                }
+            }
+            "<git_branches" => {
+                requests.push(WorkerContextRequest::GitBranches);
+            }
+            "<git_search_commits" => {
+                if let Some(query) = attrs
+                    .get("query")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let pickaxe = attrs
+                        .get("pickaxe")
+                        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                        .unwrap_or(false);
+                    let count = attrs
+                        .get("count")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(15)
+                        .clamp(1, 50);
+                    requests.push(WorkerContextRequest::GitSearchCommits {
+                        query,
+                        pickaxe,
+                        count,
+                    });
+                }
+            }
+            "<git_checkout_paths" => {
+                let raw_paths = attrs
+                    .get("paths")
+                    .or_else(|| attrs.get("path"))
+                    .cloned()
+                    .unwrap_or_default();
+                let paths: Vec<String> = raw_paths
+                    .split([',', ';'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !paths.is_empty() {
+                    requests.push(WorkerContextRequest::GitCheckoutPaths { paths });
+                }
+            }
+            "<bg_status" => {
+                let id = attrs
+                    .get("id")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                requests.push(WorkerContextRequest::BgStatus { id });
+            }
+            "<bg_wait" => {
+                let id = attrs
+                    .get("id")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let port = attrs
+                    .get("port")
+                    .and_then(|s| s.trim().parse::<u16>().ok());
+                let regex = attrs
+                    .get("regex")
+                    .or_else(|| attrs.get("pattern"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let timeout_sec = attrs
+                    .get("timeout_sec")
+                    .or_else(|| attrs.get("timeout"))
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(20)
+                    .clamp(1, 120);
+                requests.push(WorkerContextRequest::BgWait {
+                    id,
+                    port,
+                    regex,
+                    timeout_sec,
+                });
+            }
+            "<gui_wait_for" => {
+                if let Some(window) = attrs
+                    .get("window")
+                    .or_else(|| attrs.get("title"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let timeout_sec = attrs
+                        .get("timeout_sec")
+                        .or_else(|| attrs.get("timeout"))
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(15)
+                        .clamp(1, 60);
+                    requests.push(WorkerContextRequest::GuiWaitFor { window, timeout_sec });
+                }
+            }
+            "<ui_tree" => {
+                let window = attrs
+                    .get("window")
+                    .or_else(|| attrs.get("title"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let max_nodes = attrs
+                    .get("max_nodes")
+                    .or_else(|| attrs.get("limit"))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(60)
+                    .clamp(5, 200);
+                requests.push(WorkerContextRequest::UiTree { window, max_nodes });
+            }
+            "<mcp_health" => {
+                let server = attrs
+                    .get("server")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                requests.push(WorkerContextRequest::McpHealth { server });
+            }
+            "<mcp_reconnect" => {
+                let server = attrs
+                    .get("server")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                requests.push(WorkerContextRequest::McpReconnect { server });
+            }
+            "<debug_start" => {
+                let session_id = attrs
+                    .get("session_id")
+                    .or_else(|| attrs.get("id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let adapter = attrs
+                    .get("adapter")
+                    .or_else(|| attrs.get("lang"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "node".to_string());
+                let adapter_cmd = attrs
+                    .get("adapter_cmd")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let program = attrs
+                    .get("program")
+                    .or_else(|| attrs.get("path"))
+                    .cloned()
+                    .unwrap_or_default();
+                let args: Vec<String> = attrs
+                    .get("args")
+                    .map(|a| a.split_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default();
+                let cwd = attrs.get("cwd").cloned().filter(|s| !s.trim().is_empty());
+                let port = attrs.get("port").and_then(|s| s.trim().parse::<u16>().ok());
+                let stop_on_entry = attrs
+                    .get("stop_on_entry")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                    .unwrap_or(false);
+                if !program.trim().is_empty() || port.is_some() {
+                    requests.push(WorkerContextRequest::DebugStart {
+                        session_id,
+                        adapter,
+                        adapter_cmd,
+                        program,
+                        args,
+                        cwd,
+                        port,
+                        stop_on_entry,
+                    });
+                }
+            }
+            "<debug_breakpoint" => {
+                if let Some(path) = attrs.get("path").cloned().filter(|s| !s.trim().is_empty()) {
+                    let session_id = attrs
+                        .get("session_id")
+                        .or_else(|| attrs.get("id"))
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "default".to_string());
+                    let lines_raw = attrs
+                        .get("lines")
+                        .or_else(|| attrs.get("line"))
+                        .cloned()
+                        .unwrap_or_default();
+                    let lines: Vec<usize> = lines_raw
+                        .split([',', ';', ' '])
+                        .filter_map(|s| s.trim().parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .collect();
+                    let condition = attrs
+                        .get("condition")
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty());
+                    if !lines.is_empty() {
+                        requests.push(WorkerContextRequest::DebugBreakpoint {
+                            session_id,
+                            path,
+                            lines,
+                            condition,
+                        });
+                    }
+                }
+            }
+            "<debug_step" => {
+                let session_id = attrs
+                    .get("session_id")
+                    .or_else(|| attrs.get("id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let action = attrs
+                    .get("action")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "continue".to_string());
+                let thread_id = attrs
+                    .get("thread_id")
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+                requests.push(WorkerContextRequest::DebugStep {
+                    session_id,
+                    action,
+                    thread_id,
+                });
+            }
+            "<debug_inspect" => {
+                let session_id = attrs
+                    .get("session_id")
+                    .or_else(|| attrs.get("id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let scope = attrs
+                    .get("scope")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "both".to_string());
+                let frame_id = attrs
+                    .get("frame_id")
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+                let thread_id = attrs
+                    .get("thread_id")
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+                requests.push(WorkerContextRequest::DebugInspect {
+                    session_id,
+                    scope,
+                    frame_id,
+                    thread_id,
+                });
+            }
+            "<debug_eval" => {
+                let session_id = attrs
+                    .get("session_id")
+                    .or_else(|| attrs.get("id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                let frame_id = attrs
+                    .get("frame_id")
+                    .and_then(|s| s.trim().parse::<i64>().ok());
+                let mut expr = attrs.get("expr").cloned().unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</debug_eval>") {
+                        if expr.trim().is_empty() {
+                            expr = text[gt_idx + 1..gt_idx + 1 + close_rel].trim().to_string();
+                        }
+                        cursor = gt_idx + 1 + close_rel + "</debug_eval>".len();
+                        if !expr.trim().is_empty() {
+                            requests.push(WorkerContextRequest::DebugEval {
+                                session_id,
+                                expr,
+                                frame_id,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !expr.trim().is_empty() {
+                    requests.push(WorkerContextRequest::DebugEval {
+                        session_id,
+                        expr,
+                        frame_id,
+                    });
+                }
+            }
+            "<debug_stop" => {
+                let session_id = attrs
+                    .get("session_id")
+                    .or_else(|| attrs.get("id"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_string());
+                requests.push(WorkerContextRequest::DebugStop { session_id });
             }
             _ => {}
         }
@@ -2236,6 +2844,26 @@ pub fn apply_crud_ops(
                     to_abs,
                 });
             }
+            CrudOp::AssertMtime {
+                path,
+                expected_mtime_ms,
+            } => {
+                let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
+                if let Ok(meta) = std::fs::metadata(&abs) {
+                    let actual_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    // Allow 1000ms filesystem granularity tolerance; reject genuine external edits
+                    if actual_ms.abs_diff(*expected_mtime_ms) > 1000 {
+                        return Err(format!(
+                            "MTIME_CONFLICT: '{rel}' changed on disk outside this turn (expected_mtime={expected_mtime_ms}, actual_mtime={actual_ms}). Re-read the file before editing."
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -2343,6 +2971,20 @@ pub fn apply_crud_ops(
 
     let _ = report.created.len();
     let _ = report.patched.len();
+    append_tool_audit_log(
+        workspace_root,
+        "crud_apply",
+        job_id,
+        &format!(
+            "created={} updated={} patched={} deleted={} renamed={} backup_id={}",
+            report.created.len(),
+            report.updated.len(),
+            report.patched.len(),
+            report.deleted.len(),
+            report.renamed.len(),
+            report.backup_id
+        ),
+    );
     Ok(report)
 }
 
@@ -3501,6 +4143,21 @@ fn fulfill_worker_requests_sync_inner(
                 used_bytes += res.len();
                 out.push_str(&res);
             }
+            WorkerContextRequest::OpenEditors => {
+                let res = read_ide_open_editors(&canon_ws);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::SymbolSearch { query, path, limit } => {
+                let res = search_workspace_symbols(&canon_ws, query, path.as_deref(), *limit);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::PatchPreview { path, hunks } => {
+                let res = preview_file_patch_dry_run(&canon_ws, path, hunks);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
             WorkerContextRequest::RunCmd { cmd, .. } => {
                 out.push_str(&format!(
                     "\n--- RUN_CMD `{cmd}` SKIPPED (use async fulfill_worker_requests_async) ---\n"
@@ -3510,15 +4167,28 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::GitDiff { .. }
             | WorkerContextRequest::GitLog { .. }
             | WorkerContextRequest::GitBlame { .. }
+            | WorkerContextRequest::GitBranches
+            | WorkerContextRequest::GitSearchCommits { .. }
+            | WorkerContextRequest::GitCheckoutPaths { .. }
             | WorkerContextRequest::WebFetch { .. }
             | WorkerContextRequest::WebSearch { .. }
             | WorkerContextRequest::HttpRequest { .. }
             | WorkerContextRequest::McpList { .. }
             | WorkerContextRequest::McpCall { .. }
             | WorkerContextRequest::McpReadResource { .. }
+            | WorkerContextRequest::McpHealth { .. }
+            | WorkerContextRequest::McpReconnect { .. }
+            | WorkerContextRequest::DebugStart { .. }
+            | WorkerContextRequest::DebugBreakpoint { .. }
+            | WorkerContextRequest::DebugStep { .. }
+            | WorkerContextRequest::DebugInspect { .. }
+            | WorkerContextRequest::DebugEval { .. }
+            | WorkerContextRequest::DebugStop { .. }
             | WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
             | WorkerContextRequest::BgStop { .. }
+            | WorkerContextRequest::BgStatus { .. }
+            | WorkerContextRequest::BgWait { .. }
             | WorkerContextRequest::LspDefinition { .. }
             | WorkerContextRequest::LspReferences { .. }
             | WorkerContextRequest::UpdatePlan { .. }
@@ -3531,9 +4201,13 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::DesktopWindows
             | WorkerContextRequest::OpenApp { .. }
             | WorkerContextRequest::GuiAction { .. }
+            | WorkerContextRequest::GuiWaitFor { .. }
+            | WorkerContextRequest::UiTree { .. }
             | WorkerContextRequest::ClipboardGet
             | WorkerContextRequest::ClipboardSet { .. }
             | WorkerContextRequest::RunScript { .. }
+            | WorkerContextRequest::RunTests { .. }
+            | WorkerContextRequest::LintFormat { .. }
             | WorkerContextRequest::SystemInfo
             | WorkerContextRequest::ProcessList { .. } => {}
         }
@@ -3545,7 +4219,33 @@ fn fulfill_worker_requests_sync_inner(
     }
 }
 
-pub fn is_dangerous_shell_command(cmd: &str) -> Option<&'static str> {
+fn extract_target_kill_pids(lower: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '=' | '"'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(*tok, "/pid" | "-pid" | "-id" | "processid" | "getprocessbyid") {
+            if let Some(next) = tokens.get(idx + 1) {
+                if let Ok(pid) = next.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>() {
+                    if pid > 0 {
+                        pids.push(pid);
+                    }
+                }
+            }
+        } else if let Some(rest) = tok.strip_prefix("pid:") {
+            if let Ok(pid) = rest.parse::<u32>() {
+                if pid > 0 {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids
+}
+
+pub fn is_dangerous_shell_command_with_self_pid(cmd: &str, self_pid: u32) -> Option<&'static str> {
     let lower = cmd.to_ascii_lowercase();
     let blocked: &[(&str, &str)] = &[
         ("format ", "disk formatting is forbidden"),
@@ -3560,13 +4260,95 @@ pub fn is_dangerous_shell_command(cmd: &str) -> Option<&'static str> {
         ("remove-item -recurse -force c:\\", "recursive C:\\ removal is forbidden"),
         ("reg delete", "registry deletion is forbidden"),
         ("cipher /w", "disk wiping is forbidden"),
+        ("taskkill /f /im orbitagents", "killing active OrbitAgents broker is forbidden"),
+        ("taskkill /im orbitagents", "killing active OrbitAgents broker is forbidden"),
+        ("stop-process -name orbitagents", "killing active OrbitAgents broker is forbidden"),
+        ("taskkill /f /im code.exe", "killing active VS Code IDE is forbidden"),
+        ("stop-process -name code", "killing active VS Code IDE is forbidden"),
     ];
     for (pat, reason) in blocked {
         if lower.contains(pat) {
             return Some(*reason);
         }
     }
+    let has_kill_verb = ["taskkill", "tskill", "stop-process", "pskill", "kill", "wmic", "getprocessbyid"]
+        .iter()
+        .any(|v| lower.contains(v));
+    if has_kill_verb {
+        if (lower.contains("taskkill") || lower.contains("stop-process")) && lower.contains("orbitagents") {
+            return Some("killing active OrbitAgents broker is forbidden");
+        }
+        if extract_target_kill_pids(&lower).contains(&self_pid) {
+            return Some("killing active OrbitAgents broker PID is forbidden");
+        }
+    }
     None
+}
+
+pub fn is_dangerous_shell_command(cmd: &str) -> Option<&'static str> {
+    is_dangerous_shell_command_with_self_pid(cmd, std::process::id())
+}
+
+/// v2.0.0 Secret Redaction Filter: automatically masks tokens, API keys, webhooks, cookies, and
+/// Authorization headers in tool outputs & audit logs so secrets never leak to cloud models or logs.
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("authorization:")
+            || lower.contains("cookie:")
+            || lower.contains("set-cookie:")
+            || lower.contains("x-api-key:")
+        {
+            if let Some(colon) = line.find(':') {
+                out.push_str(&line[..=colon]);
+                out.push_str(" [REDACTED]");
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+                continue;
+            }
+        }
+        let mut s = line.to_string();
+        // Mask Discord webhook tokens: https://discord.com/api/webhooks/<id>/<token>
+        if let Some(pos) = s.to_ascii_lowercase().find("discord.com/api/webhooks/") {
+            let after = pos + "discord.com/api/webhooks/".len();
+            if let Some(slash_rel) = s[after..].find('/') {
+                let tok_start = after + slash_rel + 1;
+                let tok_end = s[tok_start..]
+                    .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')' || c == '>')
+                    .map(|r| tok_start + r)
+                    .unwrap_or(s.len());
+                if tok_end > tok_start + 6 {
+                    s.replace_range(tok_start..tok_end, "[REDACTED_WEBHOOK_TOKEN]");
+                }
+            }
+        }
+        // Mask common high-entropy API key prefixes
+        for prefix in [
+            "sk-proj-", "sk-ant-", "sk-", "ghp_", "gho_", "github_pat_", "AIza", "xoxb-", "xoxp-", "Bearer ",
+        ] {
+            let mut search_from = 0usize;
+            while let Some(rel) = s[search_from..].find(prefix) {
+                let start = search_from + rel + prefix.len();
+                let end = s[start..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+                    .map(|r| start + r)
+                    .unwrap_or(s.len());
+                if end >= start + 14 {
+                    s.replace_range(start..end, "[REDACTED]");
+                    search_from = start + "[REDACTED]".len();
+                } else {
+                    search_from = end.max(start + 1);
+                }
+            }
+        }
+        out.push_str(&s);
+    }
+    out
 }
 
 /// Strips ANSI terminal escape codes and collapses carriage-return progress bar noise.
@@ -4696,6 +5478,335 @@ fn read_ide_diagnostics(canon_ws: &Path) -> String {
     }
 }
 
+pub fn append_tool_audit_log(workspace_root: &Path, category: &str, op: &str, detail: &str) {
+    use std::io::Write;
+    let Ok(canon_ws) = std::fs::canonicalize(workspace_root)
+        .or_else(|_| Ok::<_, std::io::Error>(workspace_root.to_path_buf()))
+    else {
+        return;
+    };
+    let _ = BlindboxPackager::ensure_hidden_agent_workspace(&canon_ws);
+    let logs_dir = canon_ws.join("agent-workspace").join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_err() {
+        return;
+    }
+    let audit_path = logs_dir.join("tool_audit.jsonl");
+    if let Ok(meta) = std::fs::metadata(&audit_path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let prev = logs_dir.join("tool_audit.prev.jsonl");
+            let _ = std::fs::rename(&audit_path, prev);
+        }
+    }
+    let clean_detail: String = redact_secrets(detail).chars().take(1200).collect();
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "category": category,
+        "op": op,
+        "detail": clean_detail,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&audit_path)
+    {
+        let _ = writeln!(f, "{}", entry);
+    }
+}
+
+fn read_ide_open_editors(canon_ws: &Path) -> String {
+    let ed_path = canon_ws.join("agent-workspace").join("ide_open_editors.json");
+    if !ed_path.is_file() {
+        return "\n--- OPEN_EDITORS: no VS Code open editors snapshot available yet (VS Code writes this when sending prompts) ---\n".to_string();
+    }
+    match std::fs::read_to_string(&ed_path) {
+        Ok(raw) => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let active = val
+                    .get("activeFile")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("(none)");
+                let line = val.get("cursorLine").and_then(|v| v.as_u64()).unwrap_or(0);
+                let col = val.get("cursorCol").and_then(|v| v.as_u64()).unwrap_or(0);
+                let sel = val
+                    .get("selectionText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let mut lines = Vec::new();
+                if line > 0 {
+                    lines.push(format!("Active Editor: {active} (cursor L{line}:C{col})"));
+                } else {
+                    lines.push(format!("Active Editor: {active}"));
+                }
+                if !sel.is_empty() {
+                    let clip_sel: String = redact_secrets(sel).chars().take(400).collect();
+                    lines.push(format!("Selection:\n{clip_sel}"));
+                }
+                if let Some(tabs) = val.get("openTabs").and_then(|v| v.as_array()) {
+                    lines.push(format!("Open Tabs ({}):", tabs.len()));
+                    for t in tabs.iter().take(40) {
+                        let p = t.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        let dirty = t.get("isDirty").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let act = t.get("isActive").and_then(|v| v.as_bool()).unwrap_or(false);
+                        lines.push(format!(
+                            "  {}{}{}",
+                            p,
+                            if act { " [ACTIVE]" } else { "" },
+                            if dirty { " [UNSAVED]" } else { "" }
+                        ));
+                    }
+                }
+                let joined: String = lines.join("\n").chars().take(6000).collect();
+                format!("\n--- OPEN_EDITORS ---\n{joined}\n")
+            } else {
+                let excerpt: String = raw.trim().chars().take(4000).collect();
+                format!("\n--- OPEN_EDITORS ---\n{excerpt}\n")
+            }
+        }
+        Err(e) => format!("\n--- OPEN_EDITORS ERROR: {e} ---\n"),
+    }
+}
+
+fn search_workspace_symbols(
+    canon_ws: &Path,
+    query: &str,
+    path_filter: Option<&str>,
+    limit: usize,
+) -> String {
+    use std::io::BufRead;
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return "\n--- SYMBOL_SEARCH ERROR: empty query ---\n".to_string();
+    }
+    let root = match path_filter {
+        Some(p) if !p.trim().is_empty() => match normalize_rel_path(p, true) {
+            Ok(rel) if rel.is_empty() => canon_ws.to_path_buf(),
+            Ok(rel) if !is_sensitive_or_reserved_path(&rel) => canon_ws.join(rel),
+            Ok(rel) => return format!("\n--- SYMBOL_SEARCH BLOCKED: '{rel}' ---\n"),
+            Err(e) => return format!("\n--- SYMBOL_SEARCH ERROR: {e} ---\n"),
+        },
+        _ => canon_ws.to_path_buf(),
+    };
+    let q_low = q_trim.to_ascii_lowercase();
+    let max_hits = limit.clamp(1, 120);
+    let mut hits: Vec<String> = Vec::new();
+    let mut files_scanned = 0usize;
+
+    fn scan_file_syms(
+        ws: &Path,
+        file: &Path,
+        q_low: &str,
+        max_hits: usize,
+        files_scanned: &mut usize,
+        hits: &mut Vec<String>,
+    ) {
+        let Ok(rel_p) = file.strip_prefix(ws) else { return; };
+        let rel = rel_p.to_string_lossy().replace('\\', "/");
+        if is_sensitive_or_reserved_path(&rel) {
+            return;
+        }
+        let ext = file
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let supported = matches!(
+            ext.as_str(),
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "lua" | "luau"
+                | "java" | "cs" | "cpp" | "cc" | "c" | "h" | "hpp" | "php" | "rb" | "kt" | "swift"
+        );
+        if !supported {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(file) else { return; };
+        if meta.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let Ok(f) = std::fs::File::open(file) else { return; };
+        *files_scanned += 1;
+        let mut reader = std::io::BufReader::new(f);
+        let mut buf = Vec::with_capacity(256);
+        let mut ln = 0usize;
+        loop {
+            buf.clear();
+            let Ok(rn) = reader.read_until(b'\n', &mut buf) else { break; };
+            if rn == 0 || hits.len() >= max_hits {
+                break;
+            }
+            ln += 1;
+            if buf.contains(&0) {
+                break;
+            }
+            let line_s = String::from_utf8_lossy(&buf);
+            let trimmed = line_s.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
+                continue;
+            }
+            let tl = trimmed.to_ascii_lowercase();
+            let is_lua_method = (trimmed.contains("= function(") || trimmed.contains("=function("))
+                && tl.contains(q_low);
+            if is_symbol_declaration_line(trimmed, q_low) || is_lua_method {
+                let clip: String = trimmed.chars().take(130).collect();
+                hits.push(format!("{rel}:L{ln}: {clip}"));
+            }
+        }
+    }
+
+    fn walk_syms(
+        ws: &Path,
+        dir: &Path,
+        q_low: &str,
+        max_hits: usize,
+        files_scanned: &mut usize,
+        hits: &mut Vec<String>,
+    ) {
+        if hits.len() >= max_hits || *files_scanned >= 3000 {
+            return;
+        }
+        if dir.is_file() {
+            scan_file_syms(ws, dir, q_low, max_hits, files_scanned, hits);
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return; };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if hits.len() >= max_hits || *files_scanned >= 3000 {
+                break;
+            }
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !should_skip_scan_dir(&name) {
+                    walk_syms(ws, &p, q_low, max_hits, files_scanned, hits);
+                }
+            } else {
+                scan_file_syms(ws, &p, q_low, max_hits, files_scanned, hits);
+            }
+        }
+    }
+
+    walk_syms(canon_ws, &root, &q_low, max_hits, &mut files_scanned, &mut hits);
+    if hits.is_empty() {
+        format!("\n--- SYMBOL_SEARCH '{q_trim}': 0 declarations matched (scanned {files_scanned} files; try <grep_search>) ---\n")
+    } else {
+        format!(
+            "\n--- SYMBOL_SEARCH '{q_trim}' ({} match(es), scanned {files_scanned} files) ---\n{}\n",
+            hits.len(),
+            hits.join("\n")
+        )
+    }
+}
+
+fn build_compact_unified_diff(rel: &str, before_lf: &str, after_lf: &str) -> (String, usize, usize) {
+    let old_lines: Vec<&str> = before_lf.lines().collect();
+    let new_lines: Vec<&str> = after_lf.lines().collect();
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_lines.len() - prefix).min(new_lines.len() - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_end = old_lines.len() - suffix;
+    let new_end = new_lines.len() - suffix;
+    let del_count = old_end.saturating_sub(prefix);
+    let add_count = new_end.saturating_sub(prefix);
+    if del_count == 0 && add_count == 0 {
+        return (String::from("(no line changes)"), 0, 0);
+    }
+    let ctx_before = prefix.saturating_sub(3);
+    let ctx_after = suffix.min(3);
+    let mut diff = format!(
+        "--- a/{rel}\n+++ b/{rel}\n@@ -{},{} +{},{} @@\n",
+        ctx_before + 1,
+        (prefix - ctx_before) + del_count + ctx_after,
+        ctx_before + 1,
+        (prefix - ctx_before) + add_count + ctx_after,
+    );
+    for l in &old_lines[ctx_before..prefix] {
+        diff.push_str(&format!(" {l}\n"));
+    }
+    for l in old_lines[prefix..old_end].iter().take(60) {
+        diff.push_str(&format!("-{l}\n"));
+    }
+    if del_count > 60 {
+        diff.push_str(&format!("... (-{} more lines)\n", del_count - 60));
+    }
+    for l in new_lines[prefix..new_end].iter().take(60) {
+        diff.push_str(&format!("+{l}\n"));
+    }
+    if add_count > 60 {
+        diff.push_str(&format!("... (+{} more lines)\n", add_count - 60));
+    }
+    for l in &old_lines[old_end..old_end + ctx_after] {
+        diff.push_str(&format!(" {l}\n"));
+    }
+    let clipped: String = diff.chars().take(5000).collect();
+    (clipped, add_count, del_count)
+}
+
+fn preview_file_patch_dry_run(canon_ws: &Path, path_raw: &str, hunks: &[PatchHunk]) -> String {
+    let rel = match normalize_rel_path(path_raw, false) {
+        Ok(r) => r,
+        Err(e) => return format!("\n--- PATCH_PREVIEW '{path_raw}' ERROR: {e} ---\n"),
+    };
+    if is_sensitive_or_reserved_path(&rel) {
+        return format!("\n--- PATCH_PREVIEW '{rel}' BLOCKED: sensitive path ---\n");
+    }
+    let abs = canon_ws.join(&rel);
+    let Ok(bytes) = std::fs::read(&abs) else {
+        return format!("\n--- PATCH_PREVIEW '{rel}' ERROR: file not found ---\n");
+    };
+    let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let orig = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => return format!("\n--- PATCH_PREVIEW '{rel}' ENCODING_ERROR: invalid UTF-8 ({e}) ---\n"),
+    };
+    let eol = if orig.contains("\r\n") { "CRLF" } else { "LF" };
+    let mtime_ms = std::fs::metadata(&abs)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut warnings = Vec::new();
+    for (idx, h) in hunks.iter().enumerate() {
+        let count = orig.matches(&h.search).count();
+        if count > 1 {
+            warnings.push(format!(
+                "hunk #{}: ambiguous exact match ({count} occurrences; only the 1st will be patched — add surrounding context if unintended)",
+                idx + 1
+            ));
+        }
+    }
+
+    match apply_patch_hunks_in_memory(&rel, &orig, hunks) {
+        Ok(patched) => {
+            let (diff_txt, add_c, del_c) = build_compact_unified_diff(
+                &rel,
+                &orig.replace("\r\n", "\n"),
+                &patched.replace("\r\n", "\n"),
+            );
+            let warn_line = if warnings.is_empty() {
+                String::new()
+            } else {
+                format!("Warnings:\n- {}\n", warnings.join("\n- "))
+            };
+            let bom_note = if has_bom { "UTF-8-BOM" } else { "UTF-8" };
+            format!(
+                "\n--- PATCH_PREVIEW '{rel}' OK ({bom_note}/{eol}, expected_mtime=\"{mtime_ms}\", +{add_c}/-{del_c}) ---\n{warn_line}{diff_txt}\n"
+            )
+        }
+        Err(err) => format!("\n--- PATCH_PREVIEW '{rel}' CONFLICT ---\n{err}\n"),
+    }
+}
+
 fn find_workspace_files_glob(canon_ws: &Path, glob_pat: &str, max_results: usize) -> String {
     let mut hits = Vec::new();
     fn walk_find(ws: &Path, dir: &Path, pat: &str, max_results: usize, out: &mut Vec<String>) {
@@ -5581,6 +6692,7 @@ struct BgProcEntry {
     cmd: String,
     log_path: PathBuf,
     child: std::process::Child,
+    started_at: Instant,
     exited_at: Option<Instant>,
 }
 
@@ -5590,11 +6702,23 @@ fn bg_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn kill_pid_tree(pid: u32, child: &mut std::process::Child) {
+fn kill_pid_tree(pid: u32, child: &mut std::process::Child, graceful: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if graceful {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            for _ in 0..7 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
@@ -5608,7 +6732,7 @@ pub fn stop_all_bg_processes() -> usize {
     let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
     let n = guard.len();
     for (_, mut entry) in guard.drain() {
-        kill_pid_tree(entry.pid, &mut entry.child);
+        kill_pid_tree(entry.pid, &mut entry.child, false);
     }
     n
 }
@@ -5694,7 +6818,7 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
             let pid = child.id();
             let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut old) = guard.remove(&safe_id) {
-                kill_pid_tree(old.pid, &mut old.child);
+                kill_pid_tree(old.pid, &mut old.child, false);
             }
             guard.insert(
                 safe_id.clone(),
@@ -5703,6 +6827,7 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
                     cmd: cmd.to_string(),
                     log_path,
                     child,
+                    started_at: Instant::now(),
                     exited_at: None,
                 },
             );
@@ -5748,10 +6873,193 @@ fn bg_stop_process(id: &str) -> String {
         .collect();
     let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut entry) = guard.remove(&safe_id) {
-        kill_pid_tree(entry.pid, &mut entry.child);
+        kill_pid_tree(entry.pid, &mut entry.child, true);
         format!("\n--- BG_STOP '{safe_id}': terminated (pid={}) ---\n", entry.pid)
     } else {
         format!("\n--- BG_STOP '{safe_id}': not running ---\n")
+    }
+}
+
+async fn bg_status_tool(id_opt: Option<&str>) -> String {
+    struct Snap {
+        id: String,
+        pid: u32,
+        cmd: String,
+        status: String,
+        uptime_sec: u64,
+        log_bytes: u64,
+        running: bool,
+    }
+    let filter_id = id_opt.map(|id| {
+        id.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect::<String>()
+    });
+    let snaps: Vec<Snap> = {
+        let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = Vec::new();
+        for (id, entry) in guard.iter_mut() {
+            if let Some(ref f) = filter_id {
+                if id != f {
+                    continue;
+                }
+            }
+            let (running, status) = match entry.child.try_wait() {
+                Ok(Some(st)) => (false, format!("EXITED(code={})", st.code().unwrap_or(-1))),
+                Ok(None) => (true, "RUNNING".to_string()),
+                Err(e) => (false, format!("UNKNOWN({e})")),
+            };
+            let log_bytes = std::fs::metadata(&entry.log_path).map(|m| m.len()).unwrap_or(0);
+            list.push(Snap {
+                id: id.clone(),
+                pid: entry.pid,
+                cmd: entry.cmd.clone(),
+                status,
+                uptime_sec: entry.started_at.elapsed().as_secs(),
+                log_bytes,
+                running,
+            });
+        }
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    };
+    if snaps.is_empty() {
+        return match filter_id {
+            Some(f) => format!("\n--- BG_STATUS '{f}': not found ---\n"),
+            None => "\n--- BG_STATUS: 0 tracked background processes ---\n".to_string(),
+        };
+    }
+    let running_pids: Vec<String> = snaps.iter().filter(|s| s.running).map(|s| s.pid.to_string()).collect();
+    let extra_info = if !running_pids.is_empty() {
+        let pid_csv = running_pids.join(",");
+        let script = format!(
+            r#"
+$pids = @({pid_csv})
+foreach ($pidVal in $pids) {{
+    $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+    $ram = if ($p) {{ [math]::Round($p.WorkingSet64 / 1MB, 1) }} else {{ 0 }}
+    $ports = @(Get-NetTCPConnection -OwningProcess $pidVal -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort -Unique)
+    $pStr = if ($ports.Count -gt 0) {{ ($ports -join ',') }} else {{ '-' }}
+    Write-Output "$pidVal|$ram|$pStr"
+}}
+"#
+        );
+        run_hidden_powershell(&script, 8).await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut sys_map = std::collections::HashMap::<u32, (String, String)>::new();
+    for line in extra_info.lines() {
+        let parts: Vec<&str> = line.trim().split('|').collect();
+        if parts.len() == 3 {
+            if let Ok(pid) = parts[0].parse::<u32>() {
+                sys_map.insert(pid, (parts[1].to_string(), parts[2].to_string()));
+            }
+        }
+    }
+    let mut lines = Vec::with_capacity(snaps.len());
+    for s in snaps {
+        let (ram, ports) = sys_map
+            .get(&s.pid)
+            .map(|(r, p)| (format!("{r} MB"), p.as_str()))
+            .unwrap_or_else(|| ("-".to_string(), "-"));
+        let cmd_short: String = redact_secrets(&s.cmd).chars().take(72).collect();
+        lines.push(format!(
+            "- id={} | pid={} | {} | uptime={}s | RAM={} | ports=[{}] | log={}B | `{}`",
+            s.id, s.pid, s.status, s.uptime_sec, ram, ports, s.log_bytes, cmd_short
+        ));
+    }
+    format!("\n--- BG_STATUS ({}) ---\n{}\n", lines.len(), lines.join("\n"))
+}
+
+fn bg_log_matches(text: &str, pattern: &str) -> bool {
+    let low_text = text.to_ascii_lowercase();
+    pattern
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|alt| low_text.contains(&alt.to_ascii_lowercase()))
+}
+
+async fn bg_wait_tool(
+    id: &str,
+    port_opt: Option<u16>,
+    regex_opt: Option<&str>,
+    timeout_sec: u64,
+) -> String {
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let deadline = Instant::now() + std::time::Duration::from_secs(timeout_sec.clamp(1, 120));
+    let start = Instant::now();
+    loop {
+        let (exists, exited_code, log_path) = {
+            let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get_mut(&safe_id) {
+                None => (false, None, None),
+                Some(entry) => {
+                    let code = match entry.child.try_wait() {
+                        Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+                        _ => None,
+                    };
+                    (true, code, Some(entry.log_path.clone()))
+                }
+            }
+        };
+        if !exists && port_opt.is_none() {
+            return format!("\n--- BG_WAIT '{safe_id}': process not found ---\n");
+        }
+        if let Some(code) = exited_code {
+            let tail = log_path
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| redact_secrets(&compress_cmd_output(&strip_ansi_codes(&s), 400, 1200)))
+                .unwrap_or_default();
+            return format!(
+                "\n--- BG_WAIT '{safe_id}' FAILED: process exited prematurely with code {code} ---\n{tail}\n"
+            );
+        }
+        let port_ready = if let Some(port) = port_opt {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(180)).is_ok()
+        } else {
+            true
+        };
+        let log_ready = if let Some(pat) = regex_opt {
+            if let Some(ref lp) = log_path {
+                let raw = std::fs::read_to_string(lp).unwrap_or_default();
+                bg_log_matches(&strip_ansi_codes(&raw), pat)
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if port_ready && log_ready {
+            let tail = log_path
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| redact_secrets(&compress_cmd_output(&strip_ansi_codes(&s), 300, 900)))
+                .unwrap_or_default();
+            return format!(
+                "\n--- BG_WAIT '{safe_id}' READY ({}ms) [port={:?}, pattern={:?}] ---\n{tail}\n",
+                start.elapsed().as_millis(),
+                port_opt,
+                regex_opt
+            );
+        }
+        if Instant::now() >= deadline {
+            let tail = log_path
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| redact_secrets(&compress_cmd_output(&strip_ansi_codes(&s), 300, 1200)))
+                .unwrap_or_default();
+            return format!(
+                "\n--- BG_WAIT '{safe_id}' TIMED OUT ({}s) [port={:?}, pattern={:?}] ---\n{tail}\n",
+                timeout_sec,
+                port_opt,
+                regex_opt
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
 
@@ -5764,6 +7072,15 @@ async fn run_http_request(
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return format!("\n--- HTTP_REQUEST '{trimmed}' BLOCKED: only http/https allowed ---\n");
+    }
+    let lower_u = trimmed.to_ascii_lowercase();
+    if lower_u.contains("169.254.169.254")
+        || lower_u.contains("metadata.google.internal")
+        || lower_u.contains("169.254.170.2")
+    {
+        return format!(
+            "\n--- HTTP_REQUEST '{trimmed}' BLOCKED: cloud metadata endpoint is forbidden by security policy ---\n"
+        );
     }
     let allowed = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
     let meth = method.trim().to_ascii_uppercase();
@@ -5816,13 +7133,13 @@ async fn run_http_request(
         Ok(Ok(out)) => {
             let raw = String::from_utf8_lossy(&out.stdout);
             let err = String::from_utf8_lossy(&out.stderr);
-            let body_excerpt = compress_cmd_output(&raw, 2000, 6000);
+            let body_excerpt = redact_secrets(&compress_cmd_output(&raw, 2000, 6000));
             if out.status.success() {
                 format!("\n--- HTTP_REQUEST {meth} {trimmed} ---\n{body_excerpt}\n")
             } else {
                 format!(
                     "\n--- HTTP_REQUEST {meth} {trimmed} FAILED ---\n{}\n{body_excerpt}\n",
-                    err.trim()
+                    redact_secrets(err.trim())
                 )
             }
         }
@@ -5906,6 +7223,331 @@ async fn run_web_search(query: &str) -> String {
     }
 }
 
+async fn run_git_direct(
+    workspace_root: &Path,
+    args: &[&str],
+    timeout_sec: u64,
+) -> Result<(i32, String), String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args).current_dir(workspace_root).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(err.trim());
+            }
+            Ok((out.status.code().unwrap_or(-1), redact_secrets(&combined)))
+        }
+        Ok(Err(e)) => Err(format!("failed to spawn git: {e}")),
+        Err(_) => Err(format!("git timed out after {timeout_sec}s")),
+    }
+}
+
+async fn run_git_branches_tool(workspace_root: &Path) -> String {
+    let git_dir = workspace_root.join(".git");
+    if !git_dir.exists() {
+        return "\n--- GIT_BRANCHES: not a git repository ---\n".to_string();
+    }
+    let mut states = Vec::new();
+    if git_dir.join("MERGE_HEAD").exists() {
+        states.push("MERGING");
+    }
+    if git_dir.join("REBASE_HEAD").exists()
+        || git_dir.join("rebase-merge").exists()
+        || git_dir.join("rebase-apply").exists()
+    {
+        states.push("REBASING");
+    }
+    if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        states.push("CHERRY_PICKING");
+    }
+    let state_label = if states.is_empty() {
+        "CLEAN_TREE_STATE".to_string()
+    } else {
+        states.join("+")
+    };
+    let st = run_git_direct(workspace_root, &["status", "-sb"], 15)
+        .await
+        .map(|(_, o)| o.lines().take(2).collect::<Vec<_>>().join(" | "))
+        .unwrap_or_default();
+    match run_git_direct(workspace_root, &["branch", "-vv", "--no-color"], 15).await {
+        Ok((code, out)) => format!(
+            "\n--- GIT_BRANCHES (exit {code}, state={state_label}, head=`{st}`) ---\n{}\n",
+            compress_cmd_output(&out, 1500, 1500)
+        ),
+        Err(e) => format!("\n--- GIT_BRANCHES ERROR: {e} ---\n"),
+    }
+}
+
+async fn run_git_search_commits_tool(
+    workspace_root: &Path,
+    query: &str,
+    pickaxe: bool,
+    count: usize,
+) -> String {
+    let n_str = count.clamp(1, 50).to_string();
+    let flag_arg = if pickaxe {
+        format!("-S{}", query.trim())
+    } else {
+        format!("--grep={}", query.trim())
+    };
+    let mut args = vec!["log", "--oneline", "-n", &n_str, &flag_arg];
+    if !pickaxe {
+        args.push("-i");
+    }
+    match run_git_direct(workspace_root, &args, 15).await {
+        Ok((code, out)) => {
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                format!("\n--- GIT_SEARCH_COMMITS `{}` (pickaxe={pickaxe}, exit {code}): 0 matches ---\n", query.trim())
+            } else {
+                format!(
+                    "\n--- GIT_SEARCH_COMMITS `{}` (pickaxe={pickaxe}, exit {code}) ---\n{}\n",
+                    query.trim(),
+                    compress_cmd_output(trimmed, 1500, 1500)
+                )
+            }
+        }
+        Err(e) => format!("\n--- GIT_SEARCH_COMMITS ERROR: {e} ---\n"),
+    }
+}
+
+async fn run_git_checkout_paths_tool(workspace_root: &Path, paths: &[String]) -> String {
+    let canon_ws = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut clean_paths = Vec::new();
+    for p in paths {
+        let rel = match normalize_rel_path(p, false) {
+            Ok(r) => r,
+            Err(e) => return format!("\n--- GIT_CHECKOUT_PATHS BLOCKED ('{p}'): {e} ---\n"),
+        };
+        if is_sensitive_or_reserved_path(&rel) {
+            return format!("\n--- GIT_CHECKOUT_PATHS BLOCKED ('{rel}'): sensitive path ---\n");
+        }
+        clean_paths.push(rel);
+    }
+    if clean_paths.is_empty() {
+        return "\n--- GIT_CHECKOUT_PATHS ERROR: no valid paths ---\n".to_string();
+    }
+    // Snapshot pre-checkout files to hidden agent-workspace/backups so accidental reverts stay recoverable
+    let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+    let bak_dir = canon_ws.join("agent-workspace").join("backups").join(format!("git_checkout_{ts}"));
+    for rel in &clean_paths {
+        let src = canon_ws.join(rel);
+        if src.is_file() {
+            let dst = bak_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    let mut args: Vec<&str> = vec!["checkout", "--"];
+    for p in &clean_paths {
+        args.push(p.as_str());
+    }
+    match run_git_direct(&canon_ws, &args, 15).await {
+        Ok((code, out)) => format!(
+            "\n--- GIT_CHECKOUT_PATHS (exit {code}, backup=git_checkout_{ts}) [{}] ---\n{}\n",
+            clean_paths.join(", "),
+            if out.trim().is_empty() { "restored to HEAD" } else { out.trim() }
+        ),
+        Err(e) => format!("\n--- GIT_CHECKOUT_PATHS ERROR: {e} ---\n"),
+    }
+}
+
+fn summarize_test_output(runner: &str, exit_code: i32, duration_ms: u64, raw: &str) -> String {
+    let clean = redact_secrets(&strip_ansi_codes(raw));
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut fail_lines = Vec::new();
+    for line in clean.lines() {
+        let t = line.trim();
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("test result:") {
+            for seg in low.split([';', '.', ',']) {
+                let toks: Vec<&str> = seg.split_whitespace().collect();
+                for w in toks.windows(2) {
+                    if let Ok(n) = w[0].parse::<usize>() {
+                        if w[1].starts_with("passed") {
+                            passed += n;
+                        } else if w[1].starts_with("failed") {
+                            failed += n;
+                        } else if w[1].starts_with("ignored") || w[1].starts_with("skipped") {
+                            skipped += n;
+                        }
+                    }
+                }
+            }
+        } else if (low.starts_with("tests:") || low.contains(" passed") || low.contains(" failed"))
+            && (low.contains("passed") || low.contains("failed"))
+            && !low.starts_with("test ")
+        {
+            for seg in low.split([',', ';', '(', ')']) {
+                let toks: Vec<&str> = seg.split_whitespace().collect();
+                for w in toks.windows(2) {
+                    if let Ok(n) = w[0].parse::<usize>() {
+                        if w[1] == "passed" {
+                            passed = passed.max(n);
+                        } else if w[1] == "failed" {
+                            failed = failed.max(n);
+                        } else if w[1] == "skipped" || w[1] == "todo" {
+                            skipped = skipped.max(n);
+                        }
+                    }
+                }
+            }
+        }
+        if (t.ends_with("... FAILED") || t.starts_with("FAIL ") || t.starts_with("FAILED "))
+            && fail_lines.len() < 12
+        {
+            fail_lines.push(t.chars().take(120).collect::<String>());
+        }
+    }
+    let status = if exit_code == 0 { "PASSED" } else { "FAILED" };
+    let fail_section = if fail_lines.is_empty() {
+        String::new()
+    } else {
+        format!("Failing tests:\n- {}\n", fail_lines.join("\n- "))
+    };
+    format!(
+        "\n--- RUN_TESTS [{runner}] {status} (exit {exit_code}, {duration_ms}ms | pass={passed}, fail={failed}, skip={skipped}) ---\n{fail_section}{}\n",
+        compress_cmd_output(&clean, 800, 2600)
+    )
+}
+
+async fn run_structured_tests_tool(
+    workspace_root: &Path,
+    filter: Option<&str>,
+    target: Option<&str>,
+    timeout_sec: u64,
+) -> String {
+    let tgt_low = target.unwrap_or("").trim().to_ascii_lowercase();
+    let flt = filter.unwrap_or("").trim();
+    if let Some(reason) = is_dangerous_shell_command(flt) {
+        return format!("\n--- RUN_TESTS BLOCKED: {reason} ---\n");
+    }
+    let quoted_flt = if flt.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{}\"", flt.replace('"', ""))
+    };
+    let (runner, run_dir, cmd) = if tgt_low.contains("extension")
+        || (workspace_root.join("extension/package.json").is_file() && tgt_low.is_empty() && !workspace_root.join("Cargo.toml").is_file() && !workspace_root.join("daemon/Cargo.toml").is_file())
+    {
+        (
+            "npm-extension",
+            workspace_root.join("extension"),
+            format!("npm test{}", if flt.is_empty() { String::new() } else { format!(" --{quoted_flt}") }),
+        )
+    } else if workspace_root.join("Cargo.toml").is_file() && !tgt_low.contains("npm") && !tgt_low.contains("py") {
+        (
+            "cargo",
+            workspace_root.to_path_buf(),
+            format!("cargo test --lib{quoted_flt}"),
+        )
+    } else if workspace_root.join("daemon/Cargo.toml").is_file()
+        && (tgt_low.is_empty() || tgt_low.contains("daemon") || tgt_low.contains("cargo") || tgt_low.contains("rust"))
+    {
+        (
+            "cargo-daemon",
+            workspace_root.to_path_buf(),
+            format!("cargo test --manifest-path daemon/Cargo.toml --lib{quoted_flt}"),
+        )
+    } else if workspace_root.join("package.json").is_file() {
+        let pkg = std::fs::read_to_string(workspace_root.join("package.json")).unwrap_or_default();
+        if pkg.contains("vitest") {
+            ("vitest", workspace_root.to_path_buf(), format!("npx vitest run{quoted_flt}"))
+        } else {
+            (
+                "npm-test",
+                workspace_root.to_path_buf(),
+                format!("npm test{}", if flt.is_empty() { String::new() } else { format!(" --{quoted_flt}") }),
+            )
+        }
+    } else if workspace_root.join("pyproject.toml").is_file() || workspace_root.join("pytest.ini").is_file() {
+        (
+            "pytest",
+            workspace_root.to_path_buf(),
+            format!("pytest -q{}", if flt.is_empty() { String::new() } else { format!(" -k{quoted_flt}") }),
+        )
+    } else {
+        return "\n--- RUN_TESTS: no supported test runner auto-detected (Cargo.toml / package.json / pyproject.toml); use <run_cmd> ---\n".to_string();
+    };
+    let res = run_verify_command(&run_dir, &cmd, timeout_sec.clamp(10, 300)).await;
+    summarize_test_output(runner, res.exit_code, res.duration_ms, &res.output_excerpt)
+}
+
+async fn run_lint_format_tool(
+    workspace_root: &Path,
+    path_opt: Option<&str>,
+    fix: bool,
+) -> String {
+    let mut clean_rel = String::new();
+    if let Some(p) = path_opt.filter(|s| !s.trim().is_empty()) {
+        match normalize_rel_path(p, false) {
+            Ok(r) if !is_sensitive_or_reserved_path(&r) => clean_rel = r,
+            Ok(r) => return format!("\n--- LINT_FORMAT BLOCKED ('{r}'): sensitive path ---\n"),
+            Err(e) => return format!("\n--- LINT_FORMAT ERROR: {e} ---\n"),
+        }
+    }
+    let ext = clean_rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let (tool, run_dir, cmd) = if workspace_root.join("Cargo.toml").is_file() || ext == "rs" || clean_rel.starts_with("daemon/") {
+        let manifest_flag = if workspace_root.join("Cargo.toml").is_file() {
+            ""
+        } else if workspace_root.join("daemon/Cargo.toml").is_file() {
+            " --manifest-path daemon/Cargo.toml"
+        } else {
+            return "\n--- LINT_FORMAT: Cargo.toml not found ---\n".to_string();
+        };
+        let c = if fix {
+            format!("cargo fmt{manifest_flag}")
+        } else {
+            format!("cargo check{manifest_flag} --tests")
+        };
+        ("cargo", workspace_root.to_path_buf(), c)
+    } else if workspace_root.join("extension/package.json").is_file() && (clean_rel.starts_with("extension/") || (!workspace_root.join("package.json").is_file() && ext != "py")) {
+        let c = if fix {
+            "npm run build".to_string()
+        } else {
+            "npm run typecheck".to_string()
+        };
+        ("extension-tsc", workspace_root.join("extension"), c)
+    } else if workspace_root.join("package.json").is_file() {
+        let c = if clean_rel.is_empty() {
+            if fix { "npx eslint --fix .".to_string() } else { "npx eslint .".to_string() }
+        } else if fix {
+            format!("npx eslint --fix \"{}\"", clean_rel.replace('"', ""))
+        } else {
+            format!("npx eslint \"{}\"", clean_rel.replace('"', ""))
+        };
+        ("eslint", workspace_root.to_path_buf(), c)
+    } else if ext == "py" || workspace_root.join("pyproject.toml").is_file() {
+        let tgt = if clean_rel.is_empty() { ".".to_string() } else { format!("\"{}\"", clean_rel.replace('"', "")) };
+        let c = if fix { format!("ruff check --fix {tgt}") } else { format!("ruff check {tgt}") };
+        ("ruff", workspace_root.to_path_buf(), c)
+    } else {
+        return "\n--- LINT_FORMAT: no linter/formatter auto-detected for workspace/path ---\n".to_string();
+    };
+    let res = run_verify_command(&run_dir, &cmd, 90).await;
+    let status = if res.exit_code == 0 { "OK" } else { "ISSUES_FOUND" };
+    format!(
+        "\n--- LINT_FORMAT [{tool}] {status} (fix={fix}, exit {}, {}ms) ---\n{}\n",
+        res.exit_code,
+        res.duration_ms,
+        redact_secrets(&compress_cmd_output(&res.output_excerpt, 800, 2600))
+    )
+}
+
 pub async fn fulfill_worker_requests_async(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
@@ -5918,14 +7560,22 @@ pub async fn fulfill_worker_requests_async(
     let mut git_diffs: Vec<Option<String>> = Vec::new();
     let mut git_logs: Vec<(usize, Option<String>)> = Vec::new();
     let mut git_blames: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+    let mut want_git_branches = false;
+    let mut git_searches: Vec<(String, bool, usize)> = Vec::new();
+    let mut git_checkouts: Vec<Vec<String>> = Vec::new();
+    let mut run_tests_ops: Vec<(Option<String>, Option<String>, Option<u64>)> = Vec::new();
+    let mut lint_ops: Vec<(Option<String>, bool)> = Vec::new();
     let mut fetches: Vec<String> = Vec::new();
     let mut searches: Vec<String> = Vec::new();
     let mut http_reqs: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
     let mut mcp_lists: Vec<Option<String>> = Vec::new();
     let mut mcp_calls: Vec<(String, String, String)> = Vec::new();
     let mut mcp_resources: Vec<(String, String)> = Vec::new();
+    let mut mcp_healths: Vec<Option<String>> = Vec::new();
+    let mut mcp_reconnects: Vec<Option<String>> = Vec::new();
     let mut bg_ops: Vec<WorkerContextRequest> = Vec::new();
     let mut pc_ops: Vec<WorkerContextRequest> = Vec::new();
+    let mut debug_ops: Vec<WorkerContextRequest> = Vec::new();
     let mut lsp_ops: Vec<(&'static str, String, usize, usize)> = Vec::new();
 
     for r in requests {
@@ -5939,11 +7589,24 @@ pub async fn fulfill_worker_requests_async(
             WorkerContextRequest::RunCmd { cmd, cwd, timeout_sec } => {
                 cmds.push((cmd.clone(), cwd.clone(), *timeout_sec))
             }
+            WorkerContextRequest::RunTests { filter, target, timeout_sec } => {
+                run_tests_ops.push((filter.clone(), target.clone(), *timeout_sec))
+            }
+            WorkerContextRequest::LintFormat { path, fix } => {
+                lint_ops.push((path.clone(), *fix))
+            }
             WorkerContextRequest::GitStatus => want_git_status = true,
             WorkerContextRequest::GitDiff { path } => git_diffs.push(path.clone()),
             WorkerContextRequest::GitLog { count, path } => git_logs.push((*count, path.clone())),
             WorkerContextRequest::GitBlame { path, start_line, end_line } => {
                 git_blames.push((path.clone(), *start_line, *end_line))
+            }
+            WorkerContextRequest::GitBranches => want_git_branches = true,
+            WorkerContextRequest::GitSearchCommits { query, pickaxe, count } => {
+                git_searches.push((query.clone(), *pickaxe, *count))
+            }
+            WorkerContextRequest::GitCheckoutPaths { paths } => {
+                git_checkouts.push(paths.clone())
             }
             WorkerContextRequest::WebFetch { url } => fetches.push(url.clone()),
             WorkerContextRequest::WebSearch { query } => searches.push(query.clone()),
@@ -5957,18 +7620,30 @@ pub async fn fulfill_worker_requests_async(
             WorkerContextRequest::McpReadResource { server, uri } => {
                 mcp_resources.push((server.clone(), uri.clone()))
             }
+            WorkerContextRequest::McpHealth { server } => mcp_healths.push(server.clone()),
+            WorkerContextRequest::McpReconnect { server } => mcp_reconnects.push(server.clone()),
             WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
-            | WorkerContextRequest::BgStop { .. } => bg_ops.push(r.clone()),
+            | WorkerContextRequest::BgStop { .. }
+            | WorkerContextRequest::BgStatus { .. }
+            | WorkerContextRequest::BgWait { .. } => bg_ops.push(r.clone()),
             WorkerContextRequest::Screenshot { .. }
             | WorkerContextRequest::DesktopWindows
             | WorkerContextRequest::OpenApp { .. }
             | WorkerContextRequest::GuiAction { .. }
+            | WorkerContextRequest::GuiWaitFor { .. }
+            | WorkerContextRequest::UiTree { .. }
             | WorkerContextRequest::ClipboardGet
             | WorkerContextRequest::ClipboardSet { .. }
             | WorkerContextRequest::RunScript { .. }
             | WorkerContextRequest::SystemInfo
             | WorkerContextRequest::ProcessList { .. } => pc_ops.push(r.clone()),
+            WorkerContextRequest::DebugStart { .. }
+            | WorkerContextRequest::DebugBreakpoint { .. }
+            | WorkerContextRequest::DebugStep { .. }
+            | WorkerContextRequest::DebugInspect { .. }
+            | WorkerContextRequest::DebugEval { .. }
+            | WorkerContextRequest::DebugStop { .. } => debug_ops.push(r.clone()),
             WorkerContextRequest::SpawnWorker { .. }
             | WorkerContextRequest::PoolStatus { .. }
             | WorkerContextRequest::RollbackLast
@@ -6027,16 +7702,53 @@ pub async fn fulfill_worker_requests_async(
             out.push_str(&format!("\n--- GIT_BLAME `{rel}` (exit {}) ---\n{}\n", res.exit_code, res.output_excerpt));
         }
     }
+    if want_git_branches {
+        out.push_str(&run_git_branches_tool(workspace_root).await);
+    }
+    for (q, pickaxe, count) in git_searches {
+        out.push_str(&run_git_search_commits_tool(workspace_root, &q, pickaxe, count).await);
+    }
+    for paths in git_checkouts {
+        out.push_str(&run_git_checkout_paths_tool(workspace_root, &paths).await);
+    }
+    for (filter, target, timeout_sec) in run_tests_ops {
+        if !allow_shell {
+            out.push_str("\n--- RUN_TESTS BLOCKED: Worker Shell is OFF in OrbitAgents UI ---\n");
+        } else {
+            out.push_str(
+                &run_structured_tests_tool(
+                    workspace_root,
+                    filter.as_deref(),
+                    target.as_deref(),
+                    timeout_sec.unwrap_or(120),
+                )
+                .await,
+            );
+        }
+    }
+    for (path_opt, fix) in lint_ops {
+        if !allow_shell {
+            out.push_str("\n--- LINT_FORMAT BLOCKED: Worker Shell is OFF in OrbitAgents UI ---\n");
+        } else {
+            out.push_str(&run_lint_format_tool(workspace_root, path_opt.as_deref(), fix).await);
+        }
+    }
     for bg in bg_ops {
         match bg {
             WorkerContextRequest::BgStart { id, cmd, cwd } => {
                 out.push_str(&bg_start_process(workspace_root, &id, &cmd, cwd.as_deref(), allow_shell));
             }
             WorkerContextRequest::BgLogs { id, tail } => {
-                out.push_str(&bg_read_logs(&id, tail));
+                out.push_str(&redact_secrets(&bg_read_logs(&id, tail)));
             }
             WorkerContextRequest::BgStop { id } => {
                 out.push_str(&bg_stop_process(&id));
+            }
+            WorkerContextRequest::BgStatus { id } => {
+                out.push_str(&bg_status_tool(id.as_deref()).await);
+            }
+            WorkerContextRequest::BgWait { id, port, regex, timeout_sec } => {
+                out.push_str(&bg_wait_tool(&id, port, regex.as_deref(), timeout_sec).await);
             }
             _ => {}
         }
@@ -6047,6 +7759,72 @@ pub async fn fulfill_worker_requests_async(
         if let Some(m) = maybe_media {
             media_attachments.push(m);
         }
+    }
+    for dbg in debug_ops {
+        if !allow_shell {
+            out.push_str("\n--- DEBUG BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n");
+            continue;
+        }
+        let mgr = crate::dap::global_dap_manager();
+        let res = match dbg {
+            WorkerContextRequest::DebugStart {
+                session_id,
+                adapter,
+                adapter_cmd,
+                program,
+                args,
+                cwd,
+                port,
+                stop_on_entry,
+            } => {
+                mgr.start_session(
+                    workspace_root,
+                    &session_id,
+                    &adapter,
+                    adapter_cmd.as_deref(),
+                    &program,
+                    &args,
+                    cwd.as_deref(),
+                    port,
+                    stop_on_entry,
+                )
+                .await
+            }
+            WorkerContextRequest::DebugBreakpoint {
+                session_id,
+                path,
+                lines,
+                condition,
+            } => {
+                mgr.set_breakpoints(
+                    workspace_root,
+                    &session_id,
+                    &path,
+                    &lines,
+                    condition.as_deref(),
+                )
+                .await
+            }
+            WorkerContextRequest::DebugStep {
+                session_id,
+                action,
+                thread_id,
+            } => mgr.step(&session_id, &action, thread_id).await,
+            WorkerContextRequest::DebugInspect {
+                session_id,
+                scope,
+                frame_id,
+                thread_id,
+            } => mgr.inspect(&session_id, &scope, frame_id, thread_id).await,
+            WorkerContextRequest::DebugEval {
+                session_id,
+                expr,
+                frame_id,
+            } => mgr.evaluate(&session_id, &expr, frame_id).await,
+            WorkerContextRequest::DebugStop { session_id } => mgr.stop_session(&session_id).await,
+            _ => String::new(),
+        };
+        out.push_str(&res);
     }
 
     // Parallel execution for network + External MCP calls (finishes in max latency instead of sum!)
@@ -6108,6 +7886,32 @@ pub async fn fulfill_worker_requests_async(
             )
         });
     }
+    for srv_filter in mcp_healths {
+        let idx = seq;
+        seq += 1;
+        let ws = workspace_root.to_path_buf();
+        io_join.spawn(async move {
+            (
+                idx,
+                crate::mcp_client::global_mcp_hub()
+                    .health_report_formatted(&ws, srv_filter.as_deref())
+                    .await,
+            )
+        });
+    }
+    for srv_filter in mcp_reconnects {
+        let idx = seq;
+        seq += 1;
+        let ws = workspace_root.to_path_buf();
+        io_join.spawn(async move {
+            (
+                idx,
+                crate::mcp_client::global_mcp_hub()
+                    .reconnect_formatted(&ws, srv_filter.as_deref())
+                    .await,
+            )
+        });
+    }
     let mut io_results = Vec::new();
     while let Some(joined) = io_join.join_next().await {
         if let Ok(pair) = joined {
@@ -6158,11 +7962,28 @@ pub async fn fulfill_worker_requests_async(
     let canon_ws_cmd =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     for (_, res) in cmd_results {
+        let safe_excerpt = redact_secrets(&res.output_excerpt);
         let block = format!(
             "\n--- RUN_CMD `{}` (exit {}, {}ms) ---\n{}\n",
-            res.command, res.exit_code, res.duration_ms, res.output_excerpt
+            res.command, res.exit_code, res.duration_ms, safe_excerpt
         );
         out.push_str(&spill_long_tool_output(&canon_ws_cmd, "cmd", &block));
+    }
+    let op_labels: Vec<String> = requests
+        .iter()
+        .filter_map(|r| {
+            describe_tool_activity(r)
+                .and_then(|v| v.get("label").and_then(|s| s.as_str()).map(str::to_string))
+        })
+        .take(12)
+        .collect();
+    if !op_labels.is_empty() {
+        append_tool_audit_log(
+            &canon_ws_cmd,
+            "worker_requests",
+            &format!("{} tool(s)", requests.len()),
+            &op_labels.join(" | "),
+        );
     }
     FulfillWithMedia {
         text: out,
@@ -6269,93 +8090,28 @@ foreach ($p in $procs) {
                 Err(e) => (format!("\n--- DESKTOP_WINDOWS ERROR: {e} ---\n"), None),
             }
         }
-        WorkerContextRequest::Screenshot { window } => {
-            let canon_ws = std::fs::canonicalize(workspace_root)
-                .unwrap_or_else(|_| workspace_root.to_path_buf());
-            let dir = canon_ws.join("agent-workspace").join("screenshots");
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                return (format!("\n--- SCREENSHOT ERROR: {e} ---\n"), None);
-            }
-            let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f");
-            let fname = format!("screen_{ts}.png");
-            let abs_path = dir.join(&fname);
-            let rel_path = format!("agent-workspace/screenshots/{fname}");
-            let win_filter = ps_single_quote(window.as_deref().unwrap_or(""));
-            let out_clean = abs_path
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .to_string();
-            let out_ps = ps_single_quote(&out_clean);
-            let script = format!(
-                r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public struct OrbitRectS {{ public int Left; public int Top; public int Right; public int Bottom; }}
-public class OrbitCap {{
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out OrbitRectS rect);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
-"@
-[OrbitCap]::SetProcessDPIAware() | Out-Null
-$filter = {win_filter}
-$left = 0; $top = 0; $width = 0; $height = 0; $targetLabel = 'PrimaryScreen'
-if ($filter -ne '') {{
-    $proc = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$filter*" -or $_.ProcessName -like "*$filter*") }} | Select-Object -First 1
-    if ($proc) {{
-        [OrbitCap]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
-        [OrbitCap]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
-        Start-Sleep -Milliseconds 180
-        $r = New-Object OrbitRectS
-        if ([OrbitCap]::GetWindowRect($proc.MainWindowHandle, [ref]$r) -and ($r.Right - $r.Left) -gt 40 -and ($r.Bottom - $r.Top) -gt 40) {{
-            $left = $r.Left; $top = $r.Top; $width = $r.Right - $r.Left; $height = $r.Bottom - $r.Top
-            $targetLabel = "$($proc.ProcessName): $($proc.MainWindowTitle)"
-        }}
-    }}
-}}
-if ($width -le 0 -or $height -le 0) {{
-    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $left = $bounds.X; $top = $bounds.Y; $width = $bounds.Width; $height = $bounds.Height
-}}
-$bmp = New-Object System.Drawing.Bitmap($width, $height)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($left, $top, 0, 0, $bmp.Size)
-$g.Dispose()
-if ($bmp.Width -gt 1600) {{
-    $newW = 1600
-    $newH = [int]([double]$bmp.Height * 1600.0 / [double]$bmp.Width)
-    $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
-    $gs = [System.Drawing.Graphics]::FromImage($scaled)
-    $gs.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $gs.DrawImage($bmp, 0, 0, $newW, $newH)
-    $gs.Dispose()
-    $bmp.Dispose()
-    $bmp = $scaled
-}}
-$bmp.Save({out_ps}, [System.Drawing.Imaging.ImageFormat]::Png)
-$outW = $bmp.Width; $outH = $bmp.Height
-$bmp.Dispose()
-Write-Output "OK|${{targetLabel}}|${{left}},${{top}}|${{width}}x${{height}}|saved=${{outW}}x${{outH}}"
-"#
-            );
-            match run_hidden_powershell(&script, 20).await {
-                Ok(info) if abs_path.is_file() => (
-                    format!(
-                        "\n--- SCREENSHOT CAPTURED & ATTACHED: `{rel_path}` ({info}) ---\nThe live desktop screenshot image has been attached natively to this turn for visual inspection.\n"
-                    ),
-                    Some((rel_path, abs_path)),
-                ),
-                Ok(info) => (
-                    format!("\n--- SCREENSHOT FAILED: file not written ({info}) ---\n"),
-                    None,
-                ),
-                Err(e) => (format!("\n--- SCREENSHOT ERROR: {e} ---\n"), None),
-            }
+        WorkerContextRequest::Screenshot {
+            window,
+            region,
+            scale_pct,
+            mode,
+            lang,
+            format,
+            find,
+            image,
+        } => {
+            execute_hybrid_screenshot_or_ocr(
+                workspace_root,
+                window.as_deref(),
+                *region,
+                *scale_pct,
+                mode.as_deref(),
+                lang.as_deref(),
+                format.as_deref(),
+                find.as_deref(),
+                image.as_deref(),
+            )
+            .await
         }
         WorkerContextRequest::OpenApp { target, args } => {
             if !allow_shell {
@@ -6397,6 +8153,26 @@ Write-Output "OK|${{targetLabel}}|${{left}},${{top}}|${{width}}x${{height}}|save
                     format!("\n--- GUI_ACTION `{action}` BLOCKED: Worker Shell is OFF in OrbitAgents UI ---\n"),
                     None,
                 );
+            }
+            // v2.0.0 Self-Protection Guard: block destructive hotkeys or closing the active IDE / OrbitAgents broker!
+            if let Some(w) = window.as_deref() {
+                let wl = w.to_ascii_lowercase();
+                let is_protected_app = wl.contains("orbitagents")
+                    || wl.contains("visual studio code")
+                    || wl.contains("antigravity");
+                let is_close_key = keys
+                    .as_deref()
+                    .map(|k| {
+                        let kl = k.to_ascii_lowercase();
+                        kl.contains("alt+f4") || kl.contains("%{f4}") || kl.contains("ctrl+q")
+                    })
+                    .unwrap_or(false);
+                if is_protected_app && is_close_key {
+                    return (
+                        format!("\n--- GUI_ACTION BLOCKED: cannot send close hotkey to protected app '{w}' ---\n"),
+                        None,
+                    );
+                }
             }
             let win_ps = ps_single_quote(window.as_deref().unwrap_or(""));
             let act_ps = ps_single_quote(action);
@@ -6514,10 +8290,12 @@ if ($null -eq $v) { Write-Output '(clipboard is empty)' } else {
         } => {
             let canon_ws = std::fs::canonicalize(workspace_root)
                 .unwrap_or_else(|_| workspace_root.to_path_buf());
-            let raw_res = if allow_shell {
-                run_scratch_script_tool(&canon_ws, lang, code, timeout_sec.unwrap_or(60)).await
-            } else {
+            let raw_res = if !allow_shell {
                 "--- RUN_SCRIPT BLOCKED: shell execution disabled in settings ---\n".to_string()
+            } else if let Some(reason) = is_dangerous_shell_command(code) {
+                format!("--- RUN_SCRIPT BLOCKED: {reason} ---\n")
+            } else {
+                run_scratch_script_tool(&canon_ws, lang, code, timeout_sec.unwrap_or(60)).await
             };
             let res = spill_long_tool_output(&canon_ws, "run_script", &raw_res);
             (format!("\n{res}"), None)
@@ -6532,7 +8310,487 @@ if ($null -eq $v) { Write-Output '(clipboard is empty)' } else {
             let res = list_client_processes_tool(filter.as_deref()).await;
             (format!("\n{res}"), None)
         }
+        WorkerContextRequest::GuiWaitFor { window, timeout_sec } => {
+            let res = gui_wait_for_window_tool(window, *timeout_sec).await;
+            (format!("\n{res}"), None)
+        }
+        WorkerContextRequest::UiTree { window, max_nodes } => {
+            let res = read_windows_ui_tree_tool(window.as_deref(), *max_nodes).await;
+            (format!("\n{res}"), None)
+        }
         _ => (String::new(), None),
+    }
+}
+
+async fn gui_wait_for_window_tool(window: &str, timeout_sec: u64) -> String {
+    let win_ps = ps_single_quote(window.trim());
+    let limit = timeout_sec.clamp(1, 60);
+    let start = Instant::now();
+    let deadline = start + std::time::Duration::from_secs(limit);
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$w = {win_ps}
+$p = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$w*" -or $_.ProcessName -like "*$w*") }} | Select-Object -First 1
+if ($p) {{
+    Write-Output ("FOUND PID=" + $p.Id + " | " + $p.ProcessName + " | " + $p.MainWindowTitle)
+}}
+"#
+    );
+    loop {
+        if let Ok(out) = run_hidden_powershell(&script, 8).await {
+            let trimmed = out.trim();
+            if trimmed.starts_with("FOUND ") {
+                return format!(
+                    "\n--- GUI_WAIT_FOR '{window}' READY ({}ms) ---\n{trimmed}\n",
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+        if Instant::now() >= deadline {
+            return format!(
+                "\n--- GUI_WAIT_FOR '{window}' TIMED OUT ({limit}s) ---\n"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    }
+}
+
+async fn read_windows_ui_tree_tool(window_opt: Option<&str>, max_nodes: usize) -> String {
+    let win_ps = ps_single_quote(window_opt.unwrap_or("").trim());
+    let cap = max_nodes.clamp(5, 200);
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class OrbitUiaWin {{
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}}
+"@
+[OrbitUiaWin]::SetProcessDPIAware() | Out-Null
+$filter = {win_ps}
+$hwnd = [IntPtr]::Zero
+$label = 'ForegroundWindow'
+if ($filter -ne '') {{
+    $proc = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$filter*" -or $_.ProcessName -like "*$filter*") }} | Select-Object -First 1
+    if (-not $proc) {{
+        throw "UI_TREE ABORTED: window matching '$filter' not found"
+    }}
+    $hwnd = $proc.MainWindowHandle
+    $label = "$($proc.ProcessName): $($proc.MainWindowTitle)"
+}} else {{
+    $hwnd = [OrbitUiaWin]::GetForegroundWindow()
+}}
+if ($hwnd -eq [IntPtr]::Zero) {{
+    throw "UI_TREE ABORTED: no target window handle"
+}}
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$queue = New-Object 'System.Collections.Generic.Queue[object]'
+$queue.Enqueue(@{{ el = $root; depth = 0 }})
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$count = 0
+$max = {cap}
+Write-Output ("WINDOW: " + $label)
+while ($queue.Count -gt 0 -and $count -lt $max) {{
+    $item = $queue.Dequeue()
+    $el = $item.el
+    $d = [int]$item.depth
+    try {{
+        $c = $el.Current
+        $rect = $c.BoundingRectangle
+        $ctype = ($c.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+        $name = ($c.Name -replace '[\r\n]+', ' ').Trim()
+        if ($name.Length -gt 80) {{ $name = $name.Substring(0, 80) + '...' }}
+        $aid = ($c.AutomationId -replace '[\r\n]+', ' ').Trim()
+        $rectStr = ''
+        if (-not $rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0) {{
+            $cx = [int]($rect.Left + $rect.Width / 2.0)
+            $cy = [int]($rect.Top + $rect.Height / 2.0)
+            $rectStr = "center=($cx,$cy) size=$([int]$rect.Width)x$([int]$rect.Height)"
+        }}
+        if ($d -eq 0 -or $name -ne '' -or $aid -ne '' -or $ctype -in @('Button','Edit','CheckBox','ComboBox','MenuItem','TabItem','Hyperlink')) {{
+            $indent = '  ' * ([Math]::Min($d, 6))
+            $idPart = if ($aid -ne '') {{ " id=$aid" }} else {{ '' }}
+            $enPart = if (-not $c.IsEnabled) {{ ' [DISABLED]' }} else {{ '' }}
+            Write-Output "${{indent}}[$ctype] '$name'$idPart $rectStr$enPart"
+            $count++
+        }}
+        if ($d -lt 6 -and $count -lt $max) {{
+            $child = $walker.GetFirstChild($el)
+            $sibs = 0
+            while ($null -ne $child -and $sibs -lt 40) {{
+                $queue.Enqueue(@{{ el = $child; depth = ($d + 1) }})
+                $child = $walker.GetNextSibling($child)
+                $sibs++
+            }}
+        }}
+    }} catch {{}}
+}}
+"#
+    );
+    match run_hidden_powershell(&script, 15).await {
+        Ok(out) => format!("\n--- UI_TREE ---\n{}\n", redact_secrets(out.trim())),
+        Err(e) => format!("\n--- UI_TREE ERROR: {e} ---\n"),
+    }
+}
+
+fn resolve_safe_ocr_image_path(canon_ws: &Path, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let cleaned = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    let rel = normalize_rel_path(cleaned, false).map_err(|e| format!("invalid image path: {e}"))?;
+    let low = rel.to_ascii_lowercase();
+    if !low.starts_with("agent-workspace/screenshots/") && is_sensitive_or_reserved_path(&rel) {
+        return Err(format!("image path '{rel}' is restricted"));
+    }
+    let abs = canon_ws.join(&rel);
+    if !abs.is_file() {
+        return Err(format!("image file not found: '{rel}'"));
+    }
+    let canon_img = std::fs::canonicalize(&abs).map_err(|e| format!("cannot resolve '{rel}': {e}"))?;
+    if !canon_img.starts_with(canon_ws) {
+        return Err(format!("image path '{rel}' escapes workspace"));
+    }
+    Ok(crate::ocr::strip_win_extended_prefix(&canon_img))
+}
+
+fn format_orbit_ocr_result(
+    canon_ws: &Path,
+    mode: &str,
+    format: &str,
+    rel_path: &str,
+    resp: &serde_json::Value,
+) -> String {
+    let win_title = resp["window"]["title"].as_str().unwrap_or("PrimaryScreen");
+    let win_proc = resp["window"]["process"].as_str().unwrap_or("");
+    let win_label = if win_proc.is_empty() {
+        win_title.to_string()
+    } else {
+        format!("{win_proc}: {win_title}")
+    };
+    let cap_w = resp["capture"]["width"].as_i64().unwrap_or(0);
+    let cap_h = resp["capture"]["height"].as_i64().unwrap_or(0);
+    let img_w = resp["image"]["width"].as_i64().unwrap_or(cap_w);
+    let img_h = resp["image"]["height"].as_i64().unwrap_or(cap_h);
+
+    let mut out = String::new();
+    if mode == "image" {
+        out.push_str(&format!(
+            "\n--- SCREENSHOT CAPTURED & ATTACHED: `{rel_path}` ({win_label} | {cap_w}x{cap_h} | saved={img_w}x{img_h}) ---\nThe live desktop screenshot image has been attached natively to this turn for visual inspection.\n"
+        ));
+        return out;
+    }
+
+    let ocr_obj = &resp["ocr"];
+    let dur_ms = ocr_obj["duration_ms"].as_i64().unwrap_or(0);
+    let count = ocr_obj["count"].as_u64().unwrap_or(0);
+    let rec_model = resp["rec_model"].as_str().unwrap_or("zalo_vi_rec");
+    if mode == "both" {
+        out.push_str(&format!(
+            "\n--- READ_SCREEN [mode=both] & ATTACHED: `{rel_path}` ({win_label} | {cap_w}x{cap_h} | saved={img_w}x{img_h} | OCR {dur_ms}ms, {count} block(s), model={rec_model}) ---\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n--- READ_SCREEN [mode=ocr] ({win_label} | {cap_w}x{cap_h} | {dur_ms}ms, {count} block(s), model={rec_model}, 0 image tokens) ---\n"
+        ));
+    }
+
+    if let Some(find_obj) = ocr_obj.get("find").filter(|v| v.is_object()) {
+        let q = find_obj["query"].as_str().unwrap_or("");
+        let f_count = find_obj["count"].as_u64().unwrap_or(0);
+        let folded = find_obj["folded"].as_bool().unwrap_or(false);
+        if let Some(best) = find_obj.get("best").filter(|v| v.is_object()) {
+            let b_text = best["text"].as_str().unwrap_or("");
+            let cx = best["click"][0].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+            let cy = best["click"][1].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+            let conf = best["conf"].as_f64().unwrap_or(0.0);
+            out.push_str(&format!(
+                "FIND \"{q}\" (matches={f_count}, folded={folded}) => BEST click=[{cx}, {cy}] conf={conf:.2} text=\"{b_text}\"\n"
+            ));
+            if let Some(matches) = find_obj.get("matches").and_then(|v| v.as_array()) {
+                for (idx, m) in matches.iter().skip(1).take(4).enumerate() {
+                    let mt = m["text"].as_str().unwrap_or("");
+                    let mcx = m["click"][0].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                    let mcy = m["click"][1].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                    out.push_str(&format!("  match #{}: click=[{mcx}, {mcy}] \"{mt}\"\n", idx + 2));
+                }
+            }
+        } else {
+            out.push_str(&format!("FIND \"{q}\" => NOT FOUND (0 matches)\n"));
+        }
+    }
+
+    let text = ocr_obj["text"].as_str().unwrap_or("").trim();
+    if !text.is_empty() {
+        out.push_str("[OCR TEXT]\n");
+        out.push_str(text);
+        out.push('\n');
+    } else {
+        out.push_str("[OCR TEXT]\n(no text detected)\n");
+    }
+
+    if format == "blocks" {
+        if let Some(blocks) = ocr_obj.get("blocks").and_then(|v| v.as_array()) {
+            out.push_str(&format!("[OCR BLOCKS ({}) — physical screen pixels]\n", blocks.len()));
+            for b in blocks.iter().take(60) {
+                let row = b["row"].as_i64().unwrap_or(0);
+                let bt = b["text"].as_str().unwrap_or("");
+                let cx = b["click"][0].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                let cy = b["click"][1].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                let bx = b["bbox"][0].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                let by = b["bbox"][1].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                let bw = b["bbox"][2].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                let bh = b["bbox"][3].as_f64().map(|v| v.round() as i64).unwrap_or(0);
+                let conf = b["conf"].as_f64().unwrap_or(0.0);
+                out.push_str(&format!(
+                    "[r{row}] \"{bt}\" | click=[{cx},{cy}] | bbox=[{bx},{by},{bw},{bh}] | conf={conf:.2}\n"
+                ));
+            }
+            if blocks.len() > 60 {
+                let json_dump = serde_json::to_string_pretty(blocks).unwrap_or_default();
+                let spilled = spill_long_tool_output(canon_ws, "ocr_blocks", &json_dump);
+                out.push_str(&format!("... (+{} more blocks spilled)\n{spilled}\n", blocks.len() - 60));
+            }
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_hybrid_screenshot_or_ocr(
+    workspace_root: &Path,
+    window: Option<&str>,
+    region: Option<(i32, i32, i32, i32)>,
+    scale_pct: Option<u8>,
+    mode: Option<&str>,
+    lang: Option<&str>,
+    format: Option<&str>,
+    find: Option<&str>,
+    image: Option<&str>,
+) -> (String, Option<(String, PathBuf)>) {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let eff_mode = match mode.unwrap_or("image") {
+        "ocr" | "text" => "ocr",
+        "both" | "hybrid" => "both",
+        _ => "image",
+    };
+    let eff_format = match format.unwrap_or("plain") {
+        "blocks" => "blocks",
+        _ => "plain",
+    };
+    let eff_lang = lang.unwrap_or("vie+eng");
+
+    let resolved_input_image = if let Some(img_rel) = image {
+        match resolve_safe_ocr_image_path(&canon_ws, img_rel) {
+            Ok(clean) => Some(clean),
+            Err(e) => return (format!("\n--- READ_SCREEN ERROR: {e} ---\n"), None),
+        }
+    } else {
+        None
+    };
+
+    let need_output_image = eff_mode != "ocr";
+    let dir = canon_ws.join("agent-workspace").join("screenshots");
+    if need_output_image {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return (format!("\n--- SCREENSHOT ERROR: {e} ---\n"), None);
+        }
+    }
+    let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%3f");
+    let fname = format!("screen_{ts}.png");
+    let abs_path = dir.join(&fname);
+    let rel_path = format!("agent-workspace/screenshots/{fname}");
+
+    // Primary path: OrbitOCR local sidecar (--serve), supporting PrintWindow occluded capture + Vietnamese/English/CJK OCR.
+    let mut ocr_fallback_note: Option<String> = None;
+    if crate::ocr::is_ocr_available(Some(&canon_ws)) {
+        let ocr_req = crate::ocr::OcrRequest {
+            mode: eff_mode.to_string(),
+            window: window.map(|s| s.to_string()),
+            region: region.map(|(x, y, w, h)| format!("{x},{y},{w},{h}")),
+            lang: if eff_mode != "image" {
+                Some(eff_lang.to_string())
+            } else {
+                None
+            },
+            format: if eff_mode != "image" {
+                Some(eff_format.to_string())
+            } else {
+                None
+            },
+            find: find.map(|s| s.to_string()),
+            scale: scale_pct.map(|p| (p as f32) / 100.0),
+            out_image: if need_output_image {
+                Some(crate::ocr::strip_win_extended_prefix(&abs_path))
+            } else {
+                None
+            },
+            image: resolved_input_image.clone(),
+            min_conf: None,
+        };
+        match crate::ocr::call_ocr(Some(&canon_ws), &ocr_req).await {
+            Ok(resp) if resp["ok"].as_bool() == Some(true) => {
+                let text = format_orbit_ocr_result(&canon_ws, eff_mode, eff_format, &rel_path, &resp);
+                let attachment = if need_output_image && abs_path.is_file() {
+                    Some((rel_path, abs_path))
+                } else {
+                    None
+                };
+                return (text, attachment);
+            }
+            Ok(resp) => {
+                let err_msg = resp["error"].as_str().unwrap_or("unknown OrbitOCR error");
+                // Logical target errors (window not found, invalid region) should report cleanly instead of taking wrong screen.
+                if eff_mode == "ocr"
+                    || err_msg.contains("window not found")
+                    || err_msg.contains("invalid region")
+                    || err_msg.contains("region outside")
+                    || err_msg.contains("cannot load image")
+                {
+                    return (format!("\n--- READ_SCREEN ERROR: {err_msg} ---\n"), None);
+                }
+                ocr_fallback_note = Some(err_msg.to_string());
+            }
+            Err(e) => {
+                ocr_fallback_note = Some(e);
+            }
+        }
+    } else if eff_mode == "ocr" {
+        return (
+            "\n--- READ_SCREEN OCR UNAVAILABLE: OrbitOCR.exe was not found on this host (or CPU lacks AVX2). Use <screenshot mode=\"image\" /> instead. ---\n".to_string(),
+            None,
+        );
+    }
+
+    if eff_mode == "ocr" {
+        let why = ocr_fallback_note.unwrap_or_else(|| "OrbitOCR unavailable".to_string());
+        return (
+            format!("\n--- READ_SCREEN OCR UNAVAILABLE: {why}. Use <screenshot mode=\"image\" /> instead. ---\n"),
+            None,
+        );
+    }
+    if let Some(src_img) = resolved_input_image {
+        let why = ocr_fallback_note.unwrap_or_else(|| "OrbitOCR unavailable".to_string());
+        return (
+            format!("\n--- READ_SCREEN ERROR: cannot run OCR on existing image `{src_img}` ({why}) ---\n"),
+            None,
+        );
+    }
+
+    // PowerShell CopyFromScreen fallback (always works on any Windows PC even when OCR folder is omitted)
+    let win_filter = ps_single_quote(window.unwrap_or(""));
+    let (has_reg, rx, ry, rw, rh) = match region {
+        Some((x, y, w, h)) => (true, x, y, w, h),
+        None => (false, 0, 0, 0, 0),
+    };
+    let scale_val = scale_pct.map(|p| (p as f32) / 100.0).unwrap_or(1.0_f32);
+    let has_scale = scale_pct.is_some();
+    let out_clean = crate::ocr::strip_win_extended_prefix(&abs_path);
+    let out_ps = ps_single_quote(&out_clean);
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public struct OrbitRectS {{ public int Left; public int Top; public int Right; public int Bottom; }}
+public class OrbitCap {{
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out OrbitRectS rect);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}}
+"@
+[OrbitCap]::SetProcessDPIAware() | Out-Null
+$filter = {win_filter}
+$left = 0; $top = 0; $width = 0; $height = 0; $targetLabel = 'PrimaryScreen'
+if ($filter -ne '') {{
+    $proc = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$filter*" -or $_.ProcessName -like "*$filter*") }} | Select-Object -First 1
+    if ($proc) {{
+        [OrbitCap]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null
+        [OrbitCap]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 180
+        $r = New-Object OrbitRectS
+        if ([OrbitCap]::GetWindowRect($proc.MainWindowHandle, [ref]$r) -and ($r.Right - $r.Left) -gt 40 -and ($r.Bottom - $r.Top) -gt 40) {{
+            $left = $r.Left; $top = $r.Top; $width = $r.Right - $r.Left; $height = $r.Bottom - $r.Top
+            $targetLabel = "$($proc.ProcessName): $($proc.MainWindowTitle)"
+        }}
+    }}
+}}
+if ($width -le 0 -or $height -le 0) {{
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $left = $bounds.X; $top = $bounds.Y; $width = $bounds.Width; $height = $bounds.Height
+}}
+if (${has_reg}) {{
+    $rx = [int]{rx}; $ry = [int]{ry}; $rw = [int]{rw}; $rh = [int]{rh}
+    if ($filter -ne '') {{
+        $left = $left + [Math]::Max(0, $rx)
+        $top = $top + [Math]::Max(0, $ry)
+    }} else {{
+        $left = $rx; $top = $ry
+    }}
+    $width = [Math]::Max(16, [Math]::Min($rw, $width))
+    $height = [Math]::Max(16, [Math]::Min($rh, $height))
+}}
+$bmp = New-Object System.Drawing.Bitmap($width, $height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($left, $top, 0, 0, $bmp.Size)
+$g.Dispose()
+if (${has_scale} -and {scale_val} -lt 0.999) {{
+    $newW = [Math]::Max(64, [int]([double]$bmp.Width * {scale_val}))
+    $newH = [Math]::Max(64, [int]([double]$bmp.Height * {scale_val}))
+    $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
+    $gs = [System.Drawing.Graphics]::FromImage($scaled)
+    $gs.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $gs.DrawImage($bmp, 0, 0, $newW, $newH)
+    $gs.Dispose()
+    $bmp.Dispose()
+    $bmp = $scaled
+}} elseif ($bmp.Width -gt 1600) {{
+    $newW = 1600
+    $newH = [int]([double]$bmp.Height * 1600.0 / [double]$bmp.Width)
+    $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
+    $gs = [System.Drawing.Graphics]::FromImage($scaled)
+    $gs.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $gs.DrawImage($bmp, 0, 0, $newW, $newH)
+    $gs.Dispose()
+    $bmp.Dispose()
+    $bmp = $scaled
+}}
+$bmp.Save({out_ps}, [System.Drawing.Imaging.ImageFormat]::Png)
+$outW = $bmp.Width; $outH = $bmp.Height
+$bmp.Dispose()
+Write-Output "OK|${{targetLabel}}|${{left}},${{top}}|${{width}}x${{height}}|saved=${{outW}}x${{outH}}"
+"#
+    );
+    match run_hidden_powershell(&script, 20).await {
+        Ok(info) if abs_path.is_file() => {
+            let note = if eff_mode == "both" {
+                let extra = ocr_fallback_note.as_deref().unwrap_or("OrbitOCR not installed on this host");
+                format!(" (local OCR unavailable: {extra}; attached image only)")
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "\n--- SCREENSHOT CAPTURED & ATTACHED: `{rel_path}` ({info}){note} ---\nThe live desktop screenshot image has been attached natively to this turn for visual inspection.\n"
+                ),
+                Some((rel_path, abs_path)),
+            )
+        }
+        Ok(info) => (
+            format!("\n--- SCREENSHOT FAILED: file not written ({info}) ---\n"),
+            None,
+        ),
+        Err(e) => (format!("\n--- SCREENSHOT ERROR: {e} ---\n"), None),
     }
 }
 
@@ -7595,7 +9853,7 @@ pub fn stop_bg_process_by_id(id: &str) -> bool {
         .collect();
     let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut entry) = guard.remove(&safe_id) {
-        kill_pid_tree(entry.pid, &mut entry.child);
+        kill_pid_tree(entry.pid, &mut entry.child, true);
         true
     } else {
         false
@@ -7779,11 +10037,16 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
             "label": format!("Copied {from} → {to}"),
             "file": to,
         })),
-        WorkerContextRequest::Screenshot { window } => Some(serde_json::json!({
+        WorkerContextRequest::Screenshot { window, mode, find, .. } => Some(serde_json::json!({
             "kind": "pc",
-            "label": match window {
-                Some(w) => format!("Captured screenshot ({w})"),
-                None => "Captured desktop screenshot".to_string(),
+            "label": match (mode.as_deref(), find.as_deref(), window.as_deref()) {
+                (Some("ocr"), Some(q), _) => format!("OCR search '{q}'"),
+                (Some("ocr"), None, Some(w)) => format!("Reading text via OCR ({w})"),
+                (Some("ocr"), None, None) => "Reading screen text via OCR".to_string(),
+                (Some("both"), _, Some(w)) => format!("Capturing hybrid screen + OCR ({w})"),
+                (Some("both"), _, None) => "Capturing hybrid screen + OCR".to_string(),
+                (_, _, Some(w)) => format!("Captured screenshot ({w})"),
+                (_, _, None) => "Captured desktop screenshot".to_string(),
             },
         })),
         WorkerContextRequest::DesktopWindows => Some(serde_json::json!({
@@ -7855,6 +10118,101 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
         WorkerContextRequest::ToolHelp { group } => Some(serde_json::json!({
             "kind": "read",
             "label": format!("Loaded tool schema ({group})"),
+        })),
+        WorkerContextRequest::RunTests { filter, .. } => Some(serde_json::json!({
+            "kind": "verify",
+            "label": match filter {
+                Some(f) => format!("Ran test suite ({f})"),
+                None => "Ran test suite".to_string(),
+            },
+        })),
+        WorkerContextRequest::LintFormat { path, fix } => Some(serde_json::json!({
+            "kind": "verify",
+            "label": format!(
+                "{}{}",
+                if *fix { "Auto-fixed lint/format" } else { "Checked lint/format" },
+                path.as_deref().map(|p| format!(" ({p})")).unwrap_or_default()
+            ),
+        })),
+        WorkerContextRequest::PatchPreview { path, .. } => Some(serde_json::json!({
+            "kind": "read",
+            "label": format!("Dry-run patch preview ({path})"),
+        })),
+        WorkerContextRequest::OpenEditors => Some(serde_json::json!({
+            "kind": "read",
+            "label": "Read open IDE editors",
+        })),
+        WorkerContextRequest::SymbolSearch { query, .. } => Some(serde_json::json!({
+            "kind": "search",
+            "label": format!("Searched symbols \"{query}\""),
+        })),
+        WorkerContextRequest::GitBranches => Some(serde_json::json!({
+            "kind": "git",
+            "label": "Inspected git branches",
+        })),
+        WorkerContextRequest::GitSearchCommits { query, .. } => Some(serde_json::json!({
+            "kind": "git",
+            "label": format!("Searched git commits \"{query}\""),
+        })),
+        WorkerContextRequest::GitCheckoutPaths { paths } => Some(serde_json::json!({
+            "kind": "git",
+            "label": format!("Restored {} git path(s)", paths.len()),
+        })),
+        WorkerContextRequest::BgStatus { id } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Checked bg status ({})", id.as_deref().unwrap_or("all")),
+        })),
+        WorkerContextRequest::BgWait { id, port, .. } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": match port {
+                Some(p) => format!("Waited for bg '{id}' on :{p}"),
+                None => format!("Waited for bg '{id}' log"),
+            },
+        })),
+        WorkerContextRequest::GuiWaitFor { window, .. } => Some(serde_json::json!({
+            "kind": "pc",
+            "label": format!("Waited for window '{window}'"),
+        })),
+        WorkerContextRequest::UiTree { window, .. } => Some(serde_json::json!({
+            "kind": "pc",
+            "label": format!("Inspected UI tree ({})", window.as_deref().unwrap_or("foreground")),
+        })),
+        WorkerContextRequest::McpHealth { server } => Some(serde_json::json!({
+            "kind": "mcp",
+            "label": format!("Checked MCP health ({})", server.as_deref().unwrap_or("all")),
+        })),
+        WorkerContextRequest::McpReconnect { server } => Some(serde_json::json!({
+            "kind": "mcp",
+            "label": format!("Reconnected MCP ({})", server.as_deref().unwrap_or("all")),
+        })),
+        WorkerContextRequest::DebugStart { adapter, program, .. } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Started {adapter} debugger ({program})"),
+        })),
+        WorkerContextRequest::DebugBreakpoint { path, lines, .. } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Set breakpoint {path}:{}", lines.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")),
+            "file": path,
+            "line": lines.first().copied().unwrap_or(1),
+        })),
+        WorkerContextRequest::DebugStep { action, .. } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Debugger step ({action})"),
+        })),
+        WorkerContextRequest::DebugInspect { scope, .. } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Inspected debugger ({scope})"),
+        })),
+        WorkerContextRequest::DebugEval { expr, .. } => {
+            let short: String = expr.chars().take(40).collect();
+            Some(serde_json::json!({
+                "kind": "cmd",
+                "label": format!("Evaluated `{short}`"),
+            }))
+        }
+        WorkerContextRequest::DebugStop { session_id } => Some(serde_json::json!({
+            "kind": "cmd",
+            "label": format!("Stopped debugger ({session_id})"),
         })),
         _ => None,
     }
@@ -7978,6 +10336,143 @@ fn strip_lua_comments_and_strings(src: &str) -> String {
         }
     }
     out
+}
+
+fn count_html_core_tag_issues(src: &str) -> Vec<String> {
+    const CORE_TAGS: [&str; 5] = ["html", "head", "body", "script", "style"];
+    let mut opens = [0usize; 5];
+    let mut closes = [0usize; 5];
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end_rel) = src[i + 4..].find("-->") {
+                i = i + 4 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let is_close = i + 1 < n && bytes[i + 1] == b'/';
+        let name_start = if is_close { i + 2 } else { i + 1 };
+        if name_start >= n {
+            break;
+        }
+        if !is_close && (bytes[name_start] == b'!' || bytes[name_start] == b'?') {
+            if let Some(gt_rel) = bytes[name_start..].iter().position(|&b| b == b'>') {
+                i = name_start + gt_rel + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let mut name_end = name_start;
+        while name_end < n
+            && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-' || bytes[name_end] == b'_')
+        {
+            name_end += 1;
+        }
+        if name_end == name_start {
+            i += 1;
+            continue;
+        }
+        let boundary_ok = if name_end >= n {
+            true
+        } else {
+            let next_b = bytes[name_end];
+            next_b.is_ascii_whitespace() || next_b == b'>' || (!is_close && next_b == b'/')
+        };
+        if !boundary_ok {
+            i = name_end;
+            continue;
+        }
+
+        // Scan to the end of the tag respecting single/double quoted attribute values.
+        let mut j = name_end;
+        let mut quote: Option<u8> = None;
+        let mut gt_pos: Option<usize> = None;
+        while j < n {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                gt_pos = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(gt) = gt_pos else {
+            i = name_end;
+            continue;
+        };
+        let mut self_closing = false;
+        if !is_close && gt > name_end {
+            let mut k = gt - 1;
+            while k >= name_end && bytes[k].is_ascii_whitespace() {
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+            if bytes[k] == b'/' {
+                self_closing = true;
+            }
+        }
+
+        let tag_lower = src[name_start..name_end].to_ascii_lowercase();
+        if let Some(idx) = CORE_TAGS.iter().position(|&t| t == tag_lower.as_str()) {
+            if is_close {
+                closes[idx] += 1;
+            } else if !self_closing {
+                opens[idx] += 1;
+                // Skip raw text inside <script> / <style> until its matching close tag so
+                // JS comparisons (e.g. `a < head`) or inline template strings don't skew counts.
+                if idx == 3 || idx == 4 {
+                    let close_needle = if idx == 3 { "</script" } else { "</style" };
+                    let mut search_from = gt + 1;
+                    while search_from < n {
+                        let rest_low = src[search_from..].to_ascii_lowercase();
+                        let Some(rel) = rest_low.find(close_needle) else {
+                            search_from = n;
+                            break;
+                        };
+                        let after = search_from + rel + close_needle.len();
+                        let mut k = after;
+                        while k < n && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < n && bytes[k] == b'>' {
+                            closes[idx] += 1;
+                            search_from = k + 1;
+                            break;
+                        }
+                        search_from = after.min(n);
+                    }
+                    i = search_from;
+                    continue;
+                }
+            }
+        }
+        i = gt + 1;
+    }
+
+    let mut issues = Vec::new();
+    for (idx, tag) in CORE_TAGS.iter().enumerate() {
+        if opens[idx] != closes[idx] {
+            issues.push(format!("<{tag}> open={} != close={}", opens[idx], closes[idx]));
+        }
+    }
+    issues
 }
 
 #[derive(Debug, Clone)]
@@ -8193,19 +10688,9 @@ pub fn verify_file_syntax_builtin(workspace_root: &Path, rel_path: &str) -> Opti
         });
     }
 
-    // 4. HTML basic structural tag balance check
+    // 4. HTML basic structural tag balance check (boundary-aware; ignores <header>, comments, <script>, <style> internals)
     if lower.ends_with(".html") || lower.ends_with(".htm") {
-        let mut issues = Vec::new();
-        for tag in ["html", "head", "body", "script", "style"] {
-            let open_pat = format!("<{tag}");
-            let close_pat = format!("</{tag}>");
-            let low = src.to_ascii_lowercase();
-            let opens = low.matches(&open_pat).count();
-            let closes = low.matches(&close_pat).count();
-            if opens != closes {
-                issues.push(format!("<{tag}> open={opens} != close={closes}"));
-            }
-        }
+        let issues = count_html_core_tag_issues(&src);
         let passed = issues.is_empty();
         return Some(BuiltinSyntaxReport {
             path: norm,
@@ -8790,32 +11275,39 @@ pub fn render_tool_help_group(group: &str) -> String {
     let g = group.trim().to_ascii_lowercase();
     let mut out = format!("--- TOOL_HELP [{g}] ---\n");
     let show = |name: &str| g == "all" || g.contains(name);
-    if show("git") {
-        out.push_str("git: <git_status /> | <git_diff path=\"\" /> | <git_log count=\"10\" path=\"\" /> | <git_blame path=\"f\" start_line=\"1\" end_line=\"40\" />\n");
+    if show("test") || show("lint") || show("build") {
+        out.push_str("test/lint: <run_tests filter=\"\" target=\"\" timeout_sec=\"120\" /> | <lint_format path=\"\" fix=\"false\" /> | <patch_preview path=\"f\"><search>...</search><replace>...</replace></patch_preview>\n");
     }
-    if show("lsp") {
-        out.push_str("lsp: <get_diagnostics /> | <lsp_definition path=\"f\" line=\"1\" col=\"1\" /> | <lsp_references path=\"f\" line=\"1\" col=\"1\" />\n");
+    if show("git") {
+        out.push_str("git: <git_status /> | <git_diff path=\"\" /> | <git_log count=\"10\" path=\"\" /> | <git_blame path=\"f\" start_line=\"1\" end_line=\"40\" /> | <git_branches /> | <git_search_commits query=\"...\" pickaxe=\"false\" count=\"15\" /> | <git_checkout_paths paths=\"a,b\" />\n");
+    }
+    if show("lsp") || show("ide") || show("symbol") {
+        out.push_str("lsp/ide: <open_editors /> | <symbol_search query=\"...\" path=\"\" limit=\"40\" /> | <get_diagnostics /> | <lsp_definition path=\"f\" line=\"1\" col=\"1\" /> | <lsp_references path=\"f\" line=\"1\" col=\"1\" />\n");
     }
     if show("web") {
         out.push_str("web: <web_search query=\"...\" /> | <web_fetch url=\"https://...\" /> | <http_request method=\"POST\" url=\"...\" headers='{}'>body</http_request>\n");
     }
-    if show("pc") || show("gui") {
-        out.push_str("pc_gui: <screenshot window=\"\" /> | <desktop_windows /> | <open_app target=\"...\" args=\"\" /> | <gui_action action=\"click|double_click|right_click|type|hotkey|focus|scroll\" x=\"\" y=\"\" text=\"\" keys=\"\" window=\"\" delta=\"\" /> | <clipboard_get /> | <clipboard_set text=\"...\" /> | <system_info /> | <process_list filter=\"\" />\n");
+    if show("pc") || show("gui") || show("ocr") {
+        out.push_str("pc_gui/ocr: <read_screen mode=\"ocr|both|image\" lang=\"vie+eng\" format=\"plain|blocks\" window=\"\" region=\"x,y,w,h\" scale=\"0.75\" find=\"\" image=\"\" /> | <screenshot window=\"\" region=\"x,y,w,h\" scale=\"0.5|1.0\" mode=\"image|ocr|both\" lang=\"vie+eng\" format=\"plain|blocks\" find=\"\" image=\"\" /> | <desktop_windows /> | <ui_tree window=\"\" max_nodes=\"60\" /> | <gui_wait_for window=\"...\" timeout_sec=\"15\" /> | <open_app target=\"...\" args=\"\" /> | <gui_action action=\"click|double_click|right_click|type|hotkey|focus|scroll\" x=\"\" y=\"\" text=\"\" keys=\"\" window=\"\" delta=\"\" /> | <clipboard_get /> | <clipboard_set text=\"...\" /> | <system_info /> | <process_list filter=\"\" />\n");
     }
     if show("mcp") {
-        out.push_str("mcp: <mcp_list server=\"\" /> | <mcp_call server=\"s\" tool=\"t\">{\"arg\":\"val\"}</mcp_call> | <mcp_read_resource server=\"s\" uri=\"...\" />\n");
+        out.push_str("mcp: <mcp_list server=\"\" /> | <mcp_call server=\"s\" tool=\"t\">{\"arg\":\"val\"}</mcp_call> | <mcp_read_resource server=\"s\" uri=\"...\" /> | <mcp_health server=\"\" /> | <mcp_reconnect server=\"\" />\n");
+    }
+    if show("debug") || show("dap") {
+        out.push_str("debug (DAP): <debug_start adapter=\"python|node|rust\" program=\"src/app.py\" args=\"\" stop_on_entry=\"true\" /> | <debug_breakpoint path=\"src/app.py\" lines=\"12,25\" condition=\"\" /> | <debug_step action=\"continue|over|into|out|pause\" /> | <debug_inspect scope=\"stack|variables|both\" /> | <debug_eval expr=\"...\" /> | <debug_stop />\n");
     }
     if show("bg") || show("proc") {
-        out.push_str("bg_proc: <bg_start id=\"srv\" cmd=\"...\" cwd=\".\" /> | <bg_logs id=\"srv\" tail=\"40\" /> | <bg_stop id=\"srv\" />\n");
+        out.push_str("bg_proc: <bg_start id=\"srv\" cmd=\"...\" cwd=\".\" /> | <bg_logs id=\"srv\" tail=\"40\" /> | <bg_status id=\"\" /> | <bg_wait id=\"srv\" port=\"3000\" regex=\"listening\" timeout_sec=\"20\" /> | <bg_stop id=\"srv\" />\n");
     }
     if show("sub") || show("agent") || show("worker") {
         out.push_str("sub_agent: <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|architect|tester\" model=\"\" read_files=\"a,b\" write_files=\"out\" verify_cmd=\"\">subtask</spawn_worker> | <pool_status refresh=\"false\" />\n");
     }
     if show("fs") || show("memory") || show("ux") {
         out.push_str("fs/ux: <list_dir path=\".\" /> | <find_files glob=\"**\" /> | <file_outline path=\"f\" /> | <file_info path=\"f\" /> | <mkdir path=\"d\" /> | <copy_file from=\"a\" to=\"b\" /> | <save_memory note=\"...\" /> | <read_playbooks /> | <save_playbook category=\"general\" title=\"...\">lesson</save_playbook> | <write_artifact name=\"doc.md\" title=\"Title\">...</write_artifact> | <rollback_last />\n");
+        out.push_str("crud_extra: <file_write path=\"f\" encoding=\"base64\" expected_mtime=\"...\"><![CDATA[...]]></file_write> | <file_patch path=\"f\" expected_mtime=\"...\"><search>...</search><replace>...</replace></file_patch>\n");
     }
     if out.lines().count() <= 1 {
-        out.push_str("Unknown group. Available groups: git, lsp, web, pc_gui, mcp, bg_proc, sub_agent, fs, all.\n");
+        out.push_str("Unknown group. Available groups: test, git, lsp, debug, web, pc_gui, mcp, bg_proc, sub_agent, fs, all.\n");
     }
     out
 }
@@ -9596,7 +12088,7 @@ pub fn extra() {}
     fn test_v107_pc_automation_xml_parsing_and_activity() {
         let xml = r#"
 <desktop_windows />
-<screenshot window="Code" />
+<screenshot window="Code" region="10,20,800,600" scale="0.5" />
 <open_app target="notepad.exe" args="notes.txt" />
 <gui_action action="click" x="420" y="310" window="Notepad" />
 <gui_action action="type" text="Xin chào Orbit" />
@@ -9606,7 +12098,7 @@ pub fn extra() {}
         let reqs = parse_blindbox_requests(xml).unwrap();
         assert_eq!(reqs.len(), 7);
         assert!(matches!(reqs[0], WorkerContextRequest::DesktopWindows));
-        assert!(matches!(&reqs[1], WorkerContextRequest::Screenshot { window: Some(w) } if w == "Code"));
+        assert!(matches!(&reqs[1], WorkerContextRequest::Screenshot { window: Some(w), region: Some((10, 20, 800, 600)), scale_pct: Some(50), .. } if w == "Code"));
         assert!(matches!(&reqs[2], WorkerContextRequest::OpenApp { target, args: Some(a) } if target == "notepad.exe" && a == "notes.txt"));
         assert!(matches!(&reqs[3], WorkerContextRequest::GuiAction { action, x: Some(420), y: Some(310), window: Some(w), .. } if action == "click" && w == "Notepad"));
         assert!(matches!(&reqs[4], WorkerContextRequest::GuiAction { action, text: Some(t), .. } if action == "type" && t == "Xin chào Orbit"));
@@ -9943,5 +12435,206 @@ end
         );
         let real_edit = "[RECENT CONVERSATION]\nUser: đọc file janus\n\n[USER PROMPT]\nsửa mặc định lên 24 fps đi với đổi từ 14 tiếng xuống 12 tiếng";
         assert!(!is_simple_qa_prompt(real_edit), "casual edit request must NOT be misclassified as simple Q&A");
+    }
+
+    #[tokio::test]
+    async fn test_v200_tools_cdata_mtime_redact_diff_symbols_editors_git() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path();
+
+        // 1. Escape-proof CDATA & Base64 <file_write> + AssertMtime conflict guard
+        let b64_src = b64_encode_std(b"export const token = '<xml>hello & world</xml>';\n");
+        let ops_xml = format!(
+            "<file_write path=\"src/cdata_sample.ts\" op=\"create\"><![CDATA[const a = a < b && b > c ? \"]]>safe\" : \"ok\";\n]]></file_write>\
+             <file_write path=\"src/b64_sample.ts\" op=\"create\" encoding=\"base64\">{b64_src}</file_write>"
+        );
+        let ops = parse_blindbox_ops(&ops_xml).expect("CDATA & base64 ops must parse");
+        assert_eq!(ops.len(), 2);
+        let rep = apply_crud_ops(ws, "job_v2_1", &ops, &["src/*.ts".into()], false)
+            .expect("create files");
+        assert_eq!(rep.created.len(), 2);
+        let created_cdata = std::fs::read_to_string(ws.join("src/cdata_sample.ts")).unwrap();
+        assert!(created_cdata.contains("< b && b > c"));
+        let created_b64 = std::fs::read_to_string(ws.join("src/b64_sample.ts")).unwrap();
+        assert!(created_b64.contains("<xml>hello & world</xml>"));
+
+        // Mtime conflict check
+        let stale_patch = "<file_write path=\"src/b64_sample.ts\" op=\"update\" expected_mtime=\"1000\">overwrite</file_write>";
+        let stale_ops = parse_blindbox_ops(stale_patch).expect("parse stale write");
+        let err = apply_crud_ops(ws, "job_v2_2", &stale_ops, &["src/*.ts".into()], false)
+            .expect_err("stale expected_mtime must abort");
+        assert!(err.contains("MTIME_CONFLICT"), "expected MTIME_CONFLICT, got: {err}");
+
+        // 2. PatchPreview dry-run diff + ambiguity warning
+        std::fs::write(ws.join("src/mod.rs"), "pub fn alpha_calc() -> i32 { 1 }\npub fn beta_calc() -> i32 { 2 }\n").unwrap();
+        let preview = preview_file_patch_dry_run(
+            ws,
+            "src/mod.rs",
+            &[PatchHunk {
+                search: "pub fn alpha_calc() -> i32 { 1 }".into(),
+                replace: "pub fn alpha_calc() -> i32 { 99 }".into(),
+            }],
+        );
+        assert!(preview.contains("PATCH_PREVIEW 'src/mod.rs' OK"), "{preview}");
+        assert!(preview.contains("-pub fn alpha_calc() -> i32 { 1 }"), "{preview}");
+        assert!(preview.contains("+pub fn alpha_calc() -> i32 { 99 }"), "{preview}");
+
+        // 3. SymbolSearch & OpenEditors
+        let syms = search_workspace_symbols(ws, "alpha_calc", None, 10);
+        assert!(syms.contains("src/mod.rs:L1:"), "missing symbol hit: {syms}");
+        let aw = ws.join("agent-workspace");
+        std::fs::create_dir_all(&aw).unwrap();
+        std::fs::write(
+            aw.join("ide_open_editors.json"),
+            r#"{"activeFile":"src/mod.rs","cursorLine":1,"cursorCol":8,"selectionText":"alpha_calc","openTabs":[{"path":"src/mod.rs","isActive":true,"isDirty":true}]}"#,
+        )
+        .unwrap();
+        let eds = read_ide_open_editors(ws);
+        assert!(eds.contains("Active Editor: src/mod.rs (cursor L1:C8)"), "{eds}");
+        assert!(eds.contains("[UNSAVED]"), "{eds}");
+
+        // 4. Secret redaction + tool audit log
+        let leaky = "Authorization: Bearer supersecrettoken123456\nhttps://discord.com/api/webhooks/123456/RealWebhookSecretTokenXYZ";
+        let clean = redact_secrets(leaky);
+        assert!(!clean.contains("supersecrettoken123456"), "Bearer token leaked: {clean}");
+        assert!(!clean.contains("RealWebhookSecretTokenXYZ"), "Webhook token leaked: {clean}");
+        append_tool_audit_log(ws, "test", "redaction_check", leaky);
+        let audit = std::fs::read_to_string(aw.join("logs/tool_audit.jsonl")).unwrap();
+        assert!(!audit.contains("RealWebhookSecretTokenXYZ"), "Audit log leaked secret: {audit}");
+
+        // 5. IDE & OrbitAgents broker self-protection (including PID & RunScript, while allowing external test apps)
+        assert!(is_dangerous_shell_command("taskkill /F /IM OrbitAgents.exe").is_some());
+        assert!(is_dangerous_shell_command("taskkill /F /IM Code.exe").is_some());
+        assert!(is_dangerous_shell_command("taskkill /im orbitagents.exe").is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("taskkill /PID 98765", 98765).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("Stop-Process -Id 98765 -Force", 98765).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("taskkill /PID 44148", 98765).is_none());
+        let self_kill_script = vec![WorkerContextRequest::RunScript {
+            lang: "powershell".into(),
+            code: format!("Stop-Process -Id {}", std::process::id()),
+            timeout_sec: Some(5),
+        }];
+        let blocked_script_out = fulfill_worker_requests_with_cache(ws, &self_kill_script, true, 8192, &mut std::collections::HashMap::new(), 1).await.text;
+        assert!(blocked_script_out.contains("RUN_SCRIPT BLOCKED"), "Expected self-PID script block: {blocked_script_out}");
+        // 8. v2.2.0 HTML tag boundary verification (<header> must not falsely match <head>)
+        let html_dir = ws.join("showcase_v220");
+        std::fs::create_dir_all(&html_dir).unwrap();
+        std::fs::write(
+            html_dir.join("index.html"),
+            "<!DOCTYPE html><html><head><title>OK</title></head><body><header class=\"navbar\"><nav>Hi</nav></header><script>const x = 1 < head; const tpl = '</head>';</script></body></html>",
+        )
+        .unwrap();
+        let html_ok = verify_file_syntax_builtin(ws, "showcase_v220/index.html").unwrap();
+        assert!(html_ok.passed, "HTML with <header> & <script> should pass: {}", html_ok.detail);
+        std::fs::write(
+            html_dir.join("broken.html"),
+            "<!DOCTYPE html><html><head><title>Broken</title><body><header></header></body></html>",
+        )
+        .unwrap();
+        let html_bad = verify_file_syntax_builtin(ws, "showcase_v220/broken.html").unwrap();
+        assert!(!html_bad.passed && html_bad.detail.contains("<head>"), "Expected missing </head> catch: {}", html_bad.detail);
+
+        // 6. Parse all 14 new v2.0.0 tool tags & <tool_help group="test" />
+        let req_xml = r#"<blindbox_request job_id="v2" nonce="n2">
+            <run_tests filter="smoke" target="cargo" timeout_sec="60" />
+            <lint_format path="src/mod.rs" fix="false" />
+            <patch_preview path="src/mod.rs"><search>alpha</search><replace>omega</replace></patch_preview>
+            <open_editors />
+            <symbol_search query="alpha_calc" path="src" limit="10" />
+            <git_branches />
+            <git_search_commits query="feat" pickaxe="true" count="5" />
+            <git_checkout_paths paths="src/mod.rs" />
+            <bg_status id="srv" />
+            <bg_wait id="srv" port="8080" regex="ready" timeout_sec="5" />
+            <gui_wait_for window="Notepad" timeout_sec="3" />
+            <ui_tree window="Notepad" max_nodes="25" />
+            <mcp_health server="math" />
+            <mcp_reconnect server="math" />
+        </blindbox_request>"#;
+        let parsed = parse_blindbox_requests(req_xml).expect("all 14 v2.0.0 tags should parse");
+        assert_eq!(parsed.len(), 14, "expected 14 parsed requests, got {:?}", parsed);
+        let help_test = render_tool_help_group("test");
+        assert!(help_test.contains("<run_tests") && help_test.contains("<patch_preview"), "{help_test}");
+
+        // 7. v2.1.0 Unified DAP debugger XML parsing + tool_help("debug") + activity rendering
+        let dbg_xml = r#"<blindbox_request job_id="d1" nonce="nd1">
+            <debug_start adapter="python" program="src/app.py" args="--port 8000" stop_on_entry="true" />
+            <debug_breakpoint path="src/app.py" lines="12,25" condition="x > 5" />
+            <debug_step action="over" thread_id="1" />
+            <debug_inspect scope="both" frame_id="101" />
+            <debug_eval expr="x + y" />
+            <debug_stop />
+        </blindbox_request>"#;
+        let dbg_reqs = parse_blindbox_requests(dbg_xml).expect("DAP tags must parse");
+        assert_eq!(dbg_reqs.len(), 6);
+        assert!(matches!(&dbg_reqs[0], WorkerContextRequest::DebugStart { adapter, program, stop_on_entry: true, .. } if adapter == "python" && program == "src/app.py"));
+        assert!(matches!(&dbg_reqs[1], WorkerContextRequest::DebugBreakpoint { path, lines, .. } if path == "src/app.py" && lines == &[12, 25]));
+        let dbg_help = render_tool_help_group("debug");
+        assert!(dbg_help.contains("<debug_start") && dbg_help.contains("<debug_inspect"), "{dbg_help}");
+
+        // 8. v2.3.0 Hybrid Image + OCR parsing, safe image path guard, and result formatting
+        let ocr_xml = r#"<blindbox_request job_id="o1" nonce="no1">
+            <read_screen mode="ocr" lang="vie+eng" format="blocks" find="Đăng nhập" region="10,20,400,300" />
+            <screenshot image="agent-workspace/screenshots/sample.png" />
+            <read_screen window="Code" scale="0.75" />
+        </blindbox_request>"#;
+        let ocr_reqs = parse_blindbox_requests(ocr_xml).expect("read_screen tags should parse");
+        assert_eq!(ocr_reqs.len(), 3);
+        assert!(matches!(
+            &ocr_reqs[0],
+            WorkerContextRequest::Screenshot {
+                mode: Some(m),
+                lang: Some(l),
+                format: Some(f),
+                find: Some(q),
+                region: Some((10, 20, 400, 300)),
+                ..
+            } if m == "ocr" && l == "vie+eng" && f == "blocks" && q == "Đăng nhập"
+        ));
+        assert!(matches!(
+            &ocr_reqs[1],
+            WorkerContextRequest::Screenshot { mode: Some(m), image: Some(im), .. }
+            if m == "ocr" && im == "agent-workspace/screenshots/sample.png"
+        ));
+        assert!(matches!(
+            &ocr_reqs[2],
+            WorkerContextRequest::Screenshot { mode: Some(m), window: Some(w), scale_pct: Some(75), .. }
+            if m == "both" && w == "Code"
+        ));
+
+        let canon_ws = std::fs::canonicalize(ws).unwrap();
+        let shot_dir = canon_ws.join("agent-workspace").join("screenshots");
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::write(shot_dir.join("ok.png"), b"PNG").unwrap();
+        std::fs::write(canon_ws.join(".env"), b"SECRET=1").unwrap();
+        assert!(resolve_safe_ocr_image_path(&canon_ws, "agent-workspace/screenshots/ok.png").is_ok());
+        assert!(resolve_safe_ocr_image_path(&canon_ws, "../outside.png").is_err());
+        assert!(resolve_safe_ocr_image_path(&canon_ws, ".env").is_err());
+
+        let mock_resp = serde_json::json!({
+            "ok": true,
+            "rec_model": "zalo_vi_rec",
+            "window": { "title": "Login", "process": "app.exe" },
+            "capture": { "width": 800, "height": 600 },
+            "ocr": {
+                "duration_ms": 230,
+                "count": 1,
+                "text": "Đăng nhập ngay",
+                "blocks": [
+                    { "row": 0, "text": "Đăng nhập ngay", "bbox": [100.0, 200.0, 120.0, 28.0], "click": [160.0, 214.0], "conf": 0.98 }
+                ],
+                "find": {
+                    "query": "Dang nhap",
+                    "folded": true,
+                    "count": 1,
+                    "best": { "row": 0, "text": "Đăng nhập ngay", "bbox": [100.0, 200.0, 120.0, 28.0], "click": [160.0, 214.0], "conf": 0.98 },
+                    "matches": []
+                }
+            }
+        });
+        let rendered = format_orbit_ocr_result(&canon_ws, "ocr", "blocks", "", &mock_resp);
+        assert!(rendered.contains("0 image tokens"), "{rendered}");
+        assert!(rendered.contains("BEST click=[160, 214]"), "{rendered}");
+        assert!(rendered.contains("Đăng nhập ngay"), "{rendered}");
     }
 }

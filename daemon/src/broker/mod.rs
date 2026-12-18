@@ -102,7 +102,11 @@ pub trait WorkerTransport: Send + Sync {
 
     fn send_hibernate_tab<'a>(&'a self, slot_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
 
-    fn send_probe_quota<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn send_probe_quota<'a>(
+        &'a self,
+        _slot_id: &'a str,
+        _allow_open_tab: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -206,6 +210,12 @@ pub enum BrokerEvent {
     },
     SlotUpdated { slot_id: String, state: SlotState },
     SlotQuarantined { slot_id: String, reason: String },
+    TaskNotification {
+        title: String,
+        body: String,
+        sound: bool,
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -760,12 +770,16 @@ impl Broker {
             auto_verify_edits: sys.auto_verify_edits,
             safe_cmd_gate: sys.safe_cmd_gate,
             zero_dom_mode: sys.zero_dom_mode,
+            notify_on_complete: sys.notify_on_complete,
+            completion_sound: sys.completion_sound,
             bg_processes: crate::crud::list_active_bg_processes(),
             load_balancing_mode: sys.load_balancing_mode,
             worker_write_mode: sys.worker_write_mode,
             hide_chrome_windows: sys.hide_chrome_windows,
             supports_crud: true,
             supports_auto_verify: true,
+            supports_ocr: crate::ocr::is_ocr_available(Some(self.packager.workspace_root())),
+            ocr_engine: crate::ocr::ocr_engine_label(Some(self.packager.workspace_root())),
             gemini_mode: sys.gemini_session_mode.as_str().to_string(),
             selected_model,
             orchestrator_model: sys.orchestrator_model.clone(),
@@ -1827,6 +1841,8 @@ impl Broker {
         auto_verify_edits: Option<bool>,
         safe_cmd_gate: Option<bool>,
         zero_dom_mode: Option<bool>,
+        notify_on_complete: Option<bool>,
+        completion_sound: Option<bool>,
         stop_bg_process: Option<String>,
         orchestrator_model: Option<String>,
         orchestrator_effort: Option<String>,
@@ -1947,6 +1963,12 @@ impl Broker {
             sys.zero_dom_mode = zdm;
             updated_model = true;
         }
+        if let Some(noc) = notify_on_complete {
+            sys.notify_on_complete = noc;
+        }
+        if let Some(cs) = completion_sound {
+            sys.completion_sound = cs;
+        }
         if let Some(bg_id) = stop_bg_process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = crate::crud::stop_bg_process_by_id(bg_id);
         }
@@ -1977,6 +1999,8 @@ impl Broker {
             "auto_verify_edits": snapshot.system.auto_verify_edits,
             "safe_cmd_gate": snapshot.system.safe_cmd_gate,
             "zero_dom_mode": snapshot.system.zero_dom_mode,
+            "notify_on_complete": snapshot.system.notify_on_complete,
+            "completion_sound": snapshot.system.completion_sound,
             "bg_processes": crate::crud::list_active_bg_processes(),
         }))
     }
@@ -2835,6 +2859,8 @@ impl Broker {
                 || artifact_str.contains("<read_playbooks")
                 || artifact_str.contains("<save_playbook")
                 || artifact_str.contains("<tool_help")
+                || artifact_str.contains("<screenshot")
+                || artifact_str.contains("<read_screen")
             {
                 "request"
             } else if artifact_str.contains("<file_write path=")
@@ -2949,12 +2975,36 @@ impl Broker {
                                 }
                             }
 
-                            // F3 Command Safety Gate: if enabled, ask interactive user approval before running destructive commands
+                            // F3 Command Safety Gate: if enabled, ask interactive user approval before running destructive commands / apps / checkouts
                             if !short_circuited_to_complete && sys_cfg.safe_cmd_gate {
                                 if let Some((risky_cmd, reason)) = reqs.iter().find_map(|r| match r {
                                     crud::WorkerContextRequest::RunCmd { cmd, .. } => {
                                         crud::is_risky_shell_command_for_gate(cmd)
-                                            .map(|why| (cmd.clone(), why))
+                                            .map(|why| (cmd.clone(), why.to_string()))
+                                    }
+                                    crud::WorkerContextRequest::GitCheckoutPaths { paths } => Some((
+                                        format!("git checkout -- {}", paths.join(" ")),
+                                        "discards uncommitted changes on target path(s)".to_string(),
+                                    )),
+                                    crud::WorkerContextRequest::OpenApp { target, args } => Some((
+                                        match args.as_deref() {
+                                            Some(a) if !a.trim().is_empty() => format!("Start-Process \"{target}\" \"{a}\""),
+                                            _ => format!("Start-Process \"{target}\""),
+                                        },
+                                        format!("launches desktop application `{target}`"),
+                                    )),
+                                    crud::WorkerContextRequest::GuiAction { action, keys, window, .. }
+                                        if action == "hotkey" =>
+                                    {
+                                        let kl = keys.as_deref().unwrap_or("").to_ascii_lowercase();
+                                        if kl.contains("f4") || kl.contains("del") || kl.contains("^w") || kl.contains("ctrl+w") {
+                                            Some((
+                                                format!("GUI hotkey `{}` on `{}`", keys.as_deref().unwrap_or(""), window.as_deref().unwrap_or("active")),
+                                                "potentially destructive GUI hotkey".to_string(),
+                                            ))
+                                        } else {
+                                            None
+                                        }
                                     }
                                     _ => None,
                                 }) {
@@ -3397,7 +3447,7 @@ impl Broker {
                                                 // Send a read-only Native Messaging frame to keep the Lead
                                                 // Orchestrator's Chrome MV3 Service Worker awake while
                                                 // waiting on long-running parallel sub-workers.
-                                                let _ = hb_broker.transport.send_probe_quota(&hb_slot).await;
+                                                let _ = hb_broker.transport.send_probe_quota(&hb_slot, false).await;
                                             }
                                         });
                                         let awaited = broker_sub
@@ -3578,7 +3628,7 @@ impl Broker {
                                 meta.reply_language.as_str()
                             };
                             let followup_prompt = format!(
-                                "{context_block}{goal_anchor}\n\n[T{next_turn}/{max} job_id=\"{job_id}\" nonce=\"{next_nonce}\"] MANDATORY LANGUAGE: {lang_lock}. Fulfill [USER GOAL] now — emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary> (write/patch/delete files on disk — do NOT dump huge code in chat), or <blindbox_out>+<blindbox_summary> in {lang_lock}. NEVER reply \"Context ingested successfully\" or ask for next instructions.",
+                                "{context_block}{goal_anchor}\n\n[T{next_turn}/{max} job_id=\"{job_id}\" nonce=\"{next_nonce}\"] MANDATORY LANGUAGE: {lang_lock}. Fulfill [USER GOAL] now — emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary> (write/patch/delete files on disk — do NOT dump huge code in chat), or <blindbox_out>+<blindbox_summary> in {lang_lock}. Reply concisely & directly (1-3 sentences for commands/actions), NEVER mention XML tag names in prose, NEVER echo raw 'RUN_CMD:' boxes unless asked for logs, and NEVER add unrequested capability menus or \"Context ingested successfully\".",
                                 max = sys_cfg.max_worker_tool_turns
                             );
 
@@ -3633,10 +3683,29 @@ impl Broker {
                                             | crud::WorkerContextRequest::FindFiles { .. }
                                             | crud::WorkerContextRequest::PoolStatus { .. }
                                             | crud::WorkerContextRequest::ToolHelp { .. }
+                                            | crud::WorkerContextRequest::OpenEditors
+                                            | crud::WorkerContextRequest::GitBranches
+                                            | crud::WorkerContextRequest::BgStatus { .. }
+                                            | crud::WorkerContextRequest::McpHealth { .. }
                                     )
                                 });
+                            let simple_action_clean_summary = !reqs.is_empty()
+                                && !context_block.contains("ERROR:")
+                                && !context_block.contains("BLOCKED:")
+                                && !context_block.contains("SYNTAX ERROR")
+                                && !context_block.contains("FAIL")
+                                && reqs.iter().all(|r| {
+                                    matches!(
+                                        r,
+                                        crud::WorkerContextRequest::RunCmd { .. }
+                                            | crud::WorkerContextRequest::OpenApp { .. }
+                                            | crud::WorkerContextRequest::GuiAction { .. }
+                                            | crud::WorkerContextRequest::ClipboardSet { .. }
+                                    )
+                                })
+                                && meta.original_request_short.chars().count() <= 200;
                             let adaptive_low_effort = sys_cfg.smart_effort_routing
-                                && (post_edit_clean_summary || mechanical_nav_only);
+                                && (post_edit_clean_summary || mechanical_nav_only || simple_action_clean_summary);
 
                             // Retry up to 5 times (1s apart) in case Chrome MV3 Service Worker briefly
                             // reconnected its Native Messaging port during a long sub-worker wait.
@@ -4013,8 +4082,18 @@ impl Broker {
                                         })
                                         .to_string(),
                                     });
+                                    let goal_line = if meta.original_request_short.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("\n[USER GOAL]: {}", meta.original_request_short)
+                                    };
+                                    let lang_lock = if meta.reply_language.is_empty() {
+                                        "the exact language of [USER GOAL]"
+                                    } else {
+                                        meta.reply_language.as_str()
+                                    };
                                     let fix_prompt = format!(
-                                        "[AUTO-VERIFY FAILED — {fail_label}]\n```\n{fail_output}\n```\n[SELF-HEAL {next_attempt}/{}]\nInspect the exact error above and fix it now with <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops> + <blindbox_summary nonce=\"{next_nonce}\"> (or <blindbox_request> if you need to read another file first).",
+                                        "[AUTO-VERIFY FAILED — {fail_label}]\n```\n{fail_output}\n```{goal_line}\n[SELF-HEAL {next_attempt}/{} | MANDATORY LANGUAGE: {lang_lock}]\nFix the exact syntax/compile error above via <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops>. In <blindbox_summary nonce=\"{next_nonce}\">, summarize ALL completed deliverables for [USER GOAL] in clear {lang_lock} natural prose (do NOT mention XML tag names like <file_patch> or internal verify details).",
                                         sys_cfg.max_verify_retries
                                     );
                                     {
@@ -4093,8 +4172,18 @@ impl Broker {
                                 let next_attempt = meta.verify_attempts + 1;
                                 let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                                 let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+                                let goal_line = if meta.original_request_short.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("\n[USER GOAL]: {}", meta.original_request_short)
+                                };
+                                let lang_lock = if meta.reply_language.is_empty() {
+                                    "the exact language of [USER GOAL]"
+                                } else {
+                                    meta.reply_language.as_str()
+                                };
                                 let fix_prompt = format!(
-                                    "[CRUD APPLY ERROR]\n{apply_err}\n[AUTO-FIX ATTEMPT {next_attempt}/{}]\nHãy xuất lại <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> hợp lệ trong đúng scope write_files và <blindbox_summary nonce=\"{next_nonce}\">.",
+                                    "[CRUD APPLY ERROR]\n{apply_err}{goal_line}\n[AUTO-FIX ATTEMPT {next_attempt}/{} | MANDATORY LANGUAGE: {lang_lock}]\nRe-emit valid <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> within write_files scope and a complete natural {lang_lock} <blindbox_summary nonce=\"{next_nonce}\"> covering the deliverable (never mention XML tag names).",
                                     sys_cfg.max_verify_retries
                                 );
                                 {
@@ -4328,7 +4417,29 @@ impl Broker {
             }
         }
 
-        let final_artifact_bytes: &[u8] = override_artifact.as_deref().unwrap_or(artifact);
+        let cleaned_artifact_owned: Option<Vec<u8>> = if override_artifact.is_none() {
+            let goal_hint = {
+                let guard = self.state.lock().await;
+                guard
+                    .job_meta
+                    .get(job_id)
+                    .map(|m| m.original_request_short.clone())
+                    .unwrap_or_default()
+            };
+            let text_raw = String::from_utf8_lossy(artifact);
+            let sanitized = sanitize_final_response_text(&text_raw, &goal_hint);
+            if sanitized != text_raw {
+                Some(sanitized.into_bytes())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let final_artifact_bytes: &[u8] = override_artifact
+            .as_deref()
+            .or(cleaned_artifact_owned.as_deref())
+            .unwrap_or(artifact);
         let final_summary_str: &str = override_summary.as_deref().unwrap_or(summary);
         let final_expected_sha = if override_artifact.is_some() {
             None
@@ -4505,6 +4616,53 @@ impl Broker {
                     job_id: job_id.to_string(),
                     status: JobStatus::Completed,
                 });
+                {
+                    let sys_n = self.config.get().system;
+                    if sys_n.notify_on_complete {
+                        let (should_notify, title, body) = {
+                            let guard = self.state.lock().await;
+                            let is_top = guard
+                                .job_meta
+                                .get(job_id)
+                                .map(|m| m.spawn_depth == 0)
+                                .unwrap_or(false);
+                            if is_top {
+                                let goal = guard
+                                    .job_meta
+                                    .get(job_id)
+                                    .map(|m| m.original_request_short.trim().to_string())
+                                    .unwrap_or_default();
+                                let modified = guard
+                                    .jobs
+                                    .get(job_id)
+                                    .map(|j| j.applied_files.len())
+                                    .unwrap_or(0);
+                                let elapsed_s = guard
+                                    .jobs
+                                    .get(job_id)
+                                    .map(|j| (Utc::now() - j.created_at).num_seconds().max(1))
+                                    .unwrap_or(1);
+                                let short_goal = format_notification_goal(&goal);
+                                let desc = if modified > 0 {
+                                    format!("{short_goal} ({elapsed_s}s · {modified} tệp)")
+                                } else {
+                                    format!("{short_goal} ({elapsed_s}s)")
+                                };
+                                (true, "OrbitAgents — Hoàn thành".to_string(), desc)
+                            } else {
+                                (false, String::new(), String::new())
+                            }
+                        };
+                        if should_notify {
+                            let _ = self.events_tx.send(BrokerEvent::TaskNotification {
+                                title,
+                                body,
+                                sound: sys_n.completion_sound,
+                                is_error: false,
+                            });
+                        }
+                    }
+                }
                 if persistent_session_key.is_some() && !should_auto_compact_now {
                     let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                         slot_id: slot_id.to_string(),
@@ -4535,7 +4693,7 @@ impl Broker {
                     }
                     self.recycle_and_cooldown_slot(slot_id, should_recycle).await;
                 }
-                let _ = self.transport.send_probe_quota(slot_id).await;
+                let _ = self.transport.send_probe_quota(slot_id, false).await;
                 Ok(())
             }
             Err(err) => {
@@ -5480,7 +5638,7 @@ impl Broker {
         };
         let mut probed = 0usize;
         for sid in &connected_ids {
-            if self.transport.send_probe_quota(sid).await.is_ok() {
+            if self.transport.send_probe_quota(sid, true).await.is_ok() {
                 probed += 1;
             }
         }
@@ -5495,7 +5653,7 @@ impl Broker {
         })
     }
 
-    pub async fn probe_all_online_quotas(&self) -> usize {
+    pub async fn probe_all_online_quotas(&self, allow_open_tab: bool) -> usize {
         let now = Utc::now();
         let default_limit = self.config.get().system.default_slot_quota_limit;
         let active_tab_ids: Vec<String> = {
@@ -5534,7 +5692,7 @@ impl Broker {
 
         let mut sent = 0usize;
         for sid in active_tab_ids {
-            if self.transport.send_probe_quota(&sid).await.is_ok() {
+            if self.transport.send_probe_quota(&sid, allow_open_tab).await.is_ok() {
                 sent += 1;
             }
         }
@@ -5593,6 +5751,9 @@ impl Broker {
         let stopped_mcp = crate::mcp_client::global_mcp_hub().shutdown_all().await;
         if stopped_mcp > 0 {
             tracing::info!(stopped_mcp, "terminated managed external MCP servers on shutdown");
+        }
+        if crate::ocr::shutdown_global_ocr().await {
+            tracing::info!("terminated idle/active OrbitOCR worker on shutdown");
         }
         let slot_ids: Vec<String> = {
             let guard = self.state.lock().await;
@@ -5694,7 +5855,7 @@ impl Broker {
                     && last_quota_probe.elapsed() >= tokio::time::Duration::from_secs(probe_sec)
                 {
                     last_quota_probe = tokio::time::Instant::now();
-                    let _ = broker.probe_all_online_quotas().await;
+                    let _ = broker.probe_all_online_quotas(false).await;
                 }
             }
         })
@@ -6285,6 +6446,131 @@ fn looks_like_context_amnesia(text: &str) -> bool {
     patterns.iter().any(|p| lower.contains(p))
 }
 
+/// Strips conversational filler prefixes and truncates cleanly at word boundary for OS toast alerts.
+fn format_notification_goal(raw_goal: &str) -> String {
+    let collapsed: String = raw_goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.as_str();
+    let fillers = [
+        "ùm", "ờ", "ừ", "à không", "à", "vâng", "ok", "này", "bạn ơi", "hey", "hi", "hello",
+        "please", "làm ơn",
+    ];
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | '-' | ';'));
+        let low = s.to_ascii_lowercase();
+        let mut matched_len = None;
+        for f in fillers {
+            if let Some(rest) = low.strip_prefix(f) {
+                let boundary_ok = rest.is_empty()
+                    || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | '!' | '?'));
+                if boundary_ok {
+                    matched_len = Some(f.len());
+                    break;
+                }
+            }
+        }
+        match matched_len {
+            Some(len) => s = &s[len..],
+            None => break,
+        }
+    }
+    let clean = s.trim();
+    if clean.is_empty() {
+        return "Tác vụ đã hoàn tất".to_string();
+    }
+    let count = clean.chars().count();
+    if count <= 56 {
+        return clean.to_string();
+    }
+    let slice: String = clean.chars().take(54).collect();
+    if let Some(last_sp) = slice.rfind(' ') {
+        if last_sp >= 24 {
+            return format!("{}...", slice[..last_sp].trim_end());
+        }
+    }
+    format!("{}...", slice.trim_end())
+}
+
+/// Removes redundant echoed `RUN_CMD:` fenced boxes / internal tool banner lines when user
+/// didn't ask to see raw terminal output, keeping chat responses crisp and natural.
+fn sanitize_final_response_text(raw: &str, goal_hint: &str) -> String {
+    let low_goal = goal_hint.to_ascii_lowercase();
+    let wants_raw_logs = [
+        "raw", "stdout", "stderr", "terminal output", "in log", "xem log", "chi tiết output",
+        "kết quả lệnh", "exit code", "dán log",
+    ]
+    .iter()
+    .any(|kw| low_goal.contains(kw));
+
+    let mut out_blocks: Vec<String> = Vec::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if !wants_raw_logs && trimmed.starts_with("```") {
+            let mut j = i + 1;
+            let mut body = Vec::new();
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim().starts_with("```") {
+                    closed = true;
+                    break;
+                }
+                body.push(lines[j]);
+                j += 1;
+            }
+            if closed {
+                let first_non_empty = body
+                    .iter()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let total_chars: usize = body.iter().map(|l| l.len() + 1).sum();
+                let is_redundant_tool_echo = total_chars < 900
+                    && (first_non_empty.starts_with("RUN_CMD:")
+                        || first_non_empty.starts_with("--- RUN_CMD ")
+                        || first_non_empty.starts_with("--- SYNTAX_CHECK ")
+                        || first_non_empty.starts_with("--- AUDIT_FILE "));
+                if is_redundant_tool_echo {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        if !wants_raw_logs
+            && (trimmed.starts_with("--- RUN_CMD `")
+                || trimmed.starts_with("--- SYNTAX_CHECK '")
+                || trimmed.starts_with("--- AUDIT_FILE '"))
+            && trimmed.ends_with("---")
+        {
+            i += 1;
+            continue;
+        }
+        out_blocks.push(lines[i].to_string());
+        i += 1;
+    }
+
+    let mut collapsed = String::new();
+    let mut blank_run = 0usize;
+    for line in out_blocks {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 {
+                collapsed.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            collapsed.push_str(&line);
+            collapsed.push('\n');
+        }
+    }
+    let result = collapsed.trim().to_string();
+    if result.is_empty() {
+        raw.trim().to_string()
+    } else {
+        result
+    }
+}
+
 /// Detects when a long chat response (>10 KB) was cut off mid-code-block by Gemini's output limit
 /// (odd number of ``` fences or unclosed <file_write> / <blindbox_ops> tag).
 fn looks_like_truncated_code_dump(text: &str) -> bool {
@@ -6402,5 +6688,25 @@ mod v106_guard_tests {
         assert_eq!(kept.remaining_percent, Some(100.0));
         assert_eq!(kept.weekly_remaining_percent, Some(97.0));
         assert_eq!(kept.source, "gemini_usage_page");
+    }
+
+    #[test]
+    fn test_v220_notification_goal_and_response_sanitization() {
+        assert_eq!(
+            format_notification_goal("ùm tôi muốn test tốc độ của bạn tạo 1 folder mới"),
+            "tôi muốn test tốc độ của bạn tạo 1 folder mới"
+        );
+        let long_vn = "ùm, ok bạn ơi hãy giúp tôi viết một trang web giới thiệu chi tiết về kiến trúc OrbitAgents mới nhất";
+        let shortened = format_notification_goal(long_vn);
+        assert!(shortened.chars().count() <= 58, "Too long: {shortened}");
+        assert!(shortened.ends_with("...") && !shortened.ends_with(" t..."), "Unexpected cut: {shortened}");
+
+        let noisy_reply = "Xong rồi nhé! Mình vừa đóng Antigravity thành công.\n\n```text\nRUN_CMD: taskkill /PID 44148 (exit 0, 870ms)\nSUCCESS: Sent termination signal to PID 44148.\n```\n";
+        let cleaned = sanitize_final_response_text(noisy_reply, "đóng app antigravity đi");
+        assert_eq!(cleaned, "Xong rồi nhé! Mình vừa đóng Antigravity thành công.");
+
+        // If user explicitly asked for stdout / exit code, preserve the fenced block.
+        let preserved = sanitize_final_response_text(noisy_reply, "chạy lệnh và in stdout + exit code");
+        assert!(preserved.contains("RUN_CMD: taskkill"), "Expected raw log kept when requested: {preserved}");
     }
 }

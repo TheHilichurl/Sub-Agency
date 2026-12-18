@@ -565,3 +565,36 @@ test("parseWorkerResponse relaxed rescue preserves '>' and '=>' inside quoted to
   assert.ok(parsed.requestXml.includes("setTimeout(() => process.exit(0), 500)"), `Truncated arrow in requestXml: ${parsed.requestXml}`);
   assert.ok(parsed.requestXml.includes("<bg_output"), `Expected bg_output alias preserved: ${parsed.requestXml}`);
 });
+
+test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp/ide, debug DAP, and new streaming tags", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
+  const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  assert.equal(manifest.version, "2.3.0");
+
+  const prompt = buildWorkerPrompt("job_v2", "bbx_v2", "Hãy chạy test cargo, đặt breakpoint debugpy và tìm hàm parse_ops đang mở trong editor", {
+    isOrchestrator: true,
+    writeFiles: ["daemon/*"],
+    availableSubWorkers: 2,
+  });
+  assert.ok(prompt.includes("CLEAN DIRECT REPLIES"), "Expected clean direct reply rule");
+  assert.ok(prompt.includes('group="test|git|lsp|debug'), "Expected debug & test groups in tool_help");
+  assert.ok(prompt.includes("<run_tests"), "Expected contextual <run_tests> tool");
+  assert.ok(prompt.includes("<open_editors />"), "Expected contextual <open_editors /> tool");
+  assert.ok(prompt.includes("<debug_start"), "Expected contextual <debug_start> DAP tool");
+
+  assert.equal(sanitizeLiveStreamPreview('Để mình kiểm tra <run_tests filter="smoke"'), "Để mình kiểm tra");
+  assert.equal(sanitizeLiveStreamPreview('Inspecting <ui_tree window="Code"'), "Inspecting");
+  assert.equal(sanitizeLiveStreamPreview('Attaching <debug_start adapter="python"'), "Attaching");
+  assert.equal(sanitizeLiveStreamPreview('<patch_preview path="a.rs"><search>x'), "");
+
+  // v2.3.0 Hybrid Image + OCR (<read_screen> / <screenshot mode="ocr|both">) prompt & stream guard
+  const ocrPrompt = buildWorkerPrompt("job_ocr", "bbx_ocr", "Hãy đọc chữ trên màn hình và tìm nút Đăng nhập", {
+    isOrchestrator: true,
+    writeFiles: [],
+    availableSubWorkers: 1,
+  });
+  assert.ok(ocrPrompt.includes("<read_screen"), "Expected <read_screen> tool when user asks to read screen");
+  assert.ok(ocrPrompt.includes('mode="ocr|both|image"'), "Expected Hybrid mode attribute");
+  assert.equal(sanitizeLiveStreamPreview('Đang đọc chữ <read_screen mode="ocr"'), "Đang đọc chữ");
+});

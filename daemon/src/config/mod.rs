@@ -100,6 +100,10 @@ impl GeminiSessionMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
@@ -124,6 +128,10 @@ pub struct SystemConfig {
     pub smart_quota_routing: bool,
     #[serde(default)]
     pub smart_effort_routing: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub completion_sound: bool,
     pub quota_auto_reset_tracker: bool,
     pub auto_verify_edits: bool,
     pub safe_cmd_gate: bool,
@@ -184,6 +192,8 @@ impl Default for SystemConfig {
             manual_slot_models: false,
             smart_quota_routing: true,
             smart_effort_routing: false,
+            notify_on_complete: true,
+            completion_sound: true,
             quota_auto_reset_tracker: false,
             auto_verify_edits: true,
             safe_cmd_gate: false,

@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "1.4.3";
+export const EXTENSION_VERSION = "2.1.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -231,6 +231,7 @@ export interface HibernateTabCommand {
 export interface ProbeQuotaCommand {
   type: "PROBE_QUOTA";
   slot_id: string;
+  allow_open_tab?: boolean;
 }
 
 export interface SetModelCommand {

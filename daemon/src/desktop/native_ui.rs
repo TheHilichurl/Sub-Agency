@@ -57,7 +57,9 @@ const STATUS_DANGER_DARK: egui::Color32 = egui::Color32::from_rgb(127, 29, 58);
 pub struct NativeUiControl {
     show_requested: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
+    window_hidden: Arc<AtomicBool>,
     repaint_ctx: Arc<StdMutex<Option<egui::Context>>>,
+    wake_signal: Arc<(StdMutex<()>, std::sync::Condvar)>,
 }
 
 impl Default for NativeUiControl {
@@ -71,22 +73,59 @@ impl NativeUiControl {
         Self {
             show_requested: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            window_hidden: Arc::new(AtomicBool::new(false)),
             repaint_ctx: Arc::new(StdMutex::new(None)),
+            wake_signal: Arc::new((StdMutex::new(()), std::sync::Condvar::new())),
         }
     }
 
     pub fn request_show_window(&self) {
+        self.window_hidden.store(false, Ordering::SeqCst);
         self.show_requested.store(true, Ordering::SeqCst);
-        if !crate::desktop::tray::show_native_window_by_title(crate::APP_WINDOW_TITLE) {
-            let _ = crate::desktop::tray::show_native_window_by_title("OrbitAgents");
-        }
+        self.wake_signal.1.notify_all();
+        // Windows never dispatches WM_PAINT to a hidden (WS_VISIBLE == 0) HWND, so calling
+        // wake_eframe_window_on_show(true) reveals + invalidates the eframe window while
+        // `window_hidden == false` & `show_requested == true` ensure update() paints immediately.
+        let _ = crate::desktop::tray::wake_eframe_window_on_show(true);
         if let Some(ctx) = self.repaint_ctx.lock().ok().and_then(|g| g.clone()) {
             ctx.request_repaint();
         }
     }
 
+    pub fn wait_until_show_or_shutdown(&self) -> bool {
+        let mut guard = self
+            .wake_signal
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while !self.show_requested.load(Ordering::SeqCst)
+            && !self.shutdown_requested.load(Ordering::SeqCst)
+        {
+            guard = self
+                .wake_signal
+                .1
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.show_requested.store(false, Ordering::SeqCst);
+        self.window_hidden.store(false, Ordering::SeqCst);
+        true
+    }
+
+    pub fn set_window_hidden(&self, hidden: bool) {
+        self.window_hidden.store(hidden, Ordering::SeqCst);
+    }
+
+    pub fn is_window_hidden(&self) -> bool {
+        self.window_hidden.load(Ordering::SeqCst)
+    }
+
     pub fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.wake_signal.1.notify_all();
         if let Some(ctx) = self.repaint_ctx.lock().ok().and_then(|g| g.clone()) {
             ctx.request_repaint();
         }
@@ -122,6 +161,8 @@ pub struct BridgeSnapshot {
     pub quota_auto_reset_tracker: bool,
     pub hide_chrome_windows: bool,
     pub zero_dom_mode: bool,
+    pub notify_on_complete: bool,
+    pub completion_sound: bool,
     pub start_with_windows: bool,
     pub chrome_detected: bool,
     pub gemini_session_mode: GeminiSessionMode,
@@ -156,6 +197,24 @@ pub struct BridgeUiService {
 static APP_RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static APP_QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+struct DiskProbeCache {
+    refreshed_at: std::time::Instant,
+    readiness: Vec<ProfileExtensionReadiness>,
+    discovered_profiles: Vec<DiscoveredProfile>,
+    chrome_detected: bool,
+}
+
+fn disk_probe_cache() -> &'static StdMutex<Option<DiskProbeCache>> {
+    static CACHE: std::sync::OnceLock<StdMutex<Option<DiskProbeCache>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(None))
+}
+
+fn invalidate_disk_probe_cache() {
+    if let Ok(mut g) = disk_probe_cache().lock() {
+        *g = None;
+    }
+}
+
 impl BridgeUiService {
     pub fn snapshot(&self) -> BridgeSnapshot {
         let rt_cfg = self.config.get();
@@ -165,15 +224,42 @@ impl BridgeUiService {
             let j = self.controller.broker().list_jobs().await;
             (s, j)
         });
-        let ud = self.resolve_chrome_user_data_dir();
-        let readiness = check_extension_readiness_in_dir(&rt_cfg.slots.slots, ud.as_deref());
-        let discovered_profiles = ud
-            .as_deref()
-            .map(discover_chrome_profiles_in)
-            .unwrap_or_default();
-
-        let chrome_detected =
-            BrowserLauncher::detect_browser_executable(&sys.browser_executable).is_ok();
+        let cached = {
+            let guard = disk_probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|c| {
+                if c.refreshed_at.elapsed() < std::time::Duration::from_secs(12) {
+                    Some((
+                        c.readiness.clone(),
+                        c.discovered_profiles.clone(),
+                        c.chrome_detected,
+                    ))
+                } else {
+                    None
+                }
+            })
+        };
+        let (readiness, discovered_profiles, chrome_detected) = match cached {
+            Some(triple) => triple,
+            None => {
+                let ud = self.resolve_chrome_user_data_dir();
+                let r = check_extension_readiness_in_dir(&rt_cfg.slots.slots, ud.as_deref());
+                let dp = ud
+                    .as_deref()
+                    .map(discover_chrome_profiles_in)
+                    .unwrap_or_default();
+                let cd =
+                    BrowserLauncher::detect_browser_executable(&sys.browser_executable).is_ok();
+                if let Ok(mut guard) = disk_probe_cache().lock() {
+                    *guard = Some(DiskProbeCache {
+                        refreshed_at: std::time::Instant::now(),
+                        readiness: r.clone(),
+                        discovered_profiles: dp.clone(),
+                        chrome_detected: cd,
+                    });
+                }
+                (r, dp, cd)
+            }
+        };
         let effective_model = sys.effective_global_model();
         BridgeSnapshot {
             master_switch: sys.master_switch,
@@ -186,6 +272,8 @@ impl BridgeUiService {
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             hide_chrome_windows: sys.hide_chrome_windows,
             zero_dom_mode: sys.zero_dom_mode,
+            notify_on_complete: sys.notify_on_complete,
+            completion_sound: sys.completion_sound,
             start_with_windows: sys.start_with_windows,
             chrome_detected,
             gemini_session_mode: sys.gemini_session_mode,
@@ -573,6 +661,22 @@ impl BridgeUiService {
         Ok(next)
     }
 
+    pub fn toggle_notify_on_complete(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.notify_on_complete = !sys.notify_on_complete;
+        let next = sys.notify_on_complete;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    pub fn toggle_completion_sound(&self) -> Result<bool, String> {
+        let mut sys = self.config.get().system;
+        sys.completion_sound = !sys.completion_sound;
+        let next = sys.completion_sound;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
     pub fn toggle_start_with_windows(&self) -> Result<bool, String> {
         let mut sys = self.config.get().system;
         sys.start_with_windows = !sys.start_with_windows;
@@ -642,12 +746,12 @@ impl BridgeUiService {
 
     pub fn probe_slot_quota(&self, slot_id: &str) -> Result<(), String> {
         self.runtime
-            .block_on(async { self.mux.request_quota_probe(slot_id).await })
+            .block_on(async { self.mux.request_quota_probe(slot_id, true).await })
     }
 
     pub fn refresh_all_quotas(&self) -> usize {
         self.runtime
-            .block_on(async { self.controller.broker().probe_all_online_quotas().await })
+            .block_on(async { self.controller.broker().probe_all_online_quotas(true).await })
     }
 
     pub fn launch_setup_chrome_for_profile(
@@ -1007,6 +1111,13 @@ impl Default for DriveConfigModalState {
     }
 }
 
+#[derive(Default)]
+struct McpPresetsModalState {
+    open: bool,
+    env_inputs: std::collections::BTreeMap<String, String>,
+    error_msg: String,
+}
+
 fn detect_google_drive_paths() -> Vec<String> {
     let mut candidates = vec![
         r"G:\My Drive".to_string(),
@@ -1089,6 +1200,7 @@ struct RunningState {
     show_activity_panel: bool,
     modal: AddProfileModalState,
     drive_modal: DriveConfigModalState,
+    mcp_modal: McpPresetsModalState,
     toast: String,
     setup_pending: HashSet<String>,
     maximized: bool,
@@ -1102,6 +1214,8 @@ enum AppPhase {
 struct SubAgentsBridgeApp {
     phase: AppPhase,
     control: NativeUiControl,
+    pending_reveal: bool,
+    warmup_frames: u8,
 }
 
 impl RunningState {
@@ -1117,6 +1231,7 @@ impl RunningState {
             show_activity_panel: true,
             modal: AddProfileModalState::default(),
             drive_modal: DriveConfigModalState::default(),
+            mcp_modal: McpPresetsModalState::default(),
             toast,
             setup_pending: HashSet::new(),
             maximized: false,
@@ -1248,7 +1363,7 @@ impl RunningState {
 }
 
 impl SubAgentsBridgeApp {
-    fn from_initial(initial: InitialUiMode, control: NativeUiControl) -> Self {
+    fn from_initial(initial: InitialUiMode, control: NativeUiControl, start_hidden: bool) -> Self {
         let phase = match initial {
             InitialUiMode::FirstRunFolderSetup {
                 default_path,
@@ -1262,7 +1377,12 @@ impl SubAgentsBridgeApp {
                 AppPhase::Running(Box::new(RunningState::new(*svc, String::new())))
             }
         };
-        Self { phase, control }
+        Self {
+            phase,
+            control,
+            pending_reveal: !start_hidden,
+            warmup_frames: if start_hidden { 1 } else { 4 },
+        }
     }
 }
 
@@ -1311,16 +1431,22 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 impl eframe::App for SubAgentsBridgeApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_ONYX.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.control.attach_ctx(ctx);
 
         if self.control.show_requested.swap(false, Ordering::SeqCst) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            self.control.set_window_hidden(false);
+            self.pending_reveal = true;
+            self.warmup_frames = self.warmup_frames.max(5);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             if let AppPhase::Running(st) = &mut self.phase {
                 st.reload_now();
             }
+            ctx.request_repaint();
         }
 
         if self.control.shutdown_requested.load(Ordering::SeqCst) {
@@ -1462,8 +1588,18 @@ impl eframe::App for SubAgentsBridgeApp {
             }
             AppPhase::Running(st) => {
                 if ctx.input(|i| i.viewport().close_requested()) {
+                    self.control.set_window_hidden(true);
+                    self.pending_reveal = false;
+                    self.warmup_frames = 0;
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    return;
+                }
+                let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+                // Allow initial warmup frames (even while hidden or restoring from minimized) so
+                // OpenGL swaps a fully-painted UI buffer before Windows reveals the surface!
+                if self.warmup_frames == 0 && !self.pending_reveal && (self.control.is_window_hidden() || is_minimized) {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(6));
                     return;
                 }
 
@@ -1476,6 +1612,20 @@ impl eframe::App for SubAgentsBridgeApp {
                 None
             }
         };
+
+        // Reveal ONLY after Frame 0 has swapped painted UI pixels into the hidden GL surface (warmup <= 3),
+        // preventing any solid-black borderless window flash or single-click stalled redraw on Windows!
+        if self.pending_reveal && !self.control.is_window_hidden() && self.warmup_frames <= 3 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.pending_reveal = false;
+            let _ = crate::desktop::tray::wake_eframe_window_on_show(true);
+        }
+        if self.warmup_frames > 0 {
+            self.warmup_frames -= 1;
+            ctx.request_repaint();
+        }
 
         if let Some((svc, chosen_dir)) = transition_svc {
             let ext_path = svc.extension_dir().to_string_lossy().to_string();
@@ -2125,6 +2275,70 @@ impl RunningState {
                                         });
 
                                         ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let half = ((inner_w - 6.0) / 2.0).max(80.0);
+                                            let noc_on = self.snapshot.notify_on_complete;
+                                            if ui
+                                                .add_sized(
+                                                    [half, 26.0],
+                                                    egui::Button::new(if noc_on {
+                                                        "Notify Done: ON"
+                                                    } else {
+                                                        "Notify Done: OFF"
+                                                    })
+                                                    .fill(if noc_on {
+                                                        STATUS_OK_DARK
+                                                    } else {
+                                                        BTN_IDLE
+                                                    }),
+                                                )
+                                                .on_hover_text(
+                                                    "Antigravity-style desktop notification when a task finishes (VS Code, MCP, CLI)",
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Ok(v) = self.svc.toggle_notify_on_complete() {
+                                                    self.toast = if v {
+                                                        "Completion Notifications enabled".into()
+                                                    } else {
+                                                        "Completion Notifications muted".into()
+                                                    };
+                                                    self.reload_now();
+                                                }
+                                            }
+                                            let snd_on = self.snapshot.completion_sound;
+                                            if ui
+                                                .add_sized(
+                                                    [half, 26.0],
+                                                    egui::Button::new(if snd_on {
+                                                        "Sound: ON"
+                                                    } else {
+                                                        "Sound: OFF"
+                                                    })
+                                                    .fill(if snd_on {
+                                                        STATUS_OK_DARK
+                                                    } else {
+                                                        BTN_IDLE
+                                                    }),
+                                                )
+                                                .on_hover_text(
+                                                    "Play subtle chime when a task completes",
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Ok(v) = self.svc.toggle_completion_sound() {
+                                                    self.toast = if v {
+                                                        "Completion Sound enabled".into()
+                                                    } else {
+                                                        "Completion Sound muted".into()
+                                                    };
+                                                    self.reload_now();
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
                                         let auto_mcp_on = self.snapshot.auto_mcp_delegation;
                                         let auto_mcp_btn = egui::Button::new(
                                             egui::RichText::new(if auto_mcp_on {
@@ -2223,6 +2437,7 @@ impl RunningState {
                                             ctx.copy_text(ext);
                                             match self.svc.re_run_auto_setup() {
                                                 Ok(msg) => {
+                                                    invalidate_disk_probe_cache();
                                                     self.toast = msg;
                                                     self.reload_now();
                                                 }
@@ -2315,14 +2530,40 @@ impl RunningState {
                                             }
                                         });
 
-                                        if ui
-                                            .add_sized([inner_w, 28.0], egui::Button::new("Copy MCP JSON"))
-                                            .clicked()
-                                        {
-                                            let snip = self.svc.build_mcp_snippet_json();
-                                            ctx.copy_text(snip);
-                                            self.toast = "Copied Antigravity MCP JSON".into();
-                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let half_w = ((inner_w - 6.0) / 2.0).max(80.0);
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new("Copy MCP JSON"))
+                                                .clicked()
+                                            {
+                                                let snip = self.svc.build_mcp_snippet_json();
+                                                ctx.copy_text(snip);
+                                                self.toast = "Copied Antigravity MCP JSON".into();
+                                            }
+                                            if ui
+                                                .add_sized([half_w, 28.0], egui::Button::new("MCP Presets"))
+                                                .on_hover_text(
+                                                    "1-click toggle recommended External MCP servers (Playwright, GitHub, Memory, Fetch) cleanly without context bloat",
+                                                )
+                                                .clicked()
+                                            {
+                                                let cur = crate::mcp_client::read_global_mcp_config_map();
+                                                self.mcp_modal.env_inputs.clear();
+                                                for preset in crate::mcp_client::recommended_mcp_presets() {
+                                                    if let Some(k) = preset.env_key {
+                                                        let val = cur
+                                                            .get(preset.id)
+                                                            .and_then(|c| c.env.get(k))
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        self.mcp_modal.env_inputs.insert(preset.id.to_string(), val);
+                                                    }
+                                                }
+                                                self.mcp_modal.error_msg.clear();
+                                                self.mcp_modal.open = true;
+                                            }
+                                        });
 
                                         ui.add_space(2.0);
                                         ui.horizontal(|ui| {
@@ -2406,7 +2647,7 @@ impl RunningState {
                                                     .on_hover_text("Hide to System Tray (keeps running)")
                                                     .clicked()
                                                 {
-                                                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                                                    self.control_hide_to_tray(ctx, control);
                                                 }
                                                 let max_lbl = if self.maximized { "❐" } else { "□" };
                                                 if ui
@@ -3398,6 +3639,104 @@ impl RunningState {
                 self.drive_modal.open = false;
             }
         }
+
+        if self.mcp_modal.open {
+            let mut m_open = self.mcp_modal.open;
+            let cur_map = crate::mcp_client::read_global_mcp_config_map();
+            egui::Window::new("External MCP Presets (Zero-Bloat)")
+                .open(&mut m_open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(510.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Enable only the 1-2 external MCP servers you currently need so prompt context stays crisp. Saved into mcp_servers.json (live on next turn).",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    for preset in crate::mcp_client::recommended_mcp_presets() {
+                        let enabled = cur_map
+                            .get(preset.id)
+                            .map(|c| !c.disabled)
+                            .unwrap_or(false);
+                        egui::Frame::new()
+                            .fill(CARD_ONYX)
+                            .stroke(egui::Stroke::new(1.0, BORDER_AMETHYST))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(360.0);
+                                        ui.label(egui::RichText::new(preset.title).strong().color(ACCENT_LAVENDER));
+                                        ui.label(egui::RichText::new(preset.description).small().color(TEXT_MUTED));
+                                        if let Some(env_k) = preset.env_key {
+                                            let buf = self
+                                                .mcp_modal
+                                                .env_inputs
+                                                .entry(preset.id.to_string())
+                                                .or_default();
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(format!("{env_k}:")).small());
+                                                ui.add_sized(
+                                                    [210.0, 22.0],
+                                                    egui::TextEdit::singleline(buf).password(true).hint_text(preset.env_hint),
+                                                );
+                                            });
+                                        }
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let lbl = if enabled { "ON" } else { "OFF" };
+                                        let fill = if enabled { STATUS_OK_DARK } else { BTN_IDLE };
+                                        if ui.add_sized([68.0, 28.0], egui::Button::new(lbl).fill(fill)).clicked() {
+                                            let env_val = self
+                                                .mcp_modal
+                                                .env_inputs
+                                                .get(preset.id)
+                                                .map(String::as_str);
+                                            match crate::mcp_client::toggle_global_mcp_preset(preset.id, !enabled, env_val) {
+                                                Ok(p) => {
+                                                    self.mcp_modal.error_msg.clear();
+                                                    self.toast = format!(
+                                                        "MCP preset '{}' {} ({})",
+                                                        preset.id,
+                                                        if !enabled { "enabled" } else { "disabled" },
+                                                        p.display()
+                                                    );
+                                                }
+                                                Err(e) => self.mcp_modal.error_msg = e,
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    if !self.mcp_modal.error_msg.is_empty() {
+                        ui.label(egui::RichText::new(&self.mcp_modal.error_msg).small().color(STATUS_DANGER));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Open mcp_servers.json").clicked() {
+                            let p = crate::mcp_client::ensure_default_mcp_config_file();
+                            crate::desktop::tray::open_url_in_default_browser(&p.to_string_lossy());
+                        }
+                        if ui.button("Close").clicked() {
+                            self.mcp_modal.open = false;
+                        }
+                    });
+                });
+            if !m_open {
+                self.mcp_modal.open = false;
+            }
+        }
+    }
+
+    fn control_hide_to_tray(&self, ctx: &egui::Context, control: &NativeUiControl) {
+        control.set_window_hidden(true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 }
 
@@ -3415,13 +3754,18 @@ pub fn run_native_ui_with_setup(
     control: NativeUiControl,
     start_hidden: bool,
 ) -> Result<(), String> {
+    if start_hidden {
+        control.set_window_hidden(true);
+    }
+    // Always create the borderless OpenGL window hidden initially and reveal ONLY after Frame 0 paints,
+    // preventing solid-black unpainted DWM surfaces on cold boot or tray restore on Windows.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
             .with_resizable(true)
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([960.0, 620.0])
-            .with_visible(!start_hidden)
+            .with_visible(false)
             .with_icon(orbitagents_window_icon())
             .with_title(crate::APP_WINDOW_TITLE),
         ..Default::default()
@@ -3433,7 +3777,11 @@ pub fn run_native_ui_with_setup(
         Box::new(move |cc| {
             configure_vietnamese_fonts(&cc.egui_ctx);
             configure_dark_theme(&cc.egui_ctx);
-            Ok(Box::new(SubAgentsBridgeApp::from_initial(initial, control)))
+            Ok(Box::new(SubAgentsBridgeApp::from_initial(
+                initial,
+                control,
+                start_hidden,
+            )))
         }),
     )
     .map_err(|e| format!("eframe error: {e}"))

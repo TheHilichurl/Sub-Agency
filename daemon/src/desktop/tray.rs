@@ -232,13 +232,28 @@ pub fn show_native_window_by_title(title: &str) -> bool {
     }
 }
 
+pub fn wake_eframe_window_on_show(reveal_if_hidden: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win32_tray::wake_eframe_window_on_show(reveal_if_hidden)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = reveal_if_hidden;
+        false
+    }
+}
+
 pub fn signal_existing_instance_show_window() -> bool {
     #[cfg(windows)]
     {
-        let showed = win32_tray::show_window_by_title(crate::APP_WINDOW_TITLE)
-            || win32_tray::show_window_by_title("OrbitAgents");
-        let signaled = win32_tray::signal_show_window();
-        showed || signaled
+        // Always signal the running tray thread first so eframe renders a frame BEFORE showing
+        // (avoids revealing an unpainted black OpenGL window via premature Win32 ShowWindow).
+        if win32_tray::signal_show_window() {
+            return true;
+        }
+        win32_tray::show_window_by_title(crate::APP_WINDOW_TITLE)
+            || win32_tray::show_window_by_title("OrbitAgents")
     }
     #[cfg(not(windows))]
     {
@@ -253,21 +268,23 @@ mod win32_tray {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::mpsc;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+        NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage,
-        CW_USEDEFAULT, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
-        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+        DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, LoadIconW, LoadImageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu,
+        TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
+        LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     unsafe fn load_orbit_icon(hinstance: *mut core::ffi::c_void, size: i32) -> HICON {
@@ -289,12 +306,15 @@ mod win32_tray {
     const WM_TRAYICON: u32 = WM_USER + 1;
     const WM_TRAY_NOTIFY_BALLOON: u32 = WM_USER + 2;
     const WM_SHOW_NATIVE_GUI: u32 = WM_USER + 3;
+    const WM_TRAY_NOTIFY_CUSTOM: u32 = WM_USER + 4;
     const CMD_OPEN_UI: usize = 1000;
     const CMD_MASTER_SWITCH: usize = 1001;
     const CMD_ARCHITECT_MODE: usize = 1002;
     const CMD_STORAGE_MODE: usize = 1003;
     const CMD_QUIT: usize = 1099;
     const CMD_RELEASE_BASE: usize = 2000;
+
+    type SharedToastQueue = Arc<std::sync::Mutex<std::collections::VecDeque<(String, String, bool, bool)>>>;
 
     struct TrayState {
         controller: Arc<OperatorController>,
@@ -303,16 +323,112 @@ mod win32_tray {
         show_ui_cb: Option<Arc<dyn Fn() + Send + Sync>>,
         quarantined_slots: Vec<String>,
         nid: NOTIFYICONDATAW,
+        h_balloon_icon: HICON,
+        pending_toasts: SharedToastQueue,
+    }
+
+    fn read_win_text(hwnd: HWND, class_name: bool) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe {
+            if class_name {
+                GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+            } else {
+                GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+            }
+        };
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn find_eframe_gui_hwnd(pid_filter: Option<u32>, title_prefix: Option<&str>) -> Option<HWND> {
+        struct SearchCtx {
+            pid_filter: Option<u32>,
+            title_prefix: Option<String>,
+            found: HWND,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut SearchCtx);
+            if let Some(target_pid) = ctx.pid_filter {
+                let mut wpid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut wpid);
+                if wpid != target_pid {
+                    return 1;
+                }
+            }
+            let cls = read_win_text(hwnd, true);
+            if cls == "BlindboxBrokerTrayClass" {
+                return 1;
+            }
+            let title = read_win_text(hwnd, false);
+            let title_match = match ctx.title_prefix.as_deref() {
+                Some(prefix) => title == prefix || title.starts_with(prefix),
+                None => title.starts_with("OrbitAgents"),
+            };
+            if !title_match {
+                return 1;
+            }
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut r) == 0 || (r.right - r.left) < 200 || (r.bottom - r.top) < 200 {
+                return 1;
+            }
+            ctx.found = hwnd;
+            0
+        }
+        let mut ctx = SearchCtx {
+            pid_filter,
+            title_prefix: title_prefix.map(|s| s.to_string()),
+            found: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as LPARAM);
+        }
+        if ctx.found.is_null() {
+            None
+        } else {
+            Some(ctx.found)
+        }
+    }
+
+    pub fn wake_eframe_window_on_show(reveal_if_hidden: bool) -> bool {
+        let Some(hwnd) = find_eframe_gui_hwnd(Some(std::process::id()), None) else {
+            return false;
+        };
+        unsafe {
+            let already_visible = IsWindowVisible(hwnd) != 0;
+            if already_visible || reveal_if_hidden {
+                if !already_visible {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else {
+                // Wake winit message pump gently without mapping an unpainted black frame first.
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+        }
+        true
     }
 
     pub fn show_window_by_title(title: &str) -> bool {
-        let wide_title = to_wide(title);
-        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide_title.as_ptr()) };
-        if !hwnd.is_null() {
+        if let Some(hwnd) = find_eframe_gui_hwnd(None, Some(title)) {
             unsafe {
                 ShowWindow(hwnd, SW_SHOW);
-                ShowWindow(hwnd, SW_RESTORE);
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
                 SetForegroundWindow(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             true
         } else {
@@ -351,6 +467,9 @@ mod win32_tray {
     ) -> Result<SystemTrayHandle, std::io::Error> {
         let rt_handle = tokio::runtime::Handle::current();
         let (tx, rx) = mpsc::channel::<Result<usize, std::io::Error>>();
+        let pending_toasts: SharedToastQueue =
+            Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let pending_for_thread = Arc::clone(&pending_toasts);
 
         let ctrl_thread = Arc::clone(&controller);
         let thread = std::thread::Builder::new()
@@ -378,7 +497,7 @@ mod win32_tray {
                     CreateWindowExW(
                         0,
                         class_name.as_ptr(),
-                        to_wide(crate::APP_WINDOW_TITLE).as_ptr(),
+                        to_wide("OrbitAgentsTrayHost").as_ptr(),
                         WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT,
                         CW_USEDEFAULT,
@@ -404,6 +523,7 @@ mod win32_tray {
                 nid.hIcon = unsafe { load_orbit_icon(hinstance, 32) };
                 copy_wide(&mut nid.szTip, crate::APP_WINDOW_TITLE);
 
+                let h_balloon_icon = unsafe { load_orbit_icon(hinstance, 64) };
                 let state = Box::new(TrayState {
                     controller: ctrl_thread,
                     runtime: rt_handle,
@@ -411,6 +531,8 @@ mod win32_tray {
                     show_ui_cb,
                     quarantined_slots: Vec::new(),
                     nid,
+                    h_balloon_icon,
+                    pending_toasts: pending_for_thread,
                 });
                 let state_ptr = Box::into_raw(state);
                 unsafe {
@@ -433,7 +555,13 @@ mod win32_tray {
                     if !ptr.is_null() {
                         Shell_NotifyIconW(NIM_DELETE, &(*ptr).nid);
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        drop(Box::from_raw(ptr));
+                        let boxed = Box::from_raw(ptr);
+                        if !boxed.h_balloon_icon.is_null() {
+                            DestroyIcon(boxed.h_balloon_icon);
+                        }
+                        if !boxed.nid.hIcon.is_null() {
+                            DestroyIcon(boxed.nid.hIcon);
+                        }
                     }
                 }
             })?;
@@ -443,12 +571,32 @@ mod win32_tray {
             .map_err(|_| std::io::Error::other("tray thread failed before initialization"))??;
 
         let mut events_rx = controller.broker().subscribe_events();
+        let alert_toasts = Arc::clone(&pending_toasts);
         let alert_task = tokio::spawn(async move {
             while let Ok(evt) = events_rx.recv().await {
-                if matches!(evt, BrokerEvent::SlotQuarantined { .. }) {
-                    unsafe {
-                        PostMessageW(hwnd_raw as HWND, WM_TRAY_NOTIFY_BALLOON, 0, 0);
+                match evt {
+                    BrokerEvent::SlotQuarantined { .. } => {
+                        unsafe {
+                            PostMessageW(hwnd_raw as HWND, WM_TRAY_NOTIFY_BALLOON, 0, 0);
+                        }
                     }
+                    BrokerEvent::TaskNotification {
+                        title,
+                        body,
+                        sound,
+                        is_error,
+                    } => {
+                        if let Ok(mut q) = alert_toasts.lock() {
+                            if q.len() >= 8 {
+                                q.pop_front();
+                            }
+                            q.push_back((title, body, sound, is_error));
+                        }
+                        unsafe {
+                            PostMessageW(hwnd_raw as HWND, WM_TRAY_NOTIFY_CUSTOM, 0, 0);
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -496,12 +644,53 @@ mod win32_tray {
                 if !state_ptr.is_null() {
                     let st = &mut *state_ptr;
                     st.nid.uFlags = NIF_INFO;
-                    copy_wide(&mut st.nid.szInfoTitle, "Blindbox Slot Quarantined");
+                    if !st.h_balloon_icon.is_null() {
+                        st.nid.hBalloonIcon = st.h_balloon_icon;
+                        st.nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+                    } else {
+                        st.nid.dwInfoFlags = NIIF_ERROR;
+                    }
+                    copy_wide(&mut st.nid.szInfoTitle, "OrbitAgents — Cần xử lý Slot");
                     copy_wide(
                         &mut st.nid.szInfo,
-                        "A worker slot raised SLOT_ALERT (NEEDS_HUMAN/error) and was quarantined.",
+                        "Một worker slot vừa báo SLOT_ALERT (NEEDS_HUMAN/lỗi) và đã được cách ly.",
                     );
                     Shell_NotifyIconW(NIM_MODIFY, &st.nid);
+                }
+                0
+            }
+            WM_TRAY_NOTIFY_CUSTOM => {
+                if !state_ptr.is_null() {
+                    let st = &mut *state_ptr;
+                    let item = st
+                        .pending_toasts
+                        .lock()
+                        .ok()
+                        .and_then(|mut q| q.pop_front());
+                    if let Some((title, body, sound, is_error)) = item {
+                        st.nid.uFlags = NIF_INFO;
+                        let base_icon = if !st.h_balloon_icon.is_null() {
+                            st.nid.hBalloonIcon = st.h_balloon_icon;
+                            NIIF_USER | NIIF_LARGE_ICON
+                        } else if is_error {
+                            NIIF_ERROR
+                        } else {
+                            NIIF_INFO
+                        };
+                        st.nid.dwInfoFlags = if sound {
+                            base_icon
+                        } else {
+                            base_icon | NIIF_NOSOUND
+                        };
+                        let final_title = if is_error && !title.to_ascii_lowercase().contains("lỗi") && !title.to_ascii_lowercase().contains("error") {
+                            format!("{title} (Lỗi)")
+                        } else {
+                            title
+                        };
+                        copy_wide(&mut st.nid.szInfoTitle, &final_title);
+                        copy_wide(&mut st.nid.szInfo, &body);
+                        Shell_NotifyIconW(NIM_MODIFY, &st.nid);
+                    }
                 }
                 0
             }

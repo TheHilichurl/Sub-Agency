@@ -196,11 +196,18 @@ mod win32 {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
-        ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        IsIconic, IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+        SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT,
     };
+
+    fn hidden_style_cache() -> &'static std::sync::Mutex<std::collections::HashMap<isize, bool>> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, bool>>> =
+            std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
 
     const CLSID_TASKBAR_LIST: Guid = Guid {
         data1: 0x56fdf344,
@@ -386,8 +393,14 @@ mod win32 {
                 && (cur_ex & WS_EX_LAYERED) != 0
                 && (cur_ex & WS_EX_TRANSPARENT) != 0
                 && (cur_ex & WS_EX_APPWINDOW) == 0;
-            if already_hidden {
-                // Re-enforce alpha=0, HWND_BOTTOM & no Taskbar tab without toggling SW_HIDE (zero flicker, zero visibility leak!)
+            if already_hidden && IsIconic(hwnd) == 0 {
+                // Skip DWM SetLayeredWindowAttributes, SetWindowPos Z-order, & COM ITaskbarList::DeleteTab
+                // when this HWND was already hidden (prevents periodic 1s screen FPS drops / stutter!).
+                let key = hwnd as isize;
+                let mut guard = hidden_style_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.get(&key).copied() == Some(true) {
+                    return true;
+                }
                 SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
                 SetWindowPos(
                     hwnd,
@@ -399,6 +412,10 @@ mod win32 {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
                 set_taskbar_button_visible(hwnd, false);
+                if guard.len() > 64 {
+                    guard.retain(|&h, _| IsWindow(h as HWND) != 0);
+                }
+                guard.insert(key, true);
                 return true;
             }
             if IsIconic(hwnd) != 0 {
@@ -425,8 +442,14 @@ mod win32 {
                 SWP_NOMOVE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             ) != 0;
             set_taskbar_button_visible(hwnd, false);
+            if let Ok(mut guard) = hidden_style_cache().lock() {
+                guard.insert(hwnd as isize, true);
+            }
             ok
         } else {
+            if let Ok(mut guard) = hidden_style_cache().lock() {
+                guard.insert(hwnd as isize, false);
+            }
             let was_tool = (cur_ex & WS_EX_TOOLWINDOW) != 0;
             if was_tool {
                 ShowWindow(hwnd, SW_HIDE);

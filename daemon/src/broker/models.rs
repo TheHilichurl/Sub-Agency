@@ -292,6 +292,10 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub zero_dom_mode: bool,
     #[serde(default)]
+    pub notify_on_complete: bool,
+    #[serde(default)]
+    pub completion_sound: bool,
+    #[serde(default)]
     pub bg_processes: Vec<serde_json::Value>,
     #[serde(default)]
     pub load_balancing_mode: LoadBalancingMode,
@@ -303,6 +307,10 @@ pub struct CapabilitiesReport {
     pub supports_crud: bool,
     #[serde(default)]
     pub supports_auto_verify: bool,
+    #[serde(default)]
+    pub supports_ocr: bool,
+    #[serde(default)]
+    pub ocr_engine: Option<String>,
     #[serde(default)]
     pub gemini_mode: String,
     #[serde(default)]

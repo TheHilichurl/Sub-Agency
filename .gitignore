@@ -15,6 +15,11 @@ message.txt
 GameStructureAndDecompile_*.json
 _tmp_*
 
+# Private offline OCR runtime & proprietary models at repo root (local-only, never publish)
+/OCR/
+/ocr/
+OrbitOCR*.zip
+
 # Local secrets & machine-specific overrides
 .env
 .env.*

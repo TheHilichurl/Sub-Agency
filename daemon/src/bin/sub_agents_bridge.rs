@@ -87,12 +87,19 @@ impl SlotLauncher for ChromeSlotLauncher {
             let hide_chrome = sys.hide_chrome_windows;
             tokio::spawn(async move {
                 if hide_chrome {
-                    for _ in 0..25 {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-                        let _ = VirtualDesktopManager::set_worker_window_hidden(
+                    let mut settled = 0u8;
+                    for _ in 0..16 {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+                        let r = VirtualDesktopManager::set_worker_window_hidden(
                             pid, true, width, height,
                         );
                         VirtualDesktopManager::set_all_gemini_windows_hidden(true, width, height);
+                        if r.windows_adjusted > 0 {
+                            settled += 1;
+                            if settled >= 2 {
+                                break;
+                            }
+                        }
                     }
                 } else {
                     tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
@@ -999,7 +1006,7 @@ fn start_core_bridge_runtime(
         let mut ev_rx = broker.subscribe_events();
         let cfg_for_ev = Arc::clone(&cfg);
         let quarantine_ui_handle = tokio::spawn(async move {
-            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(1));
+            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(5));
             loop {
                 tokio::select! {
                     ev = ev_rx.recv() => {
@@ -1182,18 +1189,22 @@ fn run_core_bridge_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error
         InitialUiMode::Running(Box::new(svc))
     };
 
-    if let Err(err) = run_native_ui_with_setup(initial_mode, ui_control, is_background) {
-        tracing::warn!(error = %err, "native desktop GUI exited/unavailable; waiting headless");
-        let maybe_guard = guard_slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut guard) = maybe_guard {
-            guard.rt.block_on(async {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = guard.shutdown_rx.changed() => {}
-                }
-            });
-            guard.shutdown();
-            return Ok(());
+    // In --background mode, defer creating the eframe/OpenGL GUI window until the user first
+    // opens it from System Tray or launches OrbitAgents again — zero GPU/black-window bugs at boot!
+    if !is_background || ui_control.wait_until_show_or_shutdown() {
+        if let Err(err) = run_native_ui_with_setup(initial_mode, ui_control, false) {
+            tracing::warn!(error = %err, "native desktop GUI exited/unavailable; waiting headless");
+            let maybe_guard = guard_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut guard) = maybe_guard {
+                guard.rt.block_on(async {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = guard.shutdown_rx.changed() => {}
+                    }
+                });
+                guard.shutdown();
+                return Ok(());
+            }
         }
     }
 

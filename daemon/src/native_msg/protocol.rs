@@ -172,7 +172,11 @@ pub enum DaemonToExtMessage {
     #[serde(rename = "HIBERNATE_TAB")]
     HibernateTab { slot_id: String },
     #[serde(rename = "PROBE_QUOTA")]
-    ProbeQuota { slot_id: String },
+    ProbeQuota {
+        slot_id: String,
+        #[serde(default)]
+        allow_open_tab: Option<bool>,
+    },
     #[serde(rename = "SET_MODEL")]
     SetModel {
         slot_id: String,

@@ -127,14 +127,19 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
 
 /// Selects the fairest ready/wakeable/launchable slot:
 /// Always distributes equally (Round-Robin across `jobs_dispatched`), prioritizing highest remaining usage first.
+/// If no enabled slot matches `role` verbatim (e.g. logical roles like `reviewer`/`researcher`/`architect`),
+/// falls back cleanly to general-purpose enabled Chrome slots (`coder`/any).
 pub fn select_fair_slot<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
     _mode: LoadBalancingMode,
     allow_offline: bool,
 ) -> Option<&'a SlotRuntime> {
-    let mut candidates: Vec<&SlotRuntime> = slots
-        .filter(|s| s.enabled && s.role == role)
+    let all: Vec<&'a SlotRuntime> = slots.filter(|s| s.enabled).collect();
+    let has_exact_role = all.iter().any(|s| s.role == role);
+    let mut candidates: Vec<&'a SlotRuntime> = all
+        .into_iter()
+        .filter(|s| !has_exact_role || s.role == role)
         .filter(|s| match s.state {
             SlotState::Idle | SlotState::Hibernated => true,
             SlotState::Offline => allow_offline,
@@ -152,8 +157,11 @@ pub fn select_best_slot<'a>(
     role: &str,
     prefer_idle: bool,
 ) -> Option<&'a SlotRuntime> {
-    let mut candidates: Vec<&SlotRuntime> = slots
-        .filter(|s| s.enabled && s.role == role)
+    let all: Vec<&'a SlotRuntime> = slots.filter(|s| s.enabled).collect();
+    let has_exact_role = all.iter().any(|s| s.role == role);
+    let mut candidates: Vec<&'a SlotRuntime> = all
+        .into_iter()
+        .filter(|s| !has_exact_role || s.role == role)
         .filter(|s| {
             if prefer_idle {
                 s.state == SlotState::Idle
@@ -172,8 +180,11 @@ pub fn select_best_offline_slot<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
 ) -> Option<&'a SlotRuntime> {
-    let mut candidates: Vec<&SlotRuntime> = slots
-        .filter(|s| s.enabled && s.role == role && s.state == SlotState::Offline)
+    let all: Vec<&'a SlotRuntime> = slots.filter(|s| s.enabled).collect();
+    let has_exact_role = all.iter().any(|s| s.role == role);
+    let mut candidates: Vec<&'a SlotRuntime> = all
+        .into_iter()
+        .filter(|s| (!has_exact_role || s.role == role) && s.state == SlotState::Offline)
         .collect();
     candidates.sort_by(|a, b| sort_slot_round_robin(a, b));
     candidates.into_iter().next()
@@ -320,5 +331,9 @@ mod tests {
             picked.slot_id, "profile_1",
             "within same 50-59% band, least-recently-dispatched profile must win over recently used one"
         );
+
+        // Logical roles (e.g. "reviewer" / "researcher") must cleanly fall back to general coder pool when no dedicated slot exists
+        let picked_reviewer = select_fair_slot(slots.iter(), "reviewer", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(picked_reviewer.slot_id, "profile_1");
     }
 }

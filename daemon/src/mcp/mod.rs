@@ -148,6 +148,10 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     zero_dom_mode: Option<bool>,
     #[serde(default)]
+    notify_on_complete: Option<bool>,
+    #[serde(default)]
+    completion_sound: Option<bool>,
+    #[serde(default)]
     stop_bg_process: Option<String>,
     #[serde(default)]
     refresh_quota: Option<bool>,
@@ -424,6 +428,8 @@ pub fn mcp_tool_definitions() -> Value {
                     "auto_verify_edits": { "type": "boolean" },
                     "safe_cmd_gate": { "type": "boolean" },
                     "quota_auto_reset_tracker": { "type": "boolean" },
+                    "notify_on_complete": { "type": "boolean" },
+                    "completion_sound": { "type": "boolean" },
                     "stop_bg_process": { "type": "string" },
                     "refresh_quota": { "type": "boolean" }
                 }
@@ -491,6 +497,7 @@ pub fn standby_offline_tool_response_json(id: Value, method: &str, params: &Valu
             "busy": 0,
             "hibernated": 0,
             "quarantined": 0,
+            "supports_ocr": false,
             "by_role": {},
             "note": "OrbitAgents desktop app is currently closed. Fall back to normal IDE execution unless the user opens OrbitAgents.exe."
         });
@@ -1000,6 +1007,8 @@ async fn dispatch_tool_call(
                     args.auto_verify_edits,
                     args.safe_cmd_gate,
                     args.zero_dom_mode,
+                    args.notify_on_complete,
+                    args.completion_sound,
                     args.stop_bg_process,
                     args.orchestrator_model,
                     args.orchestrator_effort,
@@ -1050,26 +1059,29 @@ async fn dispatch_tool_call(
             let tasks: Vec<DispatchTaskSpec> = args
                 .agents
                 .into_iter()
-                .map(|a| DispatchTaskSpec {
-                    base: DispatchTaskInput {
-                        role: if a.role.trim().is_empty() {
-                            "coder".to_string()
-                        } else {
-                            a.role.trim().to_string()
+                .map(|a| {
+                    let clean_role = if a.role.trim().is_empty() {
+                        "coder".to_string()
+                    } else {
+                        a.role.trim().to_string()
+                    };
+                    DispatchTaskSpec {
+                        base: DispatchTaskInput {
+                            role: clean_role.clone(),
+                            instruction: a.task,
+                            read_files: a.read_files,
+                            write_files: a.write_files,
+                            priority: a.priority,
                         },
-                        instruction: a.task,
-                        read_files: a.read_files,
-                        write_files: a.write_files,
-                        priority: a.priority,
-                    },
-                    apply_mode: a.apply_mode,
-                    verify_cmd: a.verify_cmd,
-                    auto_release_lock: a.auto_release_lock,
-                    session_key: a.session_key,
-                    is_orchestrator: a.is_orchestrator,
-                    model_override: a.model,
-                    spawn_depth: 0,
-                    role_badge: None,
+                        apply_mode: a.apply_mode,
+                        verify_cmd: a.verify_cmd,
+                        auto_release_lock: a.auto_release_lock,
+                        session_key: a.session_key,
+                        is_orchestrator: a.is_orchestrator,
+                        model_override: a.model,
+                        spawn_depth: 0,
+                        role_badge: Some(clean_role),
+                    }
                 })
                 .collect();
 
