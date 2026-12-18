@@ -259,6 +259,9 @@ struct SessionContextState {
     auto_compacted: bool,
     pending_handoff: Option<String>,
     recent_notes: Vec<String>,
+    /// v1.4.1 Sticky Session Target Files: remembers the last 2 active workspace files in this chat
+    /// so casual follow-ups ("ủa thế nó có...", "sửa lại 24 fps") instantly inherit the file skeleton on Turn 0!
+    recent_files: Vec<String>,
     seen_tool_reads: HashMap<String, (u32, String)>,
 }
 
@@ -989,17 +992,40 @@ impl Broker {
                 }
             }
 
-            let raw_target_files = TargetFiles {
-                read_only: immediate_read_files,
-                write_intent: task.write_files,
-            };
-
             let session_key_clean = spec
                 .session_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+
+            // v1.4.1 Sticky Session Context: remember last 2 active workspace files per session_key;
+            // when a rapid follow-up omits explicit filenames ("ủa thế nó có...", "sửa lại 24 fps"),
+            // auto-carry those existing files so Turn 0 immediately gets their outline + 16KB skeleton!
+            let mut effective_read_files = immediate_read_files;
+            if let Some(ref skey) = session_key_clean {
+                let mut guard = self.state.lock().await;
+                let ctx = guard.session_contexts.entry(skey.clone()).or_default();
+                if !effective_read_files.is_empty() {
+                    for rf in &effective_read_files {
+                        if !rf.is_empty() && !ctx.recent_files.contains(rf) {
+                            ctx.recent_files.insert(0, rf.clone());
+                        }
+                    }
+                    ctx.recent_files.truncate(2);
+                } else if !ctx.recent_files.is_empty() {
+                    for rf in &ctx.recent_files {
+                        if canon_ws.join(rf).is_file() && !effective_read_files.contains(rf) {
+                            effective_read_files.push(rf.clone());
+                        }
+                    }
+                }
+            }
+
+            let raw_target_files = TargetFiles {
+                read_only: effective_read_files,
+                write_intent: task.write_files,
+            };
 
             // Turn-1 Auto-Memory + Compacted Session Context handoff (injected ONCE per fresh tab, never duplicated on Turn 2+!)
             let (is_fresh_session_turn, pending_handoff) = if let Some(ref skey) = session_key_clean {
@@ -2649,30 +2675,13 @@ impl Broker {
                     }
                 }
                 let (_goal_short, reply_lang) = extract_user_goal_and_language(&raw_instruction);
+                // v1.4.1 Lean Continuation Contract with explicit <file_patch> syntax so follow-ups never refuse or misformat edits
                 let followup_prompt = format!(
-                    "[NEW USER MESSAGE — LOCAL IDE XML PARSER BRIDGE]\n\
-                     Continue inside this SAME conversation. MANDATORY LANGUAGE: Reply strictly in {reply_lang} (match the user's language 100%; NEVER drift to English).\n\
-                     You ONLY generate text/XML — the user's local VS Code extension parses your XML tags and executes local reads/edits/deletes/commands on their machine (with auto-backup). NEVER refuse by saying you lack disk access. When asked to create/edit/redesign code, ALWAYS write/patch onto disk via <blindbox_ops> instead of dumping huge code in chat!\n\
-                     MANDATORY OUTPUT TAGS for this turn: job_id=\"{jid}\", nonce=\"{delimiter_nonce}\"\n\
-                     - Request local read/list/find/grep/shell/quota refresh:\n\
-                       <blindbox_request job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
-                         <list_dir path=\".\" />\n\
-                         <find_files glob=\"**/*.txt\" />\n\
-                         <read_file path=\"...\" start_line=\"1\" end_line=\"250\" />\n\
-                         <grep_search query=\"...\" />\n\
-                         <run_cmd cmd=\"...\" />\n\
-                         <pool_status refresh=\"true\" />\n\
-                         <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|tester\" model=\"\" read_files=\"...\" write_files=\"...\" verify_cmd=\"\">Detailed subtask</spawn_worker>\n\
-                       </blindbox_request>\n\
-                     - Create/patch/edit/delete files on disk (prefer <file_patch> on large existing files >250 lines):\n\
-                       <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">\n\
-                         <file_write path=\"rel/file\" op=\"create\">...content...</file_write>\n\
-                         <file_patch path=\"rel/file\"><search>...old...</search><replace>...new...</replace></file_patch>\n\
-                         <file_delete path=\"rel/file\" />\n\
-                         <file_rename from=\"old\" to=\"new\" />\n\
-                       </blindbox_ops>\n\
-                       <blindbox_summary nonce=\"{delimiter_nonce}\">- summary in {reply_lang}</blindbox_summary>\n\
-                     - Final text answer only: <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...answer in {reply_lang}...</blindbox_out><blindbox_summary nonce=\"{delimiter_nonce}\">- summary in {reply_lang}</blindbox_summary>\n\n\
+                    "[FOLLOW-UP — LOCAL IDE BRIDGE | job_id=\"{jid}\" nonce=\"{delimiter_nonce}\" | LANGUAGE: {reply_lang}]\n\
+                     Continue in {reply_lang}. Your XML tags execute directly on the user's disk via local IDE bridge (auto-backup). NEVER say you lack file write/edit permission or tell the user to edit manually!\n\
+                     - Tools: <blindbox_request job_id=\"{jid}\" nonce=\"{delimiter_nonce}\"><read_file path=\"...\" start_line=\"1\" end_line=\"250\" /><grep_search query=\"...\" /><syntax_check path=\"...\" /><audit_file path=\"...\" query=\"...\" expect_zero=\"true\" /></blindbox_request>\n\
+                     - Edits (write/patch on disk): <blindbox_ops job_id=\"{jid}\" nonce=\"{delimiter_nonce}\"><file_patch path=\"rel/file\"><search>...old...</search><replace>...new...</replace></file_patch><file_write path=\"rel/file\" op=\"create\">...</file_write></blindbox_ops><blindbox_summary nonce=\"{delimiter_nonce}\">- summary</blindbox_summary>\n\
+                     - Text-only answer: <blindbox_out job_id=\"{jid}\" nonce=\"{delimiter_nonce}\">...in {reply_lang}...</blindbox_out><blindbox_summary nonce=\"{delimiter_nonce}\">- summary</blindbox_summary>\n\n\
                      {attached_ctx}[USER REQUEST]\n{raw_instruction}"
                 );
 
@@ -6097,6 +6106,13 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
         "không có quyền truy cập vào tệp",
         "không có quyền truy cập trực tiếp",
         "không có quyền truy cập vào ổ cứng",
+        "không có quyền ghi/sửa",
+        "không có quyền sửa/ghi",
+        "không có quyền ghi file",
+        "không có quyền sửa file",
+        "không có quyền chỉnh sửa file",
+        "sửa file trực tiếp trên ổ đĩa",
+        "ghi/sửa file trực tiếp",
         "truy cập trực tiếp vào ổ cứng",
         "vào ổ cứng hay workspace",
         "workspace local của bạn",
@@ -6134,7 +6150,9 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
 /// and detects the user's primary reply language so multi-turn tool loops never drift to English.
 fn extract_user_goal_and_language(instruction: &str) -> (String, String) {
     let mut body = instruction;
-    if let Some(idx) = body.rfind("[REQUEST]") {
+    if let Some(idx) = body.rfind("[USER PROMPT]") {
+        body = &body[idx + "[USER PROMPT]".len()..];
+    } else if let Some(idx) = body.rfind("[REQUEST]") {
         body = &body[idx + "[REQUEST]".len()..];
     } else if let Some(idx) = body.rfind("[USER REQUEST]") {
         body = &body[idx + "[USER REQUEST]".len()..];
@@ -6209,12 +6227,21 @@ mod v106_guard_tests {
         let (goal, lang) = extract_user_goal_and_language(instr);
         assert_eq!(goal, "tạo 1 file readme cho thư mục này");
         assert_eq!(lang, "Vietnamese (Tiếng Việt)");
+
+        // v1.4.1: multi-turn [RECENT CONVERSATION] + [USER PROMPT] must extract ONLY latest [USER PROMPT]
+        let multi = "[RECENT CONVERSATION]\nUser: ê đọc file janus\nAssistant: Tóm tắt...\n\n[USER PROMPT]\nsửa mặc định lên 24 fps đi";
+        let (goal2, lang2) = extract_user_goal_and_language(multi);
+        assert_eq!(goal2, "sửa mặc định lên 24 fps đi");
+        assert_eq!(lang2, "Vietnamese (Tiếng Việt)");
     }
 
     #[test]
     fn test_amnesia_and_truncated_code_dump_detectors() {
         assert!(looks_like_context_amnesia(
             "Context ingested successfully. Here is a structured summary of the provided materials:"
+        ));
+        assert!(looks_like_local_file_access_refusal(
+            "Mình không có quyền ghi/sửa file trực tiếp trên ổ đĩa của bạn, nhưng bạn có thể sửa tay..."
         ));
         assert!(!looks_like_context_amnesia("Đã tạo README.md cho thư mục dự án."));
 

@@ -167,6 +167,22 @@ export class ZeroDomClient implements ProviderAdapter {
     }
   }
 
+  public async evictLearnedModelHeader(modelKey: string): Promise<void> {
+    if (!modelKey || modelKey === "default" || modelKey === "auto") return;
+    await this.ensureLoadedHeaders();
+    if (!this.learnedHeaders.delete(modelKey)) return;
+    try {
+      const storage = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.storage?.local;
+      if (storage?.set) {
+        const obj: Record<string, LearnedModelHeader> = {};
+        for (const [k, v] of this.learnedHeaders.entries()) obj[k] = v;
+        await storage.set({ [MODEL_HEADERS_STORAGE_KEY]: obj });
+      }
+    } catch {
+      // ignore storage write failures
+    }
+  }
+
   public matchesUrl(url: string): boolean {
     return (url || "").toLowerCase().includes("gemini.google.com");
   }
@@ -650,17 +666,23 @@ export class ZeroDomClient implements ProviderAdapter {
               void reader.cancel().catch(() => {});
               throw new Error(`Zero-DOM overall timeout (${Math.round(totalTimeoutMs / 1000)}s)`);
             }
-            // Fast-fail if 90s elapsed with ZERO candidate text and ZERO thinking chars (never hang 180s empty,
-            // while giving High-effort models on 60-90 KB files enough room to finish thinking on Zero-DOM!)
+            // v1.4.1 Two-Tier Fast-Fail on Silent Stalls:
+            // - If ZERO bytes/frames/thinking arrived after 35s (dead socket or stale model header), abort immediately
+            //   so we evict stale headers & recover in 35s instead of hanging 90s!
+            // - If frames arrived (model is actively thinking), keep the full 90s thinking allowance!
+            const elapsedMs = Date.now() - startedAt;
             if (
               st.bestText.length === 0 &&
               st.thinkingChars === 0 &&
-              Date.now() - startedAt >= 90_000
+              ((st.framesParsed === 0 && elapsedMs >= 35_000) || elapsedMs >= 90_000)
             ) {
               void reader.cancel("ORBIT_ZERO_CONTENT_TIMEOUT").catch(() => {});
               break;
             }
-            const chunkTimeoutMs = Math.min(remainingOverall, 90_000);
+            const chunkTimeoutMs = Math.min(
+              remainingOverall,
+              st.framesParsed === 0 && st.thinkingChars === 0 ? 35_000 : 90_000
+            );
             let readTimer: ReturnType<typeof setTimeout> | null = null;
             let onSigAbort: (() => void) | null = null;
             const chunk = await Promise.race([
@@ -759,6 +781,9 @@ export class ZeroDomClient implements ProviderAdapter {
             return recovered;
           }
         }
+        if (st.framesParsed === 0 && st.thinkingChars === 0) {
+          void this.evictLearnedModelHeader(modelKey);
+        }
         return {
           ok: false,
           fallbackToTab: true,
@@ -791,6 +816,9 @@ export class ZeroDomClient implements ProviderAdapter {
           if (recovered && recovered.ok) {
             return recovered;
           }
+        }
+        if (st.thinkingChars === 0) {
+          void this.evictLearnedModelHeader(modelKey);
         }
         return {
           ok: false,

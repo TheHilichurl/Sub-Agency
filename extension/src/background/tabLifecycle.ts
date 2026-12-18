@@ -878,7 +878,16 @@ export class TabLifecycleController {
 
   public async sendFollowupPrompt(cmd: FollowupPromptCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
-    if (this.zeroDom.hasConversation(cmd.job_id) && !hasBinaryMediaPayloads(cmd.context_payloads)) {
+    // v1.4.1 Zero-DOM Continuation Upgrade: if Zero-DOM mode is active and no binary media is attached,
+    // allow Turn 1+ follow-ups to upgrade to Zero-DOM even if an earlier turn fell back to DOM (provided
+    // the model header is now learned!), avoiding getting trapped on a slow DOM tab for subsequent turns!
+    const canZeroDomFollowup =
+      !hasBinaryMediaPayloads(cmd.context_payloads) &&
+      (this.zeroDom.hasConversation(cmd.job_id) ||
+        (this.zeroDomMode &&
+          cmd.turn_index === 1 &&
+          (await this.zeroDom.canHandleModel(this.zeroDom.getLastRequestedModel()))));
+    if (canZeroDomFollowup) {
       let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
         promptText: cmd.prompt_text,

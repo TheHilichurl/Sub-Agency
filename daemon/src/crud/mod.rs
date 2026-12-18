@@ -8587,31 +8587,70 @@ fn render_playbooks_tool(workspace_root: &Path, category: Option<&str>) -> Strin
 
 /// v1.3.0 Intent Classifier: returns true when the user is asking a pure read-only Q&A / explain /
 /// summary question (no edit/create/upgrade/redesign/fix verbs) so we keep prompts ultra-clean
-/// and optionally enable fast Low-effort routing when `smart_effort_routing` is ON.
+fn extract_latest_user_prompt_slice(raw: &str) -> &str {
+    for marker in ["[USER PROMPT]", "[USER REQUEST]"] {
+        if let Some(pos) = raw.rfind(marker) {
+            let tail = raw[pos + marker.len()..].trim();
+            if !tail.is_empty() {
+                return tail;
+            }
+        }
+    }
+    raw.trim()
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let idx = start + rel;
+        let end = idx + wb.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// v1.3.0 / v1.4.1 Intent-Aware Clean Prompt Classifier:
+/// Inspects ONLY the latest [USER PROMPT] (never [RECENT CONVERSATION]!) so casual follow-up Q&A
+/// ("ủa thế nó có tự đổi phe... chỗ nào trong code làm cái đó?") never gets polluted with UI-redesign playbooks!
 pub fn is_simple_qa_prompt(user_prompt: &str) -> bool {
-    let low = user_prompt.to_ascii_lowercase();
+    let latest = extract_latest_user_prompt_slice(user_prompt);
+    let low = latest.to_ascii_lowercase();
     let edit_verbs = [
         "sửa", "sua ", "viết lại", "viet lai", "nâng cấp", "nang cap", "thiết kế lại",
-        "thiet ke lai", "thêm tính năng", "them tinh nang", "tạo file", "tao file",
-        "tạo app", "tao app", "xóa", "xoa ", "đổi ", "doi ", "refactor", "implement",
-        "upgrade", "redesign", "rewrite", "create ", "delete ", "build ", "fix ", "patch ",
+        "thiet ke lai", "thêm tính năng", "them tinh nang", "thêm luôn", "them luon",
+        "tạo file", "tao file", "tạo app", "tao app", "xóa", "xoa ",
+        "đổi thành", "doi thanh", "đổi từ", "doi tu", "thay đổi", "thay doi",
+        "refactor", "implement", "upgrade", "redesign", "rewrite",
+        "create ", "delete ", "build ", "fix ", "patch ",
         "chỉnh sửa", "chinh sua", "cải tiến", "cai tien", "tối ưu", "toi uu",
     ];
     if edit_verbs.iter().any(|v| low.contains(v)) {
         return false;
     }
     let qa_signals = [
-        "là cái gì", "la cai gi", "là gì", "la gi", "làm gì", "lam gi", "cho tôi biết",
-        "cho toi biet", "giải thích", "giai thich", "tóm tắt", "tom tat", "đọc file",
-        "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
-        "trả lời ngắn", "tra loi ngan", "sẵn sàng chưa", "san sang chua", "có bao nhiêu",
+        "là cái gì", "la cai gi", "là gì", "la gi", "làm gì", "lam gi", "làm cái gì", "lam cai gi",
+        "cho tôi biết", "cho toi biet", "giải thích", "giai thich", "tóm tắt", "tom tat",
+        "đọc file", "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
+        "trả lời ngắn", "tra loi ngan", "trả lời nhanh", "tra loi nhanh",
+        "sẵn sàng chưa", "san sang chua", "có bao nhiêu", "là bao nhiêu", "la bao nhieu",
+        "chỗ nào", "cho nao", "đoạn nào", "doan nao", "ở đâu", "o dau",
+        "hoạt động ra sao", "hoat dong ra sao", "như thế nào", "nhu the nao", "?",
     ];
     qa_signals.iter().any(|q| low.contains(q))
 }
 
-/// v1.2.0 Antigravity Behavioral Playbook Selector:
-/// Classifies the user's request and returns a compact (~180-280 token) task-matched Antigravity
-/// workflow guide + relevant learned playbooks so Orbit thinks and executes like Antigravity!
+/// v1.2.0 / v1.4.1 Antigravity Behavioral Playbook Selector:
+/// Classifies ONLY the latest [USER PROMPT] with word-boundary checks (so "Blox Fruits" never triggers "ui"!)
 pub fn select_antigravity_playbooks(
     workspace_root: &Path,
     user_prompt: &str,
@@ -8621,7 +8660,8 @@ pub fn select_antigravity_playbooks(
     if is_simple_qa_prompt(user_prompt) {
         return String::new();
     }
-    let low = user_prompt.to_ascii_lowercase();
+    let latest = extract_latest_user_prompt_slice(user_prompt);
+    let low = latest.to_ascii_lowercase();
     let has_large_data = read_files.iter().any(|f| {
         let fl = f.to_ascii_lowercase();
         fl.ends_with(".json") || fl.ends_with(".csv") || fl.ends_with(".log")
@@ -8629,12 +8669,12 @@ pub fn select_antigravity_playbooks(
         || low.contains("file data");
     let is_ui_redesign = low.contains("giao diện")
         || low.contains("giao dien")
-        || low.contains("ui")
-        || low.contains("theme")
-        || low.contains("màu")
-        || low.contains("mau ")
-        || low.contains("neon")
-        || low.contains("purple")
+        || contains_ascii_word(&low, "ui")
+        || contains_ascii_word(&low, "theme")
+        || low.contains("màu sắc")
+        || low.contains("đổi màu")
+        || contains_ascii_word(&low, "neon")
+        || contains_ascii_word(&low, "purple")
         || low.contains("redesign")
         || low.contains("thiết kế lại");
     let is_feature_upgrade = low.contains("nâng cấp")
@@ -9892,5 +9932,16 @@ end
         // Non-error prompt should NOT blindly dump diagnostics
         let prefetch_plain = build_predictive_prefetch_context(ws, "giới thiệu tổng quan kiến trúc dự án");
         assert!(prefetch_plain.is_empty(), "plain overview prompt should not trigger bug pre-fetch: {prefetch_plain}");
+
+        // 4. v1.4.1: Follow-up Q&A containing [RECENT CONVERSATION] ("Blox Fruits") & "tự đổi phe ... không?"
+        // must classify as simple Q&A and NEVER trigger UI-redesign playbooks!
+        let follow_qa = "[RECENT CONVERSATION]\nUser: đọc file janus\nAssistant: Script treo máy Blox Fruits UI mobile.\n\n[USER PROMPT]\nủa thế nó có tự đổi phe với tự chống văng game không? chỗ nào trong code làm cái đó";
+        assert!(is_simple_qa_prompt(follow_qa), "follow-up Q&A must be detected as simple Q&A");
+        assert!(
+            select_antigravity_playbooks(ws, follow_qa, &["JanusMonitorBot.lua".into()]).is_empty(),
+            "follow-up Q&A must NOT inject UI redesign playbook!"
+        );
+        let real_edit = "[RECENT CONVERSATION]\nUser: đọc file janus\n\n[USER PROMPT]\nsửa mặc định lên 24 fps đi với đổi từ 14 tiếng xuống 12 tiếng";
+        assert!(!is_simple_qa_prompt(real_edit), "casual edit request must NOT be misclassified as simple Q&A");
     }
 }

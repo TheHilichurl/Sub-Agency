@@ -445,3 +445,29 @@ test("ZeroDomClient v1.4.0 Zero-Quota [cid] Reload Recovery fetches completed re
   assert.equal(res.artifact, "Recovered at zero quota!");
   assert.equal(res.summary, "- zero-quota cid reload");
 });
+
+test("ZeroDomClient v1.4.1 auto-evicts stale learned model header when response stream returns ZERO_DOM_EMPTY", async () => {
+  const fakeFetch = async (url) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_EVICT","cfb2h":"bl_evict","FdrFJe":"33"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    // Empty body (no frames, no thinking, no cid) simulating a stale/rejected model header
+    return new Response(")]}'\n\n0\n\n", { status: 200 });
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  await zc.recordLearnedModelHeader("4 Hydrogen (High)", "[1,null,null,null,\"stale_hdr\"]");
+  assert.equal(await zc.canHandleModel("4 Hydrogen (High)"), true);
+  const res = await zc.executePrompt({
+    jobId: "job_evict",
+    promptText: "Hello",
+    delimiterNonce: "bbx_ev1",
+    requestedModel: "4 Hydrogen (High)",
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error_code, "ZERO_DOM_EMPTY");
+  // Stale header must now be evicted so the next retry primes cleanly instead of hanging again!
+  assert.equal(await zc.canHandleModel("4 Hydrogen (High)"), false);
+});

@@ -507,6 +507,7 @@ class OrbitChatSession {
     this._activeJobIds = new Set();
     this._runSeq = 0;
     this._attachedFiles = [];
+    this._recentTargetFiles = [];
     this._disposed = false;
   }
 
@@ -609,6 +610,7 @@ class OrbitChatSession {
     this._conversationTitle = "";
     this._messages = [];
     this._attachedFiles = [];
+    this._recentTargetFiles = [];
     if (this._panel) {
       this._panel.title = this._windowNumber > 1 ? `OrbitAgents #${this._windowNumber}` : "OrbitAgents";
     }
@@ -1578,11 +1580,29 @@ class OrbitChatSession {
         }
       }
 
+      // v1.4.1 Sticky Session Target Files: keep last 2 active workspace files in this chat session
+      // so casual follow-ups without filenames ("ủa thế nó có...", "sửa lại 24 fps") keep instant Turn-0 context!
+      const explicitReadFiles = Array.from(new Set([...attachedNow.map((f) => f.readPath), ...autoReadFiles]));
+      if (explicitReadFiles.length > 0) {
+        const merged = Array.from(new Set([...explicitReadFiles, ...(this._recentTargetFiles || [])]));
+        this._recentTargetFiles = merged.slice(0, 2);
+      }
+      const effectiveReadFiles =
+        explicitReadFiles.length > 0
+          ? explicitReadFiles
+          : (this._recentTargetFiles || []).filter((rel) => {
+              try {
+                return wsRoot && fs.existsSync(path.join(wsRoot, rel));
+              } catch {
+                return false;
+              }
+            });
+
       const agentSpec = {
         name: isOrches ? "lead_orchestrator" : "single_agent",
         role: "coder",
         task: fullTask,
-        read_files: Array.from(new Set([...attachedNow.map((f) => f.readPath), ...autoReadFiles])),
+        read_files: effectiveReadFiles,
         write_files: ["*"],
         apply_mode: applyMode,
         verify_cmd: verifyCmd.trim() || undefined,
