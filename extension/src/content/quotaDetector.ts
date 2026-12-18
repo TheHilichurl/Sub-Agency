@@ -60,10 +60,99 @@ function deriveStatus(
   return "OK";
 }
 
+export function parseUsagePageText(
+  rawText: string,
+  tierHint: string | null = null
+): QuotaInfo | null {
+  if (!rawText || rawText.trim().length < 10) return null;
+  const normalized = rawText.replace(/\r/g, "");
+  const flat = normalized.replace(/\s+/g, " ").trim();
+  const hasUsageHeader =
+    /usage\s+limits|current\s+usage|weekly\s+limit|giới hạn sử dụng|hạn mức sử dụng|mức sử dụng hiện tại|(?:giới hạn|hạn mức)\s+(?:hằng|hàng)\s+tuần/i.test(
+      flat
+    );
+  if (!hasUsageHeader) return null;
+
+  // Detect explicit plan badge right next to "Usage limits" / "Giới hạn sử dụng" / "Hạn mức sử dụng"
+  let detectedTier = tierHint;
+  const headerBadge = flat.match(
+    /(?:usage\s+limits|giới hạn sử dụng|hạn mức sử dụng)\s+(ultra|pro|advanced|free)\b/i
+  );
+  if (headerBadge && headerBadge[1]) {
+    const b = headerBadge[1].toLowerCase();
+    if (b === "ultra") detectedTier = "Gemini Ultra";
+    else if (b === "pro") detectedTier = "Gemini Pro";
+    else if (b === "advanced") detectedTier = "Gemini Advanced";
+    else if (b === "free") detectedTier = "Gemini Free";
+  }
+
+  // Extract "Current usage ... 5% used ... Resets at 7:38 PM" (EN & VI)
+  const currentMatch = flat.match(
+    /(?:current\s+usage|mức sử dụng hiện tại)[\s\S]{0,160}?(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*(\d{1,3}(?:\.\d+)?)\s*%)/i
+  );
+  const weeklyMatch = flat.match(
+    /(?:weekly\s+limit|(?:giới hạn|hạn mức)\s+(?:hằng|hàng)\s+tuần)[\s\S]{0,160}?(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*(\d{1,3}(?:\.\d+)?)\s*%)/i
+  );
+
+  const curUsedRaw = currentMatch ? Number(currentMatch[1] ?? currentMatch[2]) : null;
+  const wkUsedRaw = weeklyMatch ? Number(weeklyMatch[1] ?? weeklyMatch[2]) : null;
+  if (curUsedRaw === null && wkUsedRaw === null) {
+    return null;
+  }
+
+  const curUsed = curUsedRaw !== null && Number.isFinite(curUsedRaw)
+    ? Math.max(0, Math.min(100, curUsedRaw))
+    : null;
+  const wkUsed = wkUsedRaw !== null && Number.isFinite(wkUsedRaw)
+    ? Math.max(0, Math.min(100, wkUsedRaw))
+    : null;
+
+  const curRemaining = curUsed !== null ? Math.round((100 - curUsed) * 10) / 10 : null;
+  const wkRemaining = wkUsed !== null ? Math.round((100 - wkUsed) * 10) / 10 : null;
+  const effectiveRemaining =
+    curRemaining !== null && wkRemaining !== null
+      ? Math.min(curRemaining, wkRemaining)
+      : (curRemaining ?? wkRemaining ?? 100);
+
+  // Extract reset time closest to Current usage block first
+  let resetAt: string | null = null;
+  const curResetMatch = flat.match(
+    /(?:current\s+usage|mức sử dụng hiện tại)[\s\S]{0,220}?(?:resets?\s+(?:at|in|on)\s+|đặt lại\s+(?:lúc|sau|vào)\s+)([A-Za-z0-9:,\s]{2,36}?)(?=\s*(?:weekly\s+limit|giới hạn|hạn mức|đã sử dụng|đã dùng|get\s+5x|usage\s+settings|extra\s+usage|$))/i
+  );
+  if (curResetMatch && curResetMatch[1]) {
+    resetAt = curResetMatch[1].trim().slice(0, 48);
+  } else {
+    resetAt = extractResetAt(flat);
+  }
+
+  const labelParts: string[] = [];
+  if (detectedTier) labelParts.push(detectedTier.replace(/^Gemini\s+/i, ""));
+  if (curUsed !== null) labelParts.push(`Current ${curUsed}% used`);
+  if (wkUsed !== null) labelParts.push(`Weekly ${wkUsed}% used`);
+  if (resetAt) labelParts.push(`Resets ${resetAt}`);
+
+  return {
+    status: deriveStatus(effectiveRemaining, null, effectiveRemaining <= 0),
+    remaining_percent: effectiveRemaining,
+    remaining_requests: null,
+    limit_requests: null,
+    used_in_window: 0,
+    reset_at: resetAt,
+    plan_tier: detectedTier,
+    active_model: null,
+    source: "gemini_usage_page",
+    raw_label: labelParts.join(" • ").slice(0, 140),
+    updated_at: new Date().toISOString(),
+  };
+}
+
 export function parseQuotaFromText(
   rawText: string,
   tierHint: string | null = null
 ): QuotaInfo | null {
+  const usagePage = parseUsagePageText(rawText, tierHint);
+  if (usagePage) return usagePage;
+
   const cleaned = rawText.replace(/\s+/g, " ").trim();
   if (!cleaned) return null;
 
@@ -88,13 +177,35 @@ export function parseQuotaFromText(
     };
   }
 
-  // Percentage pattern: e.g. "85% remaining", "20% còn lại"
+  // Percentage remaining pattern: e.g. "85% remaining", "20% còn lại"
   const pctMatch = cleaned.match(/(\d{1,3})\s*%\s*(?:remaining|left|còn lại)/i);
   if (pctMatch) {
     const pct = Math.max(0, Math.min(100, Number(pctMatch[1])));
     return {
       status: deriveStatus(pct, null, false),
       remaining_percent: pct,
+      remaining_requests: null,
+      limit_requests: null,
+      used_in_window: 0,
+      reset_at: resetAt,
+      plan_tier: tierHint,
+      active_model: null,
+      source: "dom_signal",
+      raw_label: cleaned.slice(0, 120),
+      updated_at: nowIso,
+    };
+  }
+
+  // Percentage used pattern: e.g. "5% used", "0% used", "Đã dùng 15%"
+  const usedPctMatch = cleaned.match(
+    /(?:(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|đã dùng|đã sử dụng)|(?:đã dùng|đã sử dụng)\s*(\d{1,3}(?:\.\d+)?)\s*%)/i
+  );
+  if (usedPctMatch) {
+    const used = Math.max(0, Math.min(100, Number(usedPctMatch[1] ?? usedPctMatch[2])));
+    const remainingPct = Math.round((100 - used) * 10) / 10;
+    return {
+      status: deriveStatus(remainingPct, null, remainingPct <= 0),
+      remaining_percent: remainingPct,
       remaining_requests: null,
       limit_requests: null,
       used_in_window: 0,
@@ -172,6 +283,19 @@ export function detectPlanTier(
   doc: Document,
   cfg: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS
 ): string | null {
+  // Check Usage limits page title badge FIRST ("Usage limits PRO" / "Usage limits ULTRA")
+  const mainText = (doc.body?.innerText || doc.body?.textContent || "").replace(/\s+/g, " ").trim();
+  const usageBadge = mainText.match(
+    /(?:usage\s+limits|giới hạn sử dụng|hạn mức sử dụng)\s+(ultra|pro|advanced|free)\b/i
+  );
+  if (usageBadge && usageBadge[1]) {
+    const b = usageBadge[1].toLowerCase();
+    if (b === "ultra") return "Gemini Ultra";
+    if (b === "pro") return "Gemini Pro";
+    if (b === "advanced") return "Gemini Advanced";
+    if (b === "free") return "Gemini Free";
+  }
+
   const selectors = [
     ...(cfg.tierBadgeSelectors ?? DEFAULT_EXTERNAL_SELECTORS.tierBadgeSelectors ?? []),
     "bard-sidenav footer",
@@ -183,29 +307,49 @@ export function detectPlanTier(
     "nav",
     "aside",
   ];
+  let sawExplicitFree = false;
   for (const sel of selectors) {
     try {
       const els = doc.querySelectorAll<HTMLElement>(sel);
       for (const el of els) {
         if (el.closest("model-response, message-content, [data-blindbox-responses]")) continue;
         const txt = ((el.textContent ?? "") + " " + (el.getAttribute("aria-label") ?? ""))
+          .replace(/\s+/g, " ")
           .trim()
           .toLowerCase();
         if (!txt || txt.length > 260) continue;
-        if (/\bultra\b/.test(txt)) return "Gemini Ultra";
-        if (/\badvanced\b/.test(txt)) return "Gemini Advanced";
-        if (/\bpro\b/.test(txt) && !txt.includes("upgrade to pro") && !txt.includes("nâng cấp")) {
+        // Never treat upsell promo cards ("Get 5x more usage with AI Ultra · Upgrade") as user's own tier or Free!
+        const isUpsellPromo =
+          txt.includes("get 5x") ||
+          txt.includes("upgrade to ai ultra") ||
+          txt.includes("upgrade to ultra") ||
+          txt.includes("with ai ultra") ||
+          txt.includes("/month");
+        if (isUpsellPromo) continue;
+
+        if (/\bultra\b/.test(txt) && !txt.includes("upgrade") && !txt.includes("nâng cấp")) {
+          return "Gemini Ultra";
+        }
+        if (/\badvanced\b/.test(txt) && !txt.includes("upgrade") && !txt.includes("nâng cấp")) {
+          return "Gemini Advanced";
+        }
+        if (/\bpro\b/.test(txt) && !txt.includes("upgrade to pro") && !txt.includes("upgrade to google ai pro") && !txt.includes("nâng cấp lên")) {
           return "Gemini Pro";
         }
-        if (txt.includes("upgrade to") || txt.includes("nâng cấp") || /\bfree\b/.test(txt)) {
-          return "Gemini Free";
+        if (
+          txt.includes("upgrade to google ai pro") ||
+          txt.includes("upgrade to pro") ||
+          txt.includes("nâng cấp lên pro") ||
+          /\b(?:free plan|gói miễn phí)\b/.test(txt)
+        ) {
+          sawExplicitFree = true;
         }
       }
     } catch {
       // ignore invalid selector
     }
   }
-  return null;
+  return sawExplicitFree ? "Gemini Free" : null;
 }
 
 function queryMatchingElements(doc: Document, selectors: string[]): HTMLElement[] {
@@ -251,6 +395,21 @@ export function detectQuotaFromDocument(
 ): QuotaInfo {
   const planTier = detectPlanTier(doc, cfg);
   const activeModel = detectActiveModel(doc, cfg);
+
+  // Authoritative real usage page: https://gemini.google.com/usage
+  const pathStr = doc.location?.pathname ?? "";
+  const bodyText = doc.body?.innerText || doc.body?.textContent || "";
+  if (
+    pathStr.includes("/usage") ||
+    /usage\s+limits|current\s+usage|mức sử dụng hiện tại/i.test(bodyText)
+  ) {
+    const usageParsed = parseUsagePageText(bodyText, planTier);
+    if (usageParsed) {
+      usageParsed.active_model = activeModel;
+      return usageParsed;
+    }
+  }
+
   const bannerSelectors = [
     ...(cfg.quotaBannerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.quotaBannerSelectors ?? []),
     ...(cfg.alertBannerSelectors ?? DEFAULT_EXTERNAL_SELECTORS.alertBannerSelectors ?? []),

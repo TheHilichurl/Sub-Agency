@@ -3,13 +3,13 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/OrbitAgents/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.4.1.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.4.1.exe)
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v1.4.2.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.4.2.exe)
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
 
-## Highlights (`v1.4.1`)
+## Highlights (`v1.4.2`)
 
 - **Single Portable `.exe` (`9.34 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3, and VS Code Sidebar Extension — zero Python/Node runtime required for end users.
 - **Lean 2-Layer System Prompt & Lazy Tool Discovery (`<tool_help group="..." />`):** Cuts Turn-1 system prompt overhead by ~65% while auto-injecting contextual tool groups (`git`, `pc_gui`, `web`, `mcp`, `bg_proc`, `lsp`, `sub_agent`, `fs`) and exposing full schemas on demand via `<tool_help />`.
@@ -30,7 +30,8 @@
   - **Git, Live IDE Diagnostics & Network:** `<git_status>`, `<git_diff>`, `<git_log>`, `<git_blame>`, `<get_diagnostics>`, `<lsp_definition>`, `<lsp_references>`, `<web_search>`, `<web_fetch>`, `<http_request>`.
   - **External MCP Client Hub:** `<mcp_list>`, `<mcp_call>`, `<mcp_read_resource>` supporting standard `mcpServers` JSON in `C:\OrbitAgents\config\mcp_servers.json` or `<workspace>\.orbitmcp.json`.
   - **Orchestration, Memory & Playbooks:** `<spawn_worker>`, `<pool_status>`, `<update_plan>`, `<ask_user>`, `<write_artifact>`, `<rollback_last>`, `<save_memory>`, `<read_playbooks>`, `<save_playbook>`, `<tool_help>`.
-- **Extensible Multi-Provider Foundation:** Gemini first-class today with typed `ProviderAdapter` & `PROVIDER_REGISTRY` hooks ready for Claude Pro, DeepSeek, and ChatGPT.
+- **Authoritative Real Quota Reader (`gemini.google.com/usage`) & Multi-Provider Profile Setup:** Reads real `Current usage` %, `Weekly limit` %, `Resets at` time, and `PRO`/`ULTRA` badge directly from `https://gemini.google.com/usage` (EN & VI, both open tabs and quiet auto-closing background probe) — eliminating false `0% [Free/Auto]` estimates. Clicking **Setup** opens 1 unified Chrome window with **Gemini + Claude + DeepSeek** tabs so you can freely sign in to all accounts at once.
+- **Extensible Multi-Provider Foundation:** Gemini first-class today with typed `ProviderAdapter` & `PROVIDER_REGISTRY` hooks ready for Claude Pro and DeepSeek.
 
 ![OrbitAgents in VS Code](docs/assets/vscode-chat.png)
 
@@ -38,7 +39,7 @@
 
 ## Quick Start (End Users)
 
-1. Download **[OrbitAgents_v1.4.1.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.4.1.exe)** on Windows 10/11 (x64) with Google Chrome installed.
+1. Download **[OrbitAgents_v1.4.2.exe](https://github.com/TheHilichurl/OrbitAgents/releases/latest/download/OrbitAgents_v1.4.2.exe)** on Windows 10/11 (x64) with Google Chrome installed.
 2. Double-click to run → pick your data folder (default `C:\OrbitAgents`). OrbitAgents automatically installs the MV3 extension, Chrome Native Messaging registry entry, VS Code extension, and Antigravity MCP config.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -59,14 +60,14 @@ Full illustrated guide: **https://thehilichurl.github.io/OrbitAgents/**
 git clone https://github.com/TheHilichurl/OrbitAgents.git
 cd OrbitAgents
 
-# 1. Run Rust unit tests (37 tests)
+# 1. Run Rust unit tests (38 tests)
 Push-Location daemon; cargo test --lib; Pop-Location
 
-# 2. Build & test Extension MV3 (50 tests) + compile single portable dist\OrbitAgents_v1.4.1.exe
+# 2. Build & test Extension MV3 (51 tests) + compile single portable dist\OrbitAgents_v1.4.2.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`50` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.4.1.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`51` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`PE Subsystem = 2`), embeds the icon & both extensions, and outputs `dist\OrbitAgents_v1.4.2.exe`.
 
 ---
 

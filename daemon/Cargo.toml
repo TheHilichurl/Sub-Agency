@@ -1,6 +1,6 @@
 [package]
 name = "blindbox-broker"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "Actor-based Local Broker & MCP Server for Pass-by-Reference Multi-Agent Orchestration"
 

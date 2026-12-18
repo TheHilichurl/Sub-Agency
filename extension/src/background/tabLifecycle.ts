@@ -220,6 +220,10 @@ export class TabLifecycleController {
       for (const t of allTabs) {
         if (typeof t.id !== "number" || t.id === keepTabId) continue;
         const u = (t.url || t.pendingUrl || "").toLowerCase();
+        // Never close user's /usage monitor tab or Claude/DeepSeek setup tabs!
+        if (u.includes("/usage") || u.includes("claude.ai") || u.includes("deepseek.com")) {
+          continue;
+        }
         const isDuplicate =
           u === "" ||
           u === "about:blank" ||
@@ -261,7 +265,12 @@ export class TabLifecycleController {
           const allTabs = await this.tabs.query({});
           const exact = allTabs.find((t) => {
             const u = t.url || t.pendingUrl || "";
-            return typeof t.id === "number" && origin && u.startsWith(origin);
+            return (
+              typeof t.id === "number" &&
+              origin &&
+              u.startsWith(origin) &&
+              !u.includes("/usage")
+            );
           });
           const reusable =
             exact ??

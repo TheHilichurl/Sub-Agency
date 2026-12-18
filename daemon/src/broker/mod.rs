@@ -5509,12 +5509,15 @@ impl Broker {
                 }
                 // v1.3.0 Zero-DOM Clean Network Guard: NEVER fire background quota probes onto a `Busy`
                 // slot while it is actively streaming a job (avoids HTTP/2 contention & Google throttling)!
-                if matches!(slot.state, SlotState::Idle | SlotState::Cooldown) {
-                    // Active idle slot: safe read-only probe
+                // v1.4.2: Probe ALL connected non-Busy slots (including Hibernated!) so Refresh Quota
+                // reads the REAL https://gemini.google.com/usage page across every open Chrome profile!
+                if matches!(
+                    slot.state,
+                    SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown
+                ) {
                     ids.push(slot.slot_id.clone());
                 } else if slot.state != SlotState::Busy {
                     if let Some(q) = slot.quota.as_mut() {
-                        // Hibernated/Offline: NEVER wake or spam Gemini Web; refresh local rolling estimate timestamp cleanly
                         q.updated_at = now;
                         changed = true;
                     }
@@ -5860,22 +5863,90 @@ fn merge_quota_report(
     default_limit: u32,
 ) -> QuotaInfo {
     let prev_used = existing.map(|e| e.used_in_window).unwrap_or(0);
+    // v1.4.2 Authoritative Ground Truth from https://gemini.google.com/usage:
+    // Always trust the real Google-reported remaining %, status, reset time, and Pro/Ultra badge,
+    // and re-sync local used_in_window from this true percentage (clearing any stale/false EXHAUSTED)!
+    if reported.source == "gemini_usage_page" {
+        let mut out = reported;
+        if out.plan_tier.is_none() {
+            out.plan_tier = existing.and_then(|e| e.plan_tier.clone());
+        }
+        if out.active_model.is_none() {
+            out.active_model = existing.and_then(|e| e.active_model.clone());
+        }
+        let real_limit = tier_aware_quota_limit(
+            out.plan_tier.as_deref(),
+            out.active_model.as_deref(),
+            default_limit,
+        );
+        let pct = out.remaining_percent.unwrap_or(100.0).clamp(0.0, 100.0);
+        let synced_used = (((100.0 - pct) / 100.0) * real_limit as f64)
+            .round()
+            .clamp(0.0, real_limit as f64) as u32;
+        out.limit_requests = Some(real_limit);
+        out.used_in_window = synced_used;
+        out.remaining_requests = Some(real_limit.saturating_sub(synced_used));
+        out.remaining_percent = Some(pct);
+        out.status = if pct <= 0.0 {
+            QuotaStatus::Exhausted
+        } else if pct <= 20.0 {
+            QuotaStatus::Low
+        } else {
+            QuotaStatus::Ok
+        };
+        return out;
+    }
+
     if reported.source == "dom_clean"
         || reported.source == "zero_dom_probe"
         || reported.source == "zero_dom_header"
     {
-        let resolved_tier = reported
+        // Never downgrade a known Gemini Pro / Ultra / Advanced account to Gemini Free on a noisy DOM probe
+        let prev_tier = existing.and_then(|e| e.plan_tier.as_deref());
+        let prev_is_paid = prev_tier
+            .map(|t| {
+                let l = t.to_ascii_lowercase();
+                l.contains("pro") || l.contains("ultra") || l.contains("advanced")
+            })
+            .unwrap_or(false);
+        let rep_is_free = reported
             .plan_tier
             .as_deref()
-            .or_else(|| existing.and_then(|e| e.plan_tier.as_deref()));
+            .map(|t| t.to_ascii_lowercase().contains("free"))
+            .unwrap_or(false);
+        let chosen_tier = if prev_is_paid && rep_is_free {
+            prev_tier.map(str::to_string)
+        } else {
+            reported
+                .plan_tier
+                .clone()
+                .or_else(|| prev_tier.map(str::to_string))
+        };
+
+        // Preserve recent authoritative gemini_usage_page reading (within 12h) while updating active_model/tier
+        if let Some(prev) = existing {
+            if prev.source == "gemini_usage_page"
+                && (Utc::now() - prev.updated_at).num_hours() < 12
+            {
+                let mut kept = prev.clone();
+                if chosen_tier.is_some() {
+                    kept.plan_tier = chosen_tier;
+                }
+                if reported.active_model.is_some() {
+                    kept.active_model = reported.active_model;
+                }
+                return kept;
+            }
+        }
+
         let resolved_model = reported
             .active_model
             .as_deref()
             .or_else(|| existing.and_then(|e| e.active_model.as_deref()));
-        let real_limit = tier_aware_quota_limit(resolved_tier, resolved_model, default_limit);
+        let real_limit = tier_aware_quota_limit(chosen_tier.as_deref(), resolved_model, default_limit);
         let mut est = compute_estimated_quota(prev_used, real_limit, existing);
-        if reported.plan_tier.is_some() {
-            est.plan_tier = reported.plan_tier;
+        if chosen_tier.is_some() {
+            est.plan_tier = chosen_tier;
         }
         if reported.active_model.is_some() {
             est.active_model = reported.active_model;
@@ -5887,6 +5958,7 @@ fn merge_quota_report(
         // Keep recent EXHAUSTED flag if alert triggered within last 30 minutes
         if let Some(prev) = existing {
             if prev.status == QuotaStatus::Exhausted
+                && prev.source != "usage_estimate"
                 && (Utc::now() - prev.updated_at).num_minutes() < 30
             {
                 est.status = QuotaStatus::Exhausted;
@@ -6250,5 +6322,68 @@ mod v106_guard_tests {
         assert!(looks_like_truncated_code_dump(&truncated));
         truncated.push_str("\n```\nXong!");
         assert!(!looks_like_truncated_code_dump(&truncated));
+    }
+
+    #[test]
+    fn test_v142_gemini_usage_page_overrides_false_free_exhausted() {
+        let poisoned = QuotaInfo {
+            status: QuotaStatus::Exhausted,
+            remaining_percent: Some(0.0),
+            remaining_requests: Some(0),
+            limit_requests: Some(30),
+            used_in_window: 57,
+            reset_at: None,
+            plan_tier: Some("Gemini Free".into()),
+            active_model: Some("Hydrogen High".into()),
+            source: "usage_estimate".into(),
+            raw_label: Some("Gemini Free • 57/30 used".into()),
+            learned_model_header: None,
+            learned_model_endpoint: None,
+            updated_at: Utc::now(),
+        };
+        let real_usage = QuotaInfo {
+            status: QuotaStatus::Ok,
+            remaining_percent: Some(95.0),
+            remaining_requests: None,
+            limit_requests: None,
+            used_in_window: 0,
+            reset_at: Some("7:38 PM".into()),
+            plan_tier: Some("Gemini Pro".into()),
+            active_model: None,
+            source: "gemini_usage_page".into(),
+            raw_label: Some("Pro • Current 5% used • Weekly 5% used".into()),
+            learned_model_header: None,
+            learned_model_endpoint: None,
+            updated_at: Utc::now(),
+        };
+        let merged = merge_quota_report(Some(&poisoned), real_usage, 100);
+        assert_eq!(merged.status, QuotaStatus::Ok);
+        assert_eq!(merged.remaining_percent, Some(95.0));
+        assert_eq!(merged.plan_tier.as_deref(), Some("Gemini Pro"));
+        assert_eq!(merged.limit_requests, Some(100));
+        assert_eq!(merged.used_in_window, 5);
+        assert_eq!(merged.remaining_requests, Some(95));
+        assert_eq!(merged.reset_at.as_deref(), Some("7:38 PM"));
+
+        // Subsequent noisy dom_clean probe claiming "Gemini Free" must NEVER downgrade Gemini Pro or wipe 95%
+        let noisy_dom = QuotaInfo {
+            status: QuotaStatus::Ok,
+            remaining_percent: None,
+            remaining_requests: None,
+            limit_requests: None,
+            used_in_window: 0,
+            reset_at: None,
+            plan_tier: Some("Gemini Free".into()),
+            active_model: Some("4 Hydrogen (High)".into()),
+            source: "dom_clean".into(),
+            raw_label: None,
+            learned_model_header: None,
+            learned_model_endpoint: None,
+            updated_at: Utc::now(),
+        };
+        let kept = merge_quota_report(Some(&merged), noisy_dom, 100);
+        assert_eq!(kept.plan_tier.as_deref(), Some("Gemini Pro"));
+        assert_eq!(kept.remaining_percent, Some(95.0));
+        assert_eq!(kept.source, "gemini_usage_page");
     }
 }

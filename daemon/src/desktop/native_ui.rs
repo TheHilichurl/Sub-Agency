@@ -672,11 +672,15 @@ impl BridgeUiService {
             "{base_clean}#subagents_profile={}",
             url_encode_component(profile_directory.trim())
         );
-        let urls = if ext_installed {
-            vec![bind_target]
-        } else {
-            vec!["chrome://extensions".to_string(), bind_target]
-        };
+        // v1.4.2 Multi-Provider Profile Setup: open Gemini + Claude + DeepSeek in ONE Chrome window
+        // (ChatGPT intentionally excluded) so the user can freely sign in & configure all accounts at once.
+        let mut urls: Vec<String> = Vec::with_capacity(4);
+        if !ext_installed {
+            urls.push("chrome://extensions".to_string());
+        }
+        urls.push(bind_target);
+        urls.push("https://claude.ai".to_string());
+        urls.push("https://chat.deepseek.com".to_string());
         let sys = self.config.get().system;
         BrowserLauncher::launch_setup_chrome(&sys, &user_data_dir, profile_directory, &urls)
             .map(|_| ())
@@ -1222,13 +1226,16 @@ impl RunningState {
                 self.toast = format!("Added {}", slot.slot_id);
                 if launch_setup {
                     ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
-                    self.setup_pending.insert(profile_dir.clone());
+                    // Keep Setup window open so the user can freely sign in to Gemini, Claude & DeepSeek tabs
                     if let Err(err) = self
                         .svc
                         .launch_setup_chrome_for_profile(&profile_dir, Some(&self.modal.target_url))
                     {
-                        self.setup_pending.remove(&profile_dir);
                         self.toast = format!("Saved profile but failed to open Chrome: {err}");
+                    } else {
+                        self.toast = format!(
+                            "Opened Setup window for {profile_dir} (Gemini + Claude + DeepSeek)"
+                        );
                     }
                 }
                 self.reload_now();
@@ -2437,11 +2444,12 @@ impl RunningState {
                                                         [112.0, 28.0],
                                                         egui::Button::new("Refresh Quota"),
                                                     )
+                                                    .on_hover_text("Scan real Gemini Usage Limits (gemini.google.com/usage) across connected profiles")
                                                     .clicked()
                                                 {
                                                     let n = self.svc.refresh_all_quotas();
                                                     self.toast = format!(
-                                                        "Read static Usage on {n} open Gemini tabs"
+                                                        "Scanning real Gemini Usage Limits on {n} connected profile(s)..."
                                                     );
                                                 }
                                                 let log_lbl = if self.show_activity_panel {
@@ -2758,13 +2766,15 @@ impl RunningState {
                                                                         let _ = self.svc.toggle_slot(&s.slot_id);
                                                                         self.reload_now();
                                                                     }
-                                                                    if ui.add_sized([58.0, 28.0], egui::Button::new("Setup")).clicked() {
+                                                                    if ui
+                                                                        .add_sized([58.0, 28.0], egui::Button::new("Setup"))
+                                                                        .on_hover_text("Open 1 Chrome window with Gemini, Claude & DeepSeek tabs to sign in freely")
+                                                                        .clicked()
+                                                                    {
                                                                         ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
-                                                                        self.setup_pending.insert(s.profile_directory.clone());
                                                                         match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
-                                                                            Ok(_) => self.toast = format!("Opening Chrome setup for {} (auto-closes on completion)", s.profile_directory),
+                                                                            Ok(_) => self.toast = format!("Opened Setup window for {} (Gemini + Claude + DeepSeek)", s.profile_directory),
                                                                             Err(e) => {
-                                                                                self.setup_pending.remove(&s.profile_directory);
                                                                                 self.toast = format!("Failed to open Chrome: {e}");
                                                                             }
                                                                         }

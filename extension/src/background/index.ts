@@ -1,4 +1,5 @@
 import { DaemonToExtMessage, EXTENSION_VERSION, QuotaInfo } from "../shared/protocol";
+import { parseUsagePageText } from "../content/quotaDetector";
 import { applyProfileProxy, NativeClient } from "./nativeClient";
 import { TabLifecycleController } from "./tabLifecycle";
 
@@ -67,7 +68,9 @@ async function findGeminiTabId(): Promise<{
   if (chrome.tabs?.query) {
     try {
       const geminiTabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
-      const found = geminiTabs.find((t) => typeof t.id === "number");
+      const found = geminiTabs.find(
+        (t) => typeof t.id === "number" && !(t.url ?? "").includes("/usage")
+      );
       if (found && typeof found.id === "number") {
         return {
           tabId: found.id,
@@ -78,7 +81,7 @@ async function findGeminiTabId(): Promise<{
       const allTabs = await chrome.tabs.query({});
       const gem = allTabs.find((t) => {
         const u = t.url ?? (t as { pendingUrl?: string }).pendingUrl ?? "";
-        return u.includes("gemini.google.com") && typeof t.id === "number";
+        return u.includes("gemini.google.com") && !u.includes("/usage") && typeof t.id === "number";
       });
       if (gem && typeof gem.id === "number") {
         const u = gem.url ?? (gem as { pendingUrl?: string }).pendingUrl ?? "";
@@ -256,7 +259,107 @@ async function tryBindProfileFromUrl(url?: string): Promise<void> {
   }
 }
 
+let usageProbeInFlight: Promise<QuotaInfo | null> | null = null;
+
+async function readUsageQuotaFromTabId(tabId: number): Promise<QuotaInfo | null> {
+  // Prefer direct executeScript text read so it works immediately even if content script isn't mounted on /usage
+  if (chrome.scripting?.executeScript) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => document.body?.innerText || document.body?.textContent || "",
+      });
+      const bodyText = typeof results?.[0]?.result === "string" ? results[0].result : "";
+      const parsed = parseUsagePageText(bodyText, null);
+      if (parsed) return parsed;
+    } catch {
+      // fall through to content-script message
+    }
+  }
+  try {
+    const res = (await chrome.tabs.sendMessage(tabId, {
+      type: "GET_QUOTA_METRICS",
+    })) as { quota?: QuotaInfo } | undefined;
+    if (res?.quota && res.quota.source === "gemini_usage_page") {
+      return res.quota;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function probeRealGeminiUsagePage(allowOpenTempTab: boolean): Promise<QuotaInfo | null> {
+  if (usageProbeInFlight) return usageProbeInFlight;
+  const run = async (): Promise<QuotaInfo | null> => {
+    if (!chrome.tabs?.query) return null;
+    // 1. Check if the user ALREADY has a https://gemini.google.com/usage tab open (read in-place, NEVER close it!)
+    try {
+      const usageTabs = await chrome.tabs.query({ url: "*://gemini.google.com/usage*" });
+      for (const ut of usageTabs) {
+        if (typeof ut.id !== "number") continue;
+        const parsed = await readUsageQuotaFromTabId(ut.id);
+        if (parsed) return parsed;
+      }
+    } catch {
+      // ignore query failure
+    }
+
+    // 2. On explicit Refresh Quota (and when NOT BUSY), briefly open a quiet background tab to /usage,
+    // read exact Google Current usage % + Weekly limit % + Resets at, then close the temp tab immediately!
+    if (!allowOpenTempTab || !chrome.tabs?.create || !chrome.tabs?.remove) {
+      return null;
+    }
+    let tempTabId: number | null = null;
+    try {
+      const created = await chrome.tabs.create({
+        url: "https://gemini.google.com/usage",
+        active: false,
+      });
+      tempTabId = typeof created.id === "number" ? created.id : null;
+      if (tempTabId === null) return null;
+
+      const deadline = Date.now() + 14_000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 700));
+        try {
+          const info = await chrome.tabs.get(tempTabId);
+          const u = info.url ?? "";
+          if (u.includes("accounts.google.com")) {
+            return null;
+          }
+          if (info.status === "complete") {
+            const parsed = await readUsageQuotaFromTabId(tempTabId);
+            if (parsed) return parsed;
+          }
+        } catch {
+          break;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (tempTabId !== null) {
+        try {
+          await chrome.tabs.remove(tempTabId);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+  usageProbeInFlight = run().finally(() => {
+    usageProbeInFlight = null;
+  });
+  return usageProbeInFlight;
+}
+
 async function queryTabQuota(tabId: number | null): Promise<QuotaInfo | null> {
+  // Always prefer an already-open https://gemini.google.com/usage tab for exact Google usage limits
+  const existingUsage = await probeRealGeminiUsagePage(false);
+  if (existingUsage) return existingUsage;
+
   let targetTabId = tabId;
   if (targetTabId !== null && chrome.tabs?.get) {
     try {
@@ -363,7 +466,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       await lifecycle.hibernateTab();
       break;
     case "PROBE_QUOTA": {
+      const isBusy = client?.getState() === "BUSY";
       const quota =
+        (await probeRealGeminiUsagePage(!isBusy)) ??
         (await queryTabQuota(lifecycle.getWorkerTabId())) ??
         (await lifecycle.probeQuotaZeroDom());
       if (quota) {
@@ -507,9 +612,20 @@ async function bootstrap(): Promise<void> {
       syncedTabModel.delete(tabId);
       autoSyncAttempts.delete(tabId);
     }
+    const fullUrl = tab.url ?? candidateUrl ?? "";
+    if (changeInfo.status === "complete" && fullUrl.includes("gemini.google.com/usage")) {
+      // Auto-sync real Google Usage Limits whenever a /usage tab finishes loading!
+      setTimeout(() => {
+        void readUsageQuotaFromTabId(tabId).then((q) => {
+          if (q) client?.sendQuotaUpdate(q);
+        });
+      }, 1_400);
+      return;
+    }
     if (
       changeInfo.status === "complete" &&
-      (tab.url ?? candidateUrl ?? "").includes("gemini.google.com") &&
+      fullUrl.includes("gemini.google.com") &&
+      !fullUrl.includes("/usage") &&
       activeSelectedModel &&
       !syncedTabModel.has(tabId) &&
       client?.getState() !== "BUSY"

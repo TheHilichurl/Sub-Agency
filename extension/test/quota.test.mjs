@@ -5,7 +5,73 @@ import {
   detectPlanTier,
   detectQuotaFromDocument,
   parseQuotaFromText,
+  parseUsagePageText,
 } from "../dist/lib/quotaDetector.mjs";
+
+test("v1.4.2 parseUsagePageText & detectQuotaFromDocument parse real gemini.google.com/usage (EN & VI) without Free/Ultra false-positives", () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html>
+    <html>
+      <body>
+        <aside>
+          <div>Hili</div>
+          <div>Pro</div>
+        </aside>
+        <main>
+          <h1>Usage limits <span>PRO</span></h1>
+          <p>Updated just now</p>
+          <section>
+            <div>Current usage</div>
+            <div>5% used</div>
+            <div>Resets at 7:38 PM</div>
+          </section>
+          <section>
+            <div>Weekly limit</div>
+            <div>5% used</div>
+            <div>Resets Dec 22 at 9:38 PM</div>
+          </section>
+          <section>
+            <div>Get 5x more usage with AI Ultra £79.99/month</div>
+            <button>Upgrade</button>
+          </section>
+        </main>
+      </body>
+    </html>`,
+    { url: "https://gemini.google.com/usage" }
+  );
+
+  assert.equal(detectPlanTier(dom.window.document), "Gemini Pro");
+  const q = detectQuotaFromDocument(dom.window.document);
+  assert.equal(q.source, "gemini_usage_page");
+  assert.equal(q.plan_tier, "Gemini Pro");
+  assert.equal(q.remaining_percent, 95);
+  assert.equal(q.status, "OK");
+  assert.equal(q.reset_at, "7:38 PM");
+  assert.ok(q.raw_label.includes("Current 5% used"), `raw_label=${q.raw_label}`);
+  assert.ok(q.raw_label.includes("Weekly 5% used"), `raw_label=${q.raw_label}`);
+
+  // 0% used + 3% weekly -> effective remaining = min(100, 97) = 97%
+  const qZero = parseUsagePageText(
+    "Usage limits PRO\nCurrent usage\n0% used\nResets at 10:35 PM\nWeekly limit\n3% used\nResets Dec 24 at 2:35 AM"
+  );
+  assert.ok(qZero);
+  assert.equal(qZero.plan_tier, "Gemini Pro");
+  assert.equal(qZero.remaining_percent, 97);
+  assert.equal(qZero.status, "OK");
+  assert.equal(qZero.reset_at, "10:35 PM");
+
+  // Vietnamese UI (live Google Gemini wording: "Hạn mức sử dụng" / "Hạn mức hằng tuần")
+  const qVi = parseUsagePageText(
+    "Hạn mức sử dụng PRO\nMức sử dụng hiện tại\nĐã sử dụng 1%\nĐặt lại lúc 19:39\nHạn mức hằng tuần\nĐặt lại vào 22 thg 12 lúc 21:39\nĐã sử dụng 4%"
+  );
+  assert.ok(qVi);
+  assert.equal(qVi.plan_tier, "Gemini Pro");
+  assert.equal(qVi.remaining_percent, 96);
+  assert.equal(qVi.reset_at, "19:39");
+  assert.equal(qVi.status, "OK");
+  assert.ok(qVi.raw_label.includes("Current 1% used"), `raw_label=${qVi.raw_label}`);
+  assert.ok(qVi.raw_label.includes("Weekly 4% used"), `raw_label=${qVi.raw_label}`);
+});
 
 test("parseQuotaFromText detects EN exhausted message and reset time", () => {
   const q = parseQuotaFromText(
