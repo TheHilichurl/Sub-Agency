@@ -543,13 +543,21 @@ class OrbitChatSession {
     this._disposed = false;
   }
 
-  _buildRecentConversationBlock(priorMessages, interruptedPrompt) {
+  _buildRecentConversationBlock(priorMessages, interruptedPrompt, modelHint, compactThresholds) {
     if (!Array.isArray(priorMessages) || priorMessages.length === 0) return "";
-    const recent = priorMessages.slice(-6);
+    const lowM = String(modelHint || "").toLowerCase();
+    const thresholds = compactThresholds || {};
+    let budgetTokens = Number(thresholds.gemini) || 512000;
+    if (lowM.includes("deepseek") || lowM.includes("r1") || lowM.includes("v3")) {
+      budgetTokens = Number(thresholds.deepseek) || 256000;
+    } else if (lowM.includes("claude") || lowM.includes("sonnet") || lowM.includes("opus") || lowM.includes("haiku")) {
+      budgetTokens = Number(thresholds.claude) || 128000;
+    }
+    const maxTotal = Math.max(16000, Math.min(96000, Math.floor(budgetTokens / 5)));
+    const recent = priorMessages.slice(-30);
     const lines = [];
     let totalChars = 0;
-    const maxTotal = 4600;
-    for (let i = 0; i < recent.length; i++) {
+    for (let i = recent.length - 1; i >= 0; i--) {
       const m = recent[i];
       const isLast = i === recent.length - 1;
       const isInterruptedTail =
@@ -559,7 +567,7 @@ class OrbitChatSession {
         String(m.text || "").trim() === String(interruptedPrompt).trim();
       const rawBody = m.kind === "user" ? String(m.text || "").trim() : String(m.markdown || "").trim();
       if (!rawBody) continue;
-      const perMsgCap = isLast ? 2200 : m.kind === "assistant" ? 1000 : 500;
+      const perMsgCap = isLast ? 4000 : m.kind === "assistant" ? 2800 : 1400;
       const clipped = rawBody.length > perMsgCap ? rawBody.slice(0, perMsgCap) + "…" : rawBody;
       const roleTag = isInterruptedTail
         ? "User (interrupted while AI was thinking — user sent the new message below to steer/reply)"
@@ -568,16 +576,16 @@ class OrbitChatSession {
           : "Assistant";
       const entry = `${roleTag}: ${clipped}`;
       if (totalChars + entry.length > maxTotal && lines.length > 0) {
-        // Always prioritize keeping the newest messages if budget tight
-        continue;
+        break;
       }
       lines.push(entry);
-      totalChars += entry.length;
+      totalChars += entry.length + 2;
     }
     if (lines.length === 0) return "";
+    lines.reverse();
     const hdr = interruptedPrompt
       ? "[RECENT CONVERSATION — CONTINUED SEAMLESSLY AFTER DIRECT INTERRUPT (DO NOT greet as a brand-new chat; respond directly in context of the ongoing discussion and interrupted message)]"
-      : "[RECENT CONVERSATION — CONTINUED FROM PRIOR TURNS]";
+      : `[STATELESS CONVERSATION HISTORY — ${lines.length} PRIOR MESSAGE(S) · KEEP FULL CONTINUITY]`;
     return `${hdr}\n${lines.join("\n\n")}\n\n`;
   }
 
@@ -1491,9 +1499,16 @@ class OrbitChatSession {
       const activeHeader =
         activeRel && !activeRel.startsWith("..") ? `[ACTIVE FILE]: ${activeRel}\n` : "";
 
-      const historyPrefix = shouldHydrateHistory
-        ? this._buildRecentConversationBlock(priorMessagesSnapshot, interruptedPromptSnapshot)
-        : "";
+      const statelessMode = caps.stateless_turn_mode !== false;
+      const historyPrefix =
+        (shouldHydrateHistory || (statelessMode && priorMessagesSnapshot.length > 0))
+          ? this._buildRecentConversationBlock(
+              priorMessagesSnapshot,
+              interruptedPromptSnapshot,
+              caps.selected_model || "",
+              caps.context_compact_thresholds || null
+            )
+          : "";
       const promptBody = historyPrefix ? `${historyPrefix}[USER PROMPT]\n${prompt}` : prompt;
 
       const shouldScanWorkspace = (() => {
@@ -2341,6 +2356,22 @@ class OrbitChatManager {
           zero_dom_mode:
             typeof payload.zero_dom_mode === "boolean"
               ? payload.zero_dom_mode
+              : undefined,
+          stateless_turn_mode:
+            typeof payload.stateless_turn_mode === "boolean"
+              ? payload.stateless_turn_mode
+              : undefined,
+          context_compact_gemini_tokens:
+            Number.isFinite(Number(payload.context_compact_gemini_tokens)) && Number(payload.context_compact_gemini_tokens) >= 16000
+              ? Math.floor(Number(payload.context_compact_gemini_tokens))
+              : undefined,
+          context_compact_deepseek_tokens:
+            Number.isFinite(Number(payload.context_compact_deepseek_tokens)) && Number(payload.context_compact_deepseek_tokens) >= 16000
+              ? Math.floor(Number(payload.context_compact_deepseek_tokens))
+              : undefined,
+          context_compact_claude_tokens:
+            Number.isFinite(Number(payload.context_compact_claude_tokens)) && Number(payload.context_compact_claude_tokens) >= 16000
+              ? Math.floor(Number(payload.context_compact_claude_tokens))
               : undefined,
           stop_bg_process: payload.stop_bg_process || undefined,
         },
@@ -4397,6 +4428,18 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <span>Command Safety Gate (Ask Destructive)</span>
           <button id="cfgSafeGateBtn" class="toggle-pill">OFF</button>
         </div>
+        <div class="cfg-row">
+          <span>True Stateless Turn Mode (API-like Context)</span>
+          <button id="cfgStatelessBtn" class="toggle-pill on">ON</button>
+        </div>
+        <div class="cfg-row" style="gap:6px;flex-wrap:wrap;">
+          <span>Auto-Compact Tokens (G / DS / C)</span>
+          <span style="display:inline-flex;gap:4px;align-items:center;">
+            <input id="cfgCompactGemini" type="number" min="16000" max="1000000" step="8000" value="512000" title="Gemini compaction threshold (tokens)" style="width:72px;font-size:11px;padding:2px 4px;border-radius:4px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);" />
+            <input id="cfgCompactDeepseek" type="number" min="16000" max="1000000" step="8000" value="256000" title="DeepSeek compaction threshold (tokens)" style="width:72px;font-size:11px;padding:2px 4px;border-radius:4px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);" />
+            <input id="cfgCompactClaude" type="number" min="16000" max="1000000" step="8000" value="128000" title="Claude compaction threshold (tokens)" style="width:72px;font-size:11px;padding:2px 4px;border-radius:4px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);" />
+          </span>
+        </div>
       </div>
 
       <div class="modal-sec">
@@ -5021,6 +5064,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const reviewChangesBar = document.getElementById("reviewChangesBar");
   const cfgQuotaResetBtn = document.getElementById("cfgQuotaResetBtn");
   const cfgZeroDomBtn = document.getElementById("cfgZeroDomBtn");
+  const cfgStatelessBtn = document.getElementById("cfgStatelessBtn");
+  const cfgCompactGemini = document.getElementById("cfgCompactGemini");
+  const cfgCompactDeepseek = document.getElementById("cfgCompactDeepseek");
+  const cfgCompactClaude = document.getElementById("cfgCompactClaude");
   const cfgSmartEffortBtn = document.getElementById("cfgSmartEffortBtn");
   const cfgAutoVerifyBtn = document.getElementById("cfgAutoVerifyBtn");
   const cfgSafeGateBtn = document.getElementById("cfgSafeGateBtn");
@@ -5044,6 +5091,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let draftAutoVerify = true;
   let zeroDomEnabled = true;
   let draftZeroDom = true;
+  let statelessTurnEnabled = true;
+  let draftStatelessTurn = true;
+  let compactThresholds = { gemini: 512000, deepseek: 256000, claude: 128000 };
   let smartEffortEnabled = false;
   let draftSmartEffort = false;
   let safeCmdGateEnabled = false;
@@ -5588,6 +5638,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     draftQuotaReset = quotaAutoResetEnabled;
     draftAutoVerify = autoVerifyEnabled;
     draftZeroDom = zeroDomEnabled;
+    draftStatelessTurn = statelessTurnEnabled;
+    if (cfgCompactGemini) cfgCompactGemini.value = String(compactThresholds.gemini || 512000);
+    if (cfgCompactDeepseek) cfgCompactDeepseek.value = String(compactThresholds.deepseek || 256000);
+    if (cfgCompactClaude) cfgCompactClaude.value = String(compactThresholds.claude || 128000);
     draftSmartEffort = smartEffortEnabled;
     draftSafeCmdGate = safeCmdGateEnabled;
     cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
@@ -5605,6 +5659,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgZeroDomBtn) {
       cfgZeroDomBtn.textContent = draftZeroDom ? "ON" : "OFF";
       cfgZeroDomBtn.classList.toggle("on", draftZeroDom);
+    }
+    if (cfgStatelessBtn) {
+      cfgStatelessBtn.textContent = draftStatelessTurn ? "ON" : "OFF";
+      cfgStatelessBtn.classList.toggle("on", draftStatelessTurn);
     }
     if (cfgSmartEffortBtn) {
       cfgSmartEffortBtn.textContent = draftSmartEffort ? "ON" : "OFF";
@@ -5647,6 +5705,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       draftAutoVerify = !draftAutoVerify;
       cfgAutoVerifyBtn.textContent = draftAutoVerify ? "ON" : "OFF";
       cfgAutoVerifyBtn.classList.toggle("on", draftAutoVerify);
+    };
+  }
+  if (cfgStatelessBtn) {
+    cfgStatelessBtn.onclick = () => {
+      draftStatelessTurn = !draftStatelessTurn;
+      cfgStatelessBtn.textContent = draftStatelessTurn ? "ON" : "OFF";
+      cfgStatelessBtn.classList.toggle("on", draftStatelessTurn);
     };
   }
   if (cfgZeroDomBtn) {
@@ -5810,6 +5875,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       auto_verify_edits: autoVerifyEnabled,
       zero_dom_mode: zeroDomEnabled,
       safe_cmd_gate: safeCmdGateEnabled,
+      stateless_turn_mode: draftStatelessTurn,
+      context_compact_gemini_tokens: cfgCompactGemini ? Number(cfgCompactGemini.value) : 512000,
+      context_compact_deepseek_tokens: cfgCompactDeepseek ? Number(cfgCompactDeepseek.value) : 256000,
+      context_compact_claude_tokens: cfgCompactClaude ? Number(cfgCompactClaude.value) : 128000,
     });
     orchModal.classList.remove("show");
   };
@@ -7535,6 +7604,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             }
             if (typeof msg.caps.zero_dom_mode === "boolean") {
               zeroDomEnabled = msg.caps.zero_dom_mode;
+            }
+            if (typeof msg.caps.stateless_turn_mode === "boolean") {
+              statelessTurnEnabled = msg.caps.stateless_turn_mode;
+            }
+            if (msg.caps.context_compact_thresholds) {
+              compactThresholds = {
+                gemini: Number(msg.caps.context_compact_thresholds.gemini) || 512000,
+                deepseek: Number(msg.caps.context_compact_thresholds.deepseek) || 256000,
+                claude: Number(msg.caps.context_compact_thresholds.claude) || 128000,
+              };
             }
             if (typeof msg.caps.safe_cmd_gate === "boolean") {
               safeCmdGateEnabled = msg.caps.safe_cmd_gate;

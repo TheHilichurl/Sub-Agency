@@ -9170,6 +9170,276 @@ pub fn tool_health(workspace_root: &Path) -> serde_json::Value {
     })
 }
 
+/// Runs a build/test/script command with optional warmup + N timed runs,
+/// returning `min_ms`, `median_ms`, `p95_ms`, `max_ms`, and failure status.
+pub fn bench_cmd(
+    workspace_root: &Path,
+    cmd_str: &str,
+    runs: usize,
+    warmup: usize,
+    timeout_sec: u64,
+) -> serde_json::Value {
+    let clean_cmd = cmd_str.trim();
+    if clean_cmd.is_empty() {
+        return serde_json::json!({ "ok": false, "error": "cmd must not be empty" });
+    }
+    let n_runs = runs.clamp(1, 20);
+    let n_warmup = warmup.min(5);
+    let _timeout = timeout_sec.clamp(5, 300);
+
+    let run_once = || -> (bool, i32, u64, String) {
+        let start = std::time::Instant::now();
+        #[cfg(windows)]
+        let mut c = {
+            use std::os::windows::process::CommandExt;
+            let mut x = std::process::Command::new("powershell");
+            x.args(["-NoProfile", "-Command", clean_cmd])
+                .creation_flags(0x0800_0000);
+            x
+        };
+        #[cfg(not(windows))]
+        let mut c = {
+            let mut x = std::process::Command::new("sh");
+            x.args(["-c", clean_cmd]);
+            x
+        };
+        c.current_dir(workspace_root);
+        match c.output() {
+            Ok(out) => {
+                let ms = start.elapsed().as_millis() as u64;
+                let code = out.status.code().unwrap_or(-1);
+                let tail = if out.status.success() {
+                    String::new()
+                } else {
+                    smart_truncate_output(&String::from_utf8_lossy(&out.stderr), 1000)
+                };
+                (out.status.success(), code, ms, tail)
+            }
+            Err(e) => (false, -1, start.elapsed().as_millis() as u64, e.to_string()),
+        }
+    };
+
+    for _ in 0..n_warmup {
+        let _ = run_once();
+    }
+    let mut times = Vec::with_capacity(n_runs);
+    let mut last_code = 0i32;
+    let mut last_err = String::new();
+    let mut ok_count = 0usize;
+    for _ in 0..n_runs {
+        let (ok, code, ms, err) = run_once();
+        times.push(ms);
+        last_code = code;
+        if ok {
+            ok_count += 1;
+        } else {
+            last_err = err;
+        }
+    }
+    let mut sorted = times.clone();
+    sorted.sort_unstable();
+    let min_ms = sorted.first().copied().unwrap_or(0);
+    let max_ms = sorted.last().copied().unwrap_or(0);
+    let median_ms = sorted.get(sorted.len() / 2).copied().unwrap_or(0);
+    let p95_idx = ((sorted.len().saturating_sub(1) as f64) * 0.95).round() as usize;
+    let p95_ms = sorted.get(p95_idx).copied().unwrap_or(max_ms);
+
+    serde_json::json!({
+        "ok": ok_count == n_runs,
+        "cmd": clean_cmd,
+        "warmup": n_warmup,
+        "runs": n_runs,
+        "passed": ok_count,
+        "last_exit_code": last_code,
+        "min_ms": min_ms,
+        "median_ms": median_ms,
+        "p95_ms": p95_ms,
+        "max_ms": max_ms,
+        "samples_ms": times,
+        "last_error": if last_err.is_empty() { serde_json::Value::Null } else { serde_json::json!(last_err) },
+    })
+}
+
+/// Inspects Cargo (`Cargo.lock`/`Cargo.toml`) and npm (`package.json`/`package-lock.json`)
+/// dependencies locally with duplicate version detection.
+pub fn dep_inspect(
+    workspace_root: &Path,
+    ecosystem: &str,
+    package_filter: &str,
+    duplicates_only: bool,
+) -> serde_json::Value {
+    let eco = ecosystem.trim().to_ascii_lowercase();
+    let wants_cargo = eco.is_empty() || eco == "all" || eco == "cargo";
+    let wants_npm = eco.is_empty() || eco == "all" || eco == "npm";
+    let flt = package_filter.trim().to_ascii_lowercase();
+    let mut report = serde_json::Map::new();
+
+    if wants_cargo {
+        let mut versions_by_pkg: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for rel in ["Cargo.lock", "daemon/Cargo.lock"] {
+            let p = workspace_root.join(rel);
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let mut cur_name: Option<String> = None;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t == "[[package]]" {
+                    cur_name = None;
+                } else if let Some(rest) = t.strip_prefix("name = ") {
+                    cur_name = Some(rest.trim_matches('"').to_string());
+                } else if let Some(rest) = t.strip_prefix("version = ") {
+                    if let Some(ref name) = cur_name {
+                        let ver = rest.trim_matches('"').to_string();
+                        let e = versions_by_pkg.entry(name.clone()).or_default();
+                        if !e.contains(&ver) {
+                            e.push(ver);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let total = versions_by_pkg.len();
+        let mut dupes = serde_json::Map::new();
+        let mut matched = serde_json::Map::new();
+        for (name, vers) in versions_by_pkg {
+            if vers.len() > 1 {
+                dupes.insert(name.clone(), serde_json::json!(vers));
+            }
+            if (!flt.is_empty() && name.to_ascii_lowercase().contains(&flt))
+                || (duplicates_only && vers.len() > 1)
+            {
+                matched.insert(name, serde_json::json!(vers));
+            }
+        }
+        report.insert(
+            "cargo".into(),
+            serde_json::json!({
+                "total_packages": total,
+                "duplicate_count": dupes.len(),
+                "duplicates": dupes.into_iter().take(25).collect::<serde_json::Map<_, _>>(),
+                "filtered": matched.into_iter().take(30).collect::<serde_json::Map<_, _>>(),
+            }),
+        );
+    }
+
+    if wants_npm {
+        let mut npm_pkgs = serde_json::Map::new();
+        for rel in ["package.json", "extension/package.json", "vscode-extension/package.json"] {
+            let p = workspace_root.join(rel);
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let mut deps = serde_json::Map::new();
+            for sec in ["dependencies", "devDependencies"] {
+                if let Some(obj) = v.get(sec).and_then(|x| x.as_object()) {
+                    for (k, val) in obj {
+                        if !flt.is_empty() && !k.to_ascii_lowercase().contains(&flt) {
+                            continue;
+                        }
+                        if !duplicates_only {
+                            deps.insert(k.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+            npm_pkgs.insert(rel.to_string(), serde_json::Value::Object(deps));
+        }
+        report.insert("npm".into(), serde_json::Value::Object(npm_pkgs));
+    }
+
+    serde_json::Value::Object(report)
+}
+
+/// Runs `cargo audit` / `npm audit --json` when installed, returning compact findings.
+pub fn dep_audit(workspace_root: &Path, ecosystem: &str, severity: &str) -> serde_json::Value {
+    let eco = ecosystem.trim().to_ascii_lowercase();
+    let wants_cargo = eco.is_empty() || eco == "all" || eco == "cargo";
+    let wants_npm = eco.is_empty() || eco == "all" || eco == "npm";
+    let mut out = serde_json::Map::new();
+
+    if wants_cargo {
+        if check_cmd_available("cargo-audit") {
+            let target = if workspace_root.join("daemon/Cargo.toml").exists() {
+                workspace_root.join("daemon")
+            } else {
+                workspace_root.to_path_buf()
+            };
+            let mut cmd = std::process::Command::new("cargo");
+            cmd.args(["audit", "--json"]).current_dir(target);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.output() {
+                Ok(res) => {
+                    let s = String::from_utf8_lossy(&res.stdout);
+                    out.insert(
+                        "cargo".into(),
+                        serde_json::json!({
+                            "ok": res.status.success(),
+                            "summary": smart_truncate_output(&s, 2000),
+                        }),
+                    );
+                }
+                Err(e) => {
+                    out.insert("cargo".into(), serde_json::json!({ "ok": false, "error": e.to_string() }));
+                }
+            }
+        } else {
+            out.insert(
+                "cargo".into(),
+                serde_json::json!({ "available": false, "note": "cargo-audit not installed" }),
+            );
+        }
+    }
+
+    if wants_npm {
+        let mut npm_res = serde_json::Map::new();
+        for rel in [".", "extension", "vscode-extension"] {
+            let dir = workspace_root.join(rel);
+            if !dir.join("package-lock.json").exists() {
+                continue;
+            }
+            let mut cmd = std::process::Command::new("npm");
+            cmd.args(["audit", "--json", &format!("--audit-level={}", if severity.is_empty() { "high" } else { severity })])
+                .current_dir(&dir);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.output() {
+                Ok(res) => {
+                    let raw = String::from_utf8_lossy(&res.stdout);
+                    let meta = serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.get("metadata").and_then(|m| m.get("vulnerabilities")).cloned());
+                    npm_res.insert(
+                        rel.to_string(),
+                        serde_json::json!({
+                            "ok": res.status.success(),
+                            "vulnerabilities": meta,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    npm_res.insert(rel.to_string(), serde_json::json!({ "ok": false, "error": e.to_string() }));
+                }
+            }
+        }
+        out.insert("npm".into(), serde_json::Value::Object(npm_res));
+    }
+
+    serde_json::Value::Object(out)
+}
+
 pub fn scan_workspace(
     workspace_root: &Path,
     max_depth: usize,

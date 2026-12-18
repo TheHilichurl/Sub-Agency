@@ -825,7 +825,7 @@ async fn mcp_shim_standby_when_app_closed_and_auto_connects_when_app_opens() {
     assert!(tool_names.contains(&"scan_workspace"));
     assert!(tool_names.contains(&"apply_blindbox"));
     assert!(tool_names.contains(&"rollback_blindbox"));
-    assert_eq!(tool_names.len(), 16);
+    assert_eq!(tool_names.len(), 24);
 
     let caps_off = mcp_call_line(
         &mut s_in,

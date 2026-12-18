@@ -3126,6 +3126,49 @@ impl RunningState {
                                                                         ui.add_sized([bar_w, 16.0], pb_wk)
                                                                             .on_hover_text("Click 'Refresh Quota' to scan Weekly Limit from gemini.google.com/usage");
                                                                     }
+                                                                    // v3.1.0 Multi-AI capability pills per profile
+                                                                    let mut pills: Vec<(&str, String, egui::Color32)> = Vec::new();
+                                                                    let gem_pct = q.remaining_percent.map(|p| format!("{:.0}%", p.clamp(0.0, 100.0))).unwrap_or_else(|| "Ready".to_string());
+                                                                    pills.push(("Gemini", gem_pct, ACCENT_LAVENDER));
+                                                                    if let Some(ref models) = q.available_models {
+                                                                        if models.iter().any(|m| m.provider.eq_ignore_ascii_case("claude")) {
+                                                                            let c_lbl = s.provider_accounts.get("claude")
+                                                                                .and_then(|pa| pa.meter.session_remaining_percent)
+                                                                                .map(|p| format!("{:.0}%", p.clamp(0.0, 100.0)))
+                                                                                .unwrap_or_else(|| "Ready".to_string());
+                                                                            pills.push(("Claude", c_lbl, egui::Color32::from_rgb(245, 158, 11)));
+                                                                        }
+                                                                        if models.iter().any(|m| m.provider.eq_ignore_ascii_case("deepseek")) {
+                                                                            let d_lbl = s.provider_accounts.get("deepseek")
+                                                                                .map(|pa| {
+                                                                                    if pa.meter.requests_last_1h > 0 {
+                                                                                        format!("{} req/h", pa.meter.requests_last_1h)
+                                                                                    } else {
+                                                                                        "Ready".to_string()
+                                                                                    }
+                                                                                })
+                                                                                .unwrap_or_else(|| "Ready".to_string());
+                                                                            pills.push(("DeepSeek", d_lbl, egui::Color32::from_rgb(56, 189, 248)));
+                                                                        }
+                                                                    }
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                                                                        for (pname, pval, pcol) in pills {
+                                                                            let chip = egui::Frame::new()
+                                                                                .fill(pcol.gamma_multiply(0.16))
+                                                                                .stroke(egui::Stroke::new(1.0_f32, pcol.gamma_multiply(0.55)))
+                                                                                .corner_radius(egui::CornerRadius::same(4))
+                                                                                .inner_margin(egui::Margin::symmetric(5, 1));
+                                                                            chip.show(ui, |ui| {
+                                                                                ui.label(
+                                                                                    egui::RichText::new(format!("{pname} {pval}"))
+                                                                                        .size(9.5)
+                                                                                        .strong()
+                                                                                        .color(pcol),
+                                                                                );
+                                                                            });
+                                                                        }
+                                                                    });
                                                                 } else {
                                                                     let pb_cur = egui::ProgressBar::new(1.0)
                                                                         .text(
@@ -3805,7 +3848,7 @@ impl RunningState {
                             .unwrap_or(false);
                         egui::Frame::new()
                             .fill(CARD_ONYX)
-                            .stroke(egui::Stroke::new(1.0, BORDER_AMETHYST))
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {

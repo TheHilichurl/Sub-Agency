@@ -1,8 +1,9 @@
 pub mod lifecycle;
 pub mod models;
+pub mod telemetry;
 
 use crate::blindbox::{BlindboxError, BlindboxPackager};
-use crate::broker::lifecycle::{new_slot_runtime, select_fair_slot};
+use crate::broker::lifecycle::{new_slot_runtime, select_fair_slot_for_provider, slot_supports_provider};
 use crate::broker::models::{
     ApplyMode, AwaitMode, AwaitResponse, CapabilitiesReport, DiscoveredModel, DispatchResponse,
     DispatchTaskInput, DispatchTaskSpec, DispatchedJobInfo, Envelope, JobStatus, ProviderSummary,
@@ -273,7 +274,7 @@ const SOFT_CONTEXT_TOKEN_BUDGET: usize = 512_000;
 const AUTO_COMPACT_PERCENT: f32 = 88.0;
 const AUTO_COMPACT_MAX_TURNS: u32 = 24;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionContextState {
     turns: u32,
     est_chars: usize,
@@ -284,10 +285,84 @@ struct SessionContextState {
     /// v1.4.1 Sticky Session Target Files: remembers the last 2 active workspace files in this chat
     /// so casual follow-ups ("ủa thế nó có...", "sửa lại 24 fps") instantly inherit the file skeleton on Turn 0!
     recent_files: Vec<String>,
+    #[serde(default)]
+    last_slot_id: Option<String>,
+    #[serde(default)]
+    last_provider: Option<String>,
+    /// v3.1.0 Durable rolling turn ring (up to 36 `(role, clipped_text)` turns) so every turn behaves
+    /// like a stateless API call across profile rotations, provider switches, and app restarts!
+    #[serde(default)]
+    rolling_history: Vec<(String, String)>,
+    #[serde(skip)]
     seen_tool_reads: HashMap<String, (u32, String)>,
 }
 
+const MAX_ROLLING_HISTORY_TURNS: usize = 36;
+
 impl SessionContextState {
+    fn push_turn(&mut self, role: &str, text: &str, max_chars_per_turn: usize) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clipped: String = if trimmed.chars().count() > max_chars_per_turn {
+            let mut s: String = trimmed.chars().take(max_chars_per_turn).collect();
+            s.push('…');
+            s
+        } else {
+            trimmed.to_string()
+        };
+        if let Some((last_r, last_t)) = self.rolling_history.last() {
+            if last_r == role && last_t == &clipped {
+                return;
+            }
+        }
+        self.rolling_history.push((role.to_string(), clipped));
+        if self.rolling_history.len() > MAX_ROLLING_HISTORY_TURNS {
+            let drain = self.rolling_history.len() - MAX_ROLLING_HISTORY_TURNS;
+            self.rolling_history.drain(0..drain);
+        }
+    }
+
+    fn build_stateless_context_block(&self, budget_tokens: usize, include_history: bool) -> String {
+        let mut sections: Vec<String> = Vec::new();
+        if let Some(summary) = self.pending_handoff.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sections.push(format!("[COMPACTED SESSION CONTEXT]\n{summary}"));
+        }
+        if include_history && !self.rolling_history.is_empty() {
+            // Scale char budget safely to the target provider's compaction threshold
+            // (Gemini 512k -> 96k chars, DeepSeek 256k -> 48k chars, Claude 128k -> 24k chars).
+            let max_history_chars = (budget_tokens / 5).clamp(16_000, 96_000);
+            let mut picked: Vec<String> = Vec::new();
+            let mut used = 0usize;
+            for (role, text) in self.rolling_history.iter().rev() {
+                let tag = if role.eq_ignore_ascii_case("user") {
+                    "User"
+                } else {
+                    "Assistant"
+                };
+                let entry = format!("{tag}: {text}");
+                if used + entry.len() > max_history_chars && !picked.is_empty() {
+                    break;
+                }
+                used = used.saturating_add(entry.len() + 2);
+                picked.push(entry);
+            }
+            picked.reverse();
+            if !picked.is_empty() {
+                sections.push(format!(
+                    "[PERSISTENT CONVERSATION HISTORY — {} PRIOR TURN(S), STATELESS API CONTINUITY]\n{}",
+                    picked.len(),
+                    picked.join("\n\n")
+                ));
+            }
+        }
+        if sections.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n\n", sections.join("\n\n"))
+        }
+    }
     fn to_stats(&self, session_key: &str) -> SessionContextStats {
         self.to_stats_with_budget(session_key, SOFT_CONTEXT_TOKEN_BUDGET)
     }
@@ -342,6 +417,14 @@ struct BrokerState {
     session_contexts: HashMap<String, SessionContextState>,
     /// v1.1.2 Cross-profile shared Zero-DOM model headers (`neon_high` -> (x-goog-ext header, endpoint))
     learned_model_headers: HashMap<String, (String, Option<String>)>,
+    /// v3.1.0 Rolling 100-job monotonic latency traces + p50/p95 stats
+    perf_tracker: telemetry::PerfTracker,
+    /// v3.1.0 Persistent per-(slot, provider) request/token usage ledger
+    usage_ledger: telemetry::UsageLedger,
+    /// v3.1.0 Zero-CDP extension telemetry ring buffers per slot
+    ext_telemetry: BTreeMap<String, telemetry::ExtSlotTelemetry>,
+    /// v3.1.0 Cached last verify/build/test result
+    last_verify: Option<telemetry::LastVerifyRecord>,
     next_seq: u64,
 }
 
@@ -401,6 +484,10 @@ impl Broker {
                 pinned_sessions: HashMap::new(),
                 session_contexts: HashMap::new(),
                 learned_model_headers: HashMap::new(),
+                perf_tracker: telemetry::PerfTracker::default(),
+                usage_ledger: telemetry::UsageLedger::default(),
+                ext_telemetry: BTreeMap::new(),
+                last_verify: None,
                 next_seq: 1,
             })),
             events_tx,
@@ -413,7 +500,7 @@ impl Broker {
 
     pub async fn attach_quota_store(&self, path: PathBuf) {
         *self.quota_store_path.lock().expect("quota_store_path lock poisoned") = Some(path.clone());
-        // Load persisted cross-profile Zero-DOM model headers alongside quota store
+        // Load persisted cross-profile Zero-DOM model headers & usage ledger alongside quota store
         if let Some(parent) = path.parent() {
             let hdr_path = parent.join("learned_model_headers.json");
             if let Ok(raw_h) = std::fs::read_to_string(&hdr_path) {
@@ -423,6 +510,12 @@ impl Broker {
                     let mut guard = self.state.lock().await;
                     guard.learned_model_headers.extend(map);
                 }
+            }
+            let ledger_path = parent.join("usage_ledger.json");
+            let loaded_ledger = telemetry::UsageLedger::load(&ledger_path);
+            if !loaded_ledger.entries.is_empty() {
+                let mut guard = self.state.lock().await;
+                guard.usage_ledger = loaded_ledger;
             }
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -491,6 +584,179 @@ impl Broker {
                 let _ = std::fs::rename(tmp, path);
             }
         }
+    }
+
+    fn data_dir_from_quota_store(&self) -> Option<PathBuf> {
+        self.quota_store_path
+            .lock()
+            .expect("quota_store_path lock poisoned")
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+    }
+
+    fn sessions_store_dir(&self, fallback_ws: Option<&std::path::Path>) -> Option<PathBuf> {
+        if let Some(dir) = self.data_dir_from_quota_store() {
+            return Some(dir.join("sessions"));
+        }
+        fallback_ws.map(|ws| ws.join("agent-workspace").join("sessions"))
+    }
+
+    fn load_session_context_from_disk(
+        &self,
+        session_key: &str,
+        fallback_ws: Option<&std::path::Path>,
+    ) -> Option<SessionContextState> {
+        let dir = self.sessions_store_dir(fallback_ws)?;
+        let safe = telemetry::sanitize_session_key(session_key);
+        let path = dir.join(format!("{safe}.context.json"));
+        let raw = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str::<SessionContextState>(&raw).ok()
+    }
+
+    fn persist_session_context_to_disk(
+        &self,
+        session_key: &str,
+        ctx: &SessionContextState,
+        fallback_ws: Option<&std::path::Path>,
+    ) {
+        let Some(dir) = self.sessions_store_dir(fallback_ws) else {
+            return;
+        };
+        let safe = telemetry::sanitize_session_key(session_key);
+        let path = dir.join(format!("{safe}.context.json"));
+        telemetry::save_json_atomic(&path, ctx);
+    }
+
+    fn delete_session_context_from_disk(&self, session_key: &str) {
+        if let Some(dir) = self.sessions_store_dir(None) {
+            let safe = telemetry::sanitize_session_key(session_key);
+            let _ = std::fs::remove_file(dir.join(format!("{safe}.context.json")));
+        }
+    }
+
+    fn persist_usage_ledger(&self, ledger: &telemetry::UsageLedger) {
+        if let Some(dir) = self.data_dir_from_quota_store() {
+            ledger.save(&dir.join("usage_ledger.json"));
+        }
+    }
+
+    pub async fn perf_trace_summary(&self, job_id: Option<&str>, last_n: usize) -> serde_json::Value {
+        let guard = self.state.lock().await;
+        guard.perf_tracker.summary(job_id, last_n)
+    }
+
+    pub async fn ext_state_summary(&self, slot_id: Option<&str>) -> serde_json::Value {
+        let guard = self.state.lock().await;
+        let items: Vec<serde_json::Value> = guard
+            .slots
+            .values()
+            .filter(|s| slot_id.map(|id| id.is_empty() || s.slot_id == id).unwrap_or(true))
+            .map(|s| {
+                let tel = guard.ext_telemetry.get(&s.slot_id);
+                serde_json::json!({
+                    "slot_id": s.slot_id,
+                    "profile_directory": s.profile_directory,
+                    "state": s.state,
+                    "active_job_id": s.active_job_id,
+                    "tab_id": s.tab_id,
+                    "heap_mb": s.heap_mb,
+                    "current_domain": tel.and_then(|t| t.current_domain.clone()),
+                    "last_ping_ms": tel.and_then(|t| t.last_ping_ms),
+                    "console_buffered": tel.map(|t| t.console.len()).unwrap_or(0),
+                    "last_heartbeat": s.last_heartbeat,
+                    "quarantine_reason": s.quarantine_reason,
+                })
+            })
+            .collect();
+        serde_json::json!({ "count": items.len(), "slots": items })
+    }
+
+    pub async fn ext_console_summary(
+        &self,
+        slot_id: Option<&str>,
+        level: &str,
+        tail: usize,
+    ) -> serde_json::Value {
+        let guard = self.state.lock().await;
+        let lv = level.trim().to_ascii_lowercase();
+        let cap = tail.clamp(1, telemetry::MAX_EXT_CONSOLE_PER_SLOT);
+        let mut out = serde_json::Map::new();
+        for (sid, tel) in &guard.ext_telemetry {
+            if let Some(filter) = slot_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if sid != filter {
+                    continue;
+                }
+            }
+            let entries: Vec<&telemetry::ExtConsoleEntry> = tel
+                .console
+                .iter()
+                .rev()
+                .filter(|e| lv == "all" || lv.is_empty() || e.level == lv)
+                .take(cap)
+                .collect();
+            let ordered: Vec<serde_json::Value> = entries
+                .into_iter()
+                .rev()
+                .map(|e| serde_json::json!(e))
+                .collect();
+            out.insert(sid.clone(), serde_json::Value::Array(ordered));
+        }
+        serde_json::json!({ "level": if lv.is_empty() { "all" } else { &lv }, "logs": out })
+    }
+
+    pub async fn ext_dom_probe_summary(
+        &self,
+        slot_id: Option<&str>,
+        selector_key: Option<&str>,
+    ) -> serde_json::Value {
+        let guard = self.state.lock().await;
+        let mut probes = serde_json::Map::new();
+        for (sid, tel) in &guard.ext_telemetry {
+            if let Some(filter) = slot_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if sid != filter {
+                    continue;
+                }
+            }
+            let mut val = tel.last_dom_probe.clone().unwrap_or_else(|| serde_json::json!({"ok": false, "note": "no DOM probe cached yet"}));
+            if let Some(key) = selector_key.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(obj) = val.as_object() {
+                    if let Some(found) = obj.get("checked_anchors").and_then(|c| c.get(key)) {
+                        val = serde_json::json!({ "selector_key": key, "matched": found });
+                    }
+                }
+            }
+            probes.insert(sid.clone(), val);
+        }
+        serde_json::json!({ "probes": probes })
+    }
+
+    pub async fn record_ext_console(&self, slot_id: &str, level: &str, source: &str, message: &str) {
+        let mut guard = self.state.lock().await;
+        guard
+            .ext_telemetry
+            .entry(slot_id.to_string())
+            .or_default()
+            .push_console(level, source, message);
+    }
+
+    pub async fn record_ext_dom_probe(&self, slot_id: &str, probe: serde_json::Value) {
+        let mut guard = self.state.lock().await;
+        let tel = guard
+            .ext_telemetry
+            .entry(slot_id.to_string())
+            .or_default();
+        tel.last_dom_probe = Some(probe);
+        tel.updated_at = Some(Utc::now());
+    }
+
+    pub async fn record_last_verify(&self, record: telemetry::LastVerifyRecord) {
+        let mut guard = self.state.lock().await;
+        guard.last_verify = Some(record);
+    }
+
+    pub async fn get_last_verify(&self) -> serde_json::Value {
+        let guard = self.state.lock().await;
+        serde_json::json!({ "last_verify": guard.last_verify })
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<BrokerEvent> {
@@ -797,6 +1063,9 @@ impl Broker {
             } else {
                 crate::broker::models::ProviderAuthStatus::Unknown
             };
+            let now_ledger = Utc::now();
+            let (base_1h, base_today, base_in, base_out) =
+                guard.usage_ledger.stats_for(&s.slot_id, &base_prov, now_ledger);
             per_prov.entry(base_prov.clone()).or_insert_with(|| {
                 crate::broker::models::ProviderAccountState {
                     provider_id: base_prov.clone(),
@@ -820,10 +1089,10 @@ impl Broker {
                         weekly_remaining_percent: s.quota.as_ref().and_then(|q| q.weekly_remaining_percent),
                         session_reset_at: s.quota.as_ref().and_then(|q| q.reset_at.clone()),
                         weekly_reset_at: s.quota.as_ref().and_then(|q| q.weekly_reset_at.clone()),
-                        requests_last_1h: 0,
-                        requests_today: s.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0),
-                        est_input_tokens_today: 0,
-                        est_output_tokens_today: 0,
+                        requests_last_1h: base_1h,
+                        requests_today: base_today.max(s.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0)),
+                        est_input_tokens_today: base_in,
+                        est_output_tokens_today: base_out,
                     },
                     last_checked_at: s.quota.as_ref().map(|q| q.updated_at),
                 }
@@ -832,6 +1101,8 @@ impl Broker {
                 for pid in ["claude", "deepseek"] {
                     let count = models.iter().filter(|m| m.provider.eq_ignore_ascii_case(pid)).count();
                     if count > 0 {
+                        let (p1h, ptoday, pin, pout) =
+                            guard.usage_ledger.stats_for(&s.slot_id, pid, now_ledger);
                         per_prov.entry(pid.to_string()).or_insert_with(|| {
                             crate::broker::models::ProviderAccountState {
                                 provider_id: pid.to_string(),
@@ -853,10 +1124,10 @@ impl Broker {
                                     weekly_remaining_percent: None,
                                     session_reset_at: None,
                                     weekly_reset_at: None,
-                                    requests_last_1h: 0,
-                                    requests_today: 0,
-                                    est_input_tokens_today: 0,
-                                    est_output_tokens_today: 0,
+                                    requests_last_1h: p1h,
+                                    requests_today: ptoday,
+                                    est_input_tokens_today: pin,
+                                    est_output_tokens_today: pout,
                                 },
                                 last_checked_at: s.quota.as_ref().map(|q| q.updated_at),
                             }
@@ -908,6 +1179,7 @@ impl Broker {
             providers,
             provider_matrix,
             context_compact_thresholds,
+            stateless_turn_mode: sys.stateless_turn_mode,
             total_slots,
             idle,
             busy,
@@ -1161,34 +1433,51 @@ impl Broker {
                 write_intent: task.write_files,
             };
 
-            // Turn-1 Auto-Memory + Compacted Session Context handoff (injected ONCE per fresh tab, never duplicated on Turn 2+!)
-            let (is_fresh_session_turn, pending_handoff) = if let Some(ref skey) = session_key_clean {
+            // Durable Stateless API-Like Continuity: auto-hydrate from disk if daemon restarted,
+            // keep `pending_handoff` intact across rotations (NO `.take()` destruction!), and inject
+            // rolling summary + recent turns whenever `stateless_turn_mode` is ON or session is fresh!
+            let (is_fresh_session_turn, stateless_context_block) = if let Some(ref skey) = session_key_clean {
+                let loaded_disk = {
+                    let guard = self.state.lock().await;
+                    if guard.session_contexts.contains_key(skey) {
+                        None
+                    } else {
+                        self.load_session_context_from_disk(skey, Some(&canon_ws))
+                    }
+                };
                 let mut guard = self.state.lock().await;
+                if let Some(disk_ctx) = loaded_disk {
+                    guard.session_contexts.entry(skey.clone()).or_insert(disk_ctx);
+                }
                 let has_started = guard
                     .pinned_sessions
                     .get(skey)
                     .map(|(_, started)| *started)
                     .unwrap_or(false);
-                let handoff = guard
-                    .session_contexts
-                    .get_mut(skey)
-                    .and_then(|ctx| {
-                        ctx.auto_compacted = false;
-                        ctx.pending_handoff.take()
-                    });
-                (!has_started, handoff)
+                let target_model_hint = spec
+                    .model_override
+                    .as_deref()
+                    .unwrap_or(cfg.system.selected_model.as_str());
+                let budget_tokens = cfg.system.compact_threshold_for_model(target_model_hint);
+                let include_history = cfg.system.stateless_turn_mode || !has_started;
+                let block = if let Some(ctx) = guard.session_contexts.get_mut(skey) {
+                    ctx.auto_compacted = false;
+                    // Build context BEFORE recording this new user turn so current message isn't duplicated
+                    let ctx_block = ctx.build_stateless_context_block(budget_tokens, include_history);
+                    ctx.push_turn("user", &task.instruction, 2400);
+                    self.persist_session_context_to_disk(skey, ctx, Some(&canon_ws));
+                    ctx_block
+                } else {
+                    String::new()
+                };
+                (!has_started, block)
             } else {
-                (spec.is_orchestrator, None)
+                (spec.is_orchestrator, String::new())
             };
 
             let mut prefix_blocks = String::new();
-            if let Some(handoff) = pending_handoff {
-                let trimmed = handoff.trim();
-                if !trimmed.is_empty() {
-                    prefix_blocks.push_str("[COMPACTED SESSION CONTEXT]\n");
-                    prefix_blocks.push_str(trimmed);
-                    prefix_blocks.push_str("\n\n");
-                }
+            if !stateless_context_block.is_empty() {
+                prefix_blocks.push_str(&stateless_context_block);
             }
             let prune_repo_ctx = crud::should_prune_repo_map_for_targets(&raw_target_files.read_only);
             if is_fresh_session_turn && (spec.is_orchestrator || session_key_clean.is_some()) {
@@ -1968,6 +2257,10 @@ impl Broker {
         worker_effort: Option<String>,
         manual_slot_models: Option<bool>,
         slot_models: Option<BTreeMap<String, String>>,
+        stateless_turn_mode: Option<bool>,
+        context_compact_gemini_tokens: Option<usize>,
+        context_compact_deepseek_tokens: Option<usize>,
+        context_compact_claude_tokens: Option<usize>,
     ) -> Result<serde_json::Value, String> {
         let mut updated_model = false;
         let mut updated_hide: Option<(bool, i32, i32)> = None;
@@ -2113,6 +2406,18 @@ impl Broker {
         if let Some(cs) = completion_sound {
             sys.completion_sound = cs;
         }
+        if let Some(stm) = stateless_turn_mode {
+            sys.stateless_turn_mode = stm;
+        }
+        if let Some(g_tok) = context_compact_gemini_tokens {
+            sys.context_compact_gemini_tokens = g_tok.clamp(16_000, 1_000_000);
+        }
+        if let Some(d_tok) = context_compact_deepseek_tokens {
+            sys.context_compact_deepseek_tokens = d_tok.clamp(16_000, 1_000_000);
+        }
+        if let Some(c_tok) = context_compact_claude_tokens {
+            sys.context_compact_claude_tokens = c_tok.clamp(16_000, 1_000_000);
+        }
         if let Some(bg_id) = stop_bg_process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = crate::crud::stop_bg_process_by_id(bg_id);
         }
@@ -2147,6 +2452,12 @@ impl Broker {
             "zero_dom_mode": snapshot.system.zero_dom_mode,
             "notify_on_complete": snapshot.system.notify_on_complete,
             "completion_sound": snapshot.system.completion_sound,
+            "stateless_turn_mode": snapshot.system.stateless_turn_mode,
+            "context_compact_thresholds": {
+                "gemini": snapshot.system.context_compact_gemini_tokens,
+                "deepseek": snapshot.system.context_compact_deepseek_tokens,
+                "claude": snapshot.system.context_compact_claude_tokens,
+            },
             "bg_processes": crate::crud::list_active_bg_processes(),
         }))
     }
@@ -2187,7 +2498,9 @@ impl Broker {
             } else {
                 Some(summary.clone())
             };
-            (summary, ctx.to_stats(session_key))
+            let stats = ctx.to_stats(session_key);
+            self.persist_session_context_to_disk(session_key, ctx, workspace_root.as_deref());
+            (summary, stats)
         };
 
         if let Some(ws) = workspace_root {
@@ -2245,6 +2558,7 @@ impl Broker {
             let mut guard = self.state.lock().await;
             guard.session_contexts.remove(session_key);
         }
+        self.delete_session_context_from_disk(session_key);
         self.reset_session_keep_handoff(session_key).await
     }
 
@@ -2279,7 +2593,21 @@ impl Broker {
                     continue;
                 };
 
-                // Determine pinned Lead Orchestrator slot or pick a non-reserved slot
+                // Strict Same-Provider Routing: resolve target provider from explicit model_override /
+                // role policy so Gemini, Claude, and DeepSeek NEVER silently cross-failover!
+                let target_model_for_provider = if let Some(ref ov) = meta.model_override {
+                    ov.as_str()
+                } else if meta.is_orchestrator {
+                    cfg.system.orchestrator_model.as_str()
+                } else if meta.session_key.is_none() {
+                    cfg.system.worker_model.as_str()
+                } else {
+                    cfg.system.selected_model.as_str()
+                };
+                let target_provider =
+                    crate::config::SystemConfig::infer_provider_from_model(target_model_for_provider);
+
+                // Determine pinned Lead Orchestrator slot or pick a non-reserved same-provider slot
                 let mut is_continuation = false;
                 let chosen_id_opt: Option<String> = if let Some(skey) = meta.session_key.as_ref() {
                     let existing = guard.pinned_sessions.get(skey).cloned();
@@ -2288,6 +2616,7 @@ impl Broker {
                             if s.enabled
                                 && s.state != SlotState::Quarantined
                                 && !meta.failed_slots.contains(&sid)
+                                && slot_supports_provider(s, &target_provider)
                             {
                                 Some((sid, started))
                             } else {
@@ -2296,7 +2625,15 @@ impl Broker {
                         })
                     });
                     if let Some((sid, started)) = valid_existing {
-                        is_continuation = started;
+                        let same_as_last = guard
+                            .session_contexts
+                            .get(skey)
+                            .map(|c| {
+                                c.last_slot_id.as_deref() == Some(sid.as_str())
+                                    && c.last_provider.as_deref() == Some(target_provider.as_str())
+                            })
+                            .unwrap_or(started);
+                        is_continuation = started && same_as_last;
                         Some(sid)
                     } else {
                         let other_reserved: HashSet<String> = guard
@@ -2305,7 +2642,7 @@ impl Broker {
                             .filter(|(k, _)| k.as_str() != skey.as_str())
                             .map(|(_, (sid, _))| sid.clone())
                             .collect();
-                        let picked = select_fair_slot(
+                        let picked = select_fair_slot_for_provider(
                             guard
                                 .slots
                                 .values()
@@ -2316,9 +2653,10 @@ impl Broker {
                             &env.role_required,
                             cfg.system.load_balancing_mode,
                             allow_auto_launch,
+                            Some(&target_provider),
                         )
                         .or_else(|| {
-                            select_fair_slot(
+                            select_fair_slot_for_provider(
                                 guard
                                     .slots
                                     .values()
@@ -2326,20 +2664,22 @@ impl Broker {
                                 &env.role_required,
                                 cfg.system.load_balancing_mode,
                                 allow_auto_launch,
+                                Some(&target_provider),
                             )
                         })
                         .or_else(|| {
-                            select_fair_slot(
+                            select_fair_slot_for_provider(
                                 guard.slots.values(),
                                 &env.role_required,
                                 cfg.system.load_balancing_mode,
                                 allow_auto_launch,
+                                Some(&target_provider),
                             )
                         })
                         .map(|s| s.slot_id.clone());
                         if let Some(ref sid) = picked {
                             // Multi-window isolation: evict any OTHER idle session that previously pointed to this slot
-                            // so two concurrent chat windows can NEVER share or cross-contaminate the same Gemini thread.
+                            // so two concurrent chat windows can NEVER share or cross-contaminate the same thread.
                             guard
                                 .pinned_sessions
                                 .retain(|k, (existing_sid, _)| k == skey || existing_sid != sid);
@@ -2362,9 +2702,10 @@ impl Broker {
                             s.enabled
                                 && !reserved.contains(&s.slot_id)
                                 && !meta.failed_slots.contains(&s.slot_id)
+                                && slot_supports_provider(s, &target_provider)
                         });
                     if has_non_reserved {
-                        select_fair_slot(
+                        select_fair_slot_for_provider(
                             guard
                                 .slots
                                 .values()
@@ -2375,10 +2716,11 @@ impl Broker {
                             &env.role_required,
                             cfg.system.load_balancing_mode,
                             allow_auto_launch,
+                            Some(&target_provider),
                         )
                         .map(|s| s.slot_id.clone())
                     } else {
-                        select_fair_slot(
+                        select_fair_slot_for_provider(
                             guard
                                 .slots
                                 .values()
@@ -2386,13 +2728,15 @@ impl Broker {
                             &env.role_required,
                             cfg.system.load_balancing_mode,
                             allow_auto_launch,
+                            Some(&target_provider),
                         )
                         .or_else(|| {
-                            select_fair_slot(
+                            select_fair_slot_for_provider(
                                 guard.slots.values(),
                                 &env.role_required,
                                 cfg.system.load_balancing_mode,
                                 allow_auto_launch,
+                                Some(&target_provider),
                             )
                         })
                         .map(|s| s.slot_id.clone())
@@ -2598,6 +2942,15 @@ impl Broker {
                             slot.last_dispatched_at = Some(Utc::now());
                             slot.target_url.clone()
                         };
+                        let qwait_ms = (Utc::now() - env.created_at).num_milliseconds().max(0) as u64;
+                        guard.perf_tracker.record(telemetry::JobPerfTrace {
+                            job_id: jid.clone(),
+                            slot_id: Some(chosen_id.clone()),
+                            provider: Some(target_provider.clone()),
+                            created_at: Some(env.created_at),
+                            queue_wait_ms: Some(qwait_ms),
+                            ..Default::default()
+                        });
                         self.persist_quota_snapshot(&guard.slots);
                         let jd = meta.job_dir.clone();
                         if let Some(job) = guard.jobs.get_mut(&jid) {
@@ -4654,14 +5007,28 @@ impl Broker {
                             applied_badges.push(sf);
                         }
                     }
+                    let active_model_now = self.config.get().system.selected_model.clone();
+                    let completed_provider =
+                        crate::config::SystemConfig::infer_provider_from_model(&active_model_now);
                     if let Some(ref skey) = persistent_session_key {
                         if let Some(entry) = guard.pinned_sessions.get_mut(skey) {
                             if entry.0 == slot_id {
                                 entry.1 = true;
                             }
                         }
-                        // Update per-session rolling context budget & invalidate read cache if files were modified
+                        // Update per-session rolling context budget, durable turn history, last slot/provider, & invalidate read cache if files were modified
                         let ctx = guard.session_contexts.entry(skey.clone()).or_default();
+                        ctx.last_slot_id = Some(slot_id.to_string());
+                        ctx.last_provider = Some(completed_provider.clone());
+                        ctx.push_turn(
+                            "assistant",
+                            if !artifact_str.trim().is_empty() {
+                                &artifact_str
+                            } else {
+                                &summary
+                            },
+                            2400,
+                        );
                         ctx.turns = ctx.turns.saturating_add(1);
                         ctx.est_chars = ctx
                             .est_chars
@@ -4689,7 +5056,7 @@ impl Broker {
                             .config
                             .get()
                             .system
-                            .compact_threshold_for_model(&self.config.get().system.selected_model);
+                            .compact_threshold_for_model(&active_model_now);
                         let stats = ctx.to_stats_with_budget(skey, active_budget);
                         if stats.est_tokens >= active_budget
                             || stats.context_percent >= AUTO_COMPACT_PERCENT
@@ -4707,10 +5074,34 @@ impl Broker {
                             } else {
                                 Some(rolling)
                             };
-                            guard.pinned_sessions.remove(skey);
                             should_auto_compact_now = true;
-                            auto_compact_ws = job_ws;
+                            auto_compact_ws = job_ws.clone();
                         }
+                        let ctx_snapshot = ctx.clone();
+                        if should_auto_compact_now {
+                            guard.pinned_sessions.remove(skey);
+                        }
+                        self.persist_session_context_to_disk(skey, &ctx_snapshot, job_ws.as_deref());
+                    }
+                    // Record durable usage ledger & monotonic perf trace
+                    let now_fin = Utc::now();
+                    guard.usage_ledger.record_request(
+                        slot_id,
+                        &completed_provider,
+                        (instr_bytes / 4) as u64,
+                        ((artifact_str.len() + summary.len()) / 4) as u64,
+                        now_fin,
+                    );
+                    self.persist_usage_ledger(&guard.usage_ledger);
+                    if let Some(j_created) = guard.jobs.get(job_id).map(|j| j.created_at) {
+                        let tot_ms = (now_fin - j_created).num_milliseconds().max(0) as u64;
+                        guard.perf_tracker.record(telemetry::JobPerfTrace {
+                            job_id: job_id.to_string(),
+                            slot_id: Some(slot_id.to_string()),
+                            provider: Some(completed_provider),
+                            worker_total_ms: Some(tot_ms),
+                            ..Default::default()
+                        });
                     }
                     if let Some(job) = guard.jobs.get_mut(job_id) {
                         job.status = JobStatus::Completed;
@@ -5373,11 +5764,22 @@ impl Broker {
                     })
                     .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(ref ps) = prev_slot {
+                    let job_prov = state
+                        .job_meta
+                        .get(job_id)
+                        .and_then(|m| m.model_override.as_deref())
+                        .map(crate::config::SystemConfig::infer_provider_from_model)
+                        .unwrap_or_else(|| {
+                            crate::config::SystemConfig::infer_provider_from_model(
+                                &self.config.get().system.selected_model,
+                            )
+                        });
                     let has_healthy_alt = !is_header_prime
                         && state.slots.values().any(|s| {
                             s.enabled
                                 && s.slot_id != *ps
                                 && !matches!(s.state, SlotState::Quarantined)
+                                && slot_supports_provider(s, &job_prov)
                         });
                     let carried_suffix = if carried_tools > 0 {
                         format!(" with {carried_tools} cached tool result(s)")

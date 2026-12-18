@@ -125,17 +125,50 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         .then_with(|| a.slot_id.cmp(&b.slot_id))
 }
 
-/// Selects the fairest ready/wakeable/launchable slot:
-/// Always distributes equally (Round-Robin across `jobs_dispatched`), prioritizing highest remaining usage first.
-/// If no enabled slot matches `role` verbatim (e.g. logical roles like `reviewer`/`researcher`/`architect`),
-/// falls back cleanly to general-purpose enabled Chrome slots (`coder`/any).
-pub fn select_fair_slot<'a>(
+/// Checks whether a slot supports a given AI provider (`gemini`, `claude`, `deepseek`).
+/// A single shared Chrome profile can host multiple logged-in AI providers simultaneously.
+pub fn slot_supports_provider(s: &SlotRuntime, provider: &str) -> bool {
+    let want = provider.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return true;
+    }
+    if let Some(pa) = s.provider_accounts.get(&want) {
+        if pa.enabled && pa.auth_status != crate::broker::models::ProviderAuthStatus::Quarantined {
+            return true;
+        }
+    }
+    if let Some(q) = s.quota.as_ref() {
+        if let Some(qp) = q.provider.as_deref() {
+            if qp.trim().eq_ignore_ascii_case(&want) {
+                return true;
+            }
+        }
+        if let Some(models) = q.available_models.as_ref() {
+            if models.iter().any(|m| m.provider.eq_ignore_ascii_case(&want)) {
+                return true;
+            }
+        }
+    }
+    let url_prov = crate::config::infer_provider_from_url(Some(&s.target_url));
+    url_prov.eq_ignore_ascii_case(&want)
+}
+
+/// Selects the fairest ready/wakeable/launchable slot strictly scoped to `provider_filter` when given.
+/// Never silently falls back across different AI providers (Gemini <-> Claude <-> DeepSeek).
+pub fn select_fair_slot_for_provider<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
     _mode: LoadBalancingMode,
     allow_offline: bool,
+    provider_filter: Option<&str>,
 ) -> Option<&'a SlotRuntime> {
-    let all: Vec<&'a SlotRuntime> = slots.filter(|s| s.enabled).collect();
+    let all: Vec<&'a SlotRuntime> = slots
+        .filter(|s| s.enabled)
+        .filter(|s| match provider_filter {
+            Some(p) if !p.trim().is_empty() => slot_supports_provider(s, p),
+            _ => true,
+        })
+        .collect();
     let has_exact_role = all.iter().any(|s| s.role == role);
     let mut candidates: Vec<&'a SlotRuntime> = all
         .into_iter()
@@ -149,6 +182,19 @@ pub fn select_fair_slot<'a>(
 
     candidates.sort_by(|a, b| sort_slot_round_robin(a, b));
     candidates.into_iter().next()
+}
+
+/// Selects the fairest ready/wakeable/launchable slot:
+/// Always distributes equally (Round-Robin across `jobs_dispatched`), prioritizing highest remaining usage first.
+/// If no enabled slot matches `role` verbatim (e.g. logical roles like `reviewer`/`researcher`/`architect`),
+/// falls back cleanly to general-purpose enabled Chrome slots (`coder`/any).
+pub fn select_fair_slot<'a>(
+    slots: impl Iterator<Item = &'a SlotRuntime>,
+    role: &str,
+    mode: LoadBalancingMode,
+    allow_offline: bool,
+) -> Option<&'a SlotRuntime> {
+    select_fair_slot_for_provider(slots, role, mode, allow_offline, None)
 }
 
 /// Selects eligible idle or hibernated slots ordered by health, priority desc, remaining% desc, then slot_id asc.

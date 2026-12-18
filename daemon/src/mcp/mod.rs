@@ -211,6 +211,14 @@ struct SetRuntimeConfigArgs {
     manual_slot_models: Option<bool>,
     #[serde(default)]
     slot_models: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    stateless_turn_mode: Option<bool>,
+    #[serde(default)]
+    context_compact_gemini_tokens: Option<usize>,
+    #[serde(default)]
+    context_compact_deepseek_tokens: Option<usize>,
+    #[serde(default)]
+    context_compact_claude_tokens: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,6 +337,95 @@ pub fn mcp_tool_definitions() -> Value {
         {
             "name": "tool_health",
             "description": "Check readiness of local toolchain (git, node, cargo, python, Chrome, OrbitOCR) in a single call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "ext_state",
+            "description": "Inspect Zero-CDP live WorkerSlot extension states (tab status, domain, heap, heartbeat, buffered console count).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slot_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ext_console",
+            "description": "Read the last runtime console/error entries from extension telemetry ring buffers (no DevTools/CDP).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slot_id": { "type": "string" },
+                    "level": { "type": "string", "description": "error | warn | info | all" },
+                    "tail": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }
+        },
+        {
+            "name": "ext_dom_probe",
+            "description": "Return cached selector health probe results for connected Chrome tabs (no raw DOM dump).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "slot_id": { "type": "string" },
+                    "selector_key": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "perf_trace",
+            "description": "Return monotonic job phase latency traces (queue_wait_ms, worker_total_ms, crud/verify/ocr) and p50/p95 stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "last_n": { "type": "integer", "minimum": 1, "maximum": 100 }
+                }
+            }
+        },
+        {
+            "name": "bench_cmd",
+            "description": "Benchmark a build/test/script command with warmup and N runs, returning min/median/p95/max ms.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["cmd"],
+                "properties": {
+                    "cmd": { "type": "string" },
+                    "runs": { "type": "integer", "minimum": 1, "maximum": 20 },
+                    "warmup": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 300 }
+                }
+            }
+        },
+        {
+            "name": "dep_inspect",
+            "description": "Inspect Cargo/npm dependencies and detect duplicate package versions locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ecosystem": { "type": "string", "description": "cargo | npm | all" },
+                    "package": { "type": "string" },
+                    "duplicates_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "dep_audit",
+            "description": "Run compact cargo/npm vulnerability checks if audit tools are installed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ecosystem": { "type": "string", "description": "cargo | npm | all" },
+                    "severity": { "type": "string", "description": "low | moderate | high | critical" }
+                }
+            }
+        },
+        {
+            "name": "last_verify_result",
+            "description": "Return cached outcome of the most recent verify/test/build command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -975,6 +1072,51 @@ async fn dispatch_tool_call(
                 .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
             Ok(crud::tool_health(&ws))
         }
+        "ext_state" => {
+            let sid = arguments.get("slot_id").and_then(|v| v.as_str());
+            Ok(broker.ext_state_summary(sid).await)
+        }
+        "ext_console" => {
+            let sid = arguments.get("slot_id").and_then(|v| v.as_str());
+            let level = arguments.get("level").and_then(|v| v.as_str()).unwrap_or("all");
+            let tail = arguments.get("tail").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            Ok(broker.ext_console_summary(sid, level, tail).await)
+        }
+        "ext_dom_probe" => {
+            let sid = arguments.get("slot_id").and_then(|v| v.as_str());
+            let key = arguments.get("selector_key").and_then(|v| v.as_str());
+            Ok(broker.ext_dom_probe_summary(sid, key).await)
+        }
+        "perf_trace" => {
+            let jid = arguments.get("job_id").and_then(|v| v.as_str());
+            let last_n = arguments.get("last_n").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            Ok(broker.perf_trace_summary(jid, last_n).await)
+        }
+        "bench_cmd" => {
+            let cmd = arguments.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+            let runs = arguments.get("runs").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let warmup = arguments.get("warmup").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let timeout_sec = arguments.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(60);
+            let ws = session_workspace
+                .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
+            Ok(crud::bench_cmd(&ws, cmd, runs, warmup, timeout_sec))
+        }
+        "dep_inspect" => {
+            let eco = arguments.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("all");
+            let pkg = arguments.get("package").and_then(|v| v.as_str()).unwrap_or("");
+            let dup = arguments.get("duplicates_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ws = session_workspace
+                .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
+            Ok(crud::dep_inspect(&ws, eco, pkg, dup))
+        }
+        "dep_audit" => {
+            let eco = arguments.get("ecosystem").and_then(|v| v.as_str()).unwrap_or("all");
+            let sev = arguments.get("severity").and_then(|v| v.as_str()).unwrap_or("high");
+            let ws = session_workspace
+                .unwrap_or_else(|| broker.packager().workspace_root().to_path_buf());
+            Ok(crud::dep_audit(&ws, eco, sev))
+        }
+        "last_verify_result" => Ok(broker.get_last_verify().await),
         "apply_blindbox" => {
             let args: ApplyBlindboxArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
@@ -1098,6 +1240,10 @@ async fn dispatch_tool_call(
                     args.worker_effort,
                     args.manual_slot_models,
                     args.slot_models,
+                    args.stateless_turn_mode,
+                    args.context_compact_gemini_tokens,
+                    args.context_compact_deepseek_tokens,
+                    args.context_compact_claude_tokens,
                 )
                 .await
                 .map_err(|e| (-32000, e))?;

@@ -187,7 +187,7 @@ async fn phase1_five_parallel_jobs_lock_matrix_await_and_release() {
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "blindbox-broker");
 
     let tools_resp = mcp_call(&mut cli_w, &mut cli_reader, 2, "tools/list", json!({})).await;
-    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 24);
 
     let cap_resp = mcp_call(
         &mut cli_w,

@@ -146,6 +146,8 @@ pub struct SystemConfig {
     pub context_compact_deepseek_tokens: usize,
     #[serde(default = "default_compact_claude_tokens")]
     pub context_compact_claude_tokens: usize,
+    #[serde(default = "default_true")]
+    pub stateless_turn_mode: bool,
     pub asset_diet_enabled: bool,
     pub auto_launch_chrome: bool,
     pub default_slot_quota_limit: u32,
@@ -212,6 +214,7 @@ impl Default for SystemConfig {
             context_compact_gemini_tokens: default_compact_gemini_tokens(),
             context_compact_deepseek_tokens: default_compact_deepseek_tokens(),
             context_compact_claude_tokens: default_compact_claude_tokens(),
+            stateless_turn_mode: true,
             asset_diet_enabled: true,
             auto_launch_chrome: true,
             default_slot_quota_limit: 50,
@@ -500,6 +503,21 @@ impl SystemConfig {
             self.context_compact_gemini_tokens
         };
         val.clamp(16_000, 1_000_000)
+    }
+
+    pub fn infer_provider_from_model(raw: &str) -> String {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.contains("claude")
+            || low.contains("sonnet")
+            || low.contains("opus")
+            || low.contains("haiku")
+        {
+            "claude".to_string()
+        } else if low.contains("deepseek") || low.contains("r1") || low.contains("v3") {
+            "deepseek".to_string()
+        } else {
+            "gemini".to_string()
+        }
     }
 }
 

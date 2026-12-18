@@ -1,5 +1,6 @@
 import { DaemonToExtMessage, DiscoveredModel, EXTENSION_VERSION, QuotaInfo } from "../shared/protocol";
 import { detectProviderFromUrl } from "../shared/provider";
+import { parseClaudeUsagePayload, TelemetryRingBuffer } from "../shared/telemetry";
 import { parseUsagePageText } from "../content/quotaDetector";
 import { applyProfileProxy, NativeClient } from "./nativeClient";
 import { TabLifecycleController } from "./tabLifecycle";
@@ -8,6 +9,71 @@ const KEEPALIVE_ALARM = "blindbox_keepalive";
 
 let lifecycle: TabLifecycleController | null = null;
 let client: NativeClient | null = null;
+const runtimeTelemetry = new TelemetryRingBuffer(200);
+
+async function probeClaudeUsageSilent(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({ url: "*://claude.ai/*" });
+    const claudeTab = tabs.find((t) => typeof t.id === "number");
+    if (!claudeTab || typeof claudeTab.id !== "number") return;
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: claudeTab.id },
+      func: async () => {
+        try {
+          const orgRes = await fetch("https://claude.ai/api/organizations", {
+            credentials: "include",
+          });
+          if (!orgRes.ok) return null;
+          const orgs = (await orgRes.json()) as Array<{ uuid?: string }>;
+          const orgId = orgs?.[0]?.uuid;
+          if (!orgId) return null;
+          const usageRes = await fetch(
+            `https://claude.ai/api/organizations/${encodeURIComponent(orgId)}/usage`,
+            { credentials: "include" },
+          );
+          if (!usageRes.ok) return null;
+          return await usageRes.json();
+        } catch {
+          return null;
+        }
+      },
+    });
+    const parsed = parseClaudeUsagePayload(results?.[0]?.result);
+    if (parsed) {
+      runtimeTelemetry.push(
+        "info",
+        "claude_probe",
+        `5h=${parsed.session_remaining_percent ?? "n/a"}% wk=${parsed.weekly_remaining_percent ?? "n/a"}%`,
+      );
+      client?.sendQuotaUpdate({
+        status:
+          parsed.session_remaining_percent !== null &&
+          parsed.session_remaining_percent <= 0
+            ? "EXHAUSTED"
+            : parsed.session_remaining_percent !== null &&
+                parsed.session_remaining_percent <= 20
+              ? "LOW"
+              : "OK",
+        remaining_percent: parsed.session_remaining_percent,
+        weekly_remaining_percent: parsed.weekly_remaining_percent,
+        remaining_requests: null,
+        limit_requests: null,
+        used_in_window: 0,
+        reset_at: parsed.session_reset_at,
+        weekly_reset_at: parsed.weekly_reset_at,
+        plan_tier: null,
+        active_model: null,
+        provider: "claude",
+        available_models: cachedAvailableModels,
+        source: parsed.source,
+        raw_label: "claude_usage_api",
+        updated_at: new Date().toISOString(),
+      });
+    }
+  } catch (err) {
+    runtimeTelemetry.push("warn", "claude_probe", String(err));
+  }
+}
 
 async function checkDiskVersionAndReloadIfStale(): Promise<boolean> {
   if (typeof chrome === "undefined" || !chrome.runtime?.getURL || !chrome.runtime?.reload) {
@@ -649,6 +715,7 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       const allowOpenTab = cmd.allow_open_tab === true && !isBusy;
       if (!isBusy) {
         await scanOpenProviderTabs(false);
+        void probeClaudeUsageSilent();
       }
       const quota =
         (await probeRealGeminiUsagePage(allowOpenTab)) ??

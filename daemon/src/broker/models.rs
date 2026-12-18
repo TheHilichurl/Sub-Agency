@@ -442,6 +442,8 @@ pub struct CapabilitiesReport {
     pub provider_matrix: BTreeMap<String, BTreeMap<String, ProviderAccountState>>,
     #[serde(default)]
     pub context_compact_thresholds: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub stateless_turn_mode: bool,
     pub total_slots: usize,
     pub idle: usize,
     pub busy: usize,

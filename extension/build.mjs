@@ -32,6 +32,14 @@ await Promise.all([
     sourcemap: false,
   }),
   build({
+    entryPoints: ["src/shared/telemetry.ts"],
+    outfile: "dist/lib/telemetry.mjs",
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    target: "es2022",
+  }),
+  build({
     entryPoints: ["src/content/netTap.ts"],
     outfile: "dist/lib/netTap.mjs",
     bundle: true,
