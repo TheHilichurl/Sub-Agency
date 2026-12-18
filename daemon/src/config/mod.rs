@@ -122,6 +122,8 @@ pub struct SystemConfig {
     pub worker_effort: String,
     pub manual_slot_models: bool,
     pub smart_quota_routing: bool,
+    #[serde(default)]
+    pub smart_effort_routing: bool,
     pub quota_auto_reset_tracker: bool,
     pub auto_verify_edits: bool,
     pub safe_cmd_gate: bool,
@@ -181,6 +183,7 @@ impl Default for SystemConfig {
             worker_effort: "Medium".to_string(),
             manual_slot_models: false,
             smart_quota_routing: true,
+            smart_effort_routing: false,
             quota_auto_reset_tracker: false,
             auto_verify_edits: true,
             safe_cmd_gate: false,

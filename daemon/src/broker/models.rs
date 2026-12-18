@@ -272,6 +272,8 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub smart_quota_routing: bool,
     #[serde(default)]
+    pub smart_effort_routing: bool,
+    #[serde(default)]
     pub quota_auto_reset_tracker: bool,
     #[serde(default)]
     pub auto_verify_edits: bool,

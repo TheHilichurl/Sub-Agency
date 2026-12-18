@@ -32,6 +32,11 @@ pub enum CrudOp {
         anchor_start: Option<String>,
         content: String,
     },
+    /// v1.3.0 Mass-Substitution CRUD op: replaces every occurrence of each (from, to) pair in 1 tiny tag
+    BatchReplace {
+        path: String,
+        subs: Vec<(String, String)>,
+    },
     Delete {
         path: String,
     },
@@ -563,7 +568,14 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
     let mut ops = Vec::new();
     let mut cursor = 0usize;
 
-    let tags = ["<file_write", "<file_patch", "<replace_lines", "<file_delete", "<file_rename"];
+    let tags = [
+        "<file_write",
+        "<file_patch",
+        "<replace_lines",
+        "<batch_replace",
+        "<file_delete",
+        "<file_rename",
+    ];
     while cursor < text.len() {
         let next = tags
             .iter()
@@ -672,6 +684,46 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                         content,
                     });
                     cursor = body_end + "</replace_lines>".len();
+                }
+            }
+            "<batch_replace" => {
+                let Some(path) = attrs.get("path").cloned() else {
+                    return Err("<batch_replace> missing 'path' attribute".into());
+                };
+                if is_self_closing {
+                    cursor = gt_idx + 1;
+                } else {
+                    let body_start = gt_idx + 1;
+                    let Some(close_rel) = text[body_start..].find("</batch_replace>") else {
+                        return Err(format!("unclosed </batch_replace> for path '{path}'"));
+                    };
+                    let body_end = body_start + close_rel;
+                    let inner = &text[body_start..body_end];
+                    let mut subs: Vec<(String, String)> = Vec::new();
+                    let mut sc = 0usize;
+                    while let Some(rel) = inner[sc..].find("<sub") {
+                        let s_start = sc + rel;
+                        let Some(s_gt_rel) = find_tag_close_quote_aware(inner, s_start) else {
+                            break;
+                        };
+                        let s_gt = s_start + s_gt_rel;
+                        let s_self = s_gt > s_start && inner.as_bytes()[s_gt - 1] == b'/';
+                        let s_attr_end = if s_self { s_gt - 1 } else { s_gt };
+                        let s_attrs = parse_attrs(&inner[s_start + 4..s_attr_end]);
+                        if let (Some(from), Some(to)) = (
+                            s_attrs.get("from").or_else(|| s_attrs.get("find")).cloned(),
+                            s_attrs.get("to").or_else(|| s_attrs.get("replace")).cloned(),
+                        ) {
+                            if !from.is_empty() && from != to {
+                                subs.push((from, to));
+                            }
+                        }
+                        sc = s_gt + 1;
+                    }
+                    if !subs.is_empty() {
+                        ops.push(CrudOp::BatchReplace { path, subs });
+                    }
+                    cursor = body_end + "</batch_replace>".len();
                 }
             }
             "<file_delete" => {
@@ -2069,6 +2121,52 @@ pub fn apply_crud_ops(
                 virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
                 report.patched.push(rel.clone());
                 preview_lines.push(format!("P replace_lines {rel}#L{start_line}-L{end_line}"));
+                mutations.push(PlannedMutation::WriteFile {
+                    abs,
+                    bytes: next_bytes,
+                });
+            }
+            CrudOp::BatchReplace { path, subs } => {
+                let (rel, abs) = validate_crud_path(workspace_root, path, allowed_patterns)?;
+                let orig_bytes = match virtual_contents.get(&rel) {
+                    Some(Some(b)) => b.clone(),
+                    Some(None) => {
+                        return Err(format!("BATCH_REPLACE_MISSING: target file '{rel}' was deleted"));
+                    }
+                    None => {
+                        if !abs.is_file() {
+                            return Err(format!("BATCH_REPLACE_MISSING: target file '{rel}' does not exist"));
+                        }
+                        std::fs::read(&abs)
+                            .map_err(|e| format!("failed to read '{rel}' for batch_replace: {e}"))?
+                    }
+                };
+                let mut cur_str = String::from_utf8(orig_bytes)
+                    .map_err(|_| format!("cannot batch_replace in binary file '{rel}'"))?;
+                let mut total_replacements = 0usize;
+                for (from, to) in subs {
+                    if !from.is_empty() {
+                        let cnt = cur_str.matches(from.as_str()).count();
+                        if cnt > 0 {
+                            cur_str = cur_str.replace(from.as_str(), to.as_str());
+                            total_replacements += cnt;
+                        }
+                    }
+                }
+                if total_replacements == 0 {
+                    return Err(format!(
+                        "BATCH_REPLACE_NO_MATCH: none of the {} substitution pattern(s) matched in '{rel}'",
+                        subs.len()
+                    ));
+                }
+                touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
+                let next_bytes = cur_str.into_bytes();
+                virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
+                report.patched.push(rel.clone());
+                preview_lines.push(format!(
+                    "P batch_replace {rel} ({total_replacements} replacements across {} rules)",
+                    subs.len()
+                ));
                 mutations.push(PlannedMutation::WriteFile {
                     abs,
                     bytes: next_bytes,
@@ -6941,14 +7039,24 @@ pub fn build_zero_turn_file_bundle(
         let Ok(meta) = std::fs::metadata(&abs) else {
             continue;
         };
-        if !meta.is_file() || meta.len() < 8 * 1024 || meta.len() > 32 * 1024 * 1024 {
+        let is_json = rel.to_ascii_lowercase().ends_with(".json");
+        let max_size: u64 = if is_json { 256 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+        if !meta.is_file() || meta.len() < 8 * 1024 || meta.len() > max_size {
             continue;
         }
         let outline = extract_file_outline(&canon_ws, &rel);
         if outline.contains("SKIPPED:") || outline.contains("ERROR:") {
             continue;
         }
-        let block = outline.trim().to_string();
+        let mut block = outline.trim().to_string();
+        // v1.3.0 Zero-Turn Smart File Digest for medium-large code files (80 KB..350 KB, e.g. JanusMonitorBot.lua 126 KB, main.lua 160 KB):
+        // Attach a compact ~1.6 KB header + detected Remotes/Services/Config highlights so Q&A/overview answers in 1 turn!
+        if !is_json && meta.len() >= 75 * 1024 && meta.len() <= 380 * 1024 {
+            if let Some(digest) = build_smart_code_digest(&abs, &rel, 1600) {
+                block.push('\n');
+                block.push_str(&digest);
+            }
+        }
         if used + block.len() > max_chars {
             let take_n = max_chars.saturating_sub(used);
             if take_n > 300 {
@@ -6961,14 +7069,191 @@ pub fn build_zero_turn_file_bundle(
         sections.push(block);
     }
 
+    // v1.3.0 Local Rust Auto-Scout: when BOTH a code file and a large JSON dump (>200 KB) are in read_files,
+    // extract domain Remote/Module keywords from the code file and pre-locate matching keys inside the JSON in <35ms!
+    if used + 600 < max_chars {
+        if let Some(scout) = build_local_auto_scout_hints(&canon_ws, read_files, max_chars.saturating_sub(used).min(1500)) {
+            sections.push(scout);
+        }
+    }
+
     if sections.is_empty() {
         String::new()
     } else {
         format!(
-            "[PRE-LOADED FILE OUTLINES — skip <file_outline> and read targeted 500-800 line slices directly]\n{}\n\n",
+            "[PRE-LOADED FILE OUTLINES & DIGESTS — skip <file_outline> and use directly or read tight surgical ranges]\n{}\n\n",
             sections.join("\n\n")
         )
     }
+}
+
+/// Builds a compact ~1.5 KB digest for 80 KB..380 KB code files (top header comments + key Remotes/URLs/Config markers)
+/// so Q&A questions like "what does JanusMonitorBot.lua do?" complete in 1 turn without extra <read_file> round-trips!
+fn build_smart_code_digest(abs_path: &Path, rel: &str, max_chars: usize) -> Option<String> {
+    let raw = std::fs::read_to_string(abs_path).ok()?;
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut highlights: Vec<String> = Vec::new();
+    let mut seen_hl = std::collections::HashSet::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if idx < 45 && !t.is_empty() && header_lines.len() < 16 {
+            let short: String = t.chars().take(110).collect();
+            header_lines.push(format!("  L{}: {short}", idx + 1));
+        }
+        if highlights.len() < 14 {
+            let is_hl = t.contains("InvokeServer(")
+                || t.contains("FireServer(")
+                || t.contains("discord.com/api/webhooks")
+                || t.contains("GITHUB_RAW")
+                || t.contains("queue_on_teleport")
+                || t.contains("CreateUI")
+                || t.contains("HeaderTitle.Text")
+                || t.contains("ScreenGui")
+                || t.contains("HttpGet")
+                || t.contains("writefile(")
+                || t.contains("WaitForChild(\"Remotes\")")
+                || t.contains("ReplicatedStorage");
+            if is_hl && !t.starts_with("--") {
+                let short: String = t.chars().take(100).collect();
+                if seen_hl.insert(short.clone()) {
+                    highlights.push(format!("  L{}: {short}", idx + 1));
+                }
+            }
+        }
+    }
+    if header_lines.is_empty() && highlights.is_empty() {
+        return None;
+    }
+    let mut out = format!("[ZERO-TURN SMART DIGEST '{rel}']\n");
+    if !header_lines.is_empty() {
+        out.push_str("Header excerpt:\n");
+        for l in header_lines {
+            if out.len() + l.len() + 2 > max_chars / 2 {
+                break;
+            }
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    if !highlights.is_empty() {
+        out.push_str("Key API/Remote/Config signals:\n");
+        for l in highlights {
+            if out.len() + l.len() + 2 > max_chars {
+                break;
+            }
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    Some(out.trim_end().to_string())
+}
+
+/// Streams a huge JSON file looking for keys matching high-signal domain identifiers found in the companion code file.
+fn build_local_auto_scout_hints(
+    canon_ws: &Path,
+    read_files: &[String],
+    max_chars: usize,
+) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let mut code_files = Vec::new();
+    let mut json_files = Vec::new();
+    for raw in read_files {
+        let Ok(rel) = normalize_rel_path(raw, false) else { continue };
+        let abs = canon_ws.join(&rel);
+        let Ok(md) = std::fs::metadata(&abs) else { continue };
+        if !md.is_file() { continue; }
+        let low = rel.to_ascii_lowercase();
+        if low.ends_with(".json") && md.len() >= 200 * 1024 && md.len() <= 256 * 1024 * 1024 {
+            json_files.push((rel, abs));
+        } else if !low.ends_with(".json") && md.len() >= 4 * 1024 && md.len() <= 1024 * 1024 {
+            code_files.push((rel, abs));
+        }
+    }
+    if code_files.is_empty() || json_files.is_empty() {
+        return None;
+    }
+
+    // Extract top domain keywords from the first code file (WaitForChild("X"), Remotes.X, Shared.X, etc.)
+    let src = std::fs::read_to_string(&code_files[0].1).ok()?;
+    let stop: std::collections::HashSet<&str> = [
+        "LocalPlayer", "PlayerGui", "CoreGui", "HumanoidRootPart", "Humanoid", "Character",
+        "ReplicatedStorage", "Workspace", "Players", "RunService", "TweenService",
+        "UserInputService", "HttpService", "Lighting", "StarterGui", "Remotes", "Shared",
+        "Client", "Server", "Folder", "Frame", "TextLabel", "TextButton", "ScrollingFrame",
+    ]
+    .into_iter()
+    .collect();
+    let mut kw_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in src.lines().take(2500) {
+        for marker in ["WaitForChild(\"", "FindFirstChild(\"", "Remotes.", "Shared.", "Client."] {
+            let mut rest = line;
+            while let Some(idx) = rest.find(marker) {
+                rest = &rest[idx + marker.len()..];
+                let tok: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if tok.len() >= 4 && tok.len() <= 28 && !stop.contains(tok.as_str()) {
+                    *kw_counts.entry(tok).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut kws: Vec<(String, usize)> = kw_counts.into_iter().collect();
+    kws.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top_kws: Vec<String> = kws.into_iter().take(6).map(|(k, _)| k).collect();
+    if top_kws.is_empty() {
+        return None;
+    }
+    let top_kws_low: Vec<String> = top_kws.iter().map(|k| k.to_ascii_lowercase()).collect();
+
+    // Fast single-pass line scan over the first JSON dump for key lines matching these domain keywords
+    let (json_rel, json_abs) = &json_files[0];
+    let file = std::fs::File::open(json_abs).ok()?;
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut matched_keys: Vec<String> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else { break };
+        if matched_keys.len() >= 22 {
+            break;
+        }
+        let t = line.trim();
+        // Match JSON object key lines like `"ReplicatedStorage.Shared.Auction": {`
+        if !t.starts_with('"') || !t.contains("\":") {
+            continue;
+        }
+        let Some(key_end) = t[1..].find('"') else { continue };
+        let key = &t[1..1 + key_end];
+        if key.len() < 4 || key.len() > 110 {
+            continue;
+        }
+        // Focus on dotted Roblox paths or high-signal keys (not generic fields)
+        if !key.contains('.') && !key.contains('/') && key.len() < 8 {
+            continue;
+        }
+        let key_low = key.to_ascii_lowercase();
+        if top_kws_low.iter().any(|kw| key_low.contains(kw)) && seen_keys.insert(key.to_string()) {
+            matched_keys.push(format!("  - \"{key}\" (L{})", idx + 1));
+        }
+    }
+    if matched_keys.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "[LOCAL AUTO-SCOUT: MATCHING MODULES/REMOTES IN '{json_rel}' FOR '{}' (keywords: {})]\n",
+        code_files[0].0,
+        top_kws.join(", ")
+    );
+    for mk in matched_keys {
+        if out.len() + mk.len() + 2 > max_chars {
+            break;
+        }
+        out.push_str(&mk);
+        out.push('\n');
+    }
+    Some(out.trim_end().to_string())
 }
 
 /// X2 Semantic Repo Map: builds a compact symbol index across the top workspace code files
@@ -8277,6 +8562,30 @@ fn render_playbooks_tool(workspace_root: &Path, category: Option<&str>) -> Strin
     out
 }
 
+/// v1.3.0 Intent Classifier: returns true when the user is asking a pure read-only Q&A / explain /
+/// summary question (no edit/create/upgrade/redesign/fix verbs) so we keep prompts ultra-clean
+/// and optionally enable fast Low-effort routing when `smart_effort_routing` is ON.
+pub fn is_simple_qa_prompt(user_prompt: &str) -> bool {
+    let low = user_prompt.to_ascii_lowercase();
+    let edit_verbs = [
+        "sửa", "sua ", "viết lại", "viet lai", "nâng cấp", "nang cap", "thiết kế lại",
+        "thiet ke lai", "thêm tính năng", "them tinh nang", "tạo file", "tao file",
+        "tạo app", "tao app", "xóa", "xoa ", "đổi ", "doi ", "refactor", "implement",
+        "upgrade", "redesign", "rewrite", "create ", "delete ", "build ", "fix ", "patch ",
+        "chỉnh sửa", "chinh sua", "cải tiến", "cai tien", "tối ưu", "toi uu",
+    ];
+    if edit_verbs.iter().any(|v| low.contains(v)) {
+        return false;
+    }
+    let qa_signals = [
+        "là cái gì", "la cai gi", "là gì", "la gi", "làm gì", "lam gi", "cho tôi biết",
+        "cho toi biet", "giải thích", "giai thich", "tóm tắt", "tom tat", "đọc file",
+        "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
+        "trả lời ngắn", "tra loi ngan", "sẵn sàng chưa", "san sang chua", "có bao nhiêu",
+    ];
+    qa_signals.iter().any(|q| low.contains(q))
+}
+
 /// v1.2.0 Antigravity Behavioral Playbook Selector:
 /// Classifies the user's request and returns a compact (~180-280 token) task-matched Antigravity
 /// workflow guide + relevant learned playbooks so Orbit thinks and executes like Antigravity!
@@ -8285,6 +8594,10 @@ pub fn select_antigravity_playbooks(
     user_prompt: &str,
     read_files: &[String],
 ) -> String {
+    // v1.3.0 Intent-Aware Clean Prompt: never inject edit/syntax-check boilerplate into pure read-only Q&A!
+    if is_simple_qa_prompt(user_prompt) {
+        return String::new();
+    }
     let low = user_prompt.to_ascii_lowercase();
     let has_large_data = read_files.iter().any(|f| {
         let fl = f.to_ascii_lowercase();
@@ -9269,5 +9582,21 @@ end
         // 4. Task-scoped repo map pruning
         assert!(should_prune_repo_map_for_targets(&["message.txt".into(), "data.json".into()]));
         assert!(!should_prune_repo_map_for_targets(&["daemon/src/broker/mod.rs".into()]));
+
+        // 5. v1.3.0 <batch_replace>, Simple Q&A clean prompt, and Local Auto-Scout
+        let theme_lua = "local a = Color3.fromRGB(24, 27, 36)\nlocal b = Color3.fromRGB(24, 27, 36)\nlocal c = Color3.fromRGB(56, 132, 244)\n";
+        std::fs::write(ws.join("ui.lua"), theme_lua).unwrap();
+        let br_xml = r#"<batch_replace path="ui.lua"><sub from="Color3.fromRGB(24, 27, 36)" to="Theme.Surface" /><sub from="Color3.fromRGB(56, 132, 244)" to="Theme.Accent" /></batch_replace>"#;
+        let br_ops = parse_blindbox_ops(br_xml).unwrap();
+        assert_eq!(br_ops.len(), 1);
+        let br_rep = apply_crud_ops(ws, "job_br_1", &br_ops, &["**".into()], false).unwrap();
+        assert_eq!(br_rep.patched.len(), 1);
+        let ui_after = std::fs::read_to_string(ws.join("ui.lua")).unwrap();
+        assert!(!ui_after.contains("Color3.fromRGB"), "all colors must be replaced: {ui_after}");
+        assert_eq!(ui_after.matches("Theme.Surface").count(), 2);
+
+        assert!(is_simple_qa_prompt("đọc file janus rồi cho tôi biết file đó là cái gì"));
+        assert!(!is_simple_qa_prompt("đọc file message và data rồi nâng cấp tính năng và thiết kế lại giao diện"));
+        assert!(select_antigravity_playbooks(ws, "đọc file janus rồi cho tôi biết file đó là cái gì", &[]).is_empty());
     }
 }

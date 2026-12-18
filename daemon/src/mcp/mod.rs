@@ -138,6 +138,8 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     smart_quota_routing: Option<bool>,
     #[serde(default)]
+    smart_effort_routing: Option<bool>,
+    #[serde(default)]
     quota_auto_reset_tracker: Option<bool>,
     #[serde(default)]
     auto_verify_edits: Option<bool>,
@@ -411,6 +413,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "gemini_mode": { "type": "string", "enum": ["chat", "task"] },
                     "hide_chrome_windows": { "type": "boolean" },
                     "smart_quota_routing": { "type": "boolean" },
+                    "smart_effort_routing": { "type": "boolean" },
                     "orchestrator_model": { "type": "string" },
                     "orchestrator_effort": { "type": "string" },
                     "worker_model": { "type": "string" },
@@ -992,6 +995,7 @@ async fn dispatch_tool_call(
                     args.gemini_mode,
                     args.hide_chrome_windows,
                     args.smart_quota_routing,
+                    args.smart_effort_routing,
                     args.quota_auto_reset_tracker,
                     args.auto_verify_edits,
                     args.safe_cmd_gate,

@@ -164,7 +164,65 @@ const DEFAULT_UI_PREFS = {
   showSpawn: true,
   showVersion: true,
   showVerify: false,
+  notifyOnComplete: true,
 };
+
+function getImageMimeForExt(fileName) {
+  const ext = path.extname(String(fileName || "")).toLowerCase();
+  if (ext === ".png") return "image/png";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".bmp") return "image/bmp";
+  return null;
+}
+
+function buildImageThumbDataUrl(filePathOrName, base64Opt) {
+  const mime = getImageMimeForExt(filePathOrName);
+  if (!mime) return null;
+  try {
+    if (base64Opt && typeof base64Opt === "string") {
+      if (base64Opt.length <= 5.5 * 1024 * 1024) {
+        return `data:${mime};base64,${base64Opt}`;
+      }
+      return null;
+    }
+    if (filePathOrName && fs.existsSync(filePathOrName)) {
+      const st = fs.statSync(filePathOrName);
+      if (st.isFile() && st.size > 0 && st.size <= 4 * 1024 * 1024) {
+        return `data:${mime};base64,${fs.readFileSync(filePathOrName).toString("base64")}`;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function fireWindowsDesktopNotification(title, body) {
+  if (process.platform !== "win32") return;
+  try {
+    const safeTitle = String(title || "OrbitAgents").replace(/'/g, "''").slice(0, 80);
+    const safeBody = String(body || "Task completed.").replace(/'/g, "''").replace(/[\r\n]+/g, " ").slice(0, 200);
+    const ps = [
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "Add-Type -AssemblyName System.Drawing;",
+      "$n = New-Object System.Windows.Forms.NotifyIcon;",
+      "$n.Icon = [System.Drawing.SystemIcons]::Information;",
+      "$n.BalloonTipIcon = 'Info';",
+      `$n.BalloonTipTitle = '${safeTitle}';`,
+      `$n.BalloonTipText = '${safeBody}';`,
+      "$n.Visible = $true;",
+      "$n.ShowBalloonTip(5000);",
+      "Start-Sleep -Milliseconds 5200;",
+      "$n.Dispose();",
+    ].join(" ");
+    const child = cp.spawn("powershell", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {}
+}
 
 function makeSessionKey() {
   return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -630,15 +688,28 @@ class OrbitChatSession {
     }
   }
 
+  _postAttachedFiles() {
+    this._post({
+      type: "attachedFiles",
+      files: this._attachedFiles.map((f) => ({
+        label: f.label,
+        thumbDataUrl: f.thumbDataUrl || null,
+      })),
+      max: MAX_ATTACHED_FILES,
+    });
+  }
+
   _addAttachedItem(item) {
     if (this._attachedFiles.length >= MAX_ATTACHED_FILES) return;
     if (this._attachedFiles.some((f) => f.label === item.label)) return;
+    if (!item.thumbDataUrl && item.readPath) {
+      const ws = getWorkspaceRoot();
+      const abs = path.isAbsolute(item.readPath) ? item.readPath : path.join(ws, item.readPath);
+      const thumb = buildImageThumbDataUrl(abs, null);
+      if (thumb) item = { ...item, thumbDataUrl: thumb };
+    }
     this._attachedFiles.push(item);
-    this._post({
-      type: "attachedFiles",
-      files: this._attachedFiles.map((f) => f.label),
-      max: MAX_ATTACHED_FILES,
-    });
+    this._postAttachedFiles();
   }
 
   async pickFilesToAttach() {
@@ -779,10 +850,12 @@ class OrbitChatSession {
       try {
         fs.mkdirSync(attachDir, { recursive: true });
         fs.writeFileSync(path.join(attachDir, rawName), Buffer.from(b64, "base64"));
+        const thumbDataUrl = buildImageThumbDataUrl(rawName, b64);
         this._addAttachedItem({
           label: rawName,
           readPath: `agent-workspace/attachments/${rawName}`,
           isExternal: true,
+          thumbDataUrl,
         });
       } catch (err) {
         vscode.window.showErrorMessage(`Failed to attach ${rawName}: ${err.message}`);
@@ -1255,6 +1328,9 @@ class OrbitChatSession {
       msgId: "u_" + startedAt + "_" + Math.random().toString(36).slice(2, 6),
       text: prompt,
       files: attachedNow.map((f) => f.label),
+      images: attachedNow
+        .filter((f) => Boolean(f.thumbDataUrl))
+        .map((f) => ({ label: f.label, dataUrl: f.thumbDataUrl })),
       timestamp: startedAt,
       jobIds: [],
     };
@@ -1413,21 +1489,45 @@ class OrbitChatSession {
             if (hit) registerMatch(hit);
           }
         }
-        // 2) v1.2.0 Natural-Language Fuzzy Stem Resolver (handles normal user prompts WITHOUT @file!
-        //    e.g. "tôi vừa thêm file message và data đó" -> matches BOTH message.txt AND data.json!)
-        const hasFileKeywordInPrompt = /(file|tệp|tep|tài liệu|tai lieu|script|code|dữ liệu|du lieu|json|lua|txt|bảng|bang|vừa thêm|vua them|mới thêm|moi them)/i.test(prompt);
+        // 2) v1.3.0 Tokenized / CamelCase / Prefix Natural-Language File Resolver
+        //    Handles normal user prompts WITHOUT @file:
+        //    - "tôi vừa thêm file message và data đó" -> message.txt + data.json
+        //    - "đọc file janus rồi cho tôi biết..." -> JanusMonitorBot.lua (prioritizing source over .min.lua!)
+        const hasFileKeywordInPrompt = /(file|tệp|tep|tài liệu|tai lieu|script|code|dữ liệu|du lieu|json|lua|txt|bảng|bang|vừa thêm|vua them|mới thêm|moi them|đọc|doc |xem )/i.test(prompt);
         const stopStems = new Set([
           "main", "test", "spec", "index", "readme", "build", "start", "check", "debug", "error",
           "false", "true", "null", "void", "char", "byte", "line", "text", "code", "file", "plan",
           "step", "mode", "auto", "high", "dark", "neon", "menu", "icon", "name", "type", "list",
+          "this", "that", "with", "from", "into", "cho", "cua", "biet", "xem", "them", "moi", "vua",
         ]);
+        const promptWords = Array.from(
+          new Set(
+            promptLow
+              .replace(/[^\p{L}\p{N}_-]+/gu, " ")
+              .split(/\s+/)
+              .filter((w) => w.length >= 3 && !stopStems.has(w))
+          )
+        );
+        const splitFileTokens = (stemRaw) => {
+          // Split CamelCase (JanusMonitorBot -> janus, monitor, bot) and snake/kebab/dot
+          return stemRaw
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .replace(/[_\-.]+/g, " ")
+            .toLowerCase()
+            .split(/\s+/)
+            .filter((t) => t.length >= 3);
+        };
         if (seenMatched.size < 6) {
-          // Prefer root-level files first so "file data" matches root `data.json` over nested `foo/data.ts`
+          // Prefer root-level source files first (deprioritize .min.* minified copies!)
           const sortedWsFiles = [...wsFiles].sort((a, b) => {
+            const aMin = /\.min\.[^.]+$/i.test(a) ? 1 : 0;
+            const bMin = /\.min\.[^.]+$/i.test(b) ? 1 : 0;
+            if (aMin !== bMin) return aMin - bMin;
             const da = a.split("/").length;
             const db = b.split("/").length;
             return da - db || a.length - b.length;
           });
+          // Pass A: exact basename or full stem match
           for (const f of sortedWsFiles) {
             if (seenMatched.size >= 6) break;
             const base = path.basename(f).toLowerCase();
@@ -1443,6 +1543,24 @@ class OrbitChatSession {
                 (stem.length >= 5 || allowShortStem) &&
                 new RegExp(`\\b${escStem}\\b`, "i").test(prompt)
               ) {
+                registerMatch(f);
+              }
+            }
+          }
+          // Pass B (v1.3.0): Prefix / CamelCase token match when user mentions a partial name (e.g. "file janus" -> JanusMonitorBot.lua)
+          if (hasFileKeywordInPrompt && seenMatched.size < 4 && promptWords.length > 0) {
+            for (const f of sortedWsFiles) {
+              if (seenMatched.size >= 4) break;
+              if (/\.min\.[^.]+$/i.test(f)) continue; // never auto-preload minified duplicate via fuzzy prefix
+              const baseRaw = path.basename(f);
+              const stemRaw = baseRaw.replace(/\.[^.]+$/, "");
+              const tokens = splitFileTokens(stemRaw);
+              if (tokens.length === 0) continue;
+              const matched = promptWords.some((pw) => {
+                if (pw.length < 4) return false;
+                return tokens[0] === pw || (pw.length >= 5 && tokens.some((tk) => tk === pw || tk.startsWith(pw)));
+              });
+              if (matched) {
                 registerMatch(f);
               }
             }
@@ -1611,6 +1729,36 @@ class OrbitChatSession {
 
       this._post({ type: "assistantResult", ...assistantPayload });
       await this._manager.pushStatusAll();
+
+      // v1.3.0 Antigravity-Style Task Completion Notification (VS Code Toast + Windows Desktop Balloon)
+      try {
+        const uiPrefs = this._manager.loadUiPrefs();
+        const shouldNotify =
+          uiPrefs.notifyOnComplete !== false &&
+          (elapsedSec >= 4 || !vscode.window.state.focused);
+        if (shouldNotify) {
+          const changedCount = fileDiffs.length;
+          const shortTitle = this._conversationTitle || "Task";
+          const detailStr =
+            changedCount > 0
+              ? `${shortTitle} (${elapsedSec}s · ${changedCount} file${changedCount > 1 ? "s" : ""} modified)`
+              : `${shortTitle} (${elapsedSec}s)`;
+          const toastBtns = changedCount > 0 ? ["Open Chat", "Review Diff"] : ["Open Chat"];
+          void vscode.window
+            .showInformationMessage(`✨ OrbitAgents hoàn thành: ${detailStr}`, ...toastBtns)
+            .then((choice) => {
+              if (choice === "Review Diff" && fileDiffs.length > 0) {
+                void this.handleOpenDiff(fileDiffs[0]);
+              } else if (choice === "Open Chat") {
+                if (this._panel) this._panel.reveal();
+                else void vscode.commands.executeCommand("orbitagents.chatView.focus");
+              }
+            });
+          if (!vscode.window.state.focused) {
+            fireWindowsDesktopNotification("OrbitAgents — Hoàn thành", detailStr);
+          }
+        }
+      } catch {}
     } catch (err) {
       if (myRunId !== this._runSeq || this._disposed) return;
       this._activeSocket = null;
@@ -1682,11 +1830,7 @@ class OrbitChatSession {
         await this.pickFilesToAttach();
       } else if (msg.type === "removeFile") {
         this._attachedFiles = this._attachedFiles.filter((f) => f.label !== msg.path);
-        this._post({
-          type: "attachedFiles",
-          files: this._attachedFiles.map((f) => f.label),
-          max: MAX_ATTACHED_FILES,
-        });
+        this._postAttachedFiles();
       } else if (msg.type === "stopRun") {
         await this.cancelActiveRun({ silent: Boolean(msg.silent) });
       } else if (msg.type === "sendPrompt") {
@@ -1930,6 +2074,10 @@ class OrbitChatManager {
           smart_quota_routing:
             typeof payload.smart_quota_routing === "boolean"
               ? payload.smart_quota_routing
+              : undefined,
+          smart_effort_routing:
+            typeof payload.smart_effort_routing === "boolean"
+              ? payload.smart_effort_routing
               : undefined,
           quota_auto_reset_tracker:
             typeof payload.quota_auto_reset_tracker === "boolean"
@@ -3345,6 +3493,81 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     background: rgba(230, 190, 115, 0.14); border: 1px solid rgba(230, 190, 115, 0.34); color: var(--amber);
     cursor: pointer;
   }
+  /* v1.3.0 Antigravity-Style Visual Image Thumbnails (Composer & User Bubble + Lightbox) */
+  .att-thumb-card {
+    position: relative;
+    width: 54px;
+    height: 54px;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid rgba(139, 92, 246, 0.45);
+    background: var(--surface-2);
+    flex-shrink: 0;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    cursor: pointer;
+  }
+  .att-thumb-card img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .att-thumb-rm {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(14, 12, 24, 0.86);
+    color: #fff;
+    font-size: 12px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .att-thumb-rm:hover { background: #dc2626; border-color: #f87171; }
+  .user-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: flex-end;
+    margin-bottom: 6px;
+  }
+  .user-img-thumb {
+    width: 74px;
+    height: 74px;
+    border-radius: 10px;
+    object-fit: cover;
+    border: 1px solid rgba(139, 92, 246, 0.4);
+    cursor: zoom-in;
+    transition: transform 0.14s ease, border-color 0.14s ease;
+  }
+  .user-img-thumb:hover { transform: scale(1.04); border-color: var(--accent); }
+  .img-lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 7, 16, 0.88);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+    padding: 20px;
+    cursor: zoom-out;
+  }
+  .img-lightbox.show { display: flex; }
+  .img-lightbox img {
+    max-width: 94vw;
+    max-height: 90vh;
+    border-radius: 12px;
+    border: 1px solid rgba(139, 92, 246, 0.5);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.65);
+  }
 
   textarea {
     width: 100%;
@@ -3837,6 +4060,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <button id="cfgZeroDomBtn" class="toggle-pill on">ON</button>
         </div>
         <div class="cfg-row">
+          <span>Smart Effort (Fast Low-Effort Q&amp;A)</span>
+          <button id="cfgSmartEffortBtn" class="toggle-pill">OFF</button>
+        </div>
+        <div class="cfg-row">
           <span>Auto-Verify &amp; Self-Heal After Edits</span>
           <button id="cfgAutoVerifyBtn" class="toggle-pill on">ON</button>
         </div>
@@ -3900,6 +4127,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <label class="tb-check"><input type="checkbox" id="cfgShowSpawn" checked /> New Window</label>
           <label class="tb-check"><input type="checkbox" id="cfgShowVersion" checked /> Version</label>
           <label class="tb-check"><input type="checkbox" id="cfgShowVerify" /> Verify Bar</label>
+          <label class="tb-check"><input type="checkbox" id="cfgNotifyComplete" checked /> Notify on Complete</label>
         </div>
       </div>
 
@@ -4165,6 +4393,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const reviewChangesBar = document.getElementById("reviewChangesBar");
   const cfgQuotaResetBtn = document.getElementById("cfgQuotaResetBtn");
   const cfgZeroDomBtn = document.getElementById("cfgZeroDomBtn");
+  const cfgSmartEffortBtn = document.getElementById("cfgSmartEffortBtn");
   const cfgAutoVerifyBtn = document.getElementById("cfgAutoVerifyBtn");
   const cfgSafeGateBtn = document.getElementById("cfgSafeGateBtn");
   const bgPill = document.getElementById("bgPill");
@@ -4178,6 +4407,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const cfgShowSpawn = document.getElementById("cfgShowSpawn");
   const cfgShowVersion = document.getElementById("cfgShowVersion");
   const cfgShowVerify = document.getElementById("cfgShowVerify");
+  const cfgNotifyComplete = document.getElementById("cfgNotifyComplete");
 
   let quotaAutoResetEnabled = false;
   let draftQuotaReset = false;
@@ -4185,6 +4415,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let draftAutoVerify = true;
   let zeroDomEnabled = true;
   let draftZeroDom = true;
+  let smartEffortEnabled = false;
+  let draftSmartEffort = false;
   let safeCmdGateEnabled = false;
   let draftSafeCmdGate = false;
   let customSlashCommands = [];
@@ -4706,6 +4938,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     draftQuotaReset = quotaAutoResetEnabled;
     draftAutoVerify = autoVerifyEnabled;
     draftZeroDom = zeroDomEnabled;
+    draftSmartEffort = smartEffortEnabled;
     draftSafeCmdGate = safeCmdGateEnabled;
     cfgManualToggle.textContent = draftManualMode ? "Manual" : "Auto (All)";
     cfgManualToggle.classList.toggle("on", draftManualMode);
@@ -4723,6 +4956,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       cfgZeroDomBtn.textContent = draftZeroDom ? "ON" : "OFF";
       cfgZeroDomBtn.classList.toggle("on", draftZeroDom);
     }
+    if (cfgSmartEffortBtn) {
+      cfgSmartEffortBtn.textContent = draftSmartEffort ? "ON" : "OFF";
+      cfgSmartEffortBtn.classList.toggle("on", draftSmartEffort);
+    }
     if (cfgSafeGateBtn) {
       cfgSafeGateBtn.textContent = draftSafeCmdGate ? "ON" : "OFF";
       cfgSafeGateBtn.classList.toggle("on", draftSafeCmdGate);
@@ -4735,6 +4972,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (cfgShowSpawn) cfgShowSpawn.checked = uiPrefs.showSpawn !== false;
     if (cfgShowVersion) cfgShowVersion.checked = uiPrefs.showVersion !== false;
     if (cfgShowVerify) cfgShowVerify.checked = Boolean(uiPrefs.showVerify);
+    if (cfgNotifyComplete) cfgNotifyComplete.checked = uiPrefs.notifyOnComplete !== false;
     draftAccent = uiPrefs.accent || "#8b5cf6";
     if (cfgAccentPicker) cfgAccentPicker.value = draftAccent;
     if (cfgAccentSwatches) {
@@ -4765,6 +5003,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       draftZeroDom = !draftZeroDom;
       cfgZeroDomBtn.textContent = draftZeroDom ? "ON" : "OFF";
       cfgZeroDomBtn.classList.toggle("on", draftZeroDom);
+    };
+  }
+  if (cfgSmartEffortBtn) {
+    cfgSmartEffortBtn.onclick = () => {
+      draftSmartEffort = !draftSmartEffort;
+      cfgSmartEffortBtn.textContent = draftSmartEffort ? "ON" : "OFF";
+      cfgSmartEffortBtn.classList.toggle("on", draftSmartEffort);
     };
   }
   if (cfgSafeGateBtn) {
@@ -4857,6 +5102,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     quotaAutoResetEnabled = draftQuotaReset;
     autoVerifyEnabled = draftAutoVerify;
     zeroDomEnabled = draftZeroDom;
+    smartEffortEnabled = draftSmartEffort;
     safeCmdGateEnabled = draftSafeCmdGate;
     const nextPrefs = {
       theme: cfgTheme ? cfgTheme.value : uiPrefs.theme,
@@ -4868,6 +5114,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       showSpawn: cfgShowSpawn ? cfgShowSpawn.checked : true,
       showVersion: cfgShowVersion ? cfgShowVersion.checked : true,
       showVerify: cfgShowVerify ? cfgShowVerify.checked : false,
+      notifyOnComplete: cfgNotifyComplete ? cfgNotifyComplete.checked : true,
     };
     applyUiPrefs(nextPrefs);
     vscode.postMessage({ type: "saveUiPrefs", prefs: nextPrefs });
@@ -4906,6 +5153,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       manual_slot_models: manualSlotModels,
       slot_models: nextSlots,
       smart_quota_routing: smartQuotaEnabled,
+      smart_effort_routing: smartEffortEnabled,
       quota_auto_reset_tracker: quotaAutoResetEnabled,
       auto_verify_edits: autoVerifyEnabled,
       zero_dom_mode: zeroDomEnabled,
@@ -5645,13 +5893,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         if (uiPrefs.streamMode === "instant") {
           streamShownLen = streamTargetText.length;
         } else if (remaining > 0) {
+          // v1.3.0 Silky 60fps Typewriter Pacing: eliminates chunky wrb.fr burst jumps
           let step;
-          if (remaining <= 60) {
-            step = Math.max(2, Math.min(4, Math.ceil(remaining * 0.16)));
-          } else if (remaining <= 600) {
-            step = Math.max(4, Math.min(16, Math.ceil(remaining * 0.08)));
+          if (remaining <= 45) {
+            step = Math.max(1, Math.min(3, Math.ceil(remaining * 0.14)));
+          } else if (remaining <= 320) {
+            step = Math.max(3, Math.min(10, Math.ceil(remaining * 0.06)));
           } else {
-            step = Math.max(16, Math.min(42, Math.ceil(remaining * 0.12)));
+            step = Math.max(10, Math.min(28, Math.ceil(remaining * 0.09)));
           }
           streamShownLen = advanceWordAligned(streamTargetText, streamShownLen, step);
         }
@@ -5844,14 +6093,48 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     updateActionBtnState();
   }
 
+  let imgLightboxEl = null;
+  function openImageLightbox(dataUrl, altLabel) {
+    if (!dataUrl) return;
+    if (!imgLightboxEl) {
+      imgLightboxEl = document.createElement("div");
+      imgLightboxEl.className = "img-lightbox";
+      imgLightboxEl.onclick = () => imgLightboxEl.classList.remove("show");
+      document.body.appendChild(imgLightboxEl);
+    }
+    imgLightboxEl.innerHTML = "";
+    const big = document.createElement("img");
+    big.src = dataUrl;
+    big.alt = altLabel || "Image preview";
+    imgLightboxEl.appendChild(big);
+    imgLightboxEl.classList.add("show");
+  }
+
   function renderUserMessage(msg) {
     hideWelcome();
     const row = document.createElement("div");
     row.className = "user-row";
-    if (Array.isArray(msg.files) && msg.files.length > 0) {
+    const imgLabels = new Set();
+    if (Array.isArray(msg.images) && msg.images.length > 0) {
+      const imgDiv = document.createElement("div");
+      imgDiv.className = "user-images";
+      msg.images.forEach((im) => {
+        if (!im || !im.dataUrl) return;
+        if (im.label) imgLabels.add(im.label);
+        const imgEl = document.createElement("img");
+        imgEl.className = "user-img-thumb";
+        imgEl.src = im.dataUrl;
+        imgEl.title = im.label || "Click to enlarge";
+        imgEl.onclick = () => openImageLightbox(im.dataUrl, im.label);
+        imgDiv.appendChild(imgEl);
+      });
+      if (imgDiv.childNodes.length > 0) row.appendChild(imgDiv);
+    }
+    const nonImgFiles = (Array.isArray(msg.files) ? msg.files : []).filter((f) => !imgLabels.has(f));
+    if (nonImgFiles.length > 0) {
       const fDiv = document.createElement("div");
       fDiv.className = "user-files";
-      msg.files.forEach((f) => {
+      nonImgFiles.forEach((f) => {
         const mc = document.createElement("span");
         mc.className = "mini-chip";
         mc.textContent = "@" + f;
@@ -6482,6 +6765,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           if (typeof msg.caps.smart_quota_routing === "boolean") {
             syncSmartQuotaUi(msg.caps.smart_quota_routing);
           }
+          if (typeof msg.caps.smart_effort_routing === "boolean") {
+            smartEffortEnabled = msg.caps.smart_effort_routing;
+          }
           if (typeof msg.caps.quota_auto_reset_tracker === "boolean") {
             quotaAutoResetEnabled = msg.caps.quota_auto_reset_tracker;
           }
@@ -6590,17 +6876,41 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         cnt.textContent = files.length + "/" + maxF;
         attachedRow.appendChild(cnt);
       }
-      files.forEach((f) => {
-        const chip = document.createElement("span");
-        chip.className = "att-chip";
-        const lbl = document.createElement("span");
-        lbl.textContent = "@" + f;
-        const rm = document.createElement("button");
-        rm.textContent = "×";
-        rm.onclick = () => vscode.postMessage({ type: "removeFile", path: f });
-        chip.appendChild(lbl);
-        chip.appendChild(rm);
-        attachedRow.appendChild(chip);
+      files.forEach((item) => {
+        const label = typeof item === "string" ? item : String(item && item.label ? item.label : "");
+        const thumbUrl = typeof item === "object" && item && item.thumbDataUrl ? item.thumbDataUrl : null;
+        if (!label) return;
+        if (thumbUrl) {
+          const card = document.createElement("div");
+          card.className = "att-thumb-card";
+          card.title = label + " (Click to preview)";
+          const img = document.createElement("img");
+          img.src = thumbUrl;
+          img.alt = label;
+          img.onclick = () => openImageLightbox(thumbUrl, label);
+          const rm = document.createElement("button");
+          rm.className = "att-thumb-rm";
+          rm.textContent = "×";
+          rm.title = "Remove";
+          rm.onclick = (e) => {
+            e.stopPropagation();
+            vscode.postMessage({ type: "removeFile", path: label });
+          };
+          card.appendChild(img);
+          card.appendChild(rm);
+          attachedRow.appendChild(card);
+        } else {
+          const chip = document.createElement("span");
+          chip.className = "att-chip";
+          const lbl = document.createElement("span");
+          lbl.textContent = "@" + label;
+          const rm = document.createElement("button");
+          rm.textContent = "×";
+          rm.onclick = () => vscode.postMessage({ type: "removeFile", path: label });
+          chip.appendChild(lbl);
+          chip.appendChild(rm);
+          attachedRow.appendChild(chip);
+        }
       });
     } else if (msg.type === "setTitle") {
       convTitleEl.textContent = msg.title || "";

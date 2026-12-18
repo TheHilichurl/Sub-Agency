@@ -32,7 +32,7 @@ import {
 const DEFAULT_STREAM_ENDPOINT =
   "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 const MODEL_HEADERS_STORAGE_KEY = "orbit_zero_dom_model_headers_v1";
-const TOKEN_TTL_MS = 12 * 60 * 1000;
+const TOKEN_TTL_MS = 20 * 60 * 1000; // v1.3.0: 20-min warm SNlM0e token cache to cut Turn-1 GET latency
 
 export interface GeminiSessionTokens {
   at: string;
@@ -222,6 +222,10 @@ export class ZeroDomClient implements ProviderAdapter {
   }
 
   public async probeQuotaZeroDom(): Promise<QuotaInfo | null> {
+    // v1.3.0: NEVER compete with an in-flight Zero-DOM stream on the same cookie jar / HTTP2 pool!
+    if (this.activeAbort !== null) {
+      return null;
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => {
       if (!ctrl.signal.aborted) ctrl.abort("QUOTA_PROBE_TIMEOUT");

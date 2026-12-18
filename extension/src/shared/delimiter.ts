@@ -72,6 +72,7 @@ ${subWorkerLine}</blindbox_request>
 <file_write path="rel/f" op="create">...content...</file_write>
 <file_patch path="rel/f"><search>...old...</search><replace>...new...</replace></file_patch>
 <replace_lines path="rel/f" start_line="120" end_line="165" anchor_start="fn foo">...new lines...</replace_lines>
+<batch_replace path="rel/f"><sub from="oldToken" to="newToken" /></batch_replace> (fastest for mass color/symbol renames across huge files!)
 <file_delete path="rel/f" /> | <file_rename from="a" to="b" />
 </blindbox_ops>
 <blindbox_summary nonce="${delimiterNonce}">- brief summary</blindbox_summary>
@@ -101,7 +102,7 @@ NON-NEGOTIABLE RULES:
 
 Protocol (job_id="${jobId}" nonce="${delimiterNonce}"):
 1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><update_plan steps="Step 1:in_progress|Step 2:pending" /><read_file path="f" start_line="1" end_line="160" ranges="10-60,200-280" symbol="" tail_lines="" byte_offset="" /><file_outline path="f" /><file_info path="f" /><list_dir path="." /><find_files glob="**" /><grep_search query="q" path="." context_lines="2" /><query_data path="data.json" mode="json_path|json_search|csv_stats|csv_filter|stream_filter" expr="" query="" limit="40" /><syntax_check path="f" /><audit_file path="f" query="" expect_zero="true" /><run_script lang="node|python|powershell">code</run_script><system_info /><process_list filter="" /><read_playbooks /><save_playbook category="general" title="...">lesson</save_playbook><lsp_definition path="f" line="1" col="1" /><lsp_references path="f" line="1" col="1" /><mkdir path="d" /><copy_file from="a" to="b" /><git_status /><git_diff /><git_log count="5" /><get_diagnostics /><save_memory note="..." /><rollback_last /><run_cmd cmd="..." cwd="." timeout_sec="120" /><bg_start id="s" cmd="..." /><bg_logs id="s" /><bg_stop id="s" /><screenshot window="" /><desktop_windows /><open_app target="..." args="" /><gui_action action="click|type|hotkey|focus|scroll" x="" y="" text="" keys="" window="" /><clipboard_get /><clipboard_set text="..." /><web_search query="..." /><web_fetch url="..." /><http_request method="GET" url="..." /><mcp_list /><mcp_call server="s" tool="t">{}</mcp_call><pool_status refresh="true" /><write_artifact name="notes.md" title="Notes">...</write_artifact><ask_user question="..." options="Choice 1 (Recommended)|Choice 2" />${subWorkerTag}</blindbox_request>
-2) Edits (prefer <file_patch> or <replace_lines>): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn foo">...</replace_lines><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
+2) Edits (prefer <file_patch>, <replace_lines>, or <batch_replace> for mass renames/colors): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn foo">...</replace_lines><batch_replace path="rel/f"><sub from="old" to="new" /></batch_replace><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 3) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
 4) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
 
@@ -121,7 +122,7 @@ ${instructionBody}`;
 }
 
 const INTERNAL_STREAM_TAG_RE =
-  /<\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|replace_lines|read_file|grep_search|query_data|syntax_check|audit_file|run_script|system_info|process_list|read_playbooks|save_playbook|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|screenshot|desktop_windows|open_app|gui_action|clipboard_(?:get|set)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker)\b/i;
+  /<\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|read_file|grep_search|query_data|syntax_check|audit_file|run_script|system_info|process_list|read_playbooks|save_playbook|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|screenshot|desktop_windows|open_app|gui_action|clipboard_(?:get|set)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker)\b/i;
 
 const TRAILING_PARTIAL_INTERNAL_TAG_RE =
   /<\/?(?:b(?:l(?:i(?:n(?:d(?:b(?:o(?:x(?:_[a-z]*)?)?)?)?)?)?)?)?|u(?:p(?:d(?:a(?:t(?:e(?:_[a-z]*)?)?)?)?)?)?|f(?:i(?:l(?:e(?:_[a-z]*)?)?|n(?:d(?:_[a-z]*)?)?)?)?|r(?:e(?:a(?:d(?:_[a-z]*)?)?)?|o(?:l(?:l(?:b(?:a(?:c(?:k(?:_[a-z]*)?)?)?)?)?)?)?|u(?:n(?:_[a-z]*)?)?)?|g(?:r(?:e(?:p(?:_[a-z]*)?)?)?|i(?:t(?:_[a-z]*)?)?|e(?:t(?:_[a-z]*)?)?)?|s(?:p(?:a(?:w(?:n(?:_[a-z]*)?)?)?)?|a(?:v(?:e(?:_[a-z]*)?)?)?)?|l(?:i(?:s(?:t(?:_[a-z]*)?)?)?|s(?:p(?:_[a-z]*)?)?)?|w(?:r(?:i(?:t(?:e(?:_[a-z]*)?)?)?)?|e(?:b(?:_[a-z]*)?)?)?|a(?:s(?:k(?:_[a-z]*)?)?)?|m(?:c(?:p(?:_[a-z]*)?)?|k(?:d(?:i(?:r)?)?)?)?|b(?:g(?:_[a-z]*)?)?|c(?:o(?:p(?:y(?:_[a-z]*)?)?)?)?|h(?:t(?:t(?:p(?:_[a-z]*)?)?)?)?|p(?:o(?:o(?:l(?:_[a-z]*)?)?)?)?)$/i;
@@ -204,7 +205,7 @@ function normalizeSanitizedTags(raw: string): string {
     s = s
       .replace(/&quot;/g, '"')
       .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|replace_lines|search|replace|read_file|list_dir|grep_search|query_data|syntax_check|audit_file|run_script|system_info|process_list|read_playbooks|save_playbook|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker)\b[^<]*?)&gt;/g,
+        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|sub|search|replace|read_file|list_dir|grep_search|query_data|syntax_check|audit_file|run_script|system_info|process_list|read_playbooks|save_playbook|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource)|save_memory|bg_(?:start|logs|stop)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker)\b[^<]*?)&gt;/g,
         "<$1>"
       );
   }
@@ -266,7 +267,7 @@ export function parseWorkerResponse(
           normalized.slice(closeIdx + "</blindbox_request>".length);
         const inlineOpsMatches = Array.from(
           outsideReq.matchAll(
-            /<blindbox_ops\b[^>]*>([\s\S]*?)<\/blindbox_ops>|<file_write\b[^>]*>[\s\S]*?<\/file_write>|<file_patch\b[^>]*>[\s\S]*?<\/file_patch>|<replace_lines\b[^>]*>[\s\S]*?<\/replace_lines>|<file_delete\b[^>]*\/>|<file_rename\b[^>]*\/>/gi
+            /<blindbox_ops\b[^>]*>([\s\S]*?)<\/blindbox_ops>|<file_write\b[^>]*>[\s\S]*?<\/file_write>|<file_patch\b[^>]*>[\s\S]*?<\/file_patch>|<replace_lines\b[^>]*>[\s\S]*?<\/replace_lines>|<batch_replace\b[^>]*>[\s\S]*?<\/batch_replace>|<file_delete\b[^>]*\/>|<file_rename\b[^>]*\/>/gi
           )
         );
         const combinedOps = inlineOpsMatches

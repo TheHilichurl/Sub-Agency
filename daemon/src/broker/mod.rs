@@ -748,6 +748,7 @@ impl Broker {
             master_switch: sys.master_switch,
             auto_mcp_delegation: sys.auto_mcp_delegation,
             smart_quota_routing: sys.smart_quota_routing,
+            smart_effort_routing: sys.smart_effort_routing,
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             auto_verify_edits: sys.auto_verify_edits,
             safe_cmd_gate: sys.safe_cmd_gate,
@@ -1774,6 +1775,7 @@ impl Broker {
         gemini_mode: Option<String>,
         hide_chrome_windows: Option<bool>,
         smart_quota_routing: Option<bool>,
+        smart_effort_routing: Option<bool>,
         quota_auto_reset_tracker: Option<bool>,
         auto_verify_edits: Option<bool>,
         safe_cmd_gate: Option<bool>,
@@ -1882,6 +1884,9 @@ impl Broker {
         if let Some(sqr) = smart_quota_routing {
             sys.smart_quota_routing = sqr;
         }
+        if let Some(ser) = smart_effort_routing {
+            sys.smart_effort_routing = ser;
+        }
         if let Some(qar) = quota_auto_reset_tracker {
             sys.quota_auto_reset_tracker = qar;
         }
@@ -1920,6 +1925,7 @@ impl Broker {
             "slot_models": snapshot.system.slot_models,
             "hide_chrome_windows": snapshot.system.hide_chrome_windows,
             "smart_quota_routing": snapshot.system.smart_quota_routing,
+            "smart_effort_routing": snapshot.system.smart_effort_routing,
             "quota_auto_reset_tracker": snapshot.system.quota_auto_reset_tracker,
             "auto_verify_edits": snapshot.system.auto_verify_edits,
             "safe_cmd_gate": snapshot.system.safe_cmd_gate,
@@ -2230,6 +2236,19 @@ impl Broker {
                             cfg.system.effective_global_model()
                         };
 
+                        if manual_override.is_none()
+                            && cfg.system.smart_effort_routing
+                            && cfg.system.gemini_session_mode == crate::config::GeminiSessionMode::Chat
+                            && crate::crud::is_simple_qa_prompt(&meta.original_request_short)
+                        {
+                            // v1.3.0 Opt-in Smart Effort: keep exact model family (e.g. 4 Neon / 4 Hydrogen)
+                            // while stepping down (High)/(Medium) -> (Low) for pure read-only Q&A/explain queries!
+                            if eff_model.contains("(High)") {
+                                eff_model = eff_model.replace("(High)", "(Low)");
+                            } else if eff_model.contains("(Medium)") {
+                                eff_model = eff_model.replace("(Medium)", "(Low)");
+                            }
+                        }
                         if manual_override.is_none() && cfg.system.smart_quota_routing {
                             let chosen_is_free_or_exhausted = guard
                                 .slots
@@ -2790,6 +2809,7 @@ impl Broker {
             } else if artifact_str.contains("<file_write path=")
                 || artifact_str.contains("<file_patch path=")
                 || artifact_str.contains("<replace_lines ")
+                || artifact_str.contains("<batch_replace ")
                 || artifact_str.contains("<file_delete path=")
                 || artifact_str.contains("<file_rename from=")
             {
@@ -2962,6 +2982,7 @@ impl Broker {
                             let has_inline_file_ops = artifact_str.contains("<file_write path=")
                                 || artifact_str.contains("<file_patch path=")
                                 || artifact_str.contains("<replace_lines ")
+                                || artifact_str.contains("<batch_replace ")
                                 || artifact_str.contains("<file_delete path=")
                                 || artifact_str.contains("<file_rename from=");
                             if has_inline_file_ops && meta.apply_mode == ApplyMode::Auto {
@@ -5410,13 +5431,17 @@ impl Broker {
                         changed = true;
                     }
                 }
-                if matches!(slot.state, SlotState::Idle | SlotState::Cooldown | SlotState::Busy) {
-                    // Active Gemini tab open: safe single static read-only DOM snapshot
+                // v1.3.0 Zero-DOM Clean Network Guard: NEVER fire background quota probes onto a `Busy`
+                // slot while it is actively streaming a job (avoids HTTP/2 contention & Google throttling)!
+                if matches!(slot.state, SlotState::Idle | SlotState::Cooldown) {
+                    // Active idle slot: safe read-only probe
                     ids.push(slot.slot_id.clone());
-                } else if let Some(q) = slot.quota.as_mut() {
-                    // Hibernated/Offline: NEVER wake or spam Gemini Web; refresh local rolling estimate timestamp cleanly
-                    q.updated_at = now;
-                    changed = true;
+                } else if slot.state != SlotState::Busy {
+                    if let Some(q) = slot.quota.as_mut() {
+                        // Hibernated/Offline: NEVER wake or spam Gemini Web; refresh local rolling estimate timestamp cleanly
+                        q.updated_at = now;
+                        changed = true;
+                    }
                 }
             }
             if changed {
