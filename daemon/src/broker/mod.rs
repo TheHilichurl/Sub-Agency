@@ -6506,6 +6506,7 @@ impl Broker {
 
     pub async fn broadcast_selected_model(&self, model: &str) -> usize {
         let cfg = self.config.get();
+        let target_prov = crate::config::SystemConfig::infer_provider_from_model(model);
         let targets: Vec<(String, String)> = {
             let guard = self.state.lock().await;
             guard
@@ -6515,7 +6516,7 @@ impl Broker {
                     matches!(
                         s.state,
                         SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown
-                    )
+                    ) && (cfg.system.manual_slot_models || slot_supports_provider(s, &target_prov))
                 })
                 .map(|s| {
                     let eff = if cfg.system.manual_slot_models {
@@ -7133,9 +7134,10 @@ pub fn compute_pool_catalog(
                         continue;
                     }
                     let mp = m.provider.trim().to_ascii_lowercase();
-                    // Defense in depth: strip polluted Claude menu entries cached from older builds
+                    // Defense in depth: strip polluted Claude menu entries & trailing effort words cached from older builds
+                    let mut m_clean = m.clone();
                     if mp == "claude" {
-                        let nl = m.name.to_ascii_lowercase();
+                        let nl = m_clean.name.to_ascii_lowercase();
                         if nl.contains("opens in new tab")
                             || nl.contains("more models")
                             || nl.contains("for complex work")
@@ -7143,47 +7145,63 @@ pub fn compute_pool_catalog(
                         {
                             continue;
                         }
+                        let stripped = strip_effort_suffix_rust(&m_clean.name);
+                        if !stripped.is_empty() {
+                            m_clean.name = stripped.clone();
+                            m_clean.display_name = stripped;
+                        }
                     }
                     if !mp.is_empty() && slot_providers_seen.insert(mp.clone()) {
-                        let ep = active_providers.entry(mp).or_insert((0, 0));
+                        let ep = active_providers.entry(mp.clone()).or_insert((0, 0));
                         ep.0 += 1;
                         if slot.state != SlotState::Offline {
                             ep.1 += 1;
                         }
                     }
-                    let key = if m.id.is_empty() {
-                        format!("{}:{}", m.provider, m.name.to_ascii_lowercase())
+                    let key = if m_clean.id.is_empty() {
+                        format!("{}:{}", m_clean.provider, m_clean.name.to_ascii_lowercase())
+                    } else if mp == "claude" {
+                        format!(
+                            "claude:{}",
+                            m_clean
+                                .name
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>()
+                                .trim_matches('-')
+                        )
                     } else {
-                        m.id.clone()
+                        m_clean.id.clone()
                     };
-                    let entry = by_id.entry(key).or_insert_with(|| m.clone());
+                    let entry = by_id.entry(key).or_insert_with(|| m_clean.clone());
                     // Prefer unlocked live entry & preserve any richer metadata
-                    if !m.locked {
+                    if !m_clean.locked {
                         entry.locked = false;
                     }
-                    if !m.name.is_empty() {
-                        entry.name = m.name.clone();
-                        entry.display_name = if m.display_name.is_empty() {
-                            m.name.clone()
+                    if !m_clean.name.is_empty() {
+                        entry.name = m_clean.name.clone();
+                        entry.display_name = if m_clean.display_name.is_empty() {
+                            m_clean.name.clone()
                         } else {
-                            m.display_name.clone()
+                            m_clean.display_name.clone()
                         };
                     }
-                    if m.subtitle.is_some() {
-                        entry.subtitle = m.subtitle.clone();
+                    if m_clean.subtitle.is_some() {
+                        entry.subtitle = m_clean.subtitle.clone();
                     }
-                    if m.supports_effort {
+                    if m_clean.supports_effort {
                         entry.supports_effort = true;
-                        if !m.efforts.is_empty() {
-                            entry.efforts = m.efforts.clone();
+                        if !m_clean.efforts.is_empty() {
+                            entry.efforts = m_clean.efforts.clone();
                         }
                     }
-                    for al in &m.aliases {
+                    for al in &m_clean.aliases {
                         if !entry.aliases.iter().any(|x| x.eq_ignore_ascii_case(al)) {
                             entry.aliases.push(al.clone());
                         }
                     }
-                    entry.selected = entry.selected || m.selected;
+                    entry.selected = entry.selected || m_clean.selected;
                 }
             }
             // Even before a full menu scan runs, infer live model name from button label (e.g. "Helium High" -> "Helium")

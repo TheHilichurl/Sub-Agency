@@ -1727,6 +1727,25 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     const provider = detectProviderFromUrl(this.doc.location?.href);
     const t = cleanTarget.toLowerCase();
+    // Critical guard: NEVER attempt to select a Claude/DeepSeek model on a Gemini tab (or vice versa),
+    // which previously caused Gemini tabs to fail lookup and downgrade to "Auto"!
+    const targetProvider: ProviderId =
+      /\b(claude|sonnet|opus|haiku|fable)\b/i.test(t)
+        ? "claude"
+        : /\b(deepseek|deepthink|r1|v3)\b/i.test(t)
+          ? "deepseek"
+          : "gemini";
+    if (provider !== targetProvider) {
+      return {
+        ok: true,
+        active_model: this.getActiveModelName(),
+        verified_effort: null,
+        picker_found: false,
+        base_matched: false,
+        effort_matched: true,
+        diag: `provider_mismatch_skip(tab=${provider},target=${targetProvider})`,
+      };
+    }
     if (provider === "deepseek") {
       const wantR1 = /\b(r1|deepthink|reasoner)\b/i.test(t);
       const wantSearch = /\b(search|web search|tìm kiếm)\b/i.test(t);

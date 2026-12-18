@@ -4015,24 +4015,34 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .prov-tab-status.warn { color: #fbbf24; }
   .prov-tab-status.err { color: #f87171; }
   .model-card-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-    padding: 2px 0 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 2px 0 6px;
   }
   .model-card {
     display: flex;
-    flex-direction: column;
-    gap: 3px;
-    padding: 8px 9px;
-    border-radius: 9px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
     border: 1px solid var(--border);
     background: rgba(var(--text-rgb, 244, 244, 245), 0.03);
     color: var(--text);
     text-align: left;
     cursor: pointer;
     transition: border-color 0.12s, background 0.12s;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .model-card-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     min-width: 0;
+    flex: 1;
   }
   .model-card:hover {
     border-color: rgba(var(--accent-rgb), 0.55);
@@ -4984,7 +4994,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const allowed = agentMode === "orchestrator" || sessionMode === "task" ? [] : getModelEfforts(activeTarget);
     if (popEffortStrip) {
       popEffortStrip.innerHTML = "";
-      if (allowed.length > 0) {
+      const activeObj = resolveCatalogModel(activeTarget);
+      const belongsToTab = !activeObj || activeObj.provider === activeModelTab;
+      if (allowed.length > 0 && belongsToTab) {
         popEffortStrip.classList.add("show");
         const hdr = document.createElement("div");
         hdr.className = "pop-effort-hdr";
@@ -5116,10 +5128,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
       const tabStrip = document.createElement("div");
       tabStrip.className = "prov-tabs";
-      orderedProvs.forEach((pid) => {
+      const popTabStatusShort = (pid, caps) => {
         const st = computeProviderLiveStatus(pid, caps);
+        if (st.cls === "err") return { text: "Hết lượt", cls: "err" };
+        const mPct = st.text.match(/^(\d+%)/);
+        if (mPct) return { text: mPct[1], cls: st.cls };
+        if (st.text.includes("/h")) return { text: st.text.replace("Dùng được · ", ""), cls: "ok" };
+        return { text: "Sẵn sàng", cls: "ok" };
+      };
+      orderedProvs.forEach((pid) => {
+        const st = popTabStatusShort(pid, caps);
+        const fullSt = computeProviderLiveStatus(pid, caps);
         const tab = document.createElement("button");
         tab.type = "button";
+        tab.title = fullSt.text;
         tab.className = "prov-tab" + (pid === activeModelTab ? " active" : "");
         tab.innerHTML =
           '<div class="prov-tab-top">' + providerIconSvg(pid) + "<span>" + escHtml(formatProviderPrefix(pid)) + "</span></div>" +
@@ -5128,6 +5150,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           e.stopPropagation();
           activeModelTab = pid;
           renderDynamicModels(caps);
+          renderEffortSelectors();
         };
         tabStrip.appendChild(tab);
       });
@@ -5149,8 +5172,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         const effChip = rememberedEff ? '<span class="pop-eff-chip">' + escHtml(rememberedEff === "Medium" ? "Med" : rememberedEff) + "</span>" : "";
         const subText = m.subtitle || (activeModelTab === "deepseek" ? "DeepThink / Search" : "");
         card.innerHTML =
+          '<div class="model-card-main">' +
           '<div class="model-card-head">' + providerIconSvg(activeModelTab) + '<span class="model-card-name">' + escHtml(m.display_name || m.name) + "</span></div>" +
           (subText ? '<div class="model-card-sub">' + escHtml(subText) + "</div>" : "") +
+          "</div>" +
           '<div class="model-card-meta">' + tagHtml + effChip + "</div>";
         card.onclick = (e) => {
           e.stopPropagation();

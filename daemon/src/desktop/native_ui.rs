@@ -2908,288 +2908,312 @@ impl RunningState {
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let slots_clone = self.snapshot.slots.clone();
-                                            let row_w = ui.available_width().max(520.0);
-                                            let card_inner_w = (row_w - 30.0).max(480.0);
-                                            let id_w = (card_inner_w * 0.40).clamp(210.0, 380.0);
-                                            let quota_w = (card_inner_w * 0.30).clamp(170.0, 290.0);
+                                            let row_w = ui.available_width().max(320.0);
+                                            let col_gap = 10.0;
+                                            let num_cols = if row_w >= 680.0 { 2 } else { 1 };
+                                            let col_w = ((row_w - col_gap * (num_cols as f32 - 1.0) - 4.0) / num_cols as f32).max(290.0);
+                                            let card_body_h = if self.snapshot.manual_slot_models { 268.0 } else { 236.0 };
 
-                                            for s in &slots_clone {
-                                                let ext_ok = readiness_map
-                                                    .get(&s.slot_id)
-                                                    .copied()
-                                                    .unwrap_or(false);
-                                                let prof = prof_map.get(&s.profile_directory);
-                                                let acc_email = prof.and_then(|p| p.user_name.as_deref());
-                                                let acc_name = prof.and_then(|p| p.gaia_name.as_deref());
-                                                let logged_in = acc_email.is_some() || acc_name.is_some();
-                                                let setup_done = ext_ok && logged_in;
+                                            for pair in slots_clone.chunks(num_cols) {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                                    for s in pair {
+                                                        let ext_ok = readiness_map
+                                                            .get(&s.slot_id)
+                                                            .copied()
+                                                            .unwrap_or(false);
+                                                        let prof = prof_map.get(&s.profile_directory);
+                                                        let acc_email = prof.and_then(|p| p.user_name.as_deref());
+                                                        let acc_name = prof.and_then(|p| p.gaia_name.as_deref());
+                                                        let logged_in = acc_email.is_some() || acc_name.is_some();
+                                                        let setup_done = ext_ok && logged_in;
 
-                                                let account_title = match (acc_name, acc_email) {
-                                                    (Some(n), Some(e)) => format!("{n} ({e})"),
-                                                    (None, Some(e)) => e.to_string(),
-                                                    (Some(n), None) => n.to_string(),
-                                                    (None, None) => format!(
-                                                        "{} (Sign in required)",
-                                                        prof.map(|p| p.display_name.as_str())
-                                                            .unwrap_or(&s.profile_directory)
-                                                    ),
-                                                };
+                                                        let account_title = match (acc_name, acc_email) {
+                                                            (Some(n), Some(e)) => format!("{n} ({e})"),
+                                                            (None, Some(e)) => e.to_string(),
+                                                            (Some(n), None) => n.to_string(),
+                                                            (None, None) => format!(
+                                                                "{} (Sign in required)",
+                                                                prof.map(|p| p.display_name.as_str())
+                                                                    .unwrap_or(&s.profile_directory)
+                                                            ),
+                                                        };
 
-                                                let auto_or_free_badge: Option<&'static str> = s.quota.as_ref().and_then(|q| {
-                                                    let is_free = q
-                                                        .plan_tier
-                                                        .as_deref()
-                                                        .map(|t| t.to_ascii_lowercase().contains("free"))
-                                                        .unwrap_or(false);
-                                                    let is_auto_fb = q
-                                                        .raw_label
-                                                        .as_deref()
-                                                        .map(|r| r.contains("auto_fallback:"))
-                                                        .unwrap_or(false);
-                                                    let is_auto_mdl = q
-                                                        .active_model
-                                                        .as_deref()
-                                                        .map(|m| {
-                                                            let l = m.trim().to_ascii_lowercase();
-                                                            l == "auto" || l == "tự động"
-                                                        })
-                                                        .unwrap_or(false);
-                                                    if is_auto_fb {
-                                                        Some("[Auto Fallback]")
-                                                    } else if is_free {
-                                                        Some("[Free/Auto]")
-                                                    } else if is_auto_mdl {
-                                                        Some("[Auto]")
-                                                    } else {
-                                                        None
-                                                    }
-                                                });
+                                                        let auto_or_free_badge: Option<&'static str> = s.quota.as_ref().and_then(|q| {
+                                                            let is_free = q
+                                                                .plan_tier
+                                                                .as_deref()
+                                                                .map(|t| t.to_ascii_lowercase().contains("free"))
+                                                                .unwrap_or(false);
+                                                            let is_auto_fb = q
+                                                                .raw_label
+                                                                .as_deref()
+                                                                .map(|r| r.contains("auto_fallback:"))
+                                                                .unwrap_or(false);
+                                                            let is_auto_mdl = q
+                                                                .active_model
+                                                                .as_deref()
+                                                                .map(|m| {
+                                                                    let l = m.trim().to_ascii_lowercase();
+                                                                    l == "auto" || l == "tự động"
+                                                                })
+                                                                .unwrap_or(false);
+                                                            if is_auto_fb {
+                                                                Some("[Auto Fallback]")
+                                                            } else if is_free {
+                                                                Some("[Free/Auto]")
+                                                            } else if is_auto_mdl {
+                                                                Some("[Auto]")
+                                                            } else {
+                                                                None
+                                                            }
+                                                        });
 
-                                                subcard_frame().show(ui, |ui| {
-                                                    ui.set_min_width(card_inner_w);
-                                                    ui.spacing_mut().item_spacing.y = 8.0;
-                                                    // Row 1: Account Identity + Actions
-                                                    ui.horizontal(|ui| {
-                                                        ui.vertical(|ui| {
-                                                            ui.set_min_width((card_inner_w - 220.0).max(180.0));
-                                                            ui.horizontal(|ui| {
+                                                        subcard_frame().show(ui, |ui| {
+                                                            ui.set_min_width(col_w - 22.0);
+                                                            ui.set_max_width(col_w - 22.0);
+                                                            ui.set_min_height(card_body_h);
+                                                            let inner_w = (col_w - 26.0).max(240.0);
+
+                                                            ui.vertical(|ui| {
+                                                                ui.spacing_mut().item_spacing.y = 5.0;
+                                                                // 1. Account Header
                                                                 ui.label(
-                                                                    egui::RichText::new(truncate_chars(&account_title, 40))
-                                                                        .size(14.5)
+                                                                    egui::RichText::new(truncate_chars(&account_title, 34))
+                                                                        .size(13.5)
                                                                         .strong()
                                                                         .color(TEXT_PRIMARY),
                                                                 )
                                                                 .on_hover_text(&account_title);
-                                                                ui.label(
-                                                                    egui::RichText::new(format!("{:?}", s.state))
-                                                                        .color(state_color(s.state))
-                                                                        .small()
-                                                                        .strong(),
-                                                                );
-                                                                ui.label(
-                                                                    egui::RichText::new(if setup_done { "[Ready]" } else { "[Needs Setup]" })
-                                                                        .color(if setup_done { STATUS_OK } else { STATUS_WARN })
-                                                                        .small(),
-                                                                );
-                                                                if let Some(badge) = auto_or_free_badge {
+                                                                ui.horizontal(|ui| {
                                                                     ui.label(
-                                                                        egui::RichText::new(badge)
-                                                                            .color(STATUS_WARN)
+                                                                        egui::RichText::new(format!("{:?}", s.state))
+                                                                            .color(state_color(s.state))
                                                                             .small()
                                                                             .strong(),
                                                                     );
-                                                                }
-                                                            });
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{} • {} runs",
-                                                                    s.profile_directory,
-                                                                    s.jobs_dispatched
-                                                                ))
-                                                                .small()
-                                                                .color(TEXT_MUTED),
-                                                            );
-                                                        });
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                if ui.add_sized([58.0, 28.0], egui::Button::new("Delete")).clicked() {
-                                                                    let _ = self.svc.delete_slot(&s.slot_id);
-                                                                    self.toast = format!("Deleted {}", s.slot_id);
-                                                                    self.reload_now();
-                                                                }
-                                                                if s.state == SlotState::Quarantined
-                                                                    && ui.add_sized([68.0, 28.0], egui::Button::new("Release")).clicked()
-                                                                {
-                                                                    let _ = self.svc.release_quarantine(&s.slot_id);
-                                                                    self.reload_now();
-                                                                }
-                                                                let (toggle_label, toggle_fill, toggle_stroke, toggle_tip) = if s.enabled {
-                                                                    ("ON", STATUS_OK_DARK, STATUS_OK, "Enabled — click to disable this profile")
-                                                                } else {
-                                                                    ("OFF", STATUS_DANGER_DARK, STATUS_DANGER, "Disabled — click to enable this profile")
-                                                                };
-                                                                if ui
-                                                                    .add_sized(
-                                                                        [52.0, 28.0],
-                                                                        egui::Button::new(
-                                                                            egui::RichText::new(toggle_label)
-                                                                                .strong()
-                                                                                .color(TEXT_PRIMARY),
-                                                                        )
-                                                                        .fill(toggle_fill)
-                                                                        .stroke(egui::Stroke::new(1.0_f32, toggle_stroke)),
-                                                                    )
-                                                                    .on_hover_text(toggle_tip)
-                                                                    .clicked()
-                                                                {
-                                                                    let _ = self.svc.toggle_slot(&s.slot_id);
-                                                                    self.reload_now();
-                                                                }
-                                                                if ui
-                                                                    .add_sized([58.0, 28.0], egui::Button::new("Setup"))
-                                                                    .on_hover_text("Open 1 Chrome window with Gemini, Claude & DeepSeek tabs to sign in freely")
-                                                                    .clicked()
-                                                                {
-                                                                    ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
-                                                                    match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
-                                                                        Ok(_) => self.toast = format!("Opened Setup window for {} (Gemini + Claude + DeepSeek)", s.profile_directory),
-                                                                        Err(e) => {
-                                                                            self.toast = format!("Failed to open Chrome: {e}");
-                                                                        }
+                                                                    ui.label(
+                                                                        egui::RichText::new(if setup_done { "[Ready]" } else { "[Needs Setup]" })
+                                                                            .color(if setup_done { STATUS_OK } else { STATUS_WARN })
+                                                                            .small(),
+                                                                    );
+                                                                    if let Some(badge) = auto_or_free_badge {
+                                                                        ui.label(
+                                                                            egui::RichText::new(badge)
+                                                                                .color(STATUS_WARN)
+                                                                                .small()
+                                                                                .strong(),
+                                                                        );
                                                                     }
-                                                                }
-                                                            },
-                                                        );
-                                                    });
+                                                                    ui.label(
+                                                                        egui::RichText::new(format!("{} • {} runs", s.profile_directory, s.jobs_dispatched))
+                                                                            .small()
+                                                                            .color(TEXT_MUTED),
+                                                                    );
+                                                                });
+                                                                ui.separator();
 
-                                                    // Row 2: v3.2.0 Per-Provider Model Cards (Gemini / Claude / DeepSeek)
-                                                    let mut prov_cards: Vec<(&str, &str, egui::Color32, Option<f64>, Option<f64>, Option<String>, Option<String>, Option<String>, bool, u32)> = Vec::new();
-                                                    let q_opt = s.quota.as_ref();
-                                                    let gem_exhausted = q_opt
-                                                        .map(|q| q.status == QuotaStatus::Exhausted || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false))
-                                                        .unwrap_or(false);
-                                                    prov_cards.push((
-                                                        "gemini",
-                                                        "Google Gemini",
-                                                        ACCENT_LAVENDER,
-                                                        q_opt.and_then(|q| q.remaining_percent),
-                                                        q_opt.and_then(|q| q.weekly_remaining_percent),
-                                                        q_opt.and_then(|q| q.active_model.clone()),
-                                                        q_opt.and_then(|q| q.reset_at.clone()),
-                                                        q_opt.and_then(|q| q.weekly_reset_at.clone()),
-                                                        gem_exhausted,
-                                                        q_opt.map(|q| q.used_in_window).unwrap_or(0),
-                                                    ));
-                                                    for (pid, title, color) in [
-                                                        ("claude", "Anthropic Claude", egui::Color32::from_rgb(245, 158, 11)),
-                                                        ("deepseek", "DeepSeek Chat", egui::Color32::from_rgb(56, 189, 248)),
-                                                    ] {
-                                                        let pa_opt = s.provider_accounts.get(pid);
-                                                        let has_models = q_opt
-                                                            .and_then(|q| q.available_models.as_ref())
-                                                            .map(|ms| ms.iter().any(|m| m.provider.eq_ignore_ascii_case(pid)))
-                                                            .unwrap_or(false);
-                                                        if pa_opt.is_some() || has_models {
-                                                            let pa_exh = pa_opt
-                                                                .map(|pa| {
-                                                                    pa.auth_status == crate::broker::models::ProviderAuthStatus::RateLimited
-                                                                        || pa.meter.session_remaining_percent.map(|p| p <= 0.0).unwrap_or(false)
-                                                                })
-                                                                .unwrap_or(false);
-                                                            prov_cards.push((
-                                                                pid,
-                                                                title,
-                                                                color,
-                                                                pa_opt.and_then(|pa| pa.meter.session_remaining_percent),
-                                                                pa_opt.and_then(|pa| pa.meter.weekly_remaining_percent),
-                                                                pa_opt.and_then(|pa| pa.active_model.clone()).or_else(|| {
-                                                                    q_opt
-                                                                        .and_then(|q| q.available_models.as_ref())
-                                                                        .and_then(|ms| ms.iter().find(|m| m.provider.eq_ignore_ascii_case(pid)))
-                                                                        .map(|m| m.name.clone())
-                                                                }),
-                                                                pa_opt.and_then(|pa| pa.meter.session_reset_at.clone()),
-                                                                pa_opt.and_then(|pa| pa.meter.weekly_reset_at.clone()),
-                                                                pa_exh,
-                                                                pa_opt.map(|pa| pa.meter.requests_last_1h).unwrap_or(0),
-                                                            ));
-                                                        }
-                                                    }
+                                                                // 2. Stacked Uniform Provider Slots (Gemini / Claude / DeepSeek)
+                                                                let q_opt = s.quota.as_ref();
+                                                                let bar_w = (inner_w - 16.0).max(160.0);
 
-                                                    let n_cards = prov_cards.len().max(1) as f32;
-                                                    let pcard_w = (((card_inner_w - (n_cards - 1.0) * 8.0) / n_cards).clamp(210.0, 340.0)).floor();
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                                                        for (_pid, title, accent, rem_5h, rem_wk, act_mdl, rst_5h, rst_wk, is_exh, req_1h) in prov_cards {
-                                                            let border_col = if is_exh {
-                                                                STATUS_DANGER.gamma_multiply(0.75)
-                                                            } else {
-                                                                accent.gamma_multiply(0.45)
-                                                            };
-                                                            egui::Frame::new()
-                                                                .fill(CARD_ONYX)
-                                                                .stroke(egui::Stroke::new(1.0_f32, border_col))
-                                                                .corner_radius(egui::CornerRadius::same(8))
-                                                                .inner_margin(egui::Margin::symmetric(10, 7))
-                                                                .show(ui, |ui| {
-                                                                    ui.set_min_width(pcard_w - 22.0);
-                                                                    ui.set_max_width(pcard_w - 22.0);
-                                                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                                                    ui.horizontal(|ui| {
-                                                                        ui.label(egui::RichText::new(title).size(11.5).strong().color(accent));
-                                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                            let (st_txt, st_col) = if is_exh {
-                                                                                ("Hết chạy được".to_string(), STATUS_DANGER)
-                                                                            } else if let Some(p) = rem_5h {
-                                                                                (format!("{:.0}% còn lại", p.clamp(0.0, 100.0)), if p <= 20.0 { STATUS_WARN } else { STATUS_OK })
-                                                                            } else {
-                                                                                ("Vẫn dùng được".to_string(), STATUS_OK)
-                                                                            };
-                                                                            ui.label(egui::RichText::new(st_txt).size(9.8).strong().color(st_col));
+                                                                // --- Google Gemini Row ---
+                                                                let gem_exh = q_opt
+                                                                    .map(|q| q.status == QuotaStatus::Exhausted || q.remaining_percent.map(|p| p <= 0.0).unwrap_or(false))
+                                                                    .unwrap_or(false);
+                                                                let gem_rem = q_opt.and_then(|q| q.remaining_percent);
+                                                                let gem_wk = q_opt.and_then(|q| q.weekly_remaining_percent);
+                                                                let gem_mdl = q_opt.and_then(|q| q.active_model.as_deref()).unwrap_or("Ready");
+                                                                let gem_status = if gem_exh {
+                                                                    QuotaStatus::Exhausted
+                                                                } else if gem_rem.map(|p| p <= 20.0).unwrap_or(false) {
+                                                                    QuotaStatus::Low
+                                                                } else {
+                                                                    QuotaStatus::Ok
+                                                                };
+                                                                egui::Frame::new()
+                                                                    .fill(CARD_ONYX)
+                                                                    .stroke(egui::Stroke::new(1.0_f32, if gem_exh { STATUS_DANGER.gamma_multiply(0.75) } else { ACCENT_LAVENDER.gamma_multiply(0.42) }))
+                                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                                                    .show(ui, |ui| {
+                                                                        ui.set_min_width(inner_w - 16.0);
+                                                                        ui.vertical(|ui| {
+                                                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                                                            ui.horizontal(|ui| {
+                                                                                ui.label(egui::RichText::new("Google Gemini").size(10.8).strong().color(ACCENT_LAVENDER));
+                                                                                ui.label(egui::RichText::new(truncate_chars(gem_mdl, 18)).size(9.8).color(TEXT_MUTED));
+                                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                                    let st_txt = if gem_exh {
+                                                                                        "Hết chạy được".to_string()
+                                                                                    } else if let Some(p) = gem_rem {
+                                                                                        format!("{:.0}% còn lại", p.clamp(0.0, 100.0))
+                                                                                    } else {
+                                                                                        "Vẫn dùng được".to_string()
+                                                                                    };
+                                                                                    ui.label(egui::RichText::new(st_txt).size(9.6).strong().color(quota_color(gem_status)));
+                                                                                });
+                                                                            });
+                                                                            if let Some(p5) = gem_rem {
+                                                                                let r5 = p5.clamp(0.0, 100.0) as f32;
+                                                                                let u5 = (100.0 - r5).max(0.0);
+                                                                                let pb5 = egui::ProgressBar::new(r5 / 100.0)
+                                                                                    .text(egui::RichText::new(format!("5h: {:.0}% left ({:.0}% used)", r5, u5)).size(9.5).strong().color(TEXT_PRIMARY))
+                                                                                    .fill(quota_color(gem_status))
+                                                                                    .corner_radius(4.0);
+                                                                                ui.add_sized([bar_w, 13.0], pb5)
+                                                                                    .on_hover_text(format!("Reset: {}", q_opt.and_then(|q| q.reset_at.as_deref()).unwrap_or("-")));
+                                                                            }
+                                                                            if let Some(pw) = gem_wk {
+                                                                                let rw = pw.clamp(0.0, 100.0) as f32;
+                                                                                let uw = (100.0 - rw).max(0.0);
+                                                                                let pbw = egui::ProgressBar::new(rw / 100.0)
+                                                                                    .text(egui::RichText::new(format!("Wk: {:.0}% left ({:.0}% used)", rw, uw)).size(9.5).strong().color(TEXT_PRIMARY))
+                                                                                    .fill(if rw <= 0.0 { STATUS_DANGER } else { egui::Color32::from_rgb(6, 182, 212) })
+                                                                                    .corner_radius(4.0);
+                                                                                ui.add_sized([bar_w, 13.0], pbw)
+                                                                                    .on_hover_text(format!("Weekly Reset: {}", q_opt.and_then(|q| q.weekly_reset_at.as_deref()).unwrap_or("-")));
+                                                                            }
                                                                         });
                                                                     });
-                                                                    let model_line = act_mdl.as_deref().unwrap_or("Ready");
-                                                                    ui.label(egui::RichText::new(truncate_chars(model_line, 28)).size(10.2).color(TEXT_MUTED));
-                                                                    let inner_bw = (pcard_w - 24.0).max(120.0);
-                                                                    if let Some(p5) = rem_5h {
-                                                                        let cur_rem = p5.clamp(0.0, 100.0) as f32;
-                                                                        let cur_used = (100.0 - cur_rem).max(0.0);
-                                                                        let fill_col = if cur_rem <= 0.0 { STATUS_DANGER } else if cur_rem <= 20.0 { STATUS_WARN } else { accent };
-                                                                        let pb5 = egui::ProgressBar::new(cur_rem / 100.0)
-                                                                            .text(egui::RichText::new(format!("5h: {:.0}% left ({:.0}% used)", cur_rem, cur_used)).size(9.5).strong().color(TEXT_PRIMARY))
-                                                                            .fill(fill_col)
-                                                                            .corner_radius(4.0);
-                                                                        ui.add_sized([inner_bw, 14.0], pb5)
-                                                                            .on_hover_text(format!("Reset: {}", rst_5h.as_deref().unwrap_or("auto-refresh")));
-                                                                        if let Some(pw) = rem_wk {
-                                                                            let wr = pw.clamp(0.0, 100.0) as f32;
-                                                                            let wu = (100.0 - wr).max(0.0);
-                                                                            let pbw = egui::ProgressBar::new(wr / 100.0)
-                                                                                .text(egui::RichText::new(format!("Wk: {:.0}% left ({:.0}% used)", wr, wu)).size(9.5).strong().color(TEXT_PRIMARY))
-                                                                                .fill(if wr <= 0.0 { STATUS_DANGER } else { egui::Color32::from_rgb(6, 182, 212) })
-                                                                                .corner_radius(4.0);
-                                                                            ui.add_sized([inner_bw, 14.0], pbw)
-                                                                                .on_hover_text(format!("Weekly Reset: {}", rst_wk.as_deref().unwrap_or("auto-refresh")));
-                                                                        }
-                                                                    } else if is_exh {
-                                                                        ui.label(
-                                                                            egui::RichText::new(format!("Reset: {} • ↻ Đang theo dõi hồi", rst_5h.as_deref().unwrap_or("chưa rõ")))
-                                                                                .size(9.5)
-                                                                                .color(STATUS_DANGER),
-                                                                        );
+
+                                                                // --- Anthropic Claude & DeepSeek Chat Rows (always shown cleanly with status slot!) ---
+                                                                for (pid, title, accent) in [
+                                                                    ("claude", "Anthropic Claude", egui::Color32::from_rgb(245, 158, 11)),
+                                                                    ("deepseek", "DeepSeek Chat", egui::Color32::from_rgb(56, 189, 248)),
+                                                                ] {
+                                                                    let pa_opt = s.provider_accounts.get(pid);
+                                                                    let live_mdl = q_opt
+                                                                        .and_then(|q| q.available_models.as_ref())
+                                                                        .and_then(|ms| ms.iter().find(|m| m.provider.eq_ignore_ascii_case(pid) && m.selected))
+                                                                        .or_else(|| {
+                                                                            q_opt
+                                                                                .and_then(|q| q.available_models.as_ref())
+                                                                                .and_then(|ms| ms.iter().find(|m| m.provider.eq_ignore_ascii_case(pid)))
+                                                                        })
+                                                                        .map(|m| m.name.clone());
+                                                                    let present = pa_opt.is_some() || live_mdl.is_some();
+                                                                    let is_exh = pa_opt
+                                                                        .map(|pa| {
+                                                                            pa.auth_status == crate::broker::models::ProviderAuthStatus::RateLimited
+                                                                                || pa.meter.session_remaining_percent.map(|p| p <= 0.0).unwrap_or(false)
+                                                                        })
+                                                                        .unwrap_or(false);
+                                                                    let rem_opt = pa_opt.and_then(|pa| pa.meter.session_remaining_percent);
+                                                                    let req_1h = pa_opt.map(|pa| pa.meter.requests_last_1h).unwrap_or(0);
+                                                                    let rst_opt = pa_opt.and_then(|pa| pa.meter.session_reset_at.as_deref());
+                                                                    let act_lbl = pa_opt
+                                                                        .and_then(|pa| pa.active_model.as_deref())
+                                                                        .or(live_mdl.as_deref())
+                                                                        .unwrap_or("—");
+                                                                    let b_col = if is_exh {
+                                                                        STATUS_DANGER.gamma_multiply(0.75)
+                                                                    } else if present {
+                                                                        accent.gamma_multiply(0.45)
                                                                     } else {
-                                                                        let info_lbl = if req_1h > 0 {
-                                                                            format!("Không có đo % • {req_1h} req/h")
-                                                                        } else {
-                                                                            "Không tìm thấy đo % • Vẫn dùng được".to_string()
-                                                                        };
-                                                                        ui.label(egui::RichText::new(info_lbl).size(9.5).color(TEXT_MUTED));
+                                                                        BORDER_AMETHYST.gamma_multiply(0.7)
+                                                                    };
+
+                                                                    egui::Frame::new()
+                                                                        .fill(CARD_ONYX)
+                                                                        .stroke(egui::Stroke::new(1.0_f32, b_col))
+                                                                        .corner_radius(egui::CornerRadius::same(6))
+                                                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                                                        .show(ui, |ui| {
+                                                                            ui.set_min_width(inner_w - 16.0);
+                                                                            ui.vertical(|ui| {
+                                                                                ui.spacing_mut().item_spacing.y = 2.5;
+                                                                                ui.horizontal(|ui| {
+                                                                                    ui.label(
+                                                                                        egui::RichText::new(title)
+                                                                                            .size(10.8)
+                                                                                            .strong()
+                                                                                            .color(if present { accent } else { TEXT_MUTED }),
+                                                                                    );
+                                                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                                        let (st_txt, st_col) = if !present {
+                                                                                            ("Chưa gắn / Setup".to_string(), TEXT_MUTED)
+                                                                                        } else if is_exh {
+                                                                                            ("Hết chạy được".to_string(), STATUS_DANGER)
+                                                                                        } else if let Some(p) = rem_opt {
+                                                                                            (format!("{:.0}% còn lại", p.clamp(0.0, 100.0)), if p <= 20.0 { STATUS_WARN } else { STATUS_OK })
+                                                                                        } else {
+                                                                                            ("Vẫn dùng được".to_string(), STATUS_OK)
+                                                                                        };
+                                                                                        ui.label(egui::RichText::new(st_txt).size(9.6).strong().color(st_col));
+                                                                                    });
+                                                                                });
+                                                                                if let Some(p) = rem_opt {
+                                                                                    let pr = p.clamp(0.0, 100.0) as f32;
+                                                                                    let pb = egui::ProgressBar::new(pr / 100.0)
+                                                                                        .text(egui::RichText::new(format!("{} · {:.0}% left", truncate_chars(act_lbl, 16), pr)).size(9.3).color(TEXT_PRIMARY))
+                                                                                        .fill(if pr <= 0.0 { STATUS_DANGER } else if pr <= 20.0 { STATUS_WARN } else { accent })
+                                                                                        .corner_radius(4.0);
+                                                                                    ui.add_sized([bar_w, 13.0], pb)
+                                                                                        .on_hover_text(format!("Reset: {}", rst_opt.unwrap_or("auto-refresh")));
+                                                                                } else if !present {
+                                                                                    ui.label(egui::RichText::new("Bấm Setup để đăng nhập tab trên profile này").size(9.2).color(TEXT_MUTED));
+                                                                                } else if is_exh {
+                                                                                    ui.label(egui::RichText::new(format!("{} • Reset: {} • ↻ Đang chờ hồi", truncate_chars(act_lbl, 16), rst_opt.unwrap_or("chưa rõ"))).size(9.2).color(STATUS_DANGER));
+                                                                                } else {
+                                                                                    let note = if req_1h > 0 {
+                                                                                        format!("{} • Không đo % · {req_1h} req/h", truncate_chars(act_lbl, 18))
+                                                                                    } else {
+                                                                                        format!("{} • Không đo % · Vẫn dùng được", truncate_chars(act_lbl, 18))
+                                                                                    };
+                                                                                    ui.label(egui::RichText::new(note).size(9.2).color(TEXT_MUTED));
+                                                                                }
+                                                                            });
+                                                                        });
+                                                                }
+
+                                                                // 3. Footer Actions pinned cleanly at bottom
+                                                                ui.add_space(2.0);
+                                                                ui.horizontal(|ui| {
+                                                                    if ui
+                                                                        .add_sized([60.0, 26.0], egui::Button::new("Setup"))
+                                                                        .on_hover_text("Open 1 Chrome window with Gemini, Claude & DeepSeek tabs to sign in freely")
+                                                                        .clicked()
+                                                                    {
+                                                                        ctx.copy_text(self.svc.extension_dir().to_string_lossy().to_string());
+                                                                        match self.svc.launch_setup_chrome_for_profile(&s.profile_directory, Some(&s.target_url)) {
+                                                                            Ok(_) => self.toast = format!("Opened Setup window for {} (Gemini + Claude + DeepSeek)", s.profile_directory),
+                                                                            Err(e) => self.toast = format!("Failed to open Chrome: {e}"),
+                                                                        }
                                                                     }
+                                                                    let (toggle_label, toggle_fill, toggle_stroke, toggle_tip) = if s.enabled {
+                                                                        ("ON", STATUS_OK_DARK, STATUS_OK, "Enabled — click to disable this profile")
+                                                                    } else {
+                                                                        ("OFF", STATUS_DANGER_DARK, STATUS_DANGER, "Disabled — click to enable this profile")
+                                                                    };
+                                                                    if ui
+                                                                        .add_sized(
+                                                                            [48.0, 26.0],
+                                                                            egui::Button::new(egui::RichText::new(toggle_label).strong().color(TEXT_PRIMARY))
+                                                                                .fill(toggle_fill)
+                                                                                .stroke(egui::Stroke::new(1.0_f32, toggle_stroke)),
+                                                                        )
+                                                                        .on_hover_text(toggle_tip)
+                                                                        .clicked()
+                                                                    {
+                                                                        let _ = self.svc.toggle_slot(&s.slot_id);
+                                                                        self.reload_now();
+                                                                    }
+                                                                    if s.state == SlotState::Quarantined
+                                                                        && ui.add_sized([64.0, 26.0], egui::Button::new("Release")).clicked()
+                                                                    {
+                                                                        let _ = self.svc.release_quarantine(&s.slot_id);
+                                                                        self.reload_now();
+                                                                    }
+                                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                        if ui.add_sized([54.0, 26.0], egui::Button::new("Delete")).clicked() {
+                                                                            let _ = self.svc.delete_slot(&s.slot_id);
+                                                                            self.toast = format!("Deleted {}", s.slot_id);
+                                                                            self.reload_now();
+                                                                        }
+                                                                    });
                                                                 });
-                                                        }
-                                                    });
-                                                    let _ = (id_w, quota_w);
+                                                            });
                                                     // A4: Live Agent Activity Mini-HUD when this Chrome profile is actively running a job
                                                     if s.state == SlotState::Busy {
                                                         ui.add_space(4.0);
@@ -3348,8 +3372,10 @@ impl RunningState {
                                                         });
                                                     }
                                                 });
-                                                ui.add_space(4.0);
-                                            }
+                                                } // end for s in pair
+                                                }); // end horizontal row
+                                                ui.add_space(6.0);
+                                            } // end for pair in chunks
                                         });
                                 }
                             });
