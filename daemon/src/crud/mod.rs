@@ -182,6 +182,8 @@ pub enum WorkerContextRequest {
         write_files: Vec<String>,
         verify_cmd: Option<String>,
         model: Option<String>,
+        provider: Option<String>,
+        effort: Option<String>,
         task: String,
     },
     /// v1.0.7 Windows PC Automation & v2.3.0 Hybrid Image+OCR Desktop Vision tools
@@ -1494,6 +1496,14 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     .get("model")
                     .cloned()
                     .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"));
+                let provider = attrs
+                    .get("provider")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let effort = attrs
+                    .get("effort")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
                 let role = attrs
                     .get("role")
                     .cloned()
@@ -1514,6 +1524,8 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                                 write_files,
                                 verify_cmd,
                                 model,
+                                provider,
+                                effort,
                                 task,
                             });
                         }
@@ -1528,6 +1540,8 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                         write_files,
                         verify_cmd,
                         model,
+                        provider,
+                        effort,
                         task,
                     });
                 }
@@ -11736,7 +11750,7 @@ pub fn render_tool_help_group(group: &str) -> String {
         out.push_str("bg_proc: <bg_start id=\"srv\" cmd=\"...\" cwd=\".\" /> | <bg_logs id=\"srv\" tail=\"40\" /> | <bg_status id=\"\" /> | <bg_wait id=\"srv\" port=\"3000\" regex=\"listening\" timeout_sec=\"20\" /> | <bg_stop id=\"srv\" />\n");
     }
     if show("sub") || show("agent") || show("worker") {
-        out.push_str("sub_agent: <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|architect|tester\" model=\"\" read_files=\"a,b\" write_files=\"out\" verify_cmd=\"\">subtask</spawn_worker> | <pool_status refresh=\"false\" />\n");
+        out.push_str("sub_agent: <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|architect|tester\" provider=\"gemini|claude|deepseek\" model=\"\" effort=\"Low|Medium|High|Max\" read_files=\"a,b\" write_files=\"out\" verify_cmd=\"\">subtask</spawn_worker> | <pool_status refresh=\"false\" />\n");
     }
     if show("fs") || show("memory") || show("ux") {
         out.push_str("fs/ux: <list_dir path=\".\" /> | <find_files glob=\"**\" /> | <file_outline path=\"f\" /> | <file_info path=\"f\" /> | <mkdir path=\"d\" /> | <copy_file from=\"a\" to=\"b\" /> | <save_memory note=\"...\" /> | <read_playbooks /> | <save_playbook category=\"general\" title=\"...\">lesson</save_playbook> | <write_artifact name=\"doc.md\" title=\"Title\">...</write_artifact> | <rollback_last />\n");

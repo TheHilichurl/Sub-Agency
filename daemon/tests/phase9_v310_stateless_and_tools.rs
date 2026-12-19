@@ -468,7 +468,9 @@ async fn v340_provider_switch_breaks_continuation_preserves_usage_and_locks_sing
                 auto_release_lock: Some(true),
                 session_key: Some("sess_v340".into()),
                 is_orchestrator: false,
+                provider: None,
                 model_override: Some("Helium (High)".into()),
+                effort: None,
                 spawn_depth: 0,
                 role_badge: None,
             }],
@@ -579,7 +581,9 @@ async fn v340_provider_switch_breaks_continuation_preserves_usage_and_locks_sing
                 auto_release_lock: Some(true),
                 session_key: Some("sess_v340".into()),
                 is_orchestrator: false,
+                provider: None,
                 model_override: Some("DeepSeek R1".into()),
+                effort: None,
                 spawn_depth: 0,
                 role_badge: None,
             }],
@@ -601,4 +605,784 @@ async fn v340_provider_switch_breaks_continuation_preserves_usage_and_locks_sing
             "Must NOT reuse FOLLOWUP across provider switch, got: {evs:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn v341_context_durability_dedup_and_flexible_model_control() {
+    use blindbox_broker::broker::{compute_pool_catalog, BrokerError};
+    use blindbox_broker::broker::models::QuotaStatus;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "# Workspace Spec\nKeep invariants.\n").unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    // --- Part 1: Claude model deduplication & cross-family alias cleanup ---
+    let mut claude_slots = BTreeMap::new();
+    let mut s_claude = SlotRuntime {
+        slot_id: "slot_claude_live".into(),
+        profile_directory: "Profile 2".into(),
+        role: "coder".into(),
+        priority: 100,
+        enabled: true,
+        proxy_url: None,
+        target_url: "https://gemini.google.com/app".into(),
+        state: SlotState::Idle,
+        active_job_id: None,
+        active_role_label: None,
+        active_job_started_at: None,
+        tab_id: None,
+        heap_mb: None,
+        browser_pid: None,
+        last_heartbeat: Some(Utc::now()),
+        idle_since: Some(Utc::now()),
+        quarantine_reason: None,
+        jobs_dispatched: 0,
+        last_dispatched_at: None,
+        consecutive_failures: 0,
+        total_failures: 0,
+        total_successes: 0,
+        health_cooldown_until: None,
+        quota: Some(QuotaInfo {
+            status: QuotaStatus::Ok,
+            remaining_percent: Some(90.0),
+            weekly_remaining_percent: Some(95.0),
+            remaining_requests: Some(90),
+            limit_requests: Some(100),
+            used_in_window: 0,
+            reset_at: None,
+            weekly_reset_at: None,
+            plan_tier: None,
+            active_model: Some("Sonnet 5.5".into()),
+            provider: Some("gemini".into()),
+            available_models: Some(vec![
+                DiscoveredModel {
+                    id: "claude:sonnet-4".into(),
+                    provider: "claude".into(),
+                    name: "Claude Sonnet 4".into(),
+                    display_name: "Claude Sonnet 4".into(),
+                    subtitle: None,
+                    tier: Some("pro".into()),
+                    supports_effort: true,
+                    efforts: vec!["Medium".into(), "High".into()],
+                    aliases: vec!["Haiku 5.5 Medium".into()],
+                    locked: false,
+                    selected: false,
+                },
+                DiscoveredModel {
+                    id: "claude:haiku".into(),
+                    provider: "claude".into(),
+                    name: "Claude Haiku".into(),
+                    display_name: "Claude Haiku".into(),
+                    subtitle: None,
+                    tier: Some("fast".into()),
+                    supports_effort: false,
+                    efforts: vec![],
+                    aliases: vec![],
+                    locked: false,
+                    selected: false,
+                },
+                DiscoveredModel {
+                    id: "claude:sonnet-5-5".into(),
+                    provider: "claude".into(),
+                    name: "Sonnet 5.5".into(),
+                    display_name: "Sonnet 5.5".into(),
+                    subtitle: None,
+                    tier: Some("pro".into()),
+                    supports_effort: true,
+                    efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                    aliases: vec!["Haiku 5.5 Medium".into()],
+                    locked: false,
+                    selected: true,
+                },
+                DiscoveredModel {
+                    id: "claude:haiku-5-5".into(),
+                    provider: "claude".into(),
+                    name: "Haiku 5.5".into(),
+                    display_name: "Haiku 5.5".into(),
+                    subtitle: None,
+                    tier: Some("fast".into()),
+                    supports_effort: false,
+                    efforts: vec![],
+                    aliases: vec![],
+                    locked: false,
+                    selected: false,
+                },
+            ]),
+            source: "claude_dom".into(),
+            raw_label: None,
+            learned_model_header: None,
+            learned_model_endpoint: None,
+            auth_status: Some(ProviderAuthStatus::Connected),
+            updated_at: Utc::now(),
+        }),
+        provider_accounts: BTreeMap::new(),
+    };
+    s_claude.provider_accounts.insert(
+        "claude".into(),
+        ProviderAccountState {
+            provider_id: "claude".into(),
+            auth_status: ProviderAuthStatus::Connected,
+            enabled: true,
+            plan_tier: None,
+            active_model: Some("Sonnet 5.5".into()),
+            models_count: 2,
+            meter: UsageMeter {
+                kind: MeterKind::ExactPercent,
+                session_remaining_percent: Some(90.0),
+                weekly_remaining_percent: Some(95.0),
+                session_reset_at: None,
+                weekly_reset_at: None,
+                requests_last_1h: 0,
+                requests_today: 0,
+                est_input_tokens_today: 0,
+                est_output_tokens_today: 0,
+            },
+            last_checked_at: Some(Utc::now()),
+        },
+    );
+    claude_slots.insert(s_claude.slot_id.clone(), s_claude);
+    let (dedup_catalog, _) = compute_pool_catalog(&claude_slots, &[]);
+    assert!(
+        !dedup_catalog.iter().any(|m| m.name == "Claude Sonnet 4" || m.name == "Claude Haiku"),
+        "Legacy placeholders must be stripped when Sonnet 5.5 / Haiku 5.5 are live: {dedup_catalog:?}"
+    );
+    let sonnet = dedup_catalog
+        .iter()
+        .find(|m| m.name == "Sonnet 5.5")
+        .expect("Sonnet 5.5 missing");
+    assert!(
+        !sonnet.aliases.iter().any(|a| a.to_ascii_lowercase().contains("haiku")),
+        "Cross-family Haiku alias must be stripped from Sonnet 5.5: {:?}",
+        sonnet.aliases
+    );
+
+    // --- Part 2: Flexible accessible model/provider/effort control + locking + durability ---
+    let mut cfg = RuntimeConfig {
+        system: SystemConfig::default(),
+        slots: SlotsConfig { slots: Vec::new() },
+    };
+    cfg.system.master_switch = true;
+    cfg.system.cooldown_ms = 0;
+    cfg.system.stateless_turn_mode = true;
+    cfg.system.manual_slot_models = true;
+    cfg.system.smart_effort_routing = true;
+    cfg.system.selected_model = "Helium".into();
+    cfg.system.worker_model = "Helium".into();
+    cfg.system.worker_effort = "Low".into();
+    cfg.system.thinking_level = "Low".into();
+    cfg.system.slot_models.insert("slot_a".into(), "Helium (Low)".into());
+    cfg.system.slot_models.insert("slot_b".into(), "Helium (Low)".into());
+    cfg.slots.slots = vec![
+        blindbox_broker::config::SlotDefinition {
+            slot_id: "slot_a".into(),
+            profile_directory: "Default".into(),
+            role: "coder".into(),
+            priority: 100,
+            enabled: true,
+            proxy_url: None,
+            provider: "gemini".into(),
+            target_url: Some("https://gemini.google.com/app".into()),
+        },
+        blindbox_broker::config::SlotDefinition {
+            slot_id: "slot_b".into(),
+            profile_directory: "Profile 1".into(),
+            role: "coder".into(),
+            priority: 90,
+            enabled: true,
+            proxy_url: None,
+            provider: "gemini".into(),
+            target_url: Some("https://gemini.google.com/app".into()),
+        },
+    ];
+
+    let quota_path = root.join("config").join("quota_state.json");
+    std::fs::create_dir_all(quota_path.parent().unwrap()).unwrap();
+    let cfg_mgr = ConfigManager::from_runtime(cfg.clone()).unwrap();
+    let locks = Arc::new(FileLockManager::in_memory());
+    let packager = Arc::new(BlindboxPackager::new(root).unwrap());
+    let transport = Arc::new(RecordingTransport::default());
+    let broker1 = Broker::new(
+        Arc::clone(&cfg_mgr),
+        locks.clone(),
+        packager.clone(),
+        Arc::clone(&transport) as Arc<dyn WorkerTransport>,
+    );
+    broker1.attach_quota_store(quota_path.clone()).await;
+
+    let last_dispatched_slot = |tr: &RecordingTransport| -> String {
+        tr.events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|e| e.strip_prefix("DISPATCH:").and_then(|rest| rest.split(':').next()))
+            .unwrap_or("slot_b")
+            .to_string()
+    };
+
+    for sid in ["slot_a", "slot_b"] {
+        broker1
+            .record_heartbeat_with_quota(sid, SlotState::Idle, Some(10), Some(100.0), None)
+            .await
+            .unwrap();
+    }
+
+    let make_gemini_menu = |carbon_locked: bool| {
+        vec![
+            DiscoveredModel {
+                id: "gemini:fast".into(),
+                provider: "gemini".into(),
+                name: "Helium".into(),
+                display_name: "Helium".into(),
+                subtitle: None,
+                tier: Some("fast".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                aliases: vec![],
+                locked: false,
+                selected: true,
+            },
+            DiscoveredModel {
+                id: "gemini:pro".into(),
+                provider: "gemini".into(),
+                name: "Neon".into(),
+                display_name: "Neon".into(),
+                subtitle: None,
+                tier: Some("pro".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                aliases: vec![],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "gemini:ultra".into(),
+                provider: "gemini".into(),
+                name: "Carbon".into(),
+                display_name: "Carbon".into(),
+                subtitle: None,
+                tier: Some("ultra".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec!["4 Carbon".into()],
+                locked: carbon_locked,
+                selected: false,
+            },
+        ]
+    };
+
+    // slot_a: Carbon LOCKED, DeepSeek Connected; slot_b: Carbon UNLOCKED, Claude Connected
+    broker1
+        .record_quota_update(
+            "slot_a",
+            QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: Some(75.0),
+                weekly_remaining_percent: None,
+                remaining_requests: None,
+                limit_requests: None,
+                used_in_window: 0,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: Some("Gemini Pro".into()),
+                active_model: Some("Helium".into()),
+                provider: Some("gemini".into()),
+                available_models: Some(make_gemini_menu(true)),
+                source: "dom".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                auth_status: Some(ProviderAuthStatus::Connected),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    broker1
+        .record_quota_update(
+            "slot_a",
+            QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: None,
+                weekly_remaining_percent: None,
+                remaining_requests: None,
+                limit_requests: None,
+                used_in_window: 0,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: None,
+                active_model: None,
+                provider: Some("deepseek".into()),
+                available_models: None,
+                source: "deepseek_auth_api".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                auth_status: Some(ProviderAuthStatus::Connected),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    broker1
+        .record_quota_update(
+            "slot_b",
+            QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: Some(95.0),
+                weekly_remaining_percent: None,
+                remaining_requests: None,
+                limit_requests: None,
+                used_in_window: 0,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: Some("Gemini Ultra".into()),
+                active_model: Some("Carbon".into()),
+                provider: Some("gemini".into()),
+                available_models: Some(make_gemini_menu(false)),
+                source: "dom".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                auth_status: Some(ProviderAuthStatus::Connected),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    broker1
+        .record_quota_update(
+            "slot_b",
+            QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: None,
+                weekly_remaining_percent: None,
+                remaining_requests: None,
+                limit_requests: None,
+                used_in_window: 0,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: None,
+                active_model: Some("Sonnet 5.5".into()),
+                provider: Some("claude".into()),
+                available_models: Some(vec![DiscoveredModel {
+                    id: "claude:sonnet-5-5".into(),
+                    provider: "claude".into(),
+                    name: "Sonnet 5.5".into(),
+                    display_name: "Sonnet 5.5".into(),
+                    subtitle: None,
+                    tier: Some("pro".into()),
+                    supports_effort: true,
+                    efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                    aliases: vec![],
+                    locked: false,
+                    selected: true,
+                }]),
+                source: "claude_auth_api".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                auth_status: Some(ProviderAuthStatus::Connected),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2a. Explicit Carbon sub-agent model overrides manual_slot_models + has NO cap_subworker_model ceiling!
+    transport.events.lock().unwrap().clear();
+    let d_carbon = broker1
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: "inspect src/main.rs".into(),
+                    read_files: vec!["src/main.rs".into()],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: None,
+                is_orchestrator: false,
+                provider: Some("gemini".into()),
+                model_override: Some("Carbon".into()),
+                effort: None,
+                spawn_depth: 1,
+                role_badge: Some("coder".into()),
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .expect("Carbon unlocked on slot_b must be accepted without ceiling");
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    {
+        let evs = transport.events.lock().unwrap();
+        assert!(
+            evs.iter().any(|e| e.ends_with(":https://gemini.google.com/app:Carbon")),
+            "Expected explicit Carbon override to beat manual_slot_models Helium (Low), got: {evs:?}"
+        );
+    }
+    let j_c = d_carbon.jobs[0].job_id.clone();
+    let carbon_slot = last_dispatched_slot(&transport);
+    broker1
+        .handle_job_result(
+            &carbon_slot,
+            &j_c,
+            b"<blindbox_out job_id=\"x\" nonce=\"y\">ok</blindbox_out><blindbox_summary nonce=\"y\">- ok</blindbox_summary>",
+            "- ok",
+            None,
+            None,
+            Some("artifact"),
+        )
+        .await
+        .unwrap();
+
+    // 2b. Explicit Claude provider + model + effort overrides manual_slot_models and dispatches claude.ai/new!
+    transport.events.lock().unwrap().clear();
+    let d_claude = broker1
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: "inspect Cargo.toml".into(),
+                    read_files: vec!["Cargo.toml".into()],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: None,
+                is_orchestrator: false,
+                provider: Some("claude".into()),
+                model_override: Some("Sonnet 5.5".into()),
+                effort: Some("High".into()),
+                spawn_depth: 1,
+                role_badge: Some("coder".into()),
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .expect("Claude Sonnet 5.5 High must be allowed when authenticated");
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    {
+        let evs = transport.events.lock().unwrap();
+        assert!(
+            evs.iter().any(|e| e == "DISPATCH:slot_b:https://claude.ai/new:Sonnet 5.5 (High)"),
+            "Expected Claude Sonnet 5.5 (High) on slot_b, got: {evs:?}"
+        );
+    }
+    let j_cl = d_claude.jobs[0].job_id.clone();
+    broker1
+        .handle_job_result(
+            "slot_b",
+            &j_cl,
+            b"<blindbox_out job_id=\"x\" nonce=\"y\">ok</blindbox_out><blindbox_summary nonce=\"y\">- ok</blindbox_summary>",
+            "- ok",
+            None,
+            None,
+            Some("artifact"),
+        )
+        .await
+        .unwrap();
+
+    // 2c. Locked Carbon rejection + unauthenticated provider rejection with helpful error list
+    broker1
+        .record_quota_update(
+            "slot_b",
+            QuotaInfo {
+                status: QuotaStatus::Ok,
+                remaining_percent: Some(95.0),
+                weekly_remaining_percent: None,
+                remaining_requests: None,
+                limit_requests: None,
+                used_in_window: 0,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: Some("Gemini Pro".into()),
+                active_model: Some("Helium".into()),
+                provider: Some("gemini".into()),
+                available_models: Some(make_gemini_menu(true)),
+                source: "dom".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                auth_status: Some(ProviderAuthStatus::Connected),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    let locked_err = broker1
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: "hi".into(),
+                    read_files: vec![],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: None,
+                is_orchestrator: false,
+                provider: Some("gemini".into()),
+                model_override: Some("Carbon".into()),
+                effort: None,
+                spawn_depth: 1,
+                role_badge: None,
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .expect_err("Locked Carbon on all slots MUST fail validation");
+    match locked_err {
+        BrokerError::InvalidRequest(msg) => {
+            assert!(msg.contains("Carbon") && msg.contains("locked"), "Got: {msg}");
+            assert!(msg.contains("Helium"), "Error must list accessible unlocked models: {msg}");
+        }
+        other => panic!("Expected InvalidRequest for locked Carbon, got: {other:?}"),
+    }
+
+    // ChatGPT or logged-out provider rejected cleanly
+    broker1
+        .record_quota_update(
+            "slot_b",
+            QuotaInfo {
+                status: QuotaStatus::Unknown,
+                remaining_percent: None,
+                weekly_remaining_percent: None,
+                remaining_requests: None,
+                limit_requests: None,
+                used_in_window: 0,
+                reset_at: None,
+                weekly_reset_at: None,
+                plan_tier: None,
+                active_model: None,
+                provider: Some("claude".into()),
+                available_models: None,
+                source: "claude_auth_api".into(),
+                raw_label: None,
+                learned_model_header: None,
+                learned_model_endpoint: None,
+                auth_status: Some(ProviderAuthStatus::LoginRequired),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    let claude_unauth = broker1
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: "hi".into(),
+                    read_files: vec![],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: None,
+                is_orchestrator: false,
+                provider: Some("claude".into()),
+                model_override: Some("Sonnet 5.5".into()),
+                effort: None,
+                spawn_depth: 1,
+                role_badge: None,
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .expect_err("Logged-out Claude MUST fail validation");
+    assert!(matches!(claude_unauth, BrokerError::InvalidRequest(_)));
+
+    // --- Part 3: Durable .context.json across release_session_pin & Broker restart + Casual Chitchat ---
+    let skey = "vscode_v341_session";
+    let d_t1 = broker1
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: "chào bạn nhớ số bí mật 847291".into(),
+                    read_files: vec![],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: Some(skey.into()),
+                is_orchestrator: false,
+                provider: None,
+                model_override: Some("Helium (Low)".into()),
+                effort: None,
+                spawn_depth: 0,
+                role_badge: None,
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .unwrap();
+    let j_t1 = d_t1.jobs[0].job_id.clone();
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    let t1_slot = last_dispatched_slot(&transport);
+    broker1
+        .handle_job_result(
+            &t1_slot,
+            &j_t1,
+            "<blindbox_out job_id=\"x\" nonce=\"y\">Mình đã ghi nhớ 847291.</blindbox_out><blindbox_summary nonce=\"y\">- noted 847291</blindbox_summary>".as_bytes(),
+            "- noted 847291",
+            None,
+            None,
+            Some("artifact"),
+        )
+        .await
+        .unwrap();
+
+    // VS Code reload/dispose calls release_session_pin (preserve_context: true) -> file MUST survive!
+    broker1.release_session_pin(skey).await;
+    let ctx_file = quota_path
+        .parent()
+        .unwrap()
+        .join("sessions")
+        .join(format!("{skey}.context.json"));
+    assert!(ctx_file.exists(), "release_session_pin must preserve .context.json on disk");
+
+    // Simulate full daemon restart with a brand new Broker reading the SAME quota_store_path!
+    drop(broker1);
+    let broker2 = Broker::new(
+        Arc::clone(&cfg_mgr),
+        Arc::new(FileLockManager::in_memory()),
+        packager.clone(),
+        Arc::clone(&transport) as Arc<dyn WorkerTransport>,
+    );
+    broker2.attach_quota_store(quota_path.clone()).await;
+    broker2
+        .record_heartbeat_with_quota("slot_a", SlotState::Idle, Some(10), Some(100.0), None)
+        .await
+        .unwrap();
+
+    // Turn 2 after daemon restart: casual phrase with "xem" must hydrate disk history AND skip [REPO SYMBOL MAP]!
+    let d_t2 = broker2
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: "chào bạn bạn xem được lịch sử chat chưa".into(),
+                    read_files: vec![],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: Some(skey.into()),
+                is_orchestrator: false,
+                provider: None,
+                model_override: Some("Helium (Low)".into()),
+                effort: None,
+                spawn_depth: 0,
+                role_badge: None,
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .unwrap();
+    let read_instr = |jid: &str| -> String {
+        let p1 = packager.job_dir(jid).join("instruction.md");
+        let p2 = root.join("agent-workspace").join("jobs").join(jid).join("instruction.md");
+        if p1.exists() {
+            std::fs::read_to_string(p1).unwrap()
+        } else {
+            std::fs::read_to_string(p2).unwrap()
+        }
+    };
+    let instr_t2 = read_instr(&d_t2.jobs[0].job_id);
+    assert!(
+        instr_t2.contains("[PERSISTENT CONVERSATION HISTORY") && instr_t2.contains("847291"),
+        "Broker restart must hydrate Turn 1 history BEFORE .or_default()! Got:\n{instr_t2}"
+    );
+    assert!(
+        !instr_t2.contains("[REPO SYMBOL MAP"),
+        "Casual chitchat 'chào bạn bạn xem được lịch sử chat chưa' must prune heavy [REPO SYMBOL MAP]:\n{instr_t2}"
+    );
+    let j_t2 = d_t2.jobs[0].job_id.clone();
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    let t2_slot = last_dispatched_slot(&transport);
+    broker2
+        .handle_job_result(
+            &t2_slot,
+            &j_t2,
+            "<blindbox_out job_id=\"x\" nonce=\"y\">Mình thấy số 847291 rồi.</blindbox_out><blindbox_summary nonce=\"y\">- saw 847291</blindbox_summary>".as_bytes(),
+            "- saw 847291",
+            None,
+            None,
+            Some("artifact"),
+        )
+        .await
+        .unwrap();
+
+    // Turn 3 when caller (VS Code) ALREADY sends [STATELESS CONVERSATION HISTORY — API-LIKE CONTEXT]
+    let vs_wrapped = "[STATELESS CONVERSATION HISTORY — API-LIKE CONTEXT]\nTurn 1 [User]: hi\n\n[USER PROMPT]\nchào bạn bạn xem được lịch sử chat chưa";
+    let d_t3 = broker2
+        .dispatch_blindbox_specs(
+            None,
+            vec![DispatchTaskSpec {
+                base: DispatchTaskInput {
+                    role: "coder".into(),
+                    instruction: vs_wrapped.into(),
+                    read_files: vec![],
+                    write_files: vec![],
+                    priority: Some(10),
+                },
+                apply_mode: None,
+                verify_cmd: None,
+                auto_release_lock: Some(true),
+                session_key: Some(skey.into()),
+                is_orchestrator: false,
+                provider: None,
+                model_override: Some("Helium (Low)".into()),
+                effort: None,
+                spawn_depth: 0,
+                role_badge: None,
+            }],
+            None,
+            Some(root.to_path_buf()),
+        )
+        .await
+        .unwrap();
+    let instr_t3 = read_instr(&d_t3.jobs[0].job_id);
+    assert!(
+        !instr_t3.contains("[PERSISTENT CONVERSATION HISTORY"),
+        "Must NOT double-inject [PERSISTENT CONVERSATION HISTORY when VS Code already sent [STATELESS CONVERSATION HISTORY]:\n{instr_t3}"
+    );
+    assert!(
+        !instr_t3.contains("[REPO SYMBOL MAP"),
+        "Casual slice extracted after [USER PROMPT] must still prune [REPO SYMBOL MAP]"
+    );
+
+    // Turn 4: Explicit Undo (reset_session) MUST delete .context.json from disk!
+    broker2.reset_session(skey).await;
+    assert!(!ctx_file.exists(), "Explicit reset_session (Undo) must delete .context.json");
 }

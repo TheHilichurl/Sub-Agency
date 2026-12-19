@@ -150,6 +150,8 @@ fn default_scan_entries() -> usize {
 #[derive(Debug, Deserialize)]
 struct ResetSessionArgs {
     session_key: String,
+    #[serde(default)]
+    preserve_context: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +250,8 @@ struct SpawnAgentSpec {
     model: Option<String>,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 fn default_spawn_role() -> String {
@@ -271,7 +275,7 @@ fn default_spawn_timeout() -> u64 {
     300
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents (Gemini, Claude, DeepSeek) without CDP. Act as a Thin Orchestrator: call list_capabilities (check provider_matrix & context_compact_thresholds), workspace_snapshot (git/diag/bg/backups < 4 KB), or tool_health, then delegate via spawn_agents(wait: true) with read_files, write_files (exact paths or globs), optional model/provider (strict same-provider failover unless you explicitly mix lead/worker), and verify_cmd. In autonomous_crud mode, review compact receipts rather than re-emitting worker code. Use rollback_blindbox to revert any job.";
+const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents (Gemini, Claude, DeepSeek) without CDP. Act as a Thin Orchestrator: call list_capabilities (check available_models where locked=false, provider_matrix & context_compact_thresholds), workspace_snapshot (git/diag/bg/backups < 4 KB), or tool_health, then delegate via spawn_agents(wait: true) with read_files, write_files, optional model/provider/effort (freely choose or switch any accessible unlocked model per task or per user request), and verify_cmd. In autonomous_crud mode, review compact receipts rather than re-emitting worker code. Use rollback_blindbox to revert any job.";
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
@@ -306,7 +310,13 @@ pub fn mcp_tool_definitions() -> Value {
                                 "priority": { "type": "integer" },
                                 "apply_mode": { "type": "string", "enum": ["auto", "staged"] },
                                 "verify_cmd": { "type": "string" },
-                                "auto_release_lock": { "type": "boolean" }
+                                "auto_release_lock": { "type": "boolean" },
+                                "session_key": { "type": "string" },
+                                "is_orchestrator": { "type": "boolean" },
+                                "model": { "type": "string" },
+                                "model_override": { "type": "string" },
+                                "provider": { "type": "string", "enum": ["gemini", "claude", "deepseek"] },
+                                "effort": { "type": "string" }
                             }
                         }
                     }
@@ -530,8 +540,10 @@ pub fn mcp_tool_definitions() -> Value {
                                 "auto_release_lock": { "type": "boolean" },
                                 "session_key": { "type": "string" },
                                 "is_orchestrator": { "type": "boolean" },
+                                "model": { "type": "string" },
                                 "model_override": { "type": "string" },
-                                "provider": { "type": "string", "enum": ["gemini", "claude", "deepseek"] }
+                                "provider": { "type": "string", "enum": ["gemini", "claude", "deepseek"] },
+                                "effort": { "type": "string" }
                             }
                         }
                     }
@@ -540,12 +552,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "reset_session",
-            "description": "Release and recycle a persistent Lead Orchestrator chat session pinned by session_key.",
+            "description": "Release a pinned Chrome session (optionally preserving disk conversation history when preserve_context is true).",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_key"],
                 "properties": {
-                    "session_key": { "type": "string" }
+                    "session_key": { "type": "string" },
+                    "preserve_context": { "type": "boolean" }
                 }
             }
         },
@@ -1199,7 +1212,11 @@ async fn dispatch_tool_call(
         "reset_session" => {
             let args: ResetSessionArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
-            let recycled = broker.reset_session(&args.session_key).await;
+            let recycled = if args.preserve_context {
+                broker.release_session_pin(&args.session_key).await
+            } else {
+                broker.reset_session(&args.session_key).await
+            };
             Ok(json!({ "session_key": args.session_key, "recycled": recycled }))
         }
         "compact_session" => {
@@ -1293,14 +1310,6 @@ async fn dispatch_tool_call(
                     } else {
                         a.role.trim().to_string()
                     };
-                    let resolved_model_override = a.model.or_else(|| {
-                        match a.provider.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-                            Some("claude") => Some("Claude Sonnet 4".to_string()),
-                            Some("deepseek") => Some("DeepSeek V3".to_string()),
-                            Some("gemini") => Some("Helium".to_string()),
-                            _ => None,
-                        }
-                    });
                     DispatchTaskSpec {
                         base: DispatchTaskInput {
                             role: clean_role.clone(),
@@ -1314,7 +1323,9 @@ async fn dispatch_tool_call(
                         auto_release_lock: a.auto_release_lock,
                         session_key: a.session_key,
                         is_orchestrator: a.is_orchestrator,
-                        model_override: resolved_model_override,
+                        model_override: a.model,
+                        provider: a.provider,
+                        effort: a.effort,
                         spawn_depth: 0,
                         role_badge: Some(clean_role),
                     }

@@ -489,8 +489,12 @@ pub struct DispatchTaskSpec {
     pub session_key: Option<String>,
     #[serde(default)]
     pub is_orchestrator: bool,
-    #[serde(default)]
+    #[serde(default, alias = "model")]
     pub model_override: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub spawn_depth: u8,
     #[serde(default)]
@@ -507,6 +511,8 @@ impl From<DispatchTaskInput> for DispatchTaskSpec {
             session_key: None,
             is_orchestrator: false,
             model_override: None,
+            provider: None,
+            effort: None,
             spawn_depth: 0,
             role_badge: None,
         }

@@ -130,7 +130,10 @@ function shutdownOrbitIfUnusedByAntigravity(sessionKeys) {
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name: "reset_session", arguments: { session_key: sessionKey } },
+            params: {
+            name: "reset_session",
+            arguments: { session_key: sessionKey, preserve_context: true },
+          },
           }) + "\n"
         );
         sock.end();
@@ -619,7 +622,11 @@ class OrbitChatSession {
     }
     const oldKey = this._sessionKey;
     if (oldKey) {
-      callOrbitPipe("reset_session", { session_key: oldKey }, 4000).catch(() => {});
+      callOrbitPipe(
+        "reset_session",
+        { session_key: oldKey, preserve_context: true },
+        4000
+      ).catch(() => {});
     }
     this._webview = null;
     this._panel = null;
@@ -699,7 +706,11 @@ class OrbitChatSession {
     this._post({ type: "attachedFiles", files: [], max: MAX_ATTACHED_FILES });
     this._post({ type: "resetChat", title: "" });
     try {
-      await callOrbitPipe("reset_session", { session_key: oldKey }, 4000);
+      await callOrbitPipe(
+        "reset_session",
+        { session_key: oldKey, preserve_context: true },
+        4000
+      );
     } catch {}
   }
 
@@ -769,7 +780,13 @@ class OrbitChatSession {
       cancelOps.push(callOrbitPipe("cancel_job", { job_ids: jobIds }, 2500).catch(() => {}));
     }
     if (oldSessionKey) {
-      cancelOps.push(callOrbitPipe("reset_session", { session_key: oldSessionKey }, 2500).catch(() => {}));
+      cancelOps.push(
+        callOrbitPipe(
+          "reset_session",
+          { session_key: oldSessionKey, preserve_context: true },
+          2500
+        ).catch(() => {})
+      );
     }
     if (cancelOps.length > 0) {
       await Promise.race([
@@ -1507,7 +1524,7 @@ class OrbitChatSession {
           ? this._buildRecentConversationBlock(
               priorMessagesSnapshot,
               interruptedPromptSnapshot,
-              caps.selected_model || "",
+              explicitModel || caps.selected_model || "",
               caps.context_compact_thresholds || null
             )
           : "";
@@ -1546,8 +1563,8 @@ class OrbitChatSession {
         } catch {
           if (historyPrefix) fullTask = `${activeHeader}${promptBody}`;
         }
-      } else if (shouldHydrateHistory) {
-        fullTask = `${activeHeader}${promptBody}`;
+      } else if (historyPrefix) {
+        fullTask = `${shouldScanWorkspace ? activeHeader : ""}${promptBody}`;
       } else if (activeHeader && shouldScanWorkspace) {
         fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
       }

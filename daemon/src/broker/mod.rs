@@ -1286,9 +1286,40 @@ impl Broker {
 
         let batch_id = batch_id.unwrap_or_else(|| format!("batch_{}", ulid::Ulid::new()));
         let cfg = self.config.get();
-        let mut created_jobs = Vec::with_capacity(tasks.len());
+        let mut resolved_tasks = Vec::with_capacity(tasks.len());
+        {
+            let guard = self.state.lock().await;
+            for mut spec in tasks {
+                let has_session = spec
+                    .session_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some();
+                let default_eff = if spec.is_orchestrator {
+                    cfg.system.orchestrator_effort.as_str()
+                } else if has_session {
+                    cfg.system.thinking_level.as_str()
+                } else {
+                    cfg.system.worker_effort.as_str()
+                };
+                if let Some(resolved_m) = resolve_and_validate_task_model(
+                    spec.model_override.as_deref(),
+                    spec.provider.as_deref(),
+                    spec.effort.as_deref(),
+                    default_eff,
+                    &cfg.system,
+                    &guard.slots,
+                    &cfg.slots.slots,
+                )? {
+                    spec.model_override = Some(resolved_m);
+                }
+                resolved_tasks.push(spec);
+            }
+        }
+        let mut created_jobs = Vec::with_capacity(resolved_tasks.len());
 
-        for spec in tasks {
+        for spec in resolved_tasks {
             let task = spec.base;
             if task.role.trim().is_empty() {
                 return Err(BrokerError::InvalidRequest("task.role must not be empty".into()));
@@ -1445,13 +1476,34 @@ impl Broker {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
+            let clean_user_prompt = extract_latest_user_prompt_slice(&task.instruction);
+            let caller_has_stateless_history =
+                task.instruction.contains("[STATELESS CONVERSATION HISTORY");
+
             // v1.4.1 Sticky Session Context: remember last 2 active workspace files per session_key;
-            // when a rapid follow-up omits explicit filenames ("ủa thế nó có...", "sửa lại 24 fps"),
-            // auto-carry those existing files so Turn 0 immediately gets their outline + 16KB skeleton!
+            // v3.4.1 Durability Fix: ALWAYS hydrate `.context.json` from disk BEFORE `.or_default()`
+            // so daemon restarts or VS Code reloads NEVER wipe prior turns back to turns=1!
             let mut effective_read_files = immediate_read_files;
+            let loaded_disk_ctx = if let Some(ref skey) = session_key_clean {
+                let needs_load = {
+                    let guard = self.state.lock().await;
+                    !guard.session_contexts.contains_key(skey)
+                };
+                if needs_load {
+                    self.load_session_context_from_disk(skey, Some(&canon_ws))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Some(ref skey) = session_key_clean {
                 let mut guard = self.state.lock().await;
-                let ctx = guard.session_contexts.entry(skey.clone()).or_default();
+                let ctx = if let Some(disk_ctx) = loaded_disk_ctx {
+                    guard.session_contexts.entry(skey.clone()).or_insert(disk_ctx)
+                } else {
+                    guard.session_contexts.entry(skey.clone()).or_default()
+                };
                 if !effective_read_files.is_empty() {
                     for rf in &effective_read_files {
                         if !rf.is_empty() && !ctx.recent_files.contains(rf) {
@@ -1477,18 +1529,7 @@ impl Broker {
             // keep `pending_handoff` intact across rotations (NO `.take()` destruction!), and inject
             // rolling summary + recent turns whenever `stateless_turn_mode` is ON or session is fresh!
             let (is_fresh_session_turn, stateless_context_block) = if let Some(ref skey) = session_key_clean {
-                let loaded_disk = {
-                    let guard = self.state.lock().await;
-                    if guard.session_contexts.contains_key(skey) {
-                        None
-                    } else {
-                        self.load_session_context_from_disk(skey, Some(&canon_ws))
-                    }
-                };
                 let mut guard = self.state.lock().await;
-                if let Some(disk_ctx) = loaded_disk {
-                    guard.session_contexts.entry(skey.clone()).or_insert(disk_ctx);
-                }
                 let has_started = guard
                     .pinned_sessions
                     .get(skey)
@@ -1504,7 +1545,12 @@ impl Broker {
                     ctx.auto_compacted = false;
                     // Build context BEFORE recording this new user turn so current message isn't duplicated
                     let ctx_block = ctx.build_stateless_context_block(budget_tokens, include_history);
-                    ctx.push_turn("user", &task.instruction, 2400);
+                    let turn_record = if clean_user_prompt.is_empty() {
+                        task.instruction.as_str()
+                    } else {
+                        clean_user_prompt.as_str()
+                    };
+                    ctx.push_turn("user", turn_record, 2400);
                     self.persist_session_context_to_disk(skey, ctx, Some(&canon_ws));
                     ctx_block
                 } else {
@@ -1516,14 +1562,14 @@ impl Broker {
             };
 
             let mut prefix_blocks = String::new();
-            if !stateless_context_block.is_empty() {
+            if !stateless_context_block.is_empty() && !caller_has_stateless_history {
                 prefix_blocks.push_str(&stateless_context_block);
             }
             let prune_repo_ctx = crud::should_prune_repo_map_for_targets(&raw_target_files.read_only)
                 || (!spec.is_orchestrator
                     && raw_target_files.read_only.is_empty()
                     && raw_target_files.write_intent.is_empty()
-                    && looks_like_casual_chitchat(&task.instruction));
+                    && looks_like_casual_chitchat(clean_user_prompt.as_str()));
             if is_fresh_session_turn && (spec.is_orchestrator || session_key_clean.is_some()) {
                 if !prune_repo_ctx {
                     let mem = crud::load_project_memory_context(&canon_ws);
@@ -2624,6 +2670,12 @@ impl Broker {
         self.reset_session_keep_handoff(session_key).await
     }
 
+    /// Releases Chrome tab pin while preserving `.context.json` on disk (used when VS Code closes,
+    /// reloads, or switches to New Chat so opened History conversations still retain durable context).
+    pub async fn release_session_pin(self: &Arc<Self>, session_key: &str) -> bool {
+        self.reset_session_keep_handoff(session_key).await
+    }
+
     /// Core scheduler: pairs ready QUEUED jobs with IDLE slots, or wakes HIBERNATED slots (lazy scaling).
     pub fn schedule_ready_jobs(self: &Arc<Self>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -2862,9 +2914,9 @@ impl Broker {
                             None
                         };
 
-                        let mut eff_model = if let Some(m) = manual_override.clone() {
-                            m
-                        } else if let Some(ref ov) = meta.model_override {
+                        // Explicit per-task model_override (from user, Antigravity IDE, or Lead Orchestrator)
+                        // ALWAYS takes highest priority over manual_slot_models / global defaults.
+                        let mut eff_model = if let Some(ref ov) = meta.model_override {
                             let default_eff = if meta.is_orchestrator {
                                 cfg.system.orchestrator_effort.as_str()
                             } else if meta.session_key.is_some() {
@@ -2877,6 +2929,8 @@ impl Broker {
                                 default_eff,
                                 cfg.system.gemini_session_mode,
                             )
+                        } else if let Some(m) = manual_override.clone() {
+                            m
                         } else if meta.is_orchestrator {
                             cfg.system.effective_orchestrator_model()
                         } else if meta.session_key.is_none() {
@@ -2886,6 +2940,7 @@ impl Broker {
                         };
 
                         if manual_override.is_none()
+                            && meta.model_override.is_none()
                             && meta.is_orchestrator
                             && cfg.system.smart_effort_routing
                             && cfg.system.gemini_session_mode == crate::config::GeminiSessionMode::Chat
@@ -3984,7 +4039,7 @@ impl Broker {
                             }
 
                             // Execute any <spawn_worker> sub-tasks in parallel across OTHER Chrome accounts!
-                            let spawn_reqs: Vec<(String, Option<String>, Vec<String>, Vec<String>, Option<String>, Option<String>, String)> =
+                            let spawn_reqs: Vec<(String, Option<String>, Vec<String>, Vec<String>, Option<String>, Option<String>, Option<String>, Option<String>, String)> =
                                 reqs.iter()
                                     .filter_map(|r| match r {
                                         crud::WorkerContextRequest::SpawnWorker {
@@ -3993,7 +4048,9 @@ impl Broker {
                                             read_files,
                                             write_files,
                                             verify_cmd,
+                                            provider,
                                             model,
+                                            effort,
                                             task,
                                         } => Some((
                                             name.clone(),
@@ -4001,7 +4058,9 @@ impl Broker {
                                             read_files.clone(),
                                             write_files.clone(),
                                             verify_cmd.clone(),
+                                            provider.clone(),
                                             model.clone(),
+                                            effort.clone(),
                                             task.clone(),
                                         )),
                                         _ => None,
@@ -4012,84 +4071,108 @@ impl Broker {
                                 let default_wm = sys_cfg.effective_worker_model();
                                 let mut prepared_subs: Vec<(String, String, String, DispatchTaskSpec)> =
                                     Vec::with_capacity(spawn_reqs.len());
-                                for (wname, wrole, read_files, write_files, verify_cmd, req_model, task) in spawn_reqs {
-                                    let (norm_role, scoped_writes, role_banner) =
-                                        enforce_subworker_role_permissions(wrole.as_deref(), write_files);
-                                    let mut capped_model =
-                                        cap_subworker_model(req_model.as_deref(), &sys_cfg);
-                                    // v1.4.0 Role-Aware Adaptive Effort for Orchestrator/Sub-Agent Workers:
-                                    // When Smart Effort is ON and no explicit model was pinned, read-only
-                                    // `researcher` / `reviewer` sub-workers run at (Low) on the SAME worker
-                                    // model family for fast parallel discovery, while `coder` keeps full effort!
-                                    if sys_cfg.smart_effort_routing
-                                        && capped_model.is_none()
-                                        && matches!(norm_role.as_str(), "researcher" | "reviewer")
+                                let mut spawn_validation_errors: Vec<String> = Vec::new();
+                                {
+                                    let guard = self.state.lock().await;
+                                    for (wname, wrole, read_files, write_files, verify_cmd, req_provider, req_model, req_effort, task) in spawn_reqs {
+                                        let (norm_role, scoped_writes, role_banner) =
+                                            enforce_subworker_role_permissions(wrole.as_deref(), write_files);
+                                        let mut resolved_model = match resolve_and_validate_task_model(
+                                            req_model.as_deref(),
+                                            req_provider.as_deref(),
+                                            req_effort.as_deref(),
+                                            sys_cfg.worker_effort.as_str(),
+                                            &sys_cfg,
+                                            &guard.slots,
+                                            &self.config.get().slots.slots,
+                                        ) {
+                                            Ok(m) => m,
+                                            Err(err) => {
+                                                spawn_validation_errors.push(format!(
+                                                    "Worker `{wname}` rejected: {err}"
+                                                ));
+                                                continue;
+                                            }
+                                        };
+                                        // v1.4.0 Role-Aware Adaptive Effort for Orchestrator/Sub-Agent Workers:
+                                        // When Smart Effort is ON and no explicit model/provider/effort was pinned,
+                                        // read-only `researcher`/`reviewer` sub-workers run at (Low) on the SAME worker
+                                        // model family, while ANY explicit request from User/Lead/IDE runs un-capped!
+                                        if sys_cfg.smart_effort_routing
+                                            && resolved_model.is_none()
+                                            && matches!(norm_role.as_str(), "researcher" | "reviewer")
+                                        {
+                                            let low_wm = default_wm
+                                                .replace("(High)", "(Low)")
+                                                .replace("(Medium)", "(Low)");
+                                            if low_wm != default_wm {
+                                                resolved_model = Some(low_wm);
+                                            }
+                                        }
+                                        let display_m = resolved_model
+                                            .clone()
+                                            .unwrap_or_else(|| default_wm.clone());
+                                        let scoped_task = format!("{role_banner}\n{task}");
+                                        let spec = DispatchTaskSpec {
+                                            base: DispatchTaskInput {
+                                                role: "coder".to_string(),
+                                                instruction: scoped_task,
+                                                read_files,
+                                                write_files: scoped_writes,
+                                                priority: Some(20),
+                                            },
+                                            apply_mode: Some(ApplyMode::Auto),
+                                            verify_cmd,
+                                            auto_release_lock: Some(true),
+                                            session_key: None,
+                                            is_orchestrator: false,
+                                            provider: None,
+                                            model_override: resolved_model,
+                                            effort: None,
+                                            spawn_depth: meta.spawn_depth.saturating_add(1),
+                                            role_badge: Some(norm_role.clone()),
+                                        };
+                                        prepared_subs.push((wname, norm_role, display_m, spec));
+                                    }
+                                }
+                                let sub_result_text = if prepared_subs.is_empty() {
+                                    String::new()
+                                } else {
+                                    let sub_summary = prepared_subs
+                                        .iter()
+                                        .map(|(n, r, m, _)| format!("{n} [{r} · {m}]"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                                        job_id: job_id.to_string(),
+                                        session_id: meta.session_id.clone(),
+                                        stage: "subworkers_dispatched".into(),
+                                        detail: format!(
+                                            "Delegated {} parallel sub-worker(s): {}",
+                                            prepared_subs.len(),
+                                            sub_summary
+                                        ),
+                                    });
+                                    // Keep Lead Orchestrator's heartbeat fresh while sub-workers execute
                                     {
-                                        let low_wm = default_wm
-                                            .replace("(High)", "(Low)")
-                                            .replace("(Medium)", "(Low)");
-                                        if low_wm != default_wm {
-                                            capped_model = Some(low_wm);
+                                        let mut guard = self.state.lock().await;
+                                        if let Some(slot) = guard.slots.get_mut(slot_id) {
+                                            slot.last_heartbeat = Some(Utc::now());
                                         }
                                     }
-                                    let display_m = capped_model
-                                        .clone()
-                                        .unwrap_or_else(|| default_wm.clone());
-                                    let scoped_task = format!("{role_banner}\n{task}");
-                                    let spec = DispatchTaskSpec {
-                                        base: DispatchTaskInput {
-                                            role: "coder".to_string(),
-                                            instruction: scoped_task,
-                                            read_files,
-                                            write_files: scoped_writes,
-                                            priority: Some(20),
-                                        },
-                                        apply_mode: Some(ApplyMode::Auto),
-                                        verify_cmd,
-                                        auto_release_lock: Some(true),
-                                        session_key: None,
-                                        is_orchestrator: false,
-                                        model_override: capped_model,
-                                        spawn_depth: meta.spawn_depth.saturating_add(1),
-                                        role_badge: Some(norm_role.clone()),
-                                    };
-                                    prepared_subs.push((wname, norm_role, display_m, spec));
-                                }
-                                let sub_summary = prepared_subs
-                                    .iter()
-                                    .map(|(n, r, m, _)| format!("{n} [{r} · {m}]"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let _ = self.events_tx.send(BrokerEvent::JobProgress {
-                                    job_id: job_id.to_string(),
-                                    session_id: meta.session_id.clone(),
-                                    stage: "subworkers_dispatched".into(),
-                                    detail: format!(
-                                        "Delegated {} parallel sub-worker(s): {}",
-                                        prepared_subs.len(),
-                                        sub_summary
-                                    ),
-                                });
-                                // Keep Lead Orchestrator's heartbeat fresh while sub-workers execute
-                                {
-                                    let mut guard = self.state.lock().await;
-                                    if let Some(slot) = guard.slots.get_mut(slot_id) {
-                                        slot.last_heartbeat = Some(Utc::now());
-                                    }
-                                }
-                                let sub_names: Vec<String> =
-                                    prepared_subs.iter().map(|s| format!("{} ({})", s.0, s.1)).collect();
-                                let sub_specs: Vec<DispatchTaskSpec> =
-                                    prepared_subs.into_iter().map(|s| s.3).collect();
+                                    let sub_names: Vec<String> =
+                                        prepared_subs.iter().map(|s| format!("{} ({})", s.0, s.1)).collect();
+                                    let sub_specs: Vec<DispatchTaskSpec> =
+                                        prepared_subs.into_iter().map(|s| s.3).collect();
 
-                                let broker_sub = Arc::clone(self);
-                                let sub_ws = Some(meta.workspace_root.clone());
-                                let sub_session = meta.session_id.clone();
-                                let parent_slot = slot_id.to_string();
-                                let sub_result_text = match broker_sub
-                                    .dispatch_blindbox_specs(None, sub_specs, sub_session, sub_ws)
-                                    .await
-                                {
+                                    let broker_sub = Arc::clone(self);
+                                    let sub_ws = Some(meta.workspace_root.clone());
+                                    let sub_session = meta.session_id.clone();
+                                    let parent_slot = slot_id.to_string();
+                                    match broker_sub
+                                        .dispatch_blindbox_specs(None, sub_specs, sub_session, sub_ws)
+                                        .await
+                                    {
                                     Ok(disp) => {
                                         let sub_ids: Vec<String> = disp
                                             .jobs
@@ -4229,7 +4312,13 @@ impl Broker {
                                     Err(err) => {
                                         format!("\n[SUB-WORKER ERROR] dispatch failed: {err}\n")
                                     }
+                                }
                                 };
+                                if !spawn_validation_errors.is_empty() {
+                                    context_block.push_str("\n[SUB-WORKER MODEL ERROR]\n");
+                                    context_block.push_str(&spawn_validation_errors.join("\n"));
+                                    context_block.push('\n');
+                                }
                                 context_block.push_str(&sub_result_text);
                             }
 
@@ -6708,8 +6797,11 @@ impl Broker {
             };
             prof_parts.push(format!("{}({})", s.profile_directory, q_desc));
         }
+        let accessible_providers = collect_accessible_providers(&guard.slots, &cfg.slots.slots);
+        let (catalog, _) = compute_pool_catalog(&guard.slots, &cfg.slots.slots);
+        let models_summary = format_accessible_models_compact(&catalog, &accessible_providers);
         format!(
-            "[POOL CAPACITY]: enabled_profiles={total}, max_parallel_sub_workers={max_sub}, lead_model=\"{lead_m}\", default_worker_model=\"{worker_m}\" | Profiles: {}",
+            "[POOL CAPACITY]: enabled_profiles={total}, max_parallel_sub_workers={max_sub}, lead_model=\"{lead_m}\", default_worker_model=\"{worker_m}\" | {models_summary} | Profiles: {}",
             prof_parts.join(", ")
         )
     }
@@ -7194,10 +7286,61 @@ fn canonical_model_provider(m: &DiscoveredModel) -> String {
     }
 }
 
+fn claude_family_of(name: &str) -> Option<&'static str> {
+    let low = name.trim().to_ascii_lowercase();
+    if low.contains("sonnet") {
+        Some("sonnet")
+    } else if low.contains("opus") {
+        Some("opus")
+    } else if low.contains("haiku") {
+        Some("haiku")
+    } else {
+        None
+    }
+}
+
+fn is_legacy_claude_placeholder(name: &str) -> bool {
+    let low = strip_effort_suffix_rust(name)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "claude sonnet 4"
+            | "claude sonnet"
+            | "sonnet 4"
+            | "claude opus 4"
+            | "claude opus"
+            | "opus 4"
+            | "claude haiku"
+            | "claude haiku 4"
+            | "haiku"
+    )
+}
+
+fn extract_latest_user_prompt_slice(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    for marker in ["[USER PROMPT]\r\n", "[USER PROMPT]\n", "[REQUEST]\r\n", "[REQUEST]\n"] {
+        if let Some(pos) = trimmed.rfind(marker) {
+            return trimmed[pos + marker.len()..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn sanitize_discovered_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
     models
         .into_iter()
-        .filter(|m| !m.name.trim().is_empty())
+        .filter(|m| {
+            let nl = m.name.trim().to_ascii_lowercase();
+            !nl.is_empty()
+                && !nl.contains("opens in new tab")
+                && !nl.contains("more models")
+                && !nl.contains("for complex work")
+                && nl != "effort"
+        })
         .map(|mut m| {
             let prov = canonical_model_provider(&m);
             m.provider = prov.clone();
@@ -7206,6 +7349,32 @@ fn sanitize_discovered_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredMod
                 if tier != "custom" {
                     m.id = format!("gemini:{tier}");
                 }
+            } else if prov == "claude" {
+                let stripped = strip_effort_suffix_rust(&m.name);
+                if !stripped.is_empty() {
+                    m.name = stripped.clone();
+                    m.display_name = stripped;
+                }
+                let my_fam = claude_family_of(&m.name);
+                m.aliases.retain(|al| {
+                    let al_low = al.trim().to_ascii_lowercase();
+                    if al_low.is_empty()
+                        || al_low.contains("opens in new tab")
+                        || al_low.contains("more models")
+                        || al_low.contains("for complex work")
+                    {
+                        return false;
+                    }
+                    if let (Some(f), Some(af)) = (my_fam, claude_family_of(&al_low)) {
+                        if f != af {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            if m.display_name.trim().is_empty() {
+                m.display_name = m.name.clone();
             }
             m
         })
@@ -7281,9 +7450,9 @@ fn looks_like_casual_chitchat(text: &str) -> bool {
     }
     let low = trimmed.to_ascii_lowercase();
     let work_kws = [
-        "file", "code", "bug", "error", "fix", "sửa", "xem", "đọc", "test", "build", "repo",
+        "file", "code", "bug", "error", "fix", "sửa", "test", "build", "repo",
         "workspace", "cargo", "npm", "git", "rust", "extension", "daemon", "script", "lua",
-        "json", "toml", "css", "html", "ui", "plan", "tính năng", "nâng cấp", "tạo",
+        "json", "toml", "css", "html", "ui", "plan", "tính năng", "nâng cấp", "lỗi",
     ];
     !work_kws.iter().any(|k| low.contains(k))
 }
@@ -7535,6 +7704,22 @@ pub fn compute_pool_catalog(
         if slot.state != SlotState::Offline {
             e.1 += 1;
         }
+        if let Some(slot_prov_accounts) = (!slot.provider_accounts.is_empty()).then_some(&slot.provider_accounts) {
+            for (pa_key, pa) in slot_prov_accounts {
+                if pa.enabled
+                    && pa.auth_status == crate::broker::models::ProviderAuthStatus::Connected
+                {
+                    let pid = pa_key.trim().to_ascii_lowercase();
+                    if !pid.is_empty() && slot_providers_seen.insert(pid.clone()) {
+                        let ep = active_providers.entry(pid).or_insert((0, 0));
+                        ep.0 += 1;
+                        if slot.state != SlotState::Offline {
+                            ep.1 += 1;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(q) = &slot.quota {
             if let Some(models) = &q.available_models {
                 for m in models {
@@ -7590,6 +7775,23 @@ pub fn compute_pool_catalog(
                     } else {
                         m_clean.id.clone()
                     };
+                    let my_fam = (mp == "claude").then(|| claude_family_of(&m_clean.name)).flatten();
+                    m_clean.aliases.retain(|al| {
+                        let al_low = al.trim().to_ascii_lowercase();
+                        if al_low.is_empty()
+                            || al_low.contains("opens in new tab")
+                            || al_low.contains("more models")
+                            || al_low.contains("for complex work")
+                        {
+                            return false;
+                        }
+                        if let (Some(ef), Some(af)) = (my_fam, claude_family_of(&al_low)) {
+                            if ef != af {
+                                return false;
+                            }
+                        }
+                        true
+                    });
                     let entry = by_id.entry(key).or_insert_with(|| m_clean.clone());
                     // Prefer unlocked live entry & preserve any richer metadata
                     if !m_clean.locked {
@@ -7612,7 +7814,21 @@ pub fn compute_pool_catalog(
                             entry.efforts = m_clean.efforts.clone();
                         }
                     }
+                    let entry_fam = (mp == "claude").then(|| claude_family_of(&entry.name)).flatten();
                     for al in &m_clean.aliases {
+                        let al_low = al.trim().to_ascii_lowercase();
+                        if al_low.is_empty()
+                            || al_low.contains("opens in new tab")
+                            || al_low.contains("more models")
+                            || al_low.contains("for complex work")
+                        {
+                            continue;
+                        }
+                        if let (Some(ef), Some(af)) = (entry_fam, claude_family_of(&al_low)) {
+                            if ef != af {
+                                continue;
+                            }
+                        }
                         if !entry.aliases.iter().any(|x| x.eq_ignore_ascii_case(al)) {
                             entry.aliases.push(al.clone());
                         }
@@ -7689,15 +7905,19 @@ pub fn compute_pool_catalog(
         }
     }
 
-    let has_versioned_claude = by_id.values().any(|m| {
-        m.provider.eq_ignore_ascii_case("claude")
-            && (m.name.contains(".5") || m.name.contains(".2") || m.name.contains(".7") || m.id.contains("-5-"))
-    });
-    if has_versioned_claude {
-        by_id.retain(|k, m| {
-            !(m.provider.eq_ignore_ascii_case("claude")
-                && matches!(k.as_str(), "claude:sonnet-4" | "claude:opus-4" | "claude:haiku"))
+    for fam in ["sonnet", "opus", "haiku"] {
+        let has_live_versioned_in_fam = by_id.values().any(|m| {
+            m.provider.eq_ignore_ascii_case("claude")
+                && claude_family_of(&m.name) == Some(fam)
+                && !is_legacy_claude_placeholder(&m.name)
         });
+        if has_live_versioned_in_fam {
+            by_id.retain(|_, m| {
+                !(m.provider.eq_ignore_ascii_case("claude")
+                    && claude_family_of(&m.name) == Some(fam)
+                    && is_legacy_claude_placeholder(&m.name))
+            });
+        }
     }
     let mut models: Vec<DiscoveredModel> = by_id.into_values().collect();
     let tier_rank = |m: &DiscoveredModel| -> u8 {
@@ -7869,58 +8089,389 @@ fn enforce_subworker_role_permissions(
     }
 }
 
-/// Caps sub-worker model escalation at `4 Neon (High)` max (unless user explicitly set worker_model = 4 Carbon),
-/// and returns None when omitted so Broker strictly uses `sys_cfg.effective_worker_model()` (e.g. 4 Hydrogen High).
-fn cap_subworker_model(
-    requested: Option<&str>,
-    sys_cfg: &crate::config::SystemConfig,
-) -> Option<String> {
-    let raw = requested?.trim();
-    if crate::config::SystemConfig::is_follow_policy_value(raw) {
+fn normalize_requested_provider_id(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "anthropic" | "claude" => "claude".to_string(),
+        "deepseek" | "ds" => "deepseek".to_string(),
+        "gemini" | "google" => "gemini".to_string(),
+        "chatgpt" | "openai" => "chatgpt".to_string(),
+        _ => low,
+    }
+}
+
+fn collect_accessible_providers(
+    slots: &BTreeMap<String, SlotRuntime>,
+    slot_defs: &[crate::config::SlotDefinition],
+) -> std::collections::BTreeSet<String> {
+    let mut accessible = std::collections::BTreeSet::new();
+    let active_slots: Vec<&SlotRuntime> = slots
+        .values()
+        .filter(|s| s.enabled && s.state != SlotState::Quarantined)
+        .collect();
+    for s in &active_slots {
+        let mut candidates = std::collections::BTreeSet::new();
+        candidates.insert("gemini".to_string());
+        candidates.insert("claude".to_string());
+        candidates.insert("deepseek".to_string());
+        for pid in s.provider_accounts.keys() {
+            candidates.insert(pid.to_ascii_lowercase());
+        }
+        if let Some(q) = s.quota.as_ref() {
+            if let Some(ref qp) = q.provider {
+                candidates.insert(qp.trim().to_ascii_lowercase());
+            }
+            if let Some(ref ms) = q.available_models {
+                for m in ms {
+                    candidates.insert(canonical_model_provider(m));
+                }
+            }
+        }
+        candidates.insert(crate::config::infer_provider_from_url(Some(&s.target_url)));
+        for pid in candidates {
+            if pid != "chatgpt" && slot_supports_provider(s, &pid) {
+                accessible.insert(pid);
+            }
+        }
+    }
+    if accessible.is_empty() {
+        for def in slot_defs.iter().filter(|d| d.enabled) {
+            let pid = if !def.provider.trim().is_empty() {
+                normalize_requested_provider_id(&def.provider)
+            } else {
+                crate::config::infer_provider_from_url(def.target_url.as_deref())
+            };
+            if pid != "chatgpt" {
+                accessible.insert(pid);
+            }
+        }
+    }
+    accessible
+}
+
+fn format_accessible_models_compact(
+    catalog: &[DiscoveredModel],
+    accessible_providers: &std::collections::BTreeSet<String>,
+) -> String {
+    let mut groups = Vec::new();
+    for pid in ["gemini", "claude", "deepseek"] {
+        if !accessible_providers.contains(pid) {
+            continue;
+        }
+        let items: Vec<String> = catalog
+            .iter()
+            .filter(|m| m.provider.eq_ignore_ascii_case(pid) && !m.locked)
+            .map(|m| {
+                if m.supports_effort && !m.efforts.is_empty() {
+                    format!("{} [{}]", m.name, m.efforts.join("/"))
+                } else {
+                    m.name.clone()
+                }
+            })
+            .collect();
+        if !items.is_empty() {
+            groups.push(format!("{pid}: [{}]", items.join(", ")));
+        }
+    }
+    if groups.is_empty() {
+        "Accessible unlocked models: none connected".to_string()
+    } else {
+        format!("Accessible unlocked models: {}", groups.join(" | "))
+    }
+}
+
+fn strip_effort_preserving_base_and_inline(raw: &str) -> (String, Option<String>, bool) {
+    let mut working = raw.trim().to_string();
+    let has_search = working.to_ascii_lowercase().contains("(search)");
+    working = working
+        .replace("(Search)", "")
+        .replace("(search)", "")
+        .trim()
+        .to_string();
+
+    let mut extracted_effort: Option<String> = None;
+    if let (Some(open), Some(close)) = (working.rfind('('), working.rfind(')')) {
+        if open < close {
+            let inside = working[open + 1..close].trim();
+            let canon = crate::config::SystemConfig::canonical_effort_label(inside);
+            if matches!(
+                canon.as_str(),
+                "Low" | "Medium" | "High" | "XHigh" | "Minimal" | "Max" | "Extended" | "Standard"
+            ) {
+                extracted_effort = Some(canon);
+                working = format!("{}{}", &working[..open], &working[close + 1..])
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+
+    if extracted_effort.is_none() {
+        let stripped_cfg = crate::config::SystemConfig::strip_effort_tag(&working);
+        let stripped = strip_effort_suffix_rust(&stripped_cfg);
+        if stripped.len() < working.len() {
+            let tail = working[stripped.len()..].trim();
+            let canon = crate::config::SystemConfig::canonical_effort_label(tail);
+            if matches!(
+                canon.as_str(),
+                "Low" | "Medium" | "High" | "XHigh" | "Minimal" | "Max" | "Extended" | "Standard"
+            ) {
+                extracted_effort = Some(canon);
+                working = stripped;
+            }
+        }
+    }
+
+    let clean_base = strip_effort_suffix_rust(&crate::config::SystemConfig::strip_effort_tag(&working));
+    (clean_base, extracted_effort, has_search)
+}
+
+fn explicit_provider_hint_from_model_name(base_raw: &str) -> Option<&'static str> {
+    let low = base_raw.trim().to_ascii_lowercase();
+    if low.contains("chatgpt") || low.contains("gpt-") || low.contains("openai") {
+        Some("chatgpt")
+    } else if low.contains("claude")
+        || low.contains("sonnet")
+        || low.contains("opus")
+        || low.contains("haiku")
+        || low.contains("fable")
+    {
+        Some("claude")
+    } else if low.contains("deepseek")
+        || low.contains("deepthink")
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "r1" || w == "v3")
+    {
+        Some("deepseek")
+    } else if low.contains("gemini")
+        || low.contains("hydrogen")
+        || low.contains("helium")
+        || low.contains("neon")
+        || low.contains("carbon")
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "heli")
+        || crate::config::SystemConfig::resolve_semantic_tier(&low) != "custom"
+    {
+        Some("gemini")
+    } else {
+        None
+    }
+}
+
+fn find_catalog_model_match<'a>(
+    base_raw: &str,
+    target_provider: &str,
+    catalog: &'a [DiscoveredModel],
+) -> Option<&'a DiscoveredModel> {
+    let clean = strip_effort_suffix_rust(base_raw);
+    let clean_low = clean.to_ascii_lowercase();
+    let base_low = base_raw.trim().to_ascii_lowercase();
+    let prov_models: Vec<&'a DiscoveredModel> = catalog
+        .iter()
+        .filter(|m| m.provider.eq_ignore_ascii_case(target_provider))
+        .collect();
+    if prov_models.is_empty() {
         return None;
     }
-    let tier = crate::config::SystemConfig::resolve_semantic_tier(raw);
-    if tier == "auto" {
-        return Some("Auto".to_string());
+
+    // 1. Exact ID / Name / Display Name match
+    if let Some(m) = prov_models.iter().copied().find(|m| {
+        m.id.eq_ignore_ascii_case(base_raw.trim())
+            || m.name.eq_ignore_ascii_case(&clean)
+            || m.display_name.eq_ignore_ascii_case(&clean)
+    }) {
+        return Some(m);
     }
-    if tier == "ultra" && crate::config::SystemConfig::resolve_semantic_tier(&sys_cfg.worker_model) != "ultra" {
-        // Hard escalation ceiling for sub-agents: max 4 Neon (High)
-        return Some(crate::config::SystemConfig::format_model_with_effort(
-            "4 Neon",
-            "High",
-            sys_cfg.gemini_session_mode,
-        ));
+
+    // 2. Semantic Gemini tier (Hydrogen/Helium -> fast, Neon -> pro, Carbon -> ultra, Auto -> auto)
+    if target_provider == "gemini" {
+        let tier = crate::config::SystemConfig::resolve_semantic_tier(&clean);
+        if tier != "custom" {
+            if let Some(m) = prov_models
+                .iter()
+                .copied()
+                .find(|m| m.tier.as_deref() == Some(tier))
+            {
+                return Some(m);
+            }
+        }
     }
-    let lower = raw.to_ascii_lowercase();
-    if matches!(tier, "fast" | "pro" | "ultra") {
-        let effort = if lower.contains("low") || lower.contains("thấp") {
-            "Low"
-        } else if lower.contains("medium") || lower.contains("med") || lower.contains("trung bình") {
-            "Medium"
-        } else if lower.contains("high") || lower.contains("cao") {
-            "High"
+
+    // 3. Claude explicit family match (avoid matching cross-family aliases)
+    if target_provider == "claude" {
+        if let Some(want_fam) = claude_family_of(&clean) {
+            if let Some(m) = prov_models.iter().copied().find(|m| {
+                claude_family_of(&m.name) == Some(want_fam)
+                    && (m.name.to_ascii_lowercase().contains(&clean_low)
+                        || clean_low.contains(&m.name.to_ascii_lowercase()))
+            }) {
+                return Some(m);
+            }
+            if let Some(m) = prov_models
+                .iter()
+                .copied()
+                .find(|m| claude_family_of(&m.name) == Some(want_fam))
+            {
+                return Some(m);
+            }
+        }
+    }
+
+    // 4. Alias match
+    if let Some(m) = prov_models.iter().copied().find(|m| {
+        m.aliases.iter().any(|al| {
+            let ac = strip_effort_suffix_rust(al);
+            al.eq_ignore_ascii_case(&base_low) || ac.eq_ignore_ascii_case(&clean_low)
+        })
+    }) {
+        return Some(m);
+    }
+
+    // 5. Partial substring fallback inside same provider
+    prov_models.iter().copied().find(|m| {
+        let ml = m.name.to_ascii_lowercase();
+        !clean_low.is_empty() && (ml.contains(&clean_low) || clean_low.contains(&ml))
+    })
+}
+
+/// Validates and resolves an explicit per-task `(model, provider, effort)` override against the
+/// currently connected/accessible unlocked Chrome pool. Rejects locked models or unauthenticated
+/// providers cleanly with a clear error listing accessible unlocked models.
+pub(crate) fn resolve_and_validate_task_model(
+    requested_model: Option<&str>,
+    requested_provider: Option<&str>,
+    requested_effort: Option<&str>,
+    default_effort: &str,
+    sys_cfg: &crate::config::SystemConfig,
+    slots: &BTreeMap<String, SlotRuntime>,
+    slot_defs: &[crate::config::SlotDefinition],
+) -> Result<Option<String>, BrokerError> {
+    let req_model = requested_model
+        .map(str::trim)
+        .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s));
+    let req_prov = requested_provider
+        .map(str::trim)
+        .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s))
+        .map(normalize_requested_provider_id);
+    let req_eff = requested_effort
+        .map(str::trim)
+        .filter(|s| !crate::config::SystemConfig::is_follow_policy_value(s))
+        .map(crate::config::SystemConfig::canonical_effort_label);
+
+    if req_model.is_none() && req_prov.is_none() && req_eff.is_none() {
+        return Ok(None);
+    }
+
+    let accessible_providers = collect_accessible_providers(slots, slot_defs);
+    let (catalog, _) = compute_pool_catalog(slots, slot_defs);
+    let accessible_help = format_accessible_models_compact(&catalog, &accessible_providers);
+
+    if let Some(ref p) = req_prov {
+        if !matches!(p.as_str(), "gemini" | "claude" | "deepseek") || !accessible_providers.contains(p) {
+            return Err(BrokerError::InvalidRequest(format!(
+                "Requested provider '{p}' is not accessible or not logged in on any active Chrome slot. {accessible_help}"
+            )));
+        }
+    }
+
+    if let Some(raw_m) = req_model {
+        let (base_raw, inline_eff, has_search) = strip_effort_preserving_base_and_inline(raw_m);
+        let hinted_prov = explicit_provider_hint_from_model_name(&base_raw);
+        let target_provider = if let Some(ref p) = req_prov {
+            if let Some(hp) = hinted_prov {
+                if hp != p.as_str() {
+                    return Err(BrokerError::InvalidRequest(format!(
+                        "Model '{raw_m}' belongs to provider '{hp}', which conflicts with requested provider '{p}'. {accessible_help}"
+                    )));
+                }
+            }
+            p.clone()
         } else {
-            sys_cfg.worker_effort.as_str()
+            crate::config::SystemConfig::infer_provider_from_model(&base_raw)
         };
-        let base = if tier == "fast" {
-            if lower.contains("helium") { "Helium" } else { "4 Hydrogen" }
-        } else if tier == "ultra" {
-            "4 Carbon"
-        } else {
-            "4 Neon"
-        };
-        return Some(crate::config::SystemConfig::format_model_with_effort(
-            base,
-            effort,
+
+        if target_provider == "chatgpt" || !accessible_providers.contains(&target_provider) {
+            return Err(BrokerError::InvalidRequest(format!(
+                "Requested model '{raw_m}' (provider '{target_provider}') is not accessible or not logged in on any connected Chrome slot. {accessible_help}"
+            )));
+        }
+
+        let matched_opt = find_catalog_model_match(&base_raw, &target_provider, &catalog);
+        if let Some(matched) = matched_opt {
+            if matched.locked {
+                return Err(BrokerError::InvalidRequest(format!(
+                    "Requested model '{}' ({}) is locked on all connected Chrome slots. {accessible_help}",
+                    matched.name, matched.provider
+                )));
+            }
+        } else if catalog.iter().any(|m| m.provider.eq_ignore_ascii_case(&target_provider)) {
+            return Err(BrokerError::InvalidRequest(format!(
+                "Requested model '{raw_m}' was not found among accessible '{target_provider}' models. {accessible_help}"
+            )));
+        }
+
+        let mut chosen_base = matched_opt
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| if base_raw.is_empty() { raw_m.to_string() } else { base_raw.clone() });
+        if target_provider == "deepseek" && has_search {
+            chosen_base = format!("{chosen_base} (Search)");
+        }
+        let eff_to_use = req_eff
+            .as_deref()
+            .or(inline_eff.as_deref())
+            .unwrap_or(default_effort);
+        let formatted = crate::config::SystemConfig::format_model_with_effort(
+            &chosen_base,
+            eff_to_use,
             sys_cfg.gemini_session_mode,
-        ));
+        );
+        return Ok(Some(formatted));
     }
-    // Preserve custom / multi-provider model names while strictly respecting per-provider effort rules
-    Some(crate::config::SystemConfig::format_model_with_effort(
-        raw,
-        &sys_cfg.worker_effort,
+
+    if let Some(p) = req_prov {
+        let unlocked: Vec<&DiscoveredModel> = catalog
+            .iter()
+            .filter(|m| m.provider.eq_ignore_ascii_case(&p) && !m.locked)
+            .collect();
+        let chosen = if p == "gemini" {
+            let def_tier = crate::config::SystemConfig::resolve_semantic_tier(&sys_cfg.worker_model);
+            unlocked
+                .iter()
+                .copied()
+                .find(|m| m.tier.as_deref() == Some(def_tier))
+                .or_else(|| unlocked.iter().copied().find(|m| m.selected))
+                .or_else(|| unlocked.first().copied())
+        } else {
+            unlocked
+                .iter()
+                .copied()
+                .find(|m| m.selected)
+                .or_else(|| unlocked.iter().copied().find(|m| m.tier.as_deref() == Some("pro")))
+                .or_else(|| unlocked.first().copied())
+        };
+        let Some(chosen_m) = chosen else {
+            return Err(BrokerError::InvalidRequest(format!(
+                "No unlocked model available for provider '{p}'. {accessible_help}"
+            )));
+        };
+        let eff_to_use = req_eff.as_deref().unwrap_or(default_effort);
+        return Ok(Some(crate::config::SystemConfig::format_model_with_effort(
+            &chosen_m.name,
+            eff_to_use,
+            sys_cfg.gemini_session_mode,
+        )));
+    }
+
+    // Only effort was overridden -> apply requested effort to current default worker model
+    let base_def = strip_effort_suffix_rust(&crate::config::SystemConfig::strip_effort_tag(
+        &sys_cfg.worker_model,
+    ));
+    let eff_to_use = req_eff.as_deref().unwrap_or(default_effort);
+    Ok(Some(crate::config::SystemConfig::format_model_with_effort(
+        &base_def,
+        eff_to_use,
         sys_cfg.gemini_session_mode,
-    ))
+    )))
 }
 
 /// C5 (Optional): Checks whether a reported quota reset timestamp/duration has elapsed since `updated_at`.

@@ -77,7 +77,7 @@ export function buildWorkerPrompt(
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 5)} parallel): <spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" model="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
+        ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 5)} parallel; pick any accessible model/provider/effort from [POOL CAPACITY] or per user request): <spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" provider="" model="" effort="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
     return `You are OrbitAgents, a senior software engineer connected to the user's live local workspace via the Local Tool Bridge (write scope: ${scopeList}).
 
@@ -111,7 +111,7 @@ ${instructionBody}`;
   if (crudEnabled) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? ` | <spawn_worker name="w1" role="coder|researcher|reviewer|tester" model="" read_files="a" write_files="b">subtask</spawn_worker>`
+        ? ` | <spawn_worker name="w1" role="coder|researcher|reviewer|tester" provider="" model="" effort="" read_files="a" write_files="b">subtask</spawn_worker>`
         : "";
     return `You are OrbitAgents, a senior software engineer connected to the user's local workspace (write scope: ${scopeList}).
 RULES: (1) Reply 100% in the user's exact language. (2) Write code changes onto disk via <blindbox_ops> (prefer <batch_replace>, <replace_lines>, <file_patch>; never dump >120 lines in chat). (3) Never claim you lack disk access. (4) Batch parallel tool calls (ONLY <blindbox_request> with no preamble); inspect >200 KB JSON with <query_data> / <run_script lang="node"> (1-2 turns max); verify edits with <syntax_check> / <audit_file>. (5) Reply directly & cleanly: 1-3 crisp sentences for direct commands/actions, never reveal internal XML tag names in user prose, never echo raw "RUN_CMD:" boxes unless asked for logs, and never add unsolicited tool menus.
