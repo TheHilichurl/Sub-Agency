@@ -1352,6 +1352,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const seen = new Set<HTMLElement>();
     const out: HTMLElement[] = [];
     for (const el of this.doc.querySelectorAll<HTMLElement>(selectors)) {
+      if (el.closest("nav, mat-sidenav, bard-sidenav, aside, header")) {
+        continue;
+      }
       if (!seen.has(el)) {
         const itemTxt = extractCleanButtonText(el).toLowerCase();
         // Never allow pre-mounted upload/Drive menu items to be clicked during model selection
@@ -1372,7 +1375,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
   private isModelOrThinkingItem(text: string): boolean {
     const c = text.toLowerCase().replace(/\s+/g, " ").trim();
     if (!c) return false;
-    return /(auto|tự động|helium|hydrogen|neon|carbon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro|claude|sonnet|opus|haiku|fable|extended|effort|deepseek|deepthink|\br1\b|\bv3\b)/i.test(
+    return /(auto|tự động|helium|\bheli\b|hydrogen|neon|carbon|everyday|deeper|trợ giúp|hỗ trợ|phân tích|chuyên sâu|thinking level|mức độ|cấp độ|suy luận|tư duy|suy nghĩ|2\.5|flash|pro|claude|sonnet|opus|haiku|fable|extended|effort|deepseek|deepthink|\br1\b|\bv3\b)/i.test(
       c
     );
   }
@@ -2331,8 +2334,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             }
             if (effortOpt) {
               const effText = extractCleanButtonText(effortOpt);
-              effortOpt.click();
-              await new Promise((r) => setTimeout(r, 120));
+              this.triggerUserClick(effortOpt);
+              const effDl = Date.now() + 360;
+              while (Date.now() < effDl) {
+                await new Promise((r) => setTimeout(r, 70));
+                const curEff = parseModelEffort(this.getActiveModelName());
+                if (curEff === effort) break;
+              }
               verifiedEffort = formatEffort(effort);
               effortMatched = true;
               diagParts.push(`effort=true/${effText.slice(0, 24)}`);
@@ -2524,6 +2532,7 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     "SCRIPT",
     "STYLE",
     "NOSCRIPT",
+    "TIME",
     "MATH",
     "ANNOTATION",
     "MODEL-THOUGHTS",
@@ -2556,9 +2565,11 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     const tag = el.tagName?.toUpperCase() ?? "";
     if (SKIP_TAGS.has(tag)) return true;
     if (el.getAttribute("aria-hidden") === "true") return true;
+    const testId = (el.getAttribute("data-testid") ?? "").toLowerCase();
+    if (testId.includes("timestamp")) return true;
     const cls = typeof el.className === "string" ? el.className : "";
     if (
-      /\b(code-block-decoration|katex-mathml|buttons|action-buttons|response-footer|thought-header|copy-button|feedback-buttons)\b/i.test(
+      /\b(sr-only|visually-hidden|ds-think-content|thinking-content|code-block-decoration|katex-mathml|buttons|action-buttons|response-footer|thought-header|copy-button|feedback-buttons)\b/i.test(
         cls
       )
     ) {
@@ -2901,14 +2912,28 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
   };
 
   walk(contentRoot);
-  const normalized = normalizeExtractedMarkdown(out);
+  const stripProviderUiArtifacts = (txt: string): string => {
+    const isClaudeSurface = Boolean(
+      root.ownerDocument?.location?.href?.includes("claude.ai") ||
+        root.matches?.('[data-testid="assistant-message"], .font-claude-response, .font-claude-message') ||
+        root.querySelector?.('[data-testid="assistant-message"], .font-claude-response, .font-claude-message')
+    );
+    if (!isClaudeSurface) return txt;
+    return txt
+      .replace(/^(?:#{1,6}\s*)?Claude responded:[^\n]*\n+/i, "")
+      .replace(/(?:\s*\b\d{1,2}:\d{2}\s*(?:AM|PM)){1,2}\s*$/i, "")
+      .trim();
+  };
+  const normalized = stripProviderUiArtifacts(normalizeExtractedMarkdown(out));
   if (!normalized) {
-    const rawText = (
-      (contentRoot as HTMLElement & { innerText?: string }).innerText ??
-      contentRoot.textContent ??
-      root.textContent ??
-      ""
-    ).trim();
+    const rawText = stripProviderUiArtifacts(
+      (
+        (contentRoot as HTMLElement & { innerText?: string }).innerText ??
+        contentRoot.textContent ??
+        root.textContent ??
+        ""
+      ).trim()
+    );
     if (rawText) {
       return rawText;
     }

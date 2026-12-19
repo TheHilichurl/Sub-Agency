@@ -76,6 +76,8 @@ export type ZeroDomResult =
       checksum_sha256: string;
       result_kind: JobResultKind;
       conversationCtx: [string, string, string] | null;
+      executed_model?: string | null;
+      executed_lane?: "zero_dom";
     }
   | {
       ok: false;
@@ -83,6 +85,26 @@ export type ZeroDomResult =
       error_code: string;
       detail: string;
     };
+
+export function describeExecutedZeroDomModel(modelKey: string, requested?: string | null): string {
+  const cleanReq = (requested ?? "").trim();
+  const effFromKey = ((): string => {
+    if (modelKey.endsWith("_low")) return "Low";
+    if (modelKey.endsWith("_medium")) return "Medium";
+    if (modelKey.endsWith("_high")) return "High";
+    return "";
+  })();
+  if (modelKey === "auto") return "Auto";
+  if (modelKey === "4_carbon") return "Carbon";
+  if (modelKey.startsWith("4_hydrogen_")) {
+    const base = /hydrogen/i.test(cleanReq) ? "4 Hydrogen" : "Helium";
+    return effFromKey ? `${base} (${effFromKey})` : (cleanReq || base);
+  }
+  if (modelKey.startsWith("4_neon_")) {
+    return effFromKey ? `Neon (${effFromKey})` : (cleanReq || "Neon");
+  }
+  return cleanReq || "Gemini";
+}
 
 export function normalizeModelKey(raw?: string | null): string {
   const s = (raw ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -262,6 +284,23 @@ export class ZeroDomClient implements ProviderAdapter {
         signal: ctrl.signal,
       });
       if (!resp.ok || (resp.url && resp.url.includes("accounts.google.com"))) {
+        if (resp.status === 401 || (resp.url && resp.url.includes("accounts.google.com"))) {
+          return {
+            status: "UNKNOWN",
+            auth_status: "LOGGED_OUT",
+            remaining_percent: null,
+            remaining_requests: null,
+            limit_requests: null,
+            used_in_window: 0,
+            reset_at: null,
+            plan_tier: null,
+            provider: "gemini",
+            active_model: null,
+            raw_label: "gemini_logged_out",
+            source: "zero_dom_probe",
+            updated_at: new Date().toISOString(),
+          };
+        }
         return null;
       }
       const html = await resp.text();
@@ -275,15 +314,17 @@ export class ZeroDomClient implements ProviderAdapter {
           ? "Gemini Pro"
           : null;
       return {
-        status: "OK",
+        status: parsed ? "OK" : "UNKNOWN",
+        auth_status: parsed ? "CONNECTED" : "LOGGED_OUT",
         remaining_percent: null,
         remaining_requests: null,
         limit_requests: null,
         used_in_window: 0,
         reset_at: null,
         plan_tier: tier,
-        active_model: this.lastRequestedModel ?? null,
-        raw_label: "zero_dom_live_probe",
+        provider: "gemini",
+        active_model: parsed ? (this.lastRequestedModel ?? null) : null,
+        raw_label: parsed ? "zero_dom_live_probe" : "gemini_logged_out",
         source: "zero_dom_probe",
         updated_at: new Date().toISOString(),
       };
@@ -425,6 +466,8 @@ export class ZeroDomClient implements ProviderAdapter {
           checksum_sha256: checksum,
           result_kind: "request",
           conversationCtx: this.activeConversations.get(jobId) ?? this.lastConversationCtx,
+          executed_model: this.lastRequestedModel ?? "Gemini",
+          executed_lane: "zero_dom",
         };
       }
       if (parsed.kind === "ops") {
@@ -436,6 +479,8 @@ export class ZeroDomClient implements ProviderAdapter {
           checksum_sha256: checksum,
           result_kind: "ops",
           conversationCtx: this.activeConversations.get(jobId) ?? this.lastConversationCtx,
+          executed_model: this.lastRequestedModel ?? "Gemini",
+          executed_lane: "zero_dom",
         };
       }
       if (parsed.kind === "success") {
@@ -447,6 +492,8 @@ export class ZeroDomClient implements ProviderAdapter {
           checksum_sha256: checksum,
           result_kind: "artifact",
           conversationCtx: this.activeConversations.get(jobId) ?? this.lastConversationCtx,
+          executed_model: this.lastRequestedModel ?? "Gemini",
+          executed_lane: "zero_dom",
         };
       }
       return null;
@@ -858,6 +905,7 @@ export class ZeroDomClient implements ProviderAdapter {
           detail: parsed.detail,
         };
       }
+      const executedModelLabel = describeExecutedZeroDomModel(modelKey, effectiveModel);
       if (parsed.kind === "request") {
         const checksum = await computeSha256Hex(parsed.requestXml);
         return {
@@ -867,6 +915,8 @@ export class ZeroDomClient implements ProviderAdapter {
           checksum_sha256: checksum,
           result_kind: "request",
           conversationCtx: st.conversationCtx,
+          executed_model: executedModelLabel,
+          executed_lane: "zero_dom",
         };
       }
       if (parsed.kind === "ops") {
@@ -878,6 +928,8 @@ export class ZeroDomClient implements ProviderAdapter {
           checksum_sha256: checksum,
           result_kind: "ops",
           conversationCtx: st.conversationCtx,
+          executed_model: executedModelLabel,
+          executed_lane: "zero_dom",
         };
       }
       if (parsed.kind === "success") {
@@ -889,6 +941,8 @@ export class ZeroDomClient implements ProviderAdapter {
           checksum_sha256: checksum,
           result_kind: "artifact",
           conversationCtx: st.conversationCtx,
+          executed_model: executedModelLabel,
+          executed_lane: "zero_dom",
         };
       }
 

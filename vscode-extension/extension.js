@@ -1516,11 +1516,17 @@ class OrbitChatSession {
       const shouldScanWorkspace = (() => {
         if (attachedNow.length > 0) return true;
         if (shouldHydrateHistory) return false;
-        const lowP = prompt.toLowerCase();
-        const isOsOrChatOnly =
-          /\b(tắt|đóng|mở|khởi động|chụp màn hình|kiểm tra ram|cpu|cửa sổ|ứng dụng|process|kill|close app|open app|screenshot|what windows|chào bạn|hello|hi|hey)\b/i.test(lowP) &&
-          !/[\\/]|(\.\w{1,6}\b)|\b(code|file|folder|repo|workspace|bug|build|test|git|css|html|js|ts|rs|lua|python|function|class|api|refactor|fix|upgrade|plan|md)\b/i.test(lowP);
-        return !isOsOrChatOnly;
+        const lowP = prompt.toLowerCase().trim();
+        const hasCodeOrFileSignal =
+          /[\\/]|(\.\w{1,6}\b)|\b(code|file|folder|repo|workspace|bug|error|lỗi|build|test|git|css|html|js|ts|rs|lua|python|function|class|api|refactor|fix|upgrade|plan|md|sửa|tạo|viết|nâng cấp|kiểm tra mã|đọc file)\b/i.test(
+            lowP
+          );
+        if (hasCodeOrFileSignal) return true;
+        const isPureChatOrOs =
+          /\b(tắt|đóng|mở|khởi động|chụp màn hình|kiểm tra ram|cpu|cửa sổ|ứng dụng|process|kill|close app|open app|screenshot|what windows|chào|hello|hi|hey|cảm ơn|thanks|thank you|model nào|là ai|là gì|who are you)\b/i.test(
+            lowP
+          ) || lowP.length <= 48;
+        return !isPureChatOrOs;
       })();
 
       // Smart Intent Gate: scan workspace ONLY on workspace/code Turn 0 (skip OS control & pure chat!)
@@ -1878,12 +1884,26 @@ class OrbitChatSession {
         return;
       }
 
+      const firstCompleted = enrichedCompleted[0] || {};
+      const executedMeta =
+        firstCompleted.executed_provider || firstCompleted.executed_model
+          ? {
+              provider: String(firstCompleted.executed_provider || "").toLowerCase(),
+              model: String(firstCompleted.executed_model || "").trim(),
+              lane: String(firstCompleted.executed_lane || "").toLowerCase(),
+              slotLabel: String(
+                firstCompleted.executed_slot_label || firstCompleted.assigned_slot_id || ""
+              ).trim(),
+            }
+          : null;
+
       const assistantPayload = {
         kind: "assistant",
         timestamp: Date.now(),
         elapsedSec,
         promptText: prompt,
         isOrchestrator: isOrches,
+        executedMeta,
         completed: enrichedCompleted,
         failed: failedList,
         markdown: combinedMarkdown,
@@ -2135,8 +2155,10 @@ class OrbitChatManager {
       const tmp = `${filePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ version: 2, workspace: getWorkspaceRoot(), conversations: list }, null, 2), "utf8");
       fs.renameSync(tmp, filePath);
+      return true;
     } catch {
       // keep fallback in workspaceState only if disk unavailable
+      return false;
     }
   }
 
@@ -2154,24 +2176,31 @@ class OrbitChatManager {
     } catch {
       diskList = [];
     }
-    const legacy = this.context.workspaceState.get(HISTORY_STORAGE_KEY, []);
+    const legacy = this.context.workspaceState.get(HISTORY_STORAGE_KEY, undefined);
     if (!hasDiskFile && Array.isArray(legacy) && legacy.length > 0) {
-      this._writeHistoryDisk(legacy);
+      if (this._writeHistoryDisk(legacy)) {
+        void this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
+      }
       return legacy;
     }
-    if (Array.isArray(legacy) && legacy.length > 0) {
-      const seen = new Set(diskList.map((c) => c && c.sessionKey).filter(Boolean));
-      let merged = false;
-      for (const old of legacy) {
-        if (old && old.sessionKey && !seen.has(old.sessionKey)) {
-          diskList.push(old);
-          seen.add(old.sessionKey);
-          merged = true;
+    if (Array.isArray(legacy)) {
+      if (legacy.length > 0) {
+        const seen = new Set(diskList.map((c) => c && c.sessionKey).filter(Boolean));
+        let merged = false;
+        for (const old of legacy) {
+          if (old && old.sessionKey && !seen.has(old.sessionKey)) {
+            diskList.push(old);
+            seen.add(old.sessionKey);
+            merged = true;
+          }
+        }
+        if (merged) {
+          diskList.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+          this._writeHistoryDisk(diskList.slice(0, 50));
         }
       }
-      if (merged) {
-        diskList.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
-        this._writeHistoryDisk(diskList.slice(0, 50));
+      if (hasDiskFile) {
+        void this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
       }
     }
     return diskList;
@@ -2206,8 +2235,11 @@ class OrbitChatManager {
     else list.unshift(uniqueItem);
     list.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
     const trimmed = list.slice(0, 50);
-    this._writeHistoryDisk(trimmed);
-    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed.slice(0, 20));
+    if (this._writeHistoryDisk(trimmed)) {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
+    } else {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed.slice(0, 20));
+    }
     const payload = { type: "historyList", items: this.summarizeHistory(trimmed) };
     for (const s of this.allSessions()) s._post(payload);
   }
@@ -2215,8 +2247,11 @@ class OrbitChatManager {
   async deleteHistoryItem(sessionKey) {
     if (!sessionKey) return;
     const trimmed = this.loadHistoryList().filter((c) => c && c.sessionKey !== sessionKey);
-    this._writeHistoryDisk(trimmed);
-    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed.slice(0, 20));
+    if (this._writeHistoryDisk(trimmed)) {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
+    } else {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, trimmed.slice(0, 20));
+    }
     const payload = { type: "historyList", items: this.summarizeHistory(trimmed) };
     for (const s of this.allSessions()) s._post(payload);
   }
@@ -2228,15 +2263,21 @@ class OrbitChatManager {
     const idx = list.findIndex((c) => c && c.sessionKey === sessionKey);
     if (idx < 0) return;
     list[idx] = { ...list[idx], title: clean.slice(0, 64) };
-    this._writeHistoryDisk(list);
-    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, list.slice(0, 20));
+    if (this._writeHistoryDisk(list)) {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
+    } else {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, list.slice(0, 20));
+    }
     const payload = { type: "historyList", items: this.summarizeHistory(list) };
     for (const s of this.allSessions()) s._post(payload);
   }
 
   async clearHistory() {
-    this._writeHistoryDisk([]);
-    await this.context.workspaceState.update(HISTORY_STORAGE_KEY, []);
+    if (this._writeHistoryDisk([])) {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
+    } else {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, []);
+    }
     for (const s of this.allSessions()) s._post({ type: "historyList", items: [] });
     vscode.window.setStatusBarMessage("Cleared chat history", 1800);
   }
@@ -3579,6 +3620,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .role-chip.researcher { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.14); }
   .role-chip.tester, .role-chip.debugger { color: #fda4af; border-color: rgba(244, 63, 94, 0.45); background: rgba(244, 63, 94, 0.14); }
   .role-chip.architect { color: #67e8f9; border-color: rgba(6, 182, 212, 0.45); background: rgba(6, 182, 212, 0.14); }
+  .exec-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10px; font-weight: 500; padding: 1px 7px; border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.25); background: rgba(148, 163, 184, 0.08);
+    color: var(--text-soft); margin-left: 4px;
+  }
+  .exec-badge.gemini { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.35); background: rgba(139, 92, 246, 0.12); }
+  .exec-badge.claude { color: #fdba74; border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.10); }
+  .exec-badge.deepseek { color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.10); }
   .step-log-line { font-size: 11px; color: var(--text-soft); padding: 2px 0; border-bottom: 1px dashed var(--border-soft); }
   .step-log-line:last-child { border-bottom: none; }
 
@@ -4870,7 +4920,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   function resolveSemanticTierJs(raw) {
     const low = String(raw || "").toLowerCase().trim();
     if (!low) return "custom";
-    if (/(helium|hydrogen|everyday|trợ giúp hằng ngày|hỗ trợ hằng ngày|hàng ngày|flash)/i.test(low)) return "fast";
+    if (/(helium|\\bheli\\b|hydrogen|everyday|trợ giúp hằng ngày|hỗ trợ hằng ngày|hàng ngày|flash)/i.test(low)) return "fast";
     if (/(neon|deeper|phân tích chuyên sâu|phân tích sâu|2\\.5 pro)/i.test(low)) return "pro";
     if (/(carbon|code & complex|\\bultra\\b)/i.test(low)) return "ultra";
     if (low === "auto" || low === "gemini auto" || low === "tự động" || low.startsWith("auto ") || low.startsWith("tự động ")) return "auto";
@@ -7300,6 +7350,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     const chipsHtml = roleChips.length > 0
       ? '<span class="role-chips">' + roleChips.map((r) => '<span class="role-chip ' + escHtml(r) + '">' + escHtml(r) + "</span>").join("") + "</span>"
       : "";
+    const em = msg.executedMeta || {};
+    const firstJob = completed[0] || {};
+    const exProv = String(em.provider || firstJob.executed_provider || "").toLowerCase();
+    const exModel = String(em.model || firstJob.executed_model || "").trim();
+    const exLane = String(em.lane || firstJob.executed_lane || "").toLowerCase();
+    const exSlot = String(em.slotLabel || firstJob.executed_slot_label || firstJob.assigned_slot_id || "").trim();
+    const execBadgeHtml = (() => {
+      if (!exProv && !exModel) return "";
+      const provBadge = exProv === "claude" ? "✳ Claude" : exProv === "deepseek" ? "👁 DeepSeek" : "✦ Gemini";
+      const laneBadge = exLane === "zero_dom" ? "⚡ Zero-DOM" : exLane ? "🌐 Tab" : "";
+      const parts = [provBadge, exModel, laneBadge, exSlot].filter(Boolean);
+      const cls = exProv === "claude" ? "claude" : exProv === "deepseek" ? "deepseek" : "gemini";
+      return '<span class="exec-badge ' + cls + '">' + escHtml(parts.join(" · ")) + "</span>";
+    })();
 
     // Flatten structured activity rows (Thoughts + per-tool actions) for Antigravity-style nested tree
     const flatActItems = [];
@@ -7344,6 +7408,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     toggle.className = "worked-toggle";
     toggle.innerHTML =
       "<span>Worked for " + escHtml(formatDurationShort(secs)) + "</span>" +
+      execBadgeHtml +
       chipsHtml +
       ' <span class="wt-chev">›</span>';
 

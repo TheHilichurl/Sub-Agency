@@ -253,7 +253,10 @@ test("TabLifecycleController waits for slow-loading Gemini tab & DOM hydration b
 
     assert.equal(executeJobCalledWhileNotReady, false, "EXECUTE_JOB must NOT fire before page load & DOM hydration!");
     const loadingEvents = sent.filter(
-      (m) => m.type === "STREAM_PROGRESS" && typeof m.status_label === "string" && m.status_label.includes("Loading Gemini")
+      (m) =>
+        m.type === "STREAM_PROGRESS" &&
+        typeof m.status_label === "string" &&
+        (m.status_label.includes("Loading Google Gemini") || m.status_label.includes("Loading Gemini"))
     );
     assert.ok(loadingEvents.length >= 1, "Expected at least 1 Loading Gemini status event");
     const alerts = sent.filter((m) => m.type === "SLOT_ALERT");
@@ -341,6 +344,90 @@ test("TabLifecycleController isolates dedicated worker window and NEVER closes p
     await controller.closeSetupWindow();
     assert.deepEqual(removedWindows, [99], "closeSetupWindow must ONLY remove OrbitAgents window 99, never window 1");
     assert.deepEqual(removedTabs, [], "Personal Chrome tabs must remain untouched");
+  } finally {
+    client.stop();
+  }
+});
+
+test("v3.4.0 sendFollowupPrompt strictly isolates DeepSeek/Claude from Gemini ZeroDomClient and reports executed_provider/model/lane", async () => {
+  const sent = [];
+  let msgCb = null;
+  const client = new NativeClient({
+    profileDir: "Default",
+    connectNative: () => ({
+      postMessage(m) {
+        sent.push(m);
+      },
+      disconnect() {},
+      onMessage: { addListener(cb) { msgCb = cb; } },
+      onDisconnect: { addListener() {} },
+    }),
+    onCommand: async () => {},
+  });
+  client.start();
+  try {
+    msgCb({
+      type: "REGISTER_ACK",
+      slot_id: "slot_v340_iso",
+      role: "coder",
+      proxy_url: null,
+      target_url: "https://gemini.google.com/app",
+      heartbeat_interval_sec: 60,
+    });
+
+    const tabsState = createFakeTabs();
+    let zeroDomCalls = 0;
+    const fakeZeroDom = {
+      abortActive() {},
+      clearConversation() {},
+      recordLearnedModelHeader: async () => {},
+      probeQuotaZeroDom: async () => null,
+      hasConversation() { return false; },
+      getLastRequestedModel() { return "Helium (High)"; },
+      async canHandleModel() { return true; },
+      async executePrompt() {
+        zeroDomCalls += 1;
+        return { ok: true, artifact: "HIJACKED_GEMINI", summary: "-", checksum_sha256: "abc" };
+      },
+    };
+    const origSendMsg = tabsState.api.sendMessage;
+    tabsState.api.sendMessage = async (tabId, msg) => {
+      if (msg.type === "EXECUTE_FOLLOWUP") {
+        return {
+          ok: true,
+          artifact: "DeepSeek R1 OK",
+          summary: "- ok",
+          checksum_sha256: "deadbeef",
+          executed_provider: "deepseek",
+          executed_model: "DeepSeek R1",
+          executed_lane: "chrome_tab",
+        };
+      }
+      return origSendMsg(tabId, msg);
+    };
+
+    const controller = new TabLifecycleController(client, tabsState.api, undefined, fakeZeroDom);
+    await controller.sendFollowupPrompt({
+      slot_id: "slot_v340_iso",
+      job_id: "job_ds_followup",
+      prompt_text: "kết quả này từ model nào",
+      delimiter_nonce: "bbx_ds",
+      turn_index: 1,
+      provider: "deepseek",
+      target_url: "https://chat.deepseek.com/",
+      selected_model: "DeepSeek R1",
+    });
+
+    assert.equal(zeroDomCalls, 0, "DeepSeek follow-up must NEVER enter Gemini ZeroDomClient!");
+    assert.ok(
+      tabsState.calls.some((c) => typeof c.url === "string" && c.url.includes("chat.deepseek.com")),
+      `Must navigate/wake chat.deepseek.com, got: ${JSON.stringify(tabsState.calls)}`
+    );
+    const jRes = sent.find((m) => m.type === "JOB_RESULT" && m.job_id === "job_ds_followup");
+    assert.ok(jRes && jRes.status === "ok", "Expected ok JOB_RESULT from DeepSeek tab");
+    assert.equal(jRes.executed_provider, "deepseek");
+    assert.equal(jRes.executed_model, "DeepSeek R1");
+    assert.equal(jRes.executed_lane, "chrome_tab");
   } finally {
     client.stop();
   }

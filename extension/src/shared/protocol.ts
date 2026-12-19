@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "3.3.0";
+export const EXTENSION_VERSION = "3.4.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -23,6 +23,7 @@ export type AlertReason =
   | "RATE_LIMITED";
 
 export type QuotaStatus = "OK" | "LOW" | "EXHAUSTED" | "UNKNOWN";
+export type ProviderAuthReportStatus = "CONNECTED" | "LOGGED_OUT" | "RATE_LIMITED" | "UNKNOWN";
 
 export interface DiscoveredModel {
   id: string;
@@ -50,6 +51,7 @@ export interface QuotaInfo {
   plan_tier: string | null;
   active_model?: string | null;
   provider?: string | null;
+  auth_status?: ProviderAuthReportStatus | null;
   available_models?: DiscoveredModel[] | null;
   source: string;
   raw_label: string | null;
@@ -128,6 +130,9 @@ export interface JobResultMessage {
   artifact_text?: string;
   summary_text?: string;
   result_kind?: JobResultKind;
+  executed_provider?: string;
+  executed_model?: string;
+  executed_lane?: string;
 }
 
 export interface JobResultChunkMessage {
@@ -140,6 +145,9 @@ export interface JobResultChunkMessage {
   summary_text?: string;
   checksum_sha256?: string;
   result_kind?: JobResultKind;
+  executed_provider?: string;
+  executed_model?: string;
+  executed_lane?: string;
 }
 
 export interface SlotAlertMessage {
@@ -222,6 +230,9 @@ export interface FollowupPromptCommand {
   turn_index: number;
   context_payloads?: ContextFilePayload[];
   adaptive_low_effort?: boolean;
+  target_url?: string;
+  provider?: string;
+  selected_model?: string | null;
 }
 
 export interface DispatchJobChunkCommand {

@@ -446,6 +446,7 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
             raw_label: Some("9/50 remaining".into()),
             learned_model_header: None,
             learned_model_endpoint: None,
+            auth_status: None,
             updated_at: Utc::now(),
         },
     })
@@ -597,6 +598,9 @@ async fn fair_round_robin_distributes_jobs_equally_across_all_accounts() {
                         artifact_text: Some(art),
                         summary_text: Some("- done".into()),
                         result_kind: None,
+                        executed_provider: None,
+                        executed_model: None,
+                        executed_lane: None,
                     })
                     .unwrap();
                     write_native_frame(&mut pw, &res).await.unwrap();
@@ -1095,6 +1099,7 @@ fn round_robin_prioritizes_highest_remaining_usage_first() {
             raw_label: None,
             learned_model_header: None,
             learned_model_endpoint: None,
+            auth_status: None,
             updated_at: Utc::now(),
         }),
         provider_accounts: Default::default(),

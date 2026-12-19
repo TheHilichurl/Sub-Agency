@@ -159,6 +159,31 @@ pub trait WorkerTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         self.send_followup_prompt(slot_id, job_id, prompt_text, delimiter_nonce, turn_index)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_followup_prompt_with_route<'a>(
+        &'a self,
+        slot_id: &'a str,
+        job_id: &'a str,
+        prompt_text: &'a str,
+        delimiter_nonce: &'a str,
+        turn_index: u32,
+        attachments: &'a [(String, PathBuf)],
+        adaptive_low_effort: bool,
+        _target_url: Option<&'a str>,
+        _provider: Option<&'a str>,
+        _selected_model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.send_followup_prompt_with_files(
+            slot_id,
+            job_id,
+            prompt_text,
+            delimiter_nonce,
+            turn_index,
+            attachments,
+            adaptive_low_effort,
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -268,6 +293,9 @@ struct QueuedJobMeta {
     queried_paths: HashSet<String>,
     large_data_files: Vec<String>,
     completion_audit_nudged: bool,
+    dispatched_provider: Option<String>,
+    dispatched_model: Option<String>,
+    dispatched_slot_label: Option<String>,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 512_000;
@@ -289,6 +317,8 @@ struct SessionContextState {
     last_slot_id: Option<String>,
     #[serde(default)]
     last_provider: Option<String>,
+    #[serde(default)]
+    last_model: Option<String>,
     /// v3.1.0 Durable rolling turn ring (up to 36 `(role, clipped_text)` turns) so every turn behaves
     /// like a stateless API call across profile rotations, provider switches, and app restarts!
     #[serde(default)]
@@ -530,6 +560,10 @@ impl Broker {
                         if st.quota.is_some() {
                             slot.quota = st.quota;
                         }
+                        if !st.provider_accounts.is_empty() {
+                            slot.provider_accounts = st.provider_accounts;
+                        }
+                        sanitize_slot_quota_and_accounts(slot);
                         slot.jobs_dispatched = st.jobs_dispatched;
                         slot.last_dispatched_at = st.last_dispatched_at;
                     }
@@ -541,6 +575,7 @@ impl Broker {
                     if let Some(slot) = guard.slots.get_mut(&sid) {
                         normalize_persisted_quota(&mut q, default_limit);
                         slot.quota = Some(q);
+                        sanitize_slot_quota_and_accounts(slot);
                     }
                 }
                 self.persist_quota_snapshot(&guard.slots);
@@ -572,6 +607,7 @@ impl Broker {
                     quota: s.quota.clone(),
                     jobs_dispatched: s.jobs_dispatched,
                     last_dispatched_at: s.last_dispatched_at,
+                    provider_accounts: s.provider_accounts.clone(),
                 },
             );
         }
@@ -1374,6 +1410,10 @@ impl Broker {
                 verify_status: None,
                 tool_turns: 0,
                 summary_preview: None,
+                executed_provider: None,
+                executed_model: None,
+                executed_lane: None,
+                executed_slot_label: None,
                 created_at: now,
                 updated_at: now,
             };
@@ -1479,7 +1519,11 @@ impl Broker {
             if !stateless_context_block.is_empty() {
                 prefix_blocks.push_str(&stateless_context_block);
             }
-            let prune_repo_ctx = crud::should_prune_repo_map_for_targets(&raw_target_files.read_only);
+            let prune_repo_ctx = crud::should_prune_repo_map_for_targets(&raw_target_files.read_only)
+                || (!spec.is_orchestrator
+                    && raw_target_files.read_only.is_empty()
+                    && raw_target_files.write_intent.is_empty()
+                    && looks_like_casual_chitchat(&task.instruction));
             if is_fresh_session_turn && (spec.is_orchestrator || session_key_clean.is_some()) {
                 if !prune_repo_ctx {
                     let mem = crud::load_project_memory_context(&canon_ws);
@@ -1493,12 +1537,14 @@ impl Broker {
                         prefix_blocks.push_str(&repo_map);
                     }
                 }
-                let mcp_names = crate::mcp_client::list_configured_server_names(&canon_ws);
-                if !mcp_names.is_empty() {
-                    prefix_blocks.push_str(&format!(
-                        "[EXTERNAL MCP SERVERS]: {} — use <mcp_list /> & <mcp_call server=\"...\" tool=\"...\">{{...}}</mcp_call>\n\n",
-                        mcp_names.join(", ")
-                    ));
+                if !prune_repo_ctx {
+                    let mcp_names = crate::mcp_client::list_configured_server_names(&canon_ws);
+                    if !mcp_names.is_empty() {
+                        prefix_blocks.push_str(&format!(
+                            "[EXTERNAL MCP SERVERS]: {} — use <mcp_list /> & <mcp_call server=\"...\" tool=\"...\">{{...}}</mcp_call>\n\n",
+                            mcp_names.join(", ")
+                        ));
+                    }
                 }
                 if spec.is_orchestrator {
                     let pool_line = self.format_pool_capacity_summary().await;
@@ -1648,6 +1694,9 @@ impl Broker {
                         queried_paths: HashSet::new(),
                         large_data_files,
                         completion_audit_nudged: false,
+                        dispatched_provider: None,
+                        dispatched_model: None,
+                        dispatched_slot_label: None,
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -2584,7 +2633,16 @@ impl Broker {
         }
 
         let mut dispatches: Vec<(DispatchPayload, String)> = Vec::new();
-        let mut continuations: Vec<(String, String, String, PathBuf, PathBuf)> = Vec::new();
+        let mut continuations: Vec<(
+            String,
+            String,
+            String,
+            PathBuf,
+            PathBuf,
+            String,
+            String,
+            Option<String>,
+        )> = Vec::new();
         let mut wakes: Vec<(String, String)> = Vec::new();
         let mut auto_launches: Vec<SlotRuntime> = Vec::new();
         let launcher = self.current_launcher();
@@ -2642,8 +2700,18 @@ impl Broker {
                             .session_contexts
                             .get(skey)
                             .map(|c| {
-                                c.last_slot_id.as_deref() == Some(sid.as_str())
-                                    && c.last_provider.as_deref() == Some(target_provider.as_str())
+                                let slot_ok = c.last_slot_id.as_deref() == Some(sid.as_str());
+                                let prov_ok = c
+                                    .last_provider
+                                    .as_deref()
+                                    .map(|p| p.eq_ignore_ascii_case(&target_provider))
+                                    .unwrap_or(false);
+                                let model_ok = c
+                                    .last_model
+                                    .as_deref()
+                                    .map(|m| m.eq_ignore_ascii_case(target_model_for_provider))
+                                    .unwrap_or(true);
+                                slot_ok && prov_ok && model_ok
                             })
                             .unwrap_or(started);
                         is_continuation = started && same_as_last;
@@ -2818,6 +2886,7 @@ impl Broker {
                         };
 
                         if manual_override.is_none()
+                            && meta.is_orchestrator
                             && cfg.system.smart_effort_routing
                             && cfg.system.gemini_session_mode == crate::config::GeminiSessionMode::Chat
                             && crate::crud::is_simple_qa_prompt(&meta.original_request_short)
@@ -2950,7 +3019,7 @@ impl Broker {
                             meta.role_badge,
                             selected_model.as_deref().unwrap_or("Auto")
                         );
-                        let target_url = {
+                        let (target_url, slot_label_disp) = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Busy;
                             slot.active_job_id = Some(jid.clone());
@@ -2960,8 +3029,17 @@ impl Broker {
                             slot.last_heartbeat = Some(Utc::now());
                             slot.jobs_dispatched = slot.jobs_dispatched.saturating_add(1);
                             slot.last_dispatched_at = Some(Utc::now());
-                            slot.target_url.clone()
+                            (
+                                crate::config::SystemConfig::resolve_target_url_for_provider(&target_provider)
+                                    .to_string(),
+                                slot.profile_directory.clone(),
+                            )
                         };
+                        if let Some(jm) = guard.job_meta.get_mut(&jid) {
+                            jm.dispatched_provider = Some(target_provider.clone());
+                            jm.dispatched_model = selected_model.clone();
+                            jm.dispatched_slot_label = Some(slot_label_disp.clone());
+                        }
                         let qwait_ms = (Utc::now() - env.created_at).num_milliseconds().max(0) as u64;
                         guard.perf_tracker.record(telemetry::JobPerfTrace {
                             job_id: jid.clone(),
@@ -2996,6 +3074,9 @@ impl Broker {
                                 env.delimiter_nonce,
                                 meta.instruction_path,
                                 meta.context_dir,
+                                target_url.clone(),
+                                target_provider.clone(),
+                                selected_model.clone(),
                             ));
                         } else {
                             let avail_subs = if meta.spawn_depth < 2 {
@@ -3046,7 +3127,8 @@ impl Broker {
                         let target_url = {
                             let slot = guard.slots.get_mut(&chosen_id).expect("slot exists");
                             slot.state = SlotState::Waking;
-                            slot.target_url.clone()
+                            crate::config::SystemConfig::resolve_target_url_for_provider(&target_provider)
+                                .to_string()
                         };
                         let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
                             slot_id: chosen_id.clone(),
@@ -3213,7 +3295,17 @@ impl Broker {
                 }
             }));
         }
-        for (slot_id, jid, delimiter_nonce, instruction_path, context_dir) in continuations {
+        for (
+            slot_id,
+            jid,
+            delimiter_nonce,
+            instruction_path,
+            context_dir,
+            target_url,
+            target_provider,
+            selected_model,
+        ) in continuations
+        {
             let broker = Arc::clone(self);
             handles.push(tokio::spawn(async move {
                 let raw_instruction = std::fs::read_to_string(&instruction_path).unwrap_or_default();
@@ -3240,7 +3332,18 @@ impl Broker {
 
                 if let Err(err) = broker
                     .transport
-                    .send_followup_prompt(&slot_id, &jid, &followup_prompt, &delimiter_nonce, 1)
+                    .send_followup_prompt_with_route(
+                        &slot_id,
+                        &jid,
+                        &followup_prompt,
+                        &delimiter_nonce,
+                        1,
+                        &[],
+                        false,
+                        Some(&target_url),
+                        Some(&target_provider),
+                        selected_model.as_deref(),
+                    )
                     .await
                 {
                     tracing::warn!(job_id = %jid, slot_id = %slot_id, error = %err, "persistent continuation FOLLOWUP_PROMPT failed");
@@ -3277,6 +3380,48 @@ impl Broker {
             let _ = h.await;
         }
         })
+    }
+
+    pub async fn record_executed_provenance(
+        &self,
+        slot_id: &str,
+        job_id: &str,
+        executed_provider: Option<&str>,
+        executed_model: Option<&str>,
+        executed_lane: Option<&str>,
+    ) {
+        let mut guard = self.state.lock().await;
+        let slot_label = guard
+            .slots
+            .get(slot_id)
+            .map(|s| s.profile_directory.clone())
+            .unwrap_or_else(|| slot_id.to_string());
+        let meta_prov = guard
+            .job_meta
+            .get(job_id)
+            .and_then(|m| m.dispatched_provider.clone());
+        let meta_model = guard
+            .job_meta
+            .get(job_id)
+            .and_then(|m| m.dispatched_model.clone());
+        if let Some(job) = guard.jobs.get_mut(job_id) {
+            if let Some(p) = executed_provider.map(str::trim).filter(|s| !s.is_empty()) {
+                job.executed_provider = Some(p.to_ascii_lowercase());
+            } else if job.executed_provider.is_none() {
+                job.executed_provider = meta_prov;
+            }
+            if let Some(m) = executed_model.map(str::trim).filter(|s| !s.is_empty()) {
+                job.executed_model = Some(m.to_string());
+            } else if job.executed_model.is_none() {
+                job.executed_model = meta_model;
+            }
+            if let Some(l) = executed_lane.map(str::trim).filter(|s| !s.is_empty()) {
+                job.executed_lane = Some(l.to_string());
+            }
+            if job.executed_slot_label.is_none() {
+                job.executed_slot_label = Some(slot_label);
+            }
+        }
     }
 
     pub async fn complete_job(
@@ -4233,13 +4378,22 @@ impl Broker {
                             let adaptive_low_effort = sys_cfg.smart_effort_routing
                                 && (post_edit_clean_summary || mechanical_nav_only || simple_action_clean_summary);
 
+                            let routed_prov = meta_opt
+                                .as_ref()
+                                .and_then(|m| m.dispatched_provider.as_deref());
+                            let routed_url = routed_prov
+                                .map(crate::config::SystemConfig::resolve_target_url_for_provider);
+                            let routed_model = meta_opt
+                                .as_ref()
+                                .and_then(|m| m.dispatched_model.as_deref());
+
                             // Retry up to 5 times (1s apart) in case Chrome MV3 Service Worker briefly
                             // reconnected its Native Messaging port during a long sub-worker wait.
                             let mut send_err: Option<String> = None;
                             for attempt in 1..=5u32 {
                                 match self
                                     .transport
-                                    .send_followup_prompt_with_files(
+                                    .send_followup_prompt_with_route(
                                         slot_id,
                                         job_id,
                                         &followup_prompt,
@@ -4247,6 +4401,9 @@ impl Broker {
                                         next_turn,
                                         &media_attachments,
                                         adaptive_low_effort,
+                                        routed_url,
+                                        routed_prov,
+                                        routed_model,
                                     )
                                     .await
                                 {
@@ -5028,18 +5185,41 @@ impl Broker {
                         }
                     }
                     let active_model_now = self.config.get().system.selected_model.clone();
-                    let completed_provider =
-                        crate::config::SystemConfig::infer_provider_from_model(&active_model_now);
+                    let dispatched_prov = guard
+                        .jobs
+                        .get(job_id)
+                        .and_then(|j| j.executed_provider.clone())
+                        .or_else(|| {
+                            guard
+                                .job_meta
+                                .get(job_id)
+                                .and_then(|m| m.dispatched_provider.clone())
+                        });
+                    let dispatched_mdl = guard
+                        .jobs
+                        .get(job_id)
+                        .and_then(|j| j.executed_model.clone())
+                        .or_else(|| {
+                            guard
+                                .job_meta
+                                .get(job_id)
+                                .and_then(|m| m.dispatched_model.clone())
+                        })
+                        .or_else(|| Some(active_model_now.clone()));
+                    let completed_provider = dispatched_prov.unwrap_or_else(|| {
+                        crate::config::SystemConfig::infer_provider_from_model(&active_model_now)
+                    });
                     if let Some(ref skey) = persistent_session_key {
                         if let Some(entry) = guard.pinned_sessions.get_mut(skey) {
                             if entry.0 == slot_id {
                                 entry.1 = true;
                             }
                         }
-                        // Update per-session rolling context budget, durable turn history, last slot/provider, & invalidate read cache if files were modified
+                        // Update per-session rolling context budget, durable turn history, last slot/provider/model, & invalidate read cache if files were modified
                         let ctx = guard.session_contexts.entry(skey.clone()).or_default();
                         ctx.last_slot_id = Some(slot_id.to_string());
                         ctx.last_provider = Some(completed_provider.clone());
+                        ctx.last_model = dispatched_mdl.clone();
                         ctx.push_turn(
                             "assistant",
                             if !artifact_str.trim().is_empty() {
@@ -5118,15 +5298,38 @@ impl Broker {
                         guard.perf_tracker.record(telemetry::JobPerfTrace {
                             job_id: job_id.to_string(),
                             slot_id: Some(slot_id.to_string()),
-                            provider: Some(completed_provider),
+                            provider: Some(completed_provider.clone()),
                             worker_total_ms: Some(tot_ms),
                             ..Default::default()
                         });
                     }
+                    let fallback_disp_prov = guard
+                        .job_meta
+                        .get(job_id)
+                        .and_then(|m| m.dispatched_provider.clone())
+                        .or_else(|| Some(completed_provider.clone()));
+                    let fallback_disp_model = guard
+                        .job_meta
+                        .get(job_id)
+                        .and_then(|m| m.dispatched_model.clone());
+                    let fallback_slot_label = guard
+                        .job_meta
+                        .get(job_id)
+                        .and_then(|m| m.dispatched_slot_label.clone())
+                        .or_else(|| guard.slots.get(slot_id).map(|s| s.profile_directory.clone()));
                     if let Some(job) = guard.jobs.get_mut(job_id) {
                         job.status = JobStatus::Completed;
                         job.checksum_sha256 = Some(out.checksum_sha256);
                         job.error_code = None;
+                        if job.executed_provider.is_none() {
+                            job.executed_provider = fallback_disp_prov;
+                        }
+                        if job.executed_model.is_none() {
+                            job.executed_model = fallback_disp_model;
+                        }
+                        if job.executed_slot_label.is_none() {
+                            job.executed_slot_label = fallback_slot_label;
+                        }
                         // Preserve & union all applied_files + backup_ids across multi-turn edits/self-heals!
                         for af in applied_badges {
                             if !job.applied_files.contains(&af) {
@@ -5163,28 +5366,43 @@ impl Broker {
                         slot.total_successes = slot.total_successes.saturating_add(1);
                         if slot.state != SlotState::Quarantined {
                             if persistent_session_key.is_some() && !should_auto_compact_now {
-                                // Persistent Lead Orchestrator: keep Gemini conversation ALIVE!
+                                // Persistent Lead Orchestrator: keep conversation ALIVE!
                                 slot.state = SlotState::Idle;
                                 slot.idle_since = Some(Utc::now());
                             } else {
                                 slot.state = SlotState::Recycling;
                             }
                         }
-                        let prev_used = slot.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0);
-                        let tier_ref = slot
+                        // CRITICAL: NEVER overwrite real Google Usage API (`gemini_usage_page` / `claude_usage_api`)
+                        // figures with synthetic local request counts on job completion!
+                        let has_authoritative_quota = slot
                             .quota
                             .as_ref()
-                            .and_then(|q| q.plan_tier.as_deref());
-                        let active_ref = slot
-                            .quota
-                            .as_ref()
-                            .and_then(|q| q.active_model.as_deref());
-                        let limit = tier_aware_quota_limit(tier_ref, active_ref, default_limit);
-                        slot.quota = Some(compute_estimated_quota(
-                            prev_used.saturating_add(1),
-                            limit,
-                            slot.quota.as_ref(),
-                        ));
+                            .is_some_and(|q| {
+                                q.source == "gemini_usage_page" || q.source == "claude_usage_api"
+                            });
+                        if has_authoritative_quota {
+                            if let Some(ref mut q) = slot.quota {
+                                q.used_in_window = q.used_in_window.saturating_add(1);
+                                q.updated_at = Utc::now();
+                            }
+                        } else {
+                            let prev_used = slot.quota.as_ref().map(|q| q.used_in_window).unwrap_or(0);
+                            let tier_ref = slot
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.plan_tier.as_deref());
+                            let active_ref = slot
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.active_model.as_deref());
+                            let limit = tier_aware_quota_limit(tier_ref, active_ref, default_limit);
+                            slot.quota = Some(compute_estimated_quota(
+                                prev_used.saturating_add(1),
+                                limit,
+                                slot.quota.as_ref(),
+                            ));
+                        }
                     }
                     self.persist_quota_snapshot(&guard.slots);
                 }
@@ -5947,18 +6165,29 @@ impl Broker {
 
     let auth = if slot.state == SlotState::Quarantined {
         crate::broker::models::ProviderAuthStatus::Quarantined
+    } else if reported.auth_status == Some(crate::broker::models::ProviderAuthStatus::LoginRequired) {
+        crate::broker::models::ProviderAuthStatus::LoginRequired
     } else if reported.status == QuotaStatus::Exhausted
         || reported.remaining_percent.map(|p| p <= 0.0).unwrap_or(false)
     {
         crate::broker::models::ProviderAuthStatus::RateLimited
-    } else {
+    } else if reported.auth_status == Some(crate::broker::models::ProviderAuthStatus::Connected)
+        || reported.status == QuotaStatus::Ok
+        || reported.status == QuotaStatus::Low
+    {
         crate::broker::models::ProviderAuthStatus::Connected
+    } else {
+        crate::broker::models::ProviderAuthStatus::Unknown
     };
 
     let models_count = reported
         .available_models
         .as_ref()
-        .map(|ms| ms.iter().filter(|m| m.provider.eq_ignore_ascii_case(&prov)).count())
+        .map(|ms| {
+            ms.iter()
+                .filter(|m| canonical_model_provider(m) == prov)
+                .count()
+        })
         .unwrap_or(0);
 
     let entry = slot
@@ -6013,9 +6242,13 @@ impl Broker {
     entry.last_checked_at = Some(reported.updated_at);
 
     // Also register sibling providers seen in available_models on the same Chrome profile
+    // (canonicalizing model providers first and preserving explicit LoginRequired state!)
     if let Some(ref ms) = reported.available_models {
         for sib in ["gemini", "claude", "deepseek"] {
-            let cnt = ms.iter().filter(|m| m.provider.eq_ignore_ascii_case(sib)).count();
+            let cnt = ms
+                .iter()
+                .filter(|m| canonical_model_provider(m) == sib)
+                .count();
             if cnt == 0 || sib == prov {
                 continue;
             }
@@ -6029,7 +6262,7 @@ impl Broker {
                     plan_tier: None,
                     active_model: ms
                         .iter()
-                        .find(|m| m.provider.eq_ignore_ascii_case(sib) && m.selected)
+                        .find(|m| canonical_model_provider(m) == sib && m.selected)
                         .map(|m| m.name.clone()),
                     models_count: cnt,
                     meter: crate::broker::models::UsageMeter {
@@ -6101,10 +6334,12 @@ impl Broker {
             .ok_or_else(|| BrokerError::UnknownSlot(slot_id.to_string()))?;
 
         Self::sync_provider_account_from_quota(slot, &reported);
-        let merged = merge_quota_report(slot.quota.as_ref(), reported, default_limit);
+        let merged = update_slot_quota_preserving_primary(slot, reported, default_limit);
         slot.quota = Some(merged.clone());
+        sanitize_slot_quota_and_accounts(slot);
+        let out_quota = slot.quota.clone().unwrap_or(merged);
         self.persist_quota_snapshot(&guard.slots);
-        Ok(merged)
+        Ok(out_quota)
     }
 
     pub async fn record_heartbeat(
@@ -6144,8 +6379,9 @@ impl Broker {
             }
             if let Some(q) = quota {
                 Self::sync_provider_account_from_quota(slot, &q);
-                let merged = merge_quota_report(slot.quota.as_ref(), q, default_limit);
+                let merged = update_slot_quota_preserving_primary(slot, q, default_limit);
                 slot.quota = Some(merged);
+                sanitize_slot_quota_and_accounts(slot);
             }
             let normalized_state = if slot.active_job_id.is_none()
                 && matches!(reported_state, SlotState::Busy | SlotState::Quarantined)
@@ -6533,10 +6769,8 @@ impl Broker {
                 .slots
                 .values()
                 .filter(|s| {
-                    matches!(
-                        s.state,
-                        SlotState::Idle | SlotState::Hibernated | SlotState::Cooldown
-                    ) && (cfg.system.manual_slot_models || slot_supports_provider(s, &target_prov))
+                    s.state == SlotState::Idle
+                        && (cfg.system.manual_slot_models || slot_supports_provider(s, &target_prov))
                 })
                 .map(|s| {
                     let eff = if cfg.system.manual_slot_models {
@@ -6690,6 +6924,7 @@ pub fn compute_estimated_quota(
         raw_label: Some(format!("{remaining}/{limit} est. remaining")),
         learned_model_header: None,
         learned_model_endpoint: None,
+        auth_status: existing.and_then(|e| e.auth_status),
         updated_at: Utc::now(),
     }
 }
@@ -6922,39 +7157,192 @@ fn merge_quota_report(
     }
 }
 
+fn canonical_model_provider(m: &DiscoveredModel) -> String {
+    let low = m.name.trim().to_ascii_lowercase();
+    let cur = m.provider.trim().to_ascii_lowercase();
+    if low.contains("claude")
+        || low.contains("sonnet")
+        || low.contains("opus")
+        || low.contains("haiku")
+        || low.contains("fable")
+    {
+        return "claude".to_string();
+    }
+    if low.contains("deepseek")
+        || low.contains("deepthink")
+        || low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "r1" || w == "v3")
+    {
+        return "deepseek".to_string();
+    }
+    if low.contains("gemini")
+        || low.contains("neon")
+        || low.contains("helium")
+        || low.contains("hydrogen")
+        || low.contains("carbon")
+        || low == "auto"
+        || low == "tự động"
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "heli")
+    {
+        return "gemini".to_string();
+    }
+    if cur.is_empty() {
+        "gemini".to_string()
+    } else {
+        cur
+    }
+}
+
+fn sanitize_discovered_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredModel> {
+    models
+        .into_iter()
+        .filter(|m| !m.name.trim().is_empty())
+        .map(|mut m| {
+            let prov = canonical_model_provider(&m);
+            m.provider = prov.clone();
+            if prov == "gemini" {
+                let tier = crate::config::SystemConfig::resolve_semantic_tier(&m.name);
+                if tier != "custom" {
+                    m.id = format!("gemini:{tier}");
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+fn sanitize_slot_quota_and_accounts(slot: &mut SlotRuntime) {
+    let slot_base_prov = crate::config::infer_provider_from_url(Some(&slot.target_url));
+    if let Some(ref mut q) = slot.quota {
+        if let Some(models) = q.available_models.take() {
+            q.available_models = Some(sanitize_discovered_models(models));
+        }
+        if let Some(ref act) = q.active_model {
+            let inferred = crate::config::SystemConfig::infer_provider_from_model(act);
+            if q.provider.as_deref() != Some(inferred.as_str())
+                && (q.source == "gemini_usage_page" || q.source == "zero_dom_probe" || inferred == "gemini")
+            {
+                q.provider = Some(inferred);
+            }
+        }
+        if (q.source == "gemini_usage_page" || q.source == "zero_dom_probe")
+            && q.provider.as_deref() != Some("gemini")
+        {
+            q.provider = Some("gemini".to_string());
+        }
+        if q.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            q.provider = Some(slot_base_prov);
+        }
+    }
+}
+
+fn update_slot_quota_preserving_primary(
+    slot: &SlotRuntime,
+    reported: QuotaInfo,
+    default_limit: u32,
+) -> QuotaInfo {
+    let primary_prov = crate::config::infer_provider_from_url(Some(&slot.target_url));
+    let rep_prov = reported
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| primary_prov.clone());
+
+    // Multi-provider chrome profiles keep Gemini % inside `slot.quota` while secondary
+    // Claude/DeepSeek probes live in `slot.provider_accounts` + `slot.quota.available_models`.
+    if rep_prov != primary_prov {
+        let mut base = slot
+            .quota
+            .clone()
+            .unwrap_or_else(|| compute_estimated_quota(0, default_limit, None));
+        if base.provider.is_none() {
+            base.provider = Some(primary_prov);
+        }
+        base.available_models = merge_slot_available_models(
+            base.available_models.as_deref(),
+            reported.available_models.as_deref(),
+        );
+        return base;
+    }
+
+    merge_quota_report(slot.quota.as_ref(), reported, default_limit)
+}
+
+fn looks_like_casual_chitchat(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 140 {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(".rs") || trimmed.contains(".ts") || trimmed.contains(".js") {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let work_kws = [
+        "file", "code", "bug", "error", "fix", "sửa", "xem", "đọc", "test", "build", "repo",
+        "workspace", "cargo", "npm", "git", "rust", "extension", "daemon", "script", "lua",
+        "json", "toml", "css", "html", "ui", "plan", "tính năng", "nâng cấp", "tạo",
+    ];
+    !work_kws.iter().any(|k| low.contains(k))
+}
+
 fn merge_slot_available_models(
     existing: Option<&[DiscoveredModel]>,
     incoming: Option<&[DiscoveredModel]>,
 ) -> Option<Vec<DiscoveredModel>> {
-    match (existing, incoming) {
-        (_, Some(inc)) if inc.len() >= 2 => Some(inc.to_vec()),
-        (Some(prev), Some(inc)) if !inc.is_empty() && !prev.is_empty() => {
-            let mut merged = prev.to_vec();
-            for item in inc {
-                if let Some(slot) = merged.iter_mut().find(|m| {
-                    m.id == item.id
-                        || (item.tier.is_some() && m.tier == item.tier && m.provider == item.provider)
-                }) {
-                    if !item.name.is_empty() {
-                        slot.name = item.name.clone();
-                        slot.display_name = if item.display_name.is_empty() {
-                            item.name.clone()
-                        } else {
-                            item.display_name.clone()
-                        };
+    let prev_clean = existing.map(|s| sanitize_discovered_models(s.to_vec()));
+    let inc_clean = incoming.map(|s| sanitize_discovered_models(s.to_vec()));
+    match (prev_clean.as_deref(), inc_clean.as_deref()) {
+        (Some(prev), Some(inc)) if !inc.is_empty() => {
+            // Replace only providers refreshed by `inc`, preserving sibling providers on this Chrome profile!
+            let refreshed_providers: std::collections::HashSet<String> =
+                inc.iter().map(|m| m.provider.to_ascii_lowercase()).collect();
+            let mut merged: Vec<DiscoveredModel> = prev
+                .iter()
+                .filter(|m| !refreshed_providers.contains(&m.provider.to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            if inc.len() >= 2 {
+                merged.extend(inc.iter().cloned());
+            } else {
+                // Single-model passive probe: preserve sibling items of the SAME provider
+                let same_prov_prev: Vec<DiscoveredModel> = prev
+                    .iter()
+                    .filter(|m| refreshed_providers.contains(&m.provider.to_ascii_lowercase()))
+                    .cloned()
+                    .collect();
+                let mut same_merged = same_prov_prev;
+                for item in inc {
+                    if let Some(slot_m) = same_merged.iter_mut().find(|m| {
+                        m.id == item.id
+                            || (item.tier.is_some()
+                                && m.tier == item.tier
+                                && m.provider == item.provider)
+                    }) {
+                        if !item.name.is_empty() {
+                            slot_m.name = item.name.clone();
+                            slot_m.display_name = if item.display_name.is_empty() {
+                                item.name.clone()
+                            } else {
+                                item.display_name.clone()
+                            };
+                        }
+                        if item.subtitle.is_some() {
+                            slot_m.subtitle = item.subtitle.clone();
+                        }
+                        slot_m.selected = item.selected;
+                    } else {
+                        same_merged.push(item.clone());
                     }
-                    if item.subtitle.is_some() {
-                        slot.subtitle = item.subtitle.clone();
-                    }
-                    slot.selected = item.selected;
-                } else {
-                    merged.push(item.clone());
                 }
+                merged.extend(same_merged);
             }
             Some(merged)
         }
-        (Some(prev), _) => Some(prev.to_vec()),
-        (None, Some(inc)) if !inc.is_empty() => Some(inc.to_vec()),
+        (Some(prev), _) if !prev.is_empty() => Some(prev.to_vec()),
+        (_, Some(inc)) if !inc.is_empty() => Some(inc.to_vec()),
         _ => None,
     }
 }
@@ -7153,9 +7541,10 @@ pub fn compute_pool_catalog(
                     if m.name.trim().is_empty() {
                         continue;
                     }
-                    let mp = m.provider.trim().to_ascii_lowercase();
-                    // Defense in depth: strip polluted Claude menu entries & trailing effort words cached from older builds
                     let mut m_clean = m.clone();
+                    let mp = canonical_model_provider(&m_clean);
+                    m_clean.provider = mp.clone();
+                    // Defense in depth: strip polluted Claude menu entries & trailing effort words cached from older builds
                     if mp == "claude" {
                         let nl = m_clean.name.to_ascii_lowercase();
                         if nl.contains("opens in new tab")
@@ -7180,6 +7569,13 @@ pub fn compute_pool_catalog(
                     }
                     let key = if m_clean.id.is_empty() {
                         format!("{}:{}", m_clean.provider, m_clean.name.to_ascii_lowercase())
+                    } else if mp == "gemini" {
+                        let gt = crate::config::SystemConfig::resolve_semantic_tier(&m_clean.name);
+                        if gt != "custom" {
+                            format!("gemini:{gt}")
+                        } else {
+                            m_clean.id.clone()
+                        }
                     } else if mp == "claude" {
                         format!(
                             "claude:{}",
@@ -7392,6 +7788,8 @@ struct PersistedSlotStats {
     pub jobs_dispatched: u64,
     #[serde(default)]
     pub last_dispatched_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
+    pub provider_accounts: BTreeMap<String, crate::broker::models::ProviderAccountState>,
 }
 
 fn normalize_model_family(raw: &str) -> String {
@@ -7404,7 +7802,11 @@ fn normalize_model_family(raw: &str) -> String {
     if tier == "auto" {
         "Auto".to_string()
     } else if tier == "fast" {
-        if lower.contains("helium") {
+        if lower.contains("helium")
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "heli")
+        {
             "Helium".to_string()
         } else {
             "4 Hydrogen".to_string()
@@ -7878,6 +8280,7 @@ mod v106_guard_tests {
             raw_label: Some("Gemini Free • 57/30 used".into()),
             learned_model_header: None,
             learned_model_endpoint: None,
+            auth_status: None,
             updated_at: Utc::now(),
         };
         let real_usage = QuotaInfo {
@@ -7897,6 +8300,7 @@ mod v106_guard_tests {
             raw_label: Some("Pro • 5h: 100% left (0% used) • Wk: 97% left (3% used)".into()),
             learned_model_header: None,
             learned_model_endpoint: None,
+            auth_status: None,
             updated_at: Utc::now(),
         };
         let merged = merge_quota_report(Some(&poisoned), real_usage, 100);
@@ -7928,6 +8332,7 @@ mod v106_guard_tests {
             raw_label: None,
             learned_model_header: None,
             learned_model_endpoint: None,
+            auth_status: None,
             updated_at: Utc::now(),
         };
         let kept = merge_quota_report(Some(&merged), noisy_dom, 100);
@@ -8010,6 +8415,7 @@ mod v106_guard_tests {
                 raw_label: None,
                 learned_model_header: None,
                 learned_model_endpoint: None,
+                auth_status: None,
                 updated_at: Utc::now(),
             }),
             provider_accounts: BTreeMap::new(),

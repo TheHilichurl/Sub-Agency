@@ -218,6 +218,9 @@ async fn phase2_two_profiles_shared_pid_native_messaging_and_manifest() {
             artifact_text: Some(artifact),
             summary_text: Some("- Done".into()),
             result_kind: None,
+            executed_provider: None,
+            executed_model: None,
+            executed_lane: None,
         })
         .unwrap();
         write_native_frame(&mut writer, &res).await.unwrap();

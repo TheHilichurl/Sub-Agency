@@ -414,6 +414,42 @@ assert.ok(
   `Expected explicit DeepSeek R1 (Search) without effort, got: ${JSON.stringify(dsPromptMsg)}`
 );
 
+// Test M (v3.4.0): Verified Executed Model & Slot Badge renders cleanly beside Worked for Xs and survives history hydrate
+sendMsg({
+  type: "assistantResult",
+  elapsedSec: 6,
+  isOrchestrator: false,
+  executedMeta: {
+    provider: "gemini",
+    model: "Helium (High)",
+    lane: "zero_dom",
+    slotLabel: "Hili Churl",
+  },
+  markdown: "Verified badge test OK",
+  completed: [
+    {
+      job_id: "j_v340",
+      task_name: "Single Agent 1",
+      assigned_slot_id: "slot_hili",
+      executed_provider: "gemini",
+      executed_model: "Helium (High)",
+      executed_lane: "zero_dom",
+      executed_slot_label: "Hili Churl",
+    },
+  ],
+  failed: [],
+});
+const badges = Array.from(window.document.querySelectorAll(".exec-badge"));
+assert.ok(badges.length >= 1, "Expected .exec-badge element beside Worked for Xs");
+const lastBadge = badges[badges.length - 1].textContent;
+assert.ok(
+  lastBadge.includes("Gemini") &&
+    lastBadge.includes("Helium (High)") &&
+    lastBadge.includes("Zero-DOM") &&
+    lastBadge.includes("Hili Churl"),
+  `Unexpected verified badge text: ${lastBadge}`
+);
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 13/13 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 14/14 assertions OK, 0 runtime errors)`);
 process.exit(0);

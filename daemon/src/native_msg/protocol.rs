@@ -51,6 +51,12 @@ pub enum ExtToDaemonMessage {
         summary_text: Option<String>,
         #[serde(default)]
         result_kind: Option<String>,
+        #[serde(default)]
+        executed_provider: Option<String>,
+        #[serde(default)]
+        executed_model: Option<String>,
+        #[serde(default)]
+        executed_lane: Option<String>,
     },
     #[serde(rename = "JOB_RESULT_CHUNK")]
     JobResultChunk {
@@ -63,6 +69,12 @@ pub enum ExtToDaemonMessage {
         checksum_sha256: Option<String>,
         #[serde(default)]
         result_kind: Option<String>,
+        #[serde(default)]
+        executed_provider: Option<String>,
+        #[serde(default)]
+        executed_model: Option<String>,
+        #[serde(default)]
+        executed_lane: Option<String>,
     },
     #[serde(rename = "SLOT_ALERT")]
     SlotAlert {
@@ -156,6 +168,12 @@ pub enum DaemonToExtMessage {
         context_payloads: Vec<ContextFilePayload>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adaptive_low_effort: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_model: Option<String>,
     },
     #[serde(rename = "DISPATCH_JOB_CHUNK")]
     DispatchJobChunk {

@@ -103,7 +103,7 @@ export function resolveSemanticTier(raw?: string | null): SemanticModelTier {
   const c = (raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!c) return "custom";
   if (
-    /\b(helium|hydrogen|everyday help|everyday|flash)\b/i.test(c) ||
+    /\b(helium|heli|hydrogen|everyday help|everyday|flash)\b/i.test(c) ||
     c.includes("trợ giúp hằng ngày") ||
     c.includes("hỗ trợ hằng ngày") ||
     c.includes("trợ giúp hàng ngày") ||

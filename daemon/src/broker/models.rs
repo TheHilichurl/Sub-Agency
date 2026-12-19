@@ -99,6 +99,14 @@ pub struct Envelope {
     pub tool_turns: u32,
     #[serde(default)]
     pub summary_preview: Option<String>,
+    #[serde(default)]
+    pub executed_provider: Option<String>,
+    #[serde(default)]
+    pub executed_model: Option<String>,
+    #[serde(default)]
+    pub executed_lane: Option<String>,
+    #[serde(default)]
+    pub executed_slot_label: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -216,6 +224,8 @@ pub struct QuotaInfo {
     pub learned_model_header: Option<String>,
     #[serde(default)]
     pub learned_model_endpoint: Option<String>,
+    #[serde(default)]
+    pub auth_status: Option<ProviderAuthStatus>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -224,6 +234,7 @@ pub struct QuotaInfo {
 pub enum ProviderAuthStatus {
     Unknown,
     Connected,
+    #[serde(alias = "LOGGED_OUT")]
     LoginRequired,
     RateLimited,
     Quarantined,

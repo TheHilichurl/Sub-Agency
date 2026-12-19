@@ -2059,10 +2059,10 @@ impl RunningState {
                                             .selected_text(q_label)
                                             .show_ui(ui, |ui| {
                                                 for (val, lbl) in [
-                                                    (10u64, "Every 10s (Default)"),
-                                                    (30, "Every 30s"),
+                                                    (300u64, "Every 5m (Default)"),
+                                                    (120, "Every 2m"),
                                                     (60, "Every 60s"),
-                                                    (120, "Every 120s"),
+                                                    (30, "Every 30s"),
                                                     (0, "Off"),
                                                 ] {
                                                     ui.selectable_value(&mut qsec, val, lbl);
@@ -3055,14 +3055,16 @@ impl RunningState {
                                                                                 });
                                                                             });
                                                                             if let Some(p5) = gem_rem {
+                                                                                let is_real_usage = q_opt.map(|q| q.source == "gemini_usage_page").unwrap_or(false);
                                                                                 let r5 = p5.clamp(0.0, 100.0) as f32;
                                                                                 let u5 = (100.0 - r5).max(0.0);
+                                                                                let tag_5h = if is_real_usage { "5h" } else { "Est." };
                                                                                 let pb5 = egui::ProgressBar::new(r5 / 100.0)
-                                                                                    .text(egui::RichText::new(format!("5h: {:.0}% left ({:.0}% used)", r5, u5)).size(9.5).strong().color(TEXT_PRIMARY))
+                                                                                    .text(egui::RichText::new(format!("{tag_5h}: {:.0}% left ({:.0}% used)", r5, u5)).size(9.5).strong().color(TEXT_PRIMARY))
                                                                                     .fill(quota_color(gem_status))
                                                                                     .corner_radius(4.0);
                                                                                 ui.add_sized([bar_w, 13.0], pb5)
-                                                                                    .on_hover_text(format!("Reset: {}", q_opt.and_then(|q| q.reset_at.as_deref()).unwrap_or("-")));
+                                                                                    .on_hover_text(format!("{} • Reset: {}", if is_real_usage { "Real google.com/usage" } else { "Local estimate" }, q_opt.and_then(|q| q.reset_at.as_deref()).unwrap_or("-")));
                                                                             }
                                                                             if let Some(pw) = gem_wk {
                                                                                 let rw = pw.clamp(0.0, 100.0) as f32;
@@ -3093,6 +3095,9 @@ impl RunningState {
                                                                         })
                                                                         .map(|m| m.name.clone());
                                                                     let present = pa_opt.is_some() || live_mdl.is_some();
+                                                                    let is_logged_out = pa_opt
+                                                                        .map(|pa| pa.auth_status == crate::broker::models::ProviderAuthStatus::LoginRequired)
+                                                                        .unwrap_or(false);
                                                                     let is_exh = pa_opt
                                                                         .map(|pa| {
                                                                             pa.auth_status == crate::broker::models::ProviderAuthStatus::RateLimited
@@ -3108,6 +3113,8 @@ impl RunningState {
                                                                         .unwrap_or("—");
                                                                     let b_col = if is_exh {
                                                                         STATUS_DANGER.gamma_multiply(0.75)
+                                                                    } else if is_logged_out {
+                                                                        STATUS_WARN.gamma_multiply(0.65)
                                                                     } else if present {
                                                                         accent.gamma_multiply(0.45)
                                                                     } else {
@@ -3128,11 +3135,13 @@ impl RunningState {
                                                                                         egui::RichText::new(title)
                                                                                             .size(10.8)
                                                                                             .strong()
-                                                                                            .color(if present { accent } else { TEXT_MUTED }),
+                                                                                            .color(if present && !is_logged_out { accent } else { TEXT_MUTED }),
                                                                                     );
                                                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                                        let (st_txt, st_col) = if !present {
-                                                                                            ("Chưa gắn / Setup".to_string(), TEXT_MUTED)
+                                                                                        let (st_txt, st_col) = if is_logged_out {
+                                                                                            ("Chưa đăng nhập".to_string(), STATUS_WARN)
+                                                                                        } else if !present {
+                                                                                            ("Chưa kiểm tra · Setup".to_string(), TEXT_MUTED)
                                                                                         } else if is_exh {
                                                                                             ("Hết chạy được".to_string(), STATUS_DANGER)
                                                                                         } else if let Some(p) = rem_opt {
@@ -3143,7 +3152,9 @@ impl RunningState {
                                                                                         ui.label(egui::RichText::new(st_txt).size(9.6).strong().color(st_col));
                                                                                     });
                                                                                 });
-                                                                                if let Some(p) = rem_opt {
+                                                                                if is_logged_out {
+                                                                                    ui.label(egui::RichText::new("Chưa đăng nhập • Bấm Setup để đăng nhập profile này").size(9.2).color(STATUS_WARN));
+                                                                                } else if let Some(p) = rem_opt {
                                                                                     let pr = p.clamp(0.0, 100.0) as f32;
                                                                                     let pb = egui::ProgressBar::new(pr / 100.0)
                                                                                         .text(egui::RichText::new(format!("{} · {:.0}% left", truncate_chars(act_lbl, 16), pr)).size(9.3).color(TEXT_PRIMARY))

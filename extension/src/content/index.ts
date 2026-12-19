@@ -57,6 +57,9 @@ export type ContentJobResponse =
       summary: string;
       checksum_sha256: string;
       result_kind: JobResultKind;
+      executed_provider?: string;
+      executed_model?: string;
+      executed_lane?: string;
     }
   | {
       ok: false;
@@ -64,6 +67,25 @@ export type ContentJobResponse =
       detail: string;
       alert_reason?: AlertReason;
     };
+
+function resolveExecutedMeta(
+  adapter: WorkerDomAdapter,
+  win: Window & typeof globalThis,
+  requestedModel?: string | null
+): { executed_provider: string; executed_model: string; executed_lane: string } {
+  const provider = detectProviderFromUrl(win.location?.href);
+  const live = (adapter.getActiveModelName?.() ?? "").trim();
+  const req = (requestedModel ?? "").trim();
+  const liveClean =
+    live && req && live.toLowerCase() !== "auto" && req.toLowerCase().includes("helium") && !/helium|heli|hydrogen/i.test(live)
+      ? req
+      : live || req || provider;
+  return {
+    executed_provider: provider,
+    executed_model: liveClean,
+    executed_lane: "chrome_tab",
+  };
+}
 
 export interface ExecuteJobOptions {
   adapter?: WorkerDomAdapter;
@@ -422,6 +444,7 @@ export async function executeWorkerJob(
     };
   }
 
+  const execMeta = resolveExecutedMeta(adapter, win, cmd.selected_model);
   if (outcome.result.kind === "request") {
     const checksum = await computeSha256Hex(outcome.result.requestXml);
     return {
@@ -430,6 +453,7 @@ export async function executeWorkerJob(
       summary: "",
       checksum_sha256: checksum,
       result_kind: "request",
+      ...execMeta,
     };
   }
 
@@ -441,6 +465,7 @@ export async function executeWorkerJob(
       summary: outcome.result.summary,
       checksum_sha256: checksum,
       result_kind: "ops",
+      ...execMeta,
     };
   }
 
@@ -451,6 +476,7 @@ export async function executeWorkerJob(
     summary: outcome.result.summary,
     checksum_sha256: checksum,
     result_kind: "artifact",
+    ...execMeta,
   };
 }
 
@@ -570,6 +596,7 @@ export async function executeFollowupTurn(
   activeJobAbort = abortSignal;
 
   let outcome;
+  const followupProvider = detectProviderFromUrl(win.location?.href);
   try {
     outcome = await waitForCompletion(adapter, {
       jobId: cmd.job_id,
@@ -588,10 +615,11 @@ export async function executeFollowupTurn(
           followupShortDirective,
           win
         ),
+      silentDropDetectMs: followupProvider === "gemini" ? undefined : 60_000,
       getDiag: () => describeSubmitBtn(adapter),
       abortSignal,
       win,
-      netTap,
+      netTap: followupProvider === "gemini" ? netTap : undefined,
       MutationObserverCtor: win.MutationObserver,
     });
   } finally {
@@ -627,6 +655,7 @@ export async function executeFollowupTurn(
       detail: outcome.result.detail,
     };
   }
+  const followupMeta = resolveExecutedMeta(adapter, win, cmd.selected_model);
   if (outcome.result.kind === "request") {
     const checksum = await computeSha256Hex(outcome.result.requestXml);
     return {
@@ -635,6 +664,7 @@ export async function executeFollowupTurn(
       summary: "",
       checksum_sha256: checksum,
       result_kind: "request",
+      ...followupMeta,
     };
   }
   if (outcome.result.kind === "ops") {
@@ -645,6 +675,7 @@ export async function executeFollowupTurn(
       summary: outcome.result.summary,
       checksum_sha256: checksum,
       result_kind: "ops",
+      ...followupMeta,
     };
   }
   const checksum = await computeSha256Hex(outcome.result.artifact);
@@ -654,6 +685,7 @@ export async function executeFollowupTurn(
     summary: outcome.result.summary,
     checksum_sha256: checksum,
     result_kind: "artifact",
+    ...followupMeta,
   };
 }
 

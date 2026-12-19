@@ -218,7 +218,7 @@ impl Default for SystemConfig {
             asset_diet_enabled: true,
             auto_launch_chrome: true,
             default_slot_quota_limit: 50,
-            quota_refresh_interval_sec: 10,
+            quota_refresh_interval_sec: 300,
             use_load_extension_flag: false,
             target_workspace: String::new(),
             dashboard_port: 0,
@@ -266,6 +266,9 @@ impl SystemConfig {
             return "auto";
         }
         if lower.contains("helium")
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "heli")
             || lower.contains("hydrogen")
             || lower.contains("everyday")
             || lower.contains("trợ giúp hằng ngày")
@@ -485,7 +488,10 @@ impl SystemConfig {
         if tier == "fast" {
             let clean = if base.eq_ignore_ascii_case("hydrogen") || base.eq_ignore_ascii_case("4 hydrogen") {
                 "4 Hydrogen"
-            } else if base.eq_ignore_ascii_case("helium") || base.eq_ignore_ascii_case("4 helium") {
+            } else if base.eq_ignore_ascii_case("helium")
+                || base.eq_ignore_ascii_case("4 helium")
+                || base.eq_ignore_ascii_case("heli")
+            {
                 "Helium"
             } else {
                 base
@@ -579,12 +585,27 @@ impl SystemConfig {
             || low.contains("sonnet")
             || low.contains("opus")
             || low.contains("haiku")
+            || low.contains("fable")
         {
             "claude".to_string()
-        } else if low.contains("deepseek") || low.contains("r1") || low.contains("v3") {
+        } else if low.contains("deepseek")
+            || low.contains("deepthink")
+            || low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == "r1" || w == "v3")
+        {
             "deepseek".to_string()
         } else {
             "gemini".to_string()
+        }
+    }
+
+    pub fn resolve_target_url_for_provider(provider: &str) -> &'static str {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "claude" => "https://claude.ai/new",
+            "deepseek" => "https://chat.deepseek.com/",
+            "chatgpt" => "https://chatgpt.com/",
+            _ => "https://gemini.google.com/app",
         }
     }
 }

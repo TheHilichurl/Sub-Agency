@@ -5,27 +5,29 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/Sub-Agency/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v3.3.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.3.0.exe) (`10.25 MB` · `SHA-256: FEDE876D63ED52557793F1AD78387B9056B391845E6B62CCB1BE7668650ACB7B`)
-- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v3.3.0.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v3.4.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.4.0.exe) (`10.34 MB` · `SHA-256: 967871AE5FCFF4E60F5F30EBD621CCB6345B0855D16DCCA6D0F0E8B6CF1D3874`)
+- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v3.4.0.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
 
-## What's New in `v3.3.0`
+## What's New in `v3.4.0`
 
-- **Per-Turn Explicit Model & Provider Locking (`Helium` vs `Neon` Fix):**
-  - Persisted active chat mode (`single` vs `orchestrator`) across VS Code webview reloads and attached the exact selected `model` + `provider` directly to each `sendPrompt` / `spawn_agents` turn (`alias = "model_override"`), eliminating accidental fallback to `orchestrator_model` (`Neon`). Upgraded `selectModelDetailed` in Chrome MV3 to click with full pointer events and poll-verify post-click tier (`Helium` vs `Neon` and renamed tiers like `Lithium`) before claiming `base_matched`.
-- **DeepSeek React `<textarea>` + `<div role="button">` Submit & `.ds-markdown` Extraction:**
-  - Updated `injector.ts` to use the native `HTMLTextAreaElement.prototype.value` setter + `_valueTracker.setValue("")` so React enables DeepSeek's Send icon, extended `domAdapter.ts` (`findComposerContainer`, `getSubmitButton`, `isStreaming`) to detect `<div role="button">` SVG send/stop controls inside hashed React wrappers, synced `extension/selectors.json` + `config/selectors.json` with DeepSeek/Claude selectors, and scoped `netTap` + `60s` silent-drop grace cleanly per provider.
-- **Claude `.ProseMirror` Injection & Strict Per-Provider Effort Isolation:**
-  - Added synthetic `ClipboardEvent("paste")` + `<p>` paragraph `beforeinput` injection for Claude's `.ProseMirror` editor alongside Radix dropdown selectors (`[data-radix-popper-content-wrapper]`), and locked effort boundaries in Rust + Extension + VS Code (`Gemini`: `Low/Med/High` on Fast/Pro; `Claude`: `Low/Med/High/Max/Extended` excluding Haiku; `DeepSeek`: `DeepThink R1` + `Search` composer toggles only — automatically stripping stale `deepseek*` effort keys).
+- **Strict Same-Provider Routing & Zero-Hijack Follow-Ups (`Gemini` vs `Claude` vs `DeepSeek`):**
+  - Enforced canonical target URL routing (`gemini.google.com/app`, `claude.ai/new`, `chat.deepseek.com/`) across `WAKE_TAB`, `DISPATCH_JOB`, `auto_launch`, and `FOLLOWUP_PROMPT`, gated `canZeroDomFollowup` strictly to Gemini so DeepSeek/Claude Turn 2+ is never hijacked into Gemini `ZeroDomClient`, and automatically breaks `is_continuation` when switching provider, model, or effort inside a session while carrying rolling conversation history cleanly.
+- **Locked Single-Model Effort (`Helium High` / `Heli Cao`) & Zero-Poll Personal Chrome Isolation:**
+  - Disabled `smart_effort_routing` by default (`false`) and restricted it strictly to Orchestrator mode (`meta.is_orchestrator`) so user-chosen Single Model effort (`Helium (High)`) never silently downgrades on short Q&A (`"chào"`). Added `\bheli\b` truncated Vietnamese UI support, isolated `findGeminiTabId()` / `ensureGeminiTabSynced()` + `broadcast_selected_model` so idle/personal Chrome windows (`Hav Alk`) are never mutated, and skipped 10–15 KB workspace scans on pure chat greetings.
+- **Zero-Tab Multi-Provider Auth Probes, Clean Catalog Isolation & Preserved Real Usage:**
+  - Added cookie-authenticated background Service Worker auth probes for Claude (`/api/organizations` + `/usage`) and DeepSeek (`/api/v0/users/current`) plus Gemini `SNlM0e` check so all 3 providers report `CONNECTED` vs `LOGGED_OUT` accurately even with zero open tabs (`provider_accounts` persisted in `quota_state.json`). Eliminated cross-provider model pollution (`Neon` in `DeepSeek` tab) across Extension + Rust catalog merging, stopped `dom_clean`/`zero_dom_probe`/job completion from overwriting real `5h` + `Weekly` usage percentages, set default passive refresh to `300s`, and added `5 MB` rotation (`bridge.jsonl.1` / `daemon.jsonl.1`).
+- **Verified Execution Provenance Badge, Clean Claude/DeepSeek DOM & Lean VS Code Storage:**
+  - Stripped `"Claude responded:"` screen-reader preambles, `hh:mm AM/PM` timestamps, and DeepSeek `.ds-think-content` blocks; cleared legacy `workspaceState` blobs after disk history persistence (fixing VS Code's `1.3 MB` state warning); and rendered persistent per-turn Verified Model Badges (`✦ Gemini · Helium (High) · ⚡ Zero-DOM · Profile`) beside `Worked for Xs`.
 
 ---
 
-## Core Architecture & Features (`v2.0.0` – `v3.3.0`)
+## Core Architecture & Features (`v2.0.0` – `v3.4.0`)
 
-- **Single Portable `.exe` (`10.25 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
+- **Single Portable `.exe` (`10.34 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
 - **Zero-DOM Turbo Fast Lane & Eco Chrome Hosting (`default: ON`):** Executes text turns over authenticated `fetch()` with ~0 MB renderer RAM, 0-quota `GET /app/<cid>` conversation reload recovery on stream drops, seamless fallback to hidden Native Chrome Tabs (`1280×720`) for PDF/image/office/video uploads, and single-process multi-profile Eco Chrome flags.
 - **Hybrid Image + Offline OCR Screen Channel (`<read_screen>` / `<screenshot mode="image|ocr|both">`):** Integrates optional local OCR sidecar (`ocr/OrbitOCR.exe --serve`, `180s` idle auto-shutdown) with `plain` or `blocks` bounding-box output, `lang`, `window`, `region`, and `scale` options (skipping image uploads in `mode="ocr"` so turns stay on Zero-DOM), falling back cleanly to native PowerShell capture when no OCR sidecar is installed.
 - **Lazy Tray GUI, Zero-Stutter FPS & Branded Notifications:** Defers borderless OpenGL `eframe` window creation in `--background` mode until opened from System Tray (0 frame-0 black window flashes), caches already-hidden Win32 Chrome `HWND` state, pauses idle GL/LSP polling, triggers native Win32 toast notifications + sound chime on completion, and persists VS Code `Keep All` / `✓` / `Undo` / `Commit` / `Apply staged` review controls across history reloads.
@@ -41,7 +43,7 @@
 
 ## Quick Start (End Users)
 
-1. **Standalone Download:** Download **[OrbitAgents_v3.3.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.3.0.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v3.3.0.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
+1. **Standalone Download:** Download **[OrbitAgents_v3.4.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.4.0.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v3.4.0.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
 2. Double-click to run and select your data folder (default `C:\OrbitAgents`). OrbitAgents automatically extracts the Chrome MV3 extension, registers Chrome Native Messaging, installs the VS Code extension, patches Antigravity MCP config, and mirrors sibling `OCR\` runtime files into `<data_dir>\ocr\` when present.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -62,17 +64,17 @@ Full illustrated guide: **https://thehilichurl.github.io/Sub-Agency/**
 git clone https://github.com/TheHilichurl/Sub-Agency.git
 cd Sub-Agency
 
-# 1. Run all Rust unit & integration tests (51 unit + 31 integration = 82 tests)
+# 1. Run all Rust unit & integration tests (51 unit + 33 integration = 84 tests)
 cargo test --manifest-path daemon\Cargo.toml
 
-# 2. Verify VS Code Webview DOM suite (13 assertions)
+# 2. Verify VS Code Webview DOM suite (14 assertions)
 node scripts\test_webview_dom.mjs
 
-# 3. Typecheck, bundle & test Extension MV3 (65 tests) + compile dist\OrbitAgents_v3.3.0.exe
+# 3. Typecheck, bundle & test Extension MV3 (67 tests) + compile dist\OrbitAgents_v3.4.0.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`65` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v3.3.0.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`67` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v3.4.0.exe`.
 
 ---
 
@@ -80,7 +82,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 
 ```text
 Sub-Agency/
-├── dist/                 # Ready-to-run portable executable (OrbitAgents_v3.3.0.exe)
+├── dist/                 # Ready-to-run portable executable (OrbitAgents_v3.4.0.exe)
 ├── OCR/                  # Unpacked OrbitOCR 1.0.0 sidecar (OrbitOCR.exe, ONNX Runtime DLLs, PP-OCRv6/ZaloRec models, C++ source & docs)
 ├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
 ├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Zero-DOM Service Worker)

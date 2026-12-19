@@ -133,9 +133,13 @@ pub fn slot_supports_provider(s: &SlotRuntime, provider: &str) -> bool {
         return true;
     }
     if let Some(pa) = s.provider_accounts.get(&want) {
-        if pa.enabled && pa.auth_status != crate::broker::models::ProviderAuthStatus::Quarantined {
-            return true;
+        if pa.auth_status == crate::broker::models::ProviderAuthStatus::Quarantined
+            || pa.auth_status == crate::broker::models::ProviderAuthStatus::LoginRequired
+            || !pa.enabled
+        {
+            return false;
         }
+        return true;
     }
     if let Some(q) = s.quota.as_ref() {
         if let Some(qp) = q.provider.as_deref() {
@@ -327,6 +331,7 @@ mod tests {
                 source: "test".to_string(),
                 learned_model_header: None,
                 learned_model_endpoint: None,
+                auth_status: None,
                 updated_at: Utc::now(),
             }),
             provider_accounts: Default::default(),

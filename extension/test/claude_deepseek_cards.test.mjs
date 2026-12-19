@@ -195,3 +195,49 @@ test("v3.3.0 Gemini switches cleanly from Neon to Helium (High) and verifies bas
   assert.equal(res.effort_matched, true);
   assert.equal(res.active_model, "Helium High");
 });
+
+test("v3.4.0 Claude extractor strips 'Claude responded:' & hh:mm timestamps, DeepSeek strips .ds-think-content, and Heli Cao resolves to fast tier", async () => {
+  const { extractResponsePreservingCode } = await import("../dist/lib/domAdapter.mjs");
+  const claudeDom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <div class="font-claude-response">
+        <div class="sr-only">Claude responded: Tôi là Claude!</div>
+        <div class="standard-markdown"><p>Tôi là Claude, một mô hình AI do Anthropic phát triển.</p></div>
+        <time>5:57 AM</time><span>6:05 AM</span>
+      </div>
+    </body></html>`,
+    { url: "https://claude.ai/chat/123" }
+  );
+  const claudeRoot = claudeDom.window.document.querySelector(".font-claude-response");
+  const cleanedClaude = extractResponsePreservingCode(claudeRoot);
+  assert.ok(!cleanedClaude.includes("Claude responded:"), `Must strip Claude responded header: ${cleanedClaude}`);
+  assert.ok(!cleanedClaude.includes("5:57 AM") && !cleanedClaude.includes("6:05 AM"), `Must strip trailing timestamps: ${cleanedClaude}`);
+  assert.ok(cleanedClaude.includes("Anthropic"), `Must preserve real Claude body: ${cleanedClaude}`);
+
+  const dsDom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <div class="ds-message">
+        <div class="ds-think-content"><p>Internal chain of thought...</p></div>
+        <div class="ds-markdown"><p>Tôi là DeepSeek V3.</p></div>
+      </div>
+    </body></html>`,
+    { url: "https://chat.deepseek.com/" }
+  );
+  const dsRoot = dsDom.window.document.querySelector(".ds-message");
+  const cleanedDs = extractResponsePreservingCode(dsRoot);
+  assert.ok(!cleanedDs.includes("Internal chain of thought"), `Must strip .ds-think-content: ${cleanedDs}`);
+  assert.equal(cleanedDs.trim(), "Tôi là DeepSeek V3.");
+
+  // Heli Cao (truncated Vietnamese label on Gemini Web) must match Helium (High)
+  const gemDom = new JSDOM(
+    `<!DOCTYPE html><html><body>
+      <button id="picker" data-test-id="bard-mode-menu-button">Heli Cao</button>
+    </body></html>`,
+    { url: "https://gemini.google.com/app" }
+  );
+  const gemAdapter = new DefaultDomAdapter(gemDom.window.document);
+  const gemRes = await gemAdapter.selectModelDetailed("Helium (High)");
+  assert.equal(gemRes.ok, true, "Heli Cao should match Helium (High) without menu reopen");
+  assert.equal(gemRes.base_matched, true);
+  assert.equal(gemRes.effort_matched, true);
+});

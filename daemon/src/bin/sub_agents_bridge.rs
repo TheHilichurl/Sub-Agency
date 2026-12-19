@@ -113,13 +113,26 @@ impl SlotLauncher for ChromeSlotLauncher {
     }
 }
 
+fn rotate_log_if_oversized(log_path: &Path, max_bytes: u64) {
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() > max_bytes {
+            let mut backup = log_path.to_path_buf();
+            backup.set_extension("jsonl.1");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(log_path, &backup);
+        }
+    }
+}
+
 fn init_logging(app_data_dir: &Path) {
     let logs_dir = app_data_dir.join("logs");
     let _ = std::fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("bridge.jsonl");
+    rotate_log_if_oversized(&log_path, 5 * 1024 * 1024);
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(logs_dir.join("bridge.jsonl"));
+        .open(log_path);
 
     if let Ok(file) = log_file {
         let _ = tracing_subscriber::fmt()

@@ -9,6 +9,7 @@ import { buildWorkerPrompt } from "../shared/delimiter";
 import { formatContextFilesForPrompt, hasBinaryMediaPayloads } from "../content/injector";
 import { NativeClient } from "./nativeClient";
 import { ZeroDomClient } from "./zeroDomClient";
+import { detectProviderFromUrl, getProviderSpec, ProviderId } from "../shared/provider";
 
 export interface TabLike {
   id?: number;
@@ -73,15 +74,39 @@ function withOrbitWorkerHash(url: string): string {
   return `${clean}#orbit_worker=1`;
 }
 
-function resolveProviderTargetUrl(selectedModel: string | null | undefined, fallbackUrl: string): string {
+export function inferProviderFromModel(selectedModel?: string | null): ProviderId | null {
   const low = (selectedModel ?? "").trim().toLowerCase();
-  if (/\b(claude|sonnet|opus|haiku)\b/.test(low)) {
-    return "https://claude.ai/new";
+  if (!low) return null;
+  if (/\b(claude|sonnet|opus|haiku|fable)\b/.test(low)) return "claude";
+  if (/\b(deepseek|r1|v3|deepthink)\b/.test(low)) return "deepseek";
+  if (/\b(helium|heli|hydrogen|neon|carbon|auto|flash|gemini)\b/.test(low)) return "gemini";
+  return null;
+}
+
+export function resolveProviderTargetUrl(
+  selectedModel: string | null | undefined,
+  fallbackUrl: string,
+  explicitProvider?: string | null
+): string {
+  const exp = (explicitProvider ?? "").trim().toLowerCase();
+  if (exp === "claude" || exp === "deepseek" || exp === "gemini") {
+    return getProviderSpec(exp).baseUrl;
   }
-  if (/\b(deepseek|r1|v3|deepthink)\b/.test(low)) {
-    return "https://chat.deepseek.com/";
+  const inferred = inferProviderFromModel(selectedModel);
+  if (inferred === "claude" || inferred === "deepseek" || inferred === "gemini") {
+    return getProviderSpec(inferred).baseUrl;
   }
-  return fallbackUrl;
+  return fallbackUrl || getProviderSpec("gemini").baseUrl;
+}
+
+export function loadingLabelForProvider(provider: ProviderId, suffix = "page", sec?: number): string {
+  const name =
+    provider === "claude"
+      ? "Anthropic Claude"
+      : provider === "deepseek"
+        ? "DeepSeek Chat"
+        : "Google Gemini";
+  return sec !== undefined ? `Loading ${name} ${suffix}… (${sec}s)` : `Loading ${name} ${suffix}…`;
 }
 
 export class TabLifecycleController {
@@ -89,6 +114,9 @@ export class TabLifecycleController {
   private workerWindowId: number | null = null;
   private anchorTabId: number | null = null;
   private zeroDomMode = true;
+  private activeProvider: ProviderId = "gemini";
+  private activeTargetUrl = "https://gemini.google.com/app";
+  private activeRequestedModel: string | null = null;
   private readonly zeroDom: ZeroDomClient;
 
   constructor(
@@ -167,8 +195,9 @@ export class TabLifecycleController {
       return;
     }
 
+    const providerForStatus = expectedOrigin ? detectProviderFromUrl(expectedOrigin) : this.activeProvider;
     if (jobIdForStatus) {
-      this.client.sendLoadingStatus(jobIdForStatus, "Loading Gemini page…");
+      this.client.sendLoadingStatus(jobIdForStatus, loadingLabelForProvider(providerForStatus, "page"));
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -199,7 +228,10 @@ export class TabLifecycleController {
             if (jobIdForStatus && now - lastStatusAt >= 2_500) {
               lastStatusAt = now;
               const sec = Math.max(1, Math.round((now - startedAt) / 1000));
-              this.client.sendLoadingStatus(jobIdForStatus, `Loading Gemini page… (${sec}s)`);
+              this.client.sendLoadingStatus(
+                jobIdForStatus,
+                loadingLabelForProvider(providerForStatus, "page", sec)
+              );
             }
             if (now - lastHbAt >= 9_000) {
               lastHbAt = now;
@@ -277,6 +309,10 @@ export class TabLifecycleController {
   public async wakeTab(targetUrl: string, preserveBusyJobId: string | null = null): Promise<void> {
     if (!preserveBusyJobId) {
       this.client.setState("WAKING");
+    }
+    if (targetUrl && !targetUrl.startsWith("about:") && !targetUrl.startsWith("data:")) {
+      this.activeTargetUrl = targetUrl;
+      this.activeProvider = detectProviderFromUrl(targetUrl);
     }
 
     const workerUrl = withOrbitWorkerHash(targetUrl);
@@ -448,7 +484,10 @@ export class TabLifecycleController {
       if (jobIdForStatus && now - lastStatusAt >= 2_500) {
         lastStatusAt = now;
         const sec = Math.max(1, Math.round((now - startedAt) / 1000));
-        this.client.sendLoadingStatus(jobIdForStatus, `Loading Gemini UI… (${sec}s)`);
+        this.client.sendLoadingStatus(
+          jobIdForStatus,
+          loadingLabelForProvider(this.activeProvider, "UI", sec)
+        );
       }
       if (now - lastHbAt >= 9_000) {
         lastHbAt = now;
@@ -643,7 +682,12 @@ export class TabLifecycleController {
     this.zeroDom.clearConversation();
 
     const effectiveTargetUrl = resolveProviderTargetUrl(cmd.selected_model, cmd.target_url);
-    const isGeminiProvider = !effectiveTargetUrl.includes("claude.ai") && !effectiveTargetUrl.includes("deepseek.com");
+    const effectiveProvider =
+      inferProviderFromModel(cmd.selected_model) ?? detectProviderFromUrl(effectiveTargetUrl);
+    const isGeminiProvider = effectiveProvider === "gemini";
+    this.activeProvider = effectiveProvider;
+    this.activeTargetUrl = effectiveTargetUrl;
+    this.activeRequestedModel = cmd.selected_model ?? null;
 
     // Zero-DOM Fast Lane: execute Gemini text turns via authenticated Chrome fetch() (~0 MB Renderer RAM).
     // Automatically skips to isolated Worker Tab for binary/media upload, Task mode, or Claude/DeepSeek DOM providers!
@@ -700,7 +744,12 @@ export class TabLifecycleController {
           zRes.artifact,
           zRes.summary,
           zRes.checksum_sha256,
-          zRes.result_kind
+          zRes.result_kind,
+          {
+            executed_provider: "gemini",
+            executed_model: zRes.executed_model ?? cmd.selected_model ?? undefined,
+            executed_lane: "zero_dom",
+          }
         );
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
@@ -721,7 +770,10 @@ export class TabLifecycleController {
         void this.client.emitHeartbeat();
         return;
       }
-      this.client.sendLoadingStatus(cmd.job_id, "Loading Gemini tab (fallback)…");
+      this.client.sendLoadingStatus(
+        cmd.job_id,
+        `${loadingLabelForProvider(effectiveProvider, "tab").replace(/…$/, "")} (fallback)…`
+      );
     }
 
     const routedUrl = withOrbitWorkerHash(effectiveTargetUrl);
@@ -735,7 +787,7 @@ export class TabLifecycleController {
         const curUrl = curTab?.url || curTab?.pendingUrl || "";
         // If existing tab is blank or not yet on target provider, navigate & wait for full page load!
         if (!targetOrigin || !curUrl.startsWith(targetOrigin)) {
-          this.client.sendLoadingStatus(cmd.job_id, "Loading AI worker page…");
+          this.client.sendLoadingStatus(cmd.job_id, loadingLabelForProvider(effectiveProvider, "page"));
           await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
         } else if (curTab.status !== "complete") {
@@ -765,10 +817,12 @@ export class TabLifecycleController {
       return;
     }
 
-    // Guarantee MAIN-world Zero-Render NetTap is installed even on pre-existing Chrome tabs
-    void this.ensureMainWorldNetTap(this.workerTabId);
+    // Guarantee MAIN-world Zero-Render NetTap is installed on Gemini Chrome tabs
+    if (isGeminiProvider) {
+      void this.ensureMainWorldNetTap(this.workerTabId);
+    }
 
-    // Strict Readiness Gate: NEVER inject/send prompt data until Gemini's composer UI is genuinely mounted (up to 180s)!
+    // Strict Readiness Gate: NEVER inject/send prompt data until provider composer UI is genuinely mounted (up to 180s)!
     const ready = await this.waitForDomHydration(180_000, cmd.job_id);
     if (!ready) {
       this.client.setState("HIBERNATED", null);
@@ -777,7 +831,7 @@ export class TabLifecycleController {
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
         reason: "DOM_ERROR",
-        detail: "SLOW_NETWORK_LOAD: Timed out (180s) waiting for Gemini page & composer UI to finish loading",
+        detail: `SLOW_NETWORK_LOAD: Timed out (180s) waiting for ${effectiveProvider} page & composer UI to finish loading`,
       });
       return;
     }
@@ -790,6 +844,9 @@ export class TabLifecycleController {
             summary: string;
             checksum_sha256: string;
             result_kind?: JobResultKind;
+            executed_provider?: string;
+            executed_model?: string;
+            executed_lane?: "zero_dom" | "chrome_tab";
           }
         | {
             ok: false;
@@ -830,7 +887,12 @@ export class TabLifecycleController {
           res.artifact,
           res.summary,
           res.checksum_sha256,
-          res.result_kind ?? "artifact"
+          res.result_kind ?? "artifact",
+          {
+            executed_provider: res.executed_provider ?? effectiveProvider,
+            executed_model: res.executed_model ?? cmd.selected_model ?? undefined,
+            executed_lane: res.executed_lane ?? "chrome_tab",
+          }
         );
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
@@ -889,7 +951,12 @@ export class TabLifecycleController {
               zUpgrade.artifact,
               zUpgrade.summary,
               zUpgrade.checksum_sha256,
-              zUpgrade.result_kind
+              zUpgrade.result_kind,
+              {
+                executed_provider: "gemini",
+                executed_model: zUpgrade.executed_model ?? cmd.selected_model ?? undefined,
+                executed_lane: "zero_dom",
+              }
             );
             this.client.setState("IDLE", null);
             void this.client.emitHeartbeat();
@@ -937,15 +1004,38 @@ export class TabLifecycleController {
 
   public async sendFollowupPrompt(cmd: FollowupPromptCommand): Promise<void> {
     this.client.setState("BUSY", cmd.job_id);
-    // v1.4.1 Zero-DOM Continuation Upgrade: if Zero-DOM mode is active and no binary media is attached,
-    // allow Turn 1+ follow-ups to upgrade to Zero-DOM even if an earlier turn fell back to DOM (provided
-    // the model header is now learned!), avoiding getting trapped on a slow DOM tab for subsequent turns!
+    const explicitProv =
+      cmd.provider === "gemini" || cmd.provider === "claude" || cmd.provider === "deepseek"
+        ? cmd.provider
+        : null;
+    const followupModel =
+      cmd.selected_model ??
+      (this.activeProvider === "gemini" ? this.zeroDom.getLastRequestedModel() : this.activeRequestedModel);
+    const followupProvider: ProviderId =
+      explicitProv ??
+      inferProviderFromModel(followupModel) ??
+      (cmd.target_url ? detectProviderFromUrl(cmd.target_url) : this.activeProvider);
+    const followupTargetUrl = resolveProviderTargetUrl(
+      followupModel,
+      cmd.target_url ?? this.activeTargetUrl,
+      followupProvider
+    );
+    this.activeProvider = followupProvider;
+    this.activeTargetUrl = followupTargetUrl;
+    if (cmd.selected_model) {
+      this.activeRequestedModel = cmd.selected_model;
+    }
+    const isGeminiFollowup = followupProvider === "gemini";
+
+    // v3.4.0 Strict Provider Isolation: ONLY use Zero-DOM when the follow-up is genuinely Gemini!
+    // Never hijack Claude/DeepSeek Turn 2+ into Gemini ZeroDomClient.
     const canZeroDomFollowup =
+      isGeminiFollowup &&
       !hasBinaryMediaPayloads(cmd.context_payloads) &&
       (this.zeroDom.hasConversation(cmd.job_id) ||
         (this.zeroDomMode &&
           cmd.turn_index === 1 &&
-          (await this.zeroDom.canHandleModel(this.zeroDom.getLastRequestedModel()))));
+          (await this.zeroDom.canHandleModel(followupModel))));
     if (canZeroDomFollowup) {
       let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
@@ -1020,7 +1110,12 @@ export class TabLifecycleController {
           zRes.artifact,
           zRes.summary,
           zRes.checksum_sha256,
-          zRes.result_kind
+          zRes.result_kind,
+          {
+            executed_provider: "gemini",
+            executed_model: zRes.executed_model ?? followupModel ?? undefined,
+            executed_lane: "zero_dom",
+          }
         );
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();
@@ -1042,21 +1137,25 @@ export class TabLifecycleController {
         return;
       }
     }
-    // If Turn 1 ran via Zero-DOM (so no Gemini tab was open yet) and Turn 2 requires a binary media upload
-    // (e.g. scanned PDF or PNG screenshot), seamlessly wake & hydrate a hidden Gemini tab instead of failing!
+    // If Turn 1 ran via Zero-DOM (so no tab was open yet) or provider/origin changed,
+    // wake & hydrate a hidden worker tab on the target provider instead of hardcoding Gemini!
+    const followupOrigin = expectedOriginOf(followupTargetUrl);
     let tabReady = false;
     if (this.workerTabId !== null) {
       try {
         const cur = await this.tabs.get(this.workerTabId);
-        tabReady = (cur?.url || "").includes("gemini.google.com");
+        const curUrl = cur?.url || cur?.pendingUrl || "";
+        tabReady = Boolean(followupOrigin && curUrl.startsWith(followupOrigin));
       } catch {
         this.workerTabId = null;
       }
     }
     if (!tabReady) {
-      await this.wakeTab("https://gemini.google.com/app", cmd.job_id);
+      await this.wakeTab(followupTargetUrl, cmd.job_id);
       if (this.workerTabId !== null) {
-        void this.ensureMainWorldNetTap(this.workerTabId);
+        if (isGeminiFollowup) {
+          void this.ensureMainWorldNetTap(this.workerTabId);
+        }
         await this.waitForDomHydration(180_000, cmd.job_id);
       }
     }
@@ -1080,6 +1179,9 @@ export class TabLifecycleController {
             summary: string;
             checksum_sha256: string;
             result_kind?: JobResultKind;
+            executed_provider?: string;
+            executed_model?: string;
+            executed_lane?: "zero_dom" | "chrome_tab";
           }
         | {
             ok: false;
@@ -1102,7 +1204,12 @@ export class TabLifecycleController {
           res.artifact,
           res.summary,
           res.checksum_sha256,
-          res.result_kind ?? "artifact"
+          res.result_kind ?? "artifact",
+          {
+            executed_provider: res.executed_provider ?? followupProvider,
+            executed_model: res.executed_model ?? followupModel ?? undefined,
+            executed_lane: res.executed_lane ?? "chrome_tab",
+          }
         );
         this.client.setState("IDLE", null);
         void this.client.emitHeartbeat();

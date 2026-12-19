@@ -181,7 +181,8 @@ export class NativeClient {
     artifactText: string,
     summaryText: string,
     checksumSha256: string,
-    resultKind: JobResultKind = "artifact"
+    resultKind: JobResultKind = "artifact",
+    meta?: { executed_provider?: string; executed_model?: string; executed_lane?: string }
   ): Promise<void> {
     const slotId = this.slotId;
     if (!slotId) {
@@ -200,6 +201,9 @@ export class NativeClient {
       artifact_text: artifactText,
       summary_text: summaryText,
       result_kind: resultKind,
+      executed_provider: meta?.executed_provider,
+      executed_model: meta?.executed_model,
+      executed_lane: meta?.executed_lane,
     };
 
     const serializedBytes = new TextEncoder().encode(JSON.stringify(inlineMsg)).length;
@@ -223,6 +227,9 @@ export class NativeClient {
         summary_text: i === totalChunks - 1 ? summaryText : undefined,
         checksum_sha256: i === totalChunks - 1 ? checksumSha256 : undefined,
         result_kind: i === totalChunks - 1 ? resultKind : undefined,
+        executed_provider: i === totalChunks - 1 ? meta?.executed_provider : undefined,
+        executed_model: i === totalChunks - 1 ? meta?.executed_model : undefined,
+        executed_lane: i === totalChunks - 1 ? meta?.executed_lane : undefined,
       });
     }
   }

@@ -51,6 +51,9 @@ struct ChunkAssembly {
     summary_text: Option<String>,
     checksum_sha256: Option<String>,
     result_kind: Option<String>,
+    executed_provider: Option<String>,
+    executed_model: Option<String>,
+    executed_lane: Option<String>,
 }
 
 impl NativeMessagingMultiplexer {
@@ -370,7 +373,19 @@ impl NativeMessagingMultiplexer {
                 artifact_text,
                 summary_text,
                 result_kind,
+                executed_provider,
+                executed_model,
+                executed_lane,
             } => {
+                broker
+                    .record_executed_provenance(
+                        &slot_id,
+                        &job_id,
+                        executed_provider.as_deref(),
+                        executed_model.as_deref(),
+                        executed_lane.as_deref(),
+                    )
+                    .await;
                 if status.eq_ignore_ascii_case("error") || error_code.is_some() {
                     let code = error_code.unwrap_or_else(|| "WORKER_ERROR".to_string());
                     broker
@@ -420,6 +435,9 @@ impl NativeMessagingMultiplexer {
                 summary_text,
                 checksum_sha256,
                 result_kind,
+                executed_provider,
+                executed_model,
+                executed_lane,
             } => {
                 let complete = {
                     let mut guard = self.chunk_buffers.lock().await;
@@ -429,6 +447,9 @@ impl NativeMessagingMultiplexer {
                         summary_text: None,
                         checksum_sha256: None,
                         result_kind: None,
+                        executed_provider: None,
+                        executed_model: None,
+                        executed_lane: None,
                     });
                     entry.parts.insert(chunk_index, data_base64);
                     if summary_text.is_some() {
@@ -440,6 +461,15 @@ impl NativeMessagingMultiplexer {
                     if result_kind.is_some() {
                         entry.result_kind = result_kind;
                     }
+                    if executed_provider.is_some() {
+                        entry.executed_provider = executed_provider;
+                    }
+                    if executed_model.is_some() {
+                        entry.executed_model = executed_model;
+                    }
+                    if executed_lane.is_some() {
+                        entry.executed_lane = executed_lane;
+                    }
                     if entry.parts.len() >= entry.total_chunks {
                         guard.remove(&job_id)
                     } else {
@@ -448,6 +478,15 @@ impl NativeMessagingMultiplexer {
                 };
 
                 if let Some(assembly) = complete {
+                    broker
+                        .record_executed_provenance(
+                            &slot_id,
+                            &job_id,
+                            assembly.executed_provider.as_deref(),
+                            assembly.executed_model.as_deref(),
+                            assembly.executed_lane.as_deref(),
+                        )
+                        .await;
                     let mut combined_b64 = String::new();
                     for idx in 0..assembly.total_chunks {
                         let part = assembly
@@ -847,11 +886,41 @@ impl WorkerTransport for NativeMessagingMultiplexer {
         attachments: &'a [(String, PathBuf)],
         adaptive_low_effort: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
+        self.send_followup_prompt_with_route(
+            slot_id,
+            job_id,
+            prompt_text,
+            delimiter_nonce,
+            turn_index,
+            attachments,
+            adaptive_low_effort,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn send_followup_prompt_with_route<'a>(
+        &'a self,
+        slot_id: &'a str,
+        job_id: &'a str,
+        prompt_text: &'a str,
+        delimiter_nonce: &'a str,
+        turn_index: u32,
+        attachments: &'a [(String, PathBuf)],
+        adaptive_low_effort: bool,
+        target_url: Option<&'a str>,
+        provider: Option<&'a str>,
+        selected_model: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), String>> {
         let sid = slot_id.to_string();
         let jid = job_id.to_string();
         let txt = prompt_text.to_string();
         let nonce = delimiter_nonce.to_string();
         let att_list = attachments.to_vec();
+        let turl = target_url.map(str::to_string);
+        let prov = provider.map(str::to_string);
+        let smodel = selected_model.map(str::to_string);
         Box::pin(async move {
             const MAX_BINARY_ATTACH_BYTES: u64 = 50 * 1024 * 1024;
             let mut context_payloads = Vec::with_capacity(att_list.len());
@@ -878,6 +947,9 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 turn_index,
                 context_payloads,
                 adaptive_low_effort: if adaptive_low_effort { Some(true) } else { None },
+                target_url: turl,
+                provider: prov,
+                selected_model: smodel,
             };
             let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
             if encoded_json.len() <= MAX_OUTBOUND_FRAME_BYTES {
