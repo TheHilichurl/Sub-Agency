@@ -442,6 +442,9 @@ export function extractCatalogFromMenuItems(
     if (
       /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos|thinking level|mức độ)/i.test(
         low
+      ) ||
+      /^(?:nâng cấp|để sau|hủy|đóng|tìm hiểu thêm|upgrade|not now|maybe later|dismiss|cancel|close|learn more|no thanks|got it)$/i.test(
+        low
       )
     ) {
       continue;
@@ -724,6 +727,42 @@ export interface WorkerDomAdapter {
   updateProfile(cfg: ExternalSelectorConfig): void;
 }
 
+export function isUiStatusChromeText(raw: string): boolean {
+  const s = (raw ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s || s.length > 96 || /<blindbox_/i.test(s)) {
+    return false;
+  }
+  const clean = s.replace(/[.…!?:]+$/g, "").trim().toLowerCase();
+  if (!clean) return false;
+  if (
+    clean === "hoàn thành" ||
+    clean === "đã hoàn thành" ||
+    clean === "xong" ||
+    clean === "đang suy nghĩ" ||
+    clean === "đang tạo" ||
+    clean === "đang trả lời" ||
+    clean === "đang xử lý" ||
+    clean === "đang tải" ||
+    clean === "hiển thị quá trình tư duy" ||
+    clean === "ẩn quá trình tư duy" ||
+    clean === "completed" ||
+    clean === "done" ||
+    clean === "finished" ||
+    clean === "thinking" ||
+    clean === "generating" ||
+    clean === "working" ||
+    clean === "processing" ||
+    clean === "loading" ||
+    clean === "show thinking" ||
+    clean === "hide thinking"
+  ) {
+    return true;
+  }
+  return /^(?:đã suy nghĩ(?: trong)?|thought for)\s+\d+/i.test(clean);
+}
+
 export class DefaultDomAdapter implements WorkerDomAdapter {
   private profile: DomSelectorProfile;
 
@@ -961,7 +1000,11 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     };
     const isExcludedAction = (btn: HTMLButtonElement): boolean => {
-      if (btn.closest("header, nav, mat-sidenav, bard-sidenav, .cdk-overlay-container")) {
+      if (
+        btn.closest(
+          "header, nav, aside, mat-sidenav, bard-sidenav, conversations-list, conversation-list, .conversations-container, .conversation-items-container, .cdk-overlay-container"
+        )
+      ) {
         return true;
       }
       const meta = (
@@ -975,7 +1018,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|screenshot|capture|connector|integration|style|preference|switch model|đổi mô hình|bard-mode-menu|model-selector|sonnet|opus|haiku|fable|effort|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|\br1\b|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|tùy chọn khác|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|screenshot|capture|connector|integration|style|preference|switch model|đổi mô hình|bard-mode-menu|model-selector|sonnet|opus|haiku|fable|effort|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|\br1\b|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|more actions|tùy chọn khác|lựa chọn khác|thao tác khác|thêm tùy chọn|thêm lựa chọn|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
         meta + " " + extractCleanButtonText(btn).toLowerCase()
       );
     };
@@ -1053,8 +1096,19 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
-    // 4. Final fallback: any matching button even if currently disabled (so injector can wait for Angular/React to enable it)
-    return this.queryFirst<HTMLButtonElement>(this.profile.submitSelector);
+    // 4. Final fallback: any matching non-excluded button even if currently disabled (never return Stop or sidebar menu!)
+    for (const rawSel of this.profile.submitSelector.split(",")) {
+      const sel = rawSel.trim();
+      if (!sel) continue;
+      try {
+        for (const el of Array.from(this.doc.querySelectorAll<HTMLButtonElement>(sel))) {
+          if (!isExcludedAction(el)) return el;
+        }
+      } catch {
+        // ignore invalid selector
+      }
+    }
+    return null;
   }
 
   public getFileInput(): HTMLInputElement | null {
@@ -1148,22 +1202,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const items = Array.from(
       this.doc.querySelectorAll<HTMLElement>(this.profile.responseItemSelector)
     ).filter((el) => !el.closest("model-thoughts, thoughts-container, response-thoughts, [data-turn-role='user'], user-query"));
-    if (items.length > 0) {
-      if (expectedNonce && expectedNonce.trim().length > 0) {
-        const needle = expectedNonce.trim();
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (isBeforeLastUserTurn(items[i])) break;
-          const candidate = extractResponsePreservingCode(items[i]);
-          if (candidate.includes(needle)) {
-            return candidate;
-          }
-        }
-      }
+    if (items.length > 0 && expectedNonce && expectedNonce.trim().length > 0) {
+      const needle = expectedNonce.trim();
       for (let i = items.length - 1; i >= 0; i--) {
         if (isBeforeLastUserTurn(items[i])) break;
-        const text = extractResponsePreservingCode(items[i]);
-        if (text.trim().length > 0) {
-          return text;
+        const candidate = extractResponsePreservingCode(items[i]);
+        if (candidate.includes(needle)) {
+          return candidate;
         }
       }
     }
@@ -1272,12 +1317,36 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     };
 
     // Pass 1 (Multi-turn safe): if expectedNonce is known, match ONLY the current turn's container
-    // so an older completed turn (e.g. Turn 1/2 </blindbox_request>) NEVER shadows Turn 3!
+    // BEFORE falling back to un-nonced items so a trailing status chip ("Hoàn thành") never shadows it!
     if (expectedNonce && expectedNonce.trim().length > 0) {
       const exactTurn = findBestTurn(expectedNonce.trim());
       if (exactTurn) {
         return extractResponsePreservingCode(exactTurn);
       }
+    }
+
+    // Un-nonced response items after lastUserTurn: skip standalone UI status chips ("Hoàn thành", "Completed", etc.)
+    // and prefer explicit <blindbox_*> items or the longest substantive response body.
+    if (items.length > 0) {
+      let bestTagged = "";
+      let bestPlain = "";
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (isBeforeLastUserTurn(items[i])) break;
+        const text = extractResponsePreservingCode(items[i]);
+        const trimmed = text.trim();
+        if (!trimmed || isUiStatusChromeText(trimmed)) continue;
+        if (!bestTagged && /<blindbox_/i.test(trimmed)) {
+          bestTagged = text;
+        }
+        if (trimmed.length > bestPlain.trim().length) {
+          bestPlain = text;
+        }
+      }
+      if (bestTagged) return bestTagged;
+      if (bestPlain) return bestPlain;
+    }
+
+    if (expectedNonce && expectedNonce.trim().length > 0) {
       return "";
     }
 
@@ -1289,12 +1358,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     // Pass 3 (Plain-text/Markdown assistant turn rescue on any Gemini/Claude/DeepSeek layout):
     // Even if response has zero XML tags and responseItemSelector missed custom container names, extract
-    // the latest non-empty assistant bubble after the last user query.
+    // the longest non-status assistant bubble after the last user query.
     const fallbackTurns = Array.from(
       root.querySelectorAll<HTMLElement>(
         'model-response, [data-turn-role="model"], [data-message-author-role="assistant"], [data-testid="assistant-message"], .font-claude-response, .font-claude-message, .ds-markdown, .markdown-main-panel, message-content'
       )
     );
+    let bestFallback = "";
     for (let i = fallbackTurns.length - 1; i >= 0; i--) {
       const el = fallbackTurns[i];
       if (isBeforeLastUserTurn(el)) break;
@@ -1302,9 +1372,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       if (raw.trim().length === 0 || isPromptBubbleOrEditor(el, raw)) continue;
       if (el.closest("model-thoughts, thoughts-container, response-thoughts")) continue;
       const extracted = extractResponsePreservingCode(el);
-      if (extracted.trim().length > 0) {
-        return extracted;
+      const trimmed = extracted.trim();
+      if (trimmed.length > 0 && !isUiStatusChromeText(trimmed) && trimmed.length > bestFallback.trim().length) {
+        bestFallback = extracted;
       }
+    }
+    if (bestFallback) {
+      return bestFallback;
     }
 
     return "";
@@ -2732,9 +2806,37 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     if (tag === "PRE") {
       const codeEl = el.querySelector<HTMLElement>("code");
       const rawCode = ((codeEl ? codeEl.textContent : el.textContent) ?? "").replace(/\r\n/g, "\n");
+      const openCrudTag = (() => {
+        const lastOpen = Math.max(
+          out.lastIndexOf("<file_write"),
+          out.lastIndexOf("<file_patch"),
+          out.lastIndexOf("<replace_lines")
+        );
+        if (lastOpen === -1) return false;
+        const lastClose = Math.max(
+          out.lastIndexOf("</file_write>"),
+          out.lastIndexOf("</file_patch>"),
+          out.lastIndexOf("</replace_lines>")
+        );
+        return lastOpen > lastClose;
+      })();
       ensureNewline(1);
       if (hasBlindboxTag(rawCode) || rawCode.trimStart().startsWith("```")) {
         out += rawCode;
+      } else if (openCrudTag) {
+        // v3.7.3: Never inject stray ``` fences inside an open <file_write>/<file_patch>!
+        // If a web Markdown renderer turned 4-space indented code (e.g. Python class methods)
+        // into an un-languaged <pre><code> block, restore the 4-space indentation verbatim.
+        const lang = detectCodeLang(el, codeEl);
+        const body = rawCode.replace(/\n$/, "");
+        if (!lang) {
+          out += body
+            .split("\n")
+            .map((line) => (line.length > 0 ? `    ${line}` : line))
+            .join("\n");
+        } else {
+          out += body;
+        }
       } else {
         const lang = detectCodeLang(el, codeEl);
         out += `\`\`\`${lang}\n${rawCode.replace(/\n$/, "")}\n\`\`\``;
@@ -2769,7 +2871,29 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       const trail = inner.match(/[ \t]*$/)?.[0] ?? "";
       const core = inner.slice(lead.length, inner.length - trail.length);
       if (core && !hasBlindboxTag(core) && !core.includes("\n")) {
-        out = out.slice(0, startLen) + `${lead}**${core}**${trail}`;
+        const inOpenCrud = (() => {
+          const lastOpen = Math.max(
+            out.lastIndexOf("<file_write"),
+            out.lastIndexOf("<file_patch"),
+            out.lastIndexOf("<replace_lines")
+          );
+          if (lastOpen === -1) return false;
+          const lastClose = Math.max(
+            out.lastIndexOf("</file_write>"),
+            out.lastIndexOf("</file_patch>"),
+            out.lastIndexOf("</replace_lines>")
+          );
+          return lastOpen > lastClose;
+        })();
+        const isDunderIdent =
+          /^(?:file|name|main|init|new|del|repr|str|bytes|format|eq|ne|lt|le|gt|ge|hash|bool|len|iter|next|getitem|setitem|delitem|contains|call|enter|exit|aenter|aexit|doc|dict|class|slots|all|version|path|package|spec|module|qualname|annotations|future|builtins|debug)$/.test(
+            core
+          );
+        if (inOpenCrud && isDunderIdent) {
+          out = out.slice(0, startLen) + `${lead}__${core}__${trail}`;
+        } else {
+          out = out.slice(0, startLen) + `${lead}**${core}**${trail}`;
+        }
       }
       return;
     }

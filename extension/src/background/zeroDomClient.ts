@@ -40,6 +40,93 @@ const DEFAULT_STREAM_ENDPOINT =
   "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
 const MODEL_HEADERS_STORAGE_KEY = "orbit_zero_dom_model_headers_v1";
 const TOKEN_TTL_MS = 20 * 60 * 1000; // v1.3.0: 20-min warm SNlM0e token cache to cut Turn-1 GET latency
+const GEMINI_TRANSIENT_PREVIEW_RE =
+  /(i encountered an error doing what you asked|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|i'm having a hard time fulfilling your request|can i help you with something else instead|seem to be encountering an error|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|tôi gặp lỗi khi thực hiện|gặp sự cố khi thực hiện|bạn có thể thử lại không|có vẻ đang gặp lỗi|đã xảy ra lỗi(?:\s+khi (?:xử lý|thực hiện)|\.|,)?|không thể xử lý yêu cầu|vui lòng thử lại sau)/i;
+
+function generateUpperUuidV4(): string {
+  try {
+    const c = (globalThis as unknown as { crypto?: { randomUUID?: () => string } }).crypto;
+    if (c && typeof c.randomUUID === "function") {
+      return c.randomUUID().toUpperCase();
+    }
+  } catch {
+    // fallback below
+  }
+  return "XXXXXXXX-XXXX-4XXX-YXXX-XXXXXXXXXXXX".replace(/[XY]/g, (ch) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = ch === "X" ? r : (r & 0x3) | 0x8;
+    return v.toString(16).toUpperCase();
+  });
+}
+
+/**
+ * v3.7.0 Per-Request Dynamic Gemini Model Header Sanitizer:
+ * Prevents cross-account/cross-request collisions on `x-goog-ext-525001261-jspb` by:
+ * 1) Stripping any leaked conversation id (`arr[4] = null`),
+ * 2) Replacing the frozen single-request UUID at `arr[16]` with a fresh uppercase UUIDv4
+ *    (or a neutral placeholder when `forStorage` is true),
+ * 3) Syncing the build label at `arr[17]` with the active profile's live `tok.bl` when same boq service,
+ * 4) Preserving exact model/effort selectors (`arr[14]`, `arr[15]`) untouched.
+ */
+/**
+ * v3.7.0 Model-Family Integrity Guard:
+ * Prevents cross-family header poisoning in chrome.storage.local or learned_model_headers.json
+ * (e.g. a Helium [1,1] header accidentally cached under 4_neon_high, or Neon [3,2] under 4_hydrogen_high).
+ */
+export function isHeaderCompatibleWithModelKey(modelKey: string, rawHeader: string): boolean {
+  const trimmed = (rawHeader || "").trim();
+  if (!trimmed.startsWith("[")) return true;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed) || parsed.length <= 16) return true;
+    const modelId = parsed[14];
+    if (modelKey.startsWith("4_neon_") && modelId === 1) return false;
+    if (modelKey.startsWith("4_hydrogen_") && modelId === 3) return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function hasExplicitEffortId(rawHeader?: string | null): boolean {
+  if (!rawHeader || !rawHeader.trim().startsWith("[")) return false;
+  try {
+    const parsed = JSON.parse(rawHeader.trim());
+    return Array.isArray(parsed) && parsed.length > 16 && typeof parsed[15] === "number";
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeGeminiModelHeader(
+  rawHeader: string,
+  liveBl?: string | null,
+  forStorage = false
+): string {
+  const trimmed = (rawHeader || "").trim();
+  if (!trimmed.startsWith("[")) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed) || parsed.length <= 16) return trimmed;
+    if (typeof parsed[4] === "string") {
+      parsed[4] = null;
+    }
+    if (typeof parsed[16] === "string" || parsed[16] === null) {
+      parsed[16] = forStorage ? "00000000-0000-4000-8000-000000000000" : generateUpperUuidV4();
+    }
+    if (!forStorage && liveBl && liveBl.startsWith("boq_") && parsed.length > 17 && Array.isArray(parsed[17])) {
+      const existing = typeof parsed[17][0] === "string" ? parsed[17][0] : "";
+      const existingSvc = existing.match(/^(boq_[a-z0-9-]+_)/i)?.[1]?.toLowerCase() ?? "";
+      const liveSvc = liveBl.match(/^(boq_[a-z0-9-]+_)/i)?.[1]?.toLowerCase() ?? "";
+      if (!existingSvc || existingSvc === liveSvc) {
+        parsed[17] = [liveBl];
+      }
+    }
+    return JSON.stringify(parsed);
+  } catch {
+    return trimmed;
+  }
+}
 
 export interface GeminiSessionTokens {
   at: string;
@@ -160,10 +247,23 @@ export class ZeroDomClient implements ProviderAdapter {
       const data = await storage.get([MODEL_HEADERS_STORAGE_KEY]);
       const raw = data?.[MODEL_HEADERS_STORAGE_KEY];
       if (raw && typeof raw === "object") {
+        let pruned = false;
         for (const [k, v] of Object.entries(raw as Record<string, LearnedModelHeader>)) {
           if (v && typeof v.header === "string" && v.header.length > 0) {
-            this.learnedHeaders.set(k, v);
+            if (!isHeaderCompatibleWithModelKey(k, v.header)) {
+              pruned = true;
+              continue;
+            }
+            this.learnedHeaders.set(k, {
+              ...v,
+              header: sanitizeGeminiModelHeader(v.header, null, true),
+            });
           }
+        }
+        if (pruned && storage.set) {
+          const obj: Record<string, LearnedModelHeader> = {};
+          for (const [k, v] of this.learnedHeaders.entries()) obj[k] = v;
+          void storage.set({ [MODEL_HEADERS_STORAGE_KEY]: obj }).catch(() => {});
         }
       }
     } catch {
@@ -178,9 +278,22 @@ export class ZeroDomClient implements ProviderAdapter {
   ): Promise<void> {
     const key = normalizeModelKey(modelLabel);
     if (!header || header.trim().length === 0) return;
+    if (!isHeaderCompatibleWithModelKey(key, header)) return;
     await this.ensureLoadedHeaders();
+    // v3.7.5: Never downgrade an explicit effort header (e.g. [3, 2] for 4_neon_high)
+    // with a null-effort header (e.g. [3, null] leaked from background RPCs).
+    const requiresExplicitEffort = /_(?:low|medium|high)$/.test(key);
+    const prev = this.learnedHeaders.get(key);
+    if (
+      requiresExplicitEffort &&
+      !hasExplicitEffortId(header) &&
+      prev &&
+      hasExplicitEffortId(prev.header)
+    ) {
+      return;
+    }
     this.learnedHeaders.set(key, {
-      header: header.trim(),
+      header: sanitizeGeminiModelHeader(header, null, true),
       endpointUrl: endpointUrl && endpointUrl.startsWith("https://") ? endpointUrl : undefined,
       updatedAt: Date.now(),
     });
@@ -517,12 +630,18 @@ export class ZeroDomClient implements ProviderAdapter {
         modelKey = sameFamilyLow;
       }
     }
+    const existingCached = this.learnedHeaders.get(modelKey);
+    const localNeedsHintUpgrade =
+      !existingCached ||
+      !isHeaderCompatibleWithModelKey(modelKey, existingCached.header) ||
+      (!hasExplicitEffortId(existingCached.header) && hasExplicitEffortId(params.modelHeaderHint));
     if (
       modelKey !== "default" &&
       modelKey !== "auto" &&
-      !this.learnedHeaders.has(modelKey) &&
+      localNeedsHintUpgrade &&
       params.modelHeaderHint &&
-      params.modelHeaderHint.trim().length > 0
+      params.modelHeaderHint.trim().length > 0 &&
+      isHeaderCompatibleWithModelKey(modelKey, params.modelHeaderHint)
     ) {
       await this.recordLearnedModelHeader(
         effectiveModel || modelKey,
@@ -551,14 +670,37 @@ export class ZeroDomClient implements ProviderAdapter {
     }, totalTimeoutMs);
     const startedAt = Date.now();
     let gotAnyStreamBytes = false;
+    let streamBytesTotal = 0;
+    let streamFramesTotal = 0;
+    let streamThinkingTotal = 0;
+    let streamTextTotal = 0;
+    let httpStatusSeen = 0;
+    let keepaliveOnlyDetected = false;
     const statusPulse = setInterval(() => {
-      if (!gotAnyStreamBytes && !controller.signal.aborted) {
+      if (streamTextTotal === 0 && !controller.signal.aborted) {
         const sec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-        params.onStatus?.(`⚡ Zero-DOM thinking… (${sec}s)`);
+        if (keepaliveOnlyDetected) {
+          params.onStatus?.(`⚡ Zero-DOM waiting on Google server… (${sec}s)`);
+        } else {
+          params.onStatus?.(`⚡ Zero-DOM thinking… (${sec}s)`);
+        }
       }
     }, 4_000);
 
     try {
+      const describeHdrIds = (raw?: string | null): string => {
+        if (!raw || !raw.trim().startsWith("[")) return "none";
+        try {
+          const a = JSON.parse(raw.trim());
+          if (Array.isArray(a) && a.length > 16) return `[${a[14]},${a[15]}]`;
+        } catch {
+          // ignore
+        }
+        return "raw";
+      };
+      params.onStatus?.(
+        `[ZD] start key=${modelKey} hdr=${describeHdrIds(learned?.header)} promptLen=${params.promptText.length}`
+      );
       params.onStatus?.("⚡ Zero-DOM connecting…");
       let tokens = await this.refreshSessionTokens(Boolean(params.forceRefreshTokens), controller.signal);
       if (isUserAborted()) {
@@ -570,6 +712,7 @@ export class ZeroDomClient implements ProviderAdapter {
         };
       }
       if (!tokens) {
+        params.onStatus?.(`[ZD] tok_fail key=${modelKey} t=${Math.round((Date.now() - startedAt) / 1000)}s`);
         return {
           ok: false,
           fallbackToTab: true,
@@ -577,6 +720,9 @@ export class ZeroDomClient implements ProviderAdapter {
           detail: "Could not read Gemini session token via Zero-DOM; falling back to hidden tab",
         };
       }
+      params.onStatus?.(
+        `[ZD] tok_ok key=${modelKey} bl=${(tokens.bl || "").slice(0, 42)} t=${Math.round((Date.now() - startedAt) / 1000)}s`
+      );
 
       const runRequest = async (tok: GeminiSessionTokens): Promise<Response> => {
         const baseEndpoint = learned?.endpointUrl || DEFAULT_STREAM_ENDPOINT;
@@ -601,13 +747,22 @@ export class ZeroDomClient implements ProviderAdapter {
           "X-Same-Domain": "1",
         };
         if (learned?.header) {
-          headers["x-goog-ext-525001261-jspb"] = learned.header;
+          headers["x-goog-ext-525001261-jspb"] = sanitizeGeminiModelHeader(
+            learned.header,
+            tok.bl,
+            false
+          );
         }
 
+        const isDeepThinkingFirstByte = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
+          params.requestedModel || ""
+        );
         const fetchWithFirstByteTimeout = async (): Promise<Response> => {
-          // v1.2.0: High-effort thinking on 60-90 KB codebases legitimately takes 45-75s before first byte;
-          // 90s avoids premature aborts into slow hidden DOM tabs!
-          const firstByteMs = Math.min(90_000, Math.max(5_000, overallDeadline - Date.now()));
+          // v3.7.5 Model-Aware First-Byte Timeout:
+          // Deep thinking models (Neon High / Pro / Ultra) legitimately think 150-240s before first stream
+          // frames; cap at 270s so stuck server-side thinking hands off cleanly to Chrome Tab ("Answer now")!
+          const firstByteCapMs = isDeepThinkingFirstByte ? 270_000 : 60_000;
+          const firstByteMs = Math.min(firstByteCapMs, Math.max(5_000, overallDeadline - Date.now()));
           let fbTimer: ReturnType<typeof setTimeout> | null = null;
           try {
             return await Promise.race([
@@ -675,6 +830,7 @@ export class ZeroDomClient implements ProviderAdapter {
       }
 
       if (!resp.ok) {
+        params.onStatus?.(`⚡ Zero-DOM HTTP ${resp.status} (${modelKey}) — falling back…`);
         return {
           ok: false,
           fallbackToTab: true,
@@ -682,6 +838,10 @@ export class ZeroDomClient implements ProviderAdapter {
           detail: `Zero-DOM StreamGenerate returned HTTP ${resp.status}; falling back to hidden tab`,
         };
       }
+      httpStatusSeen = resp.status;
+      params.onStatus?.(
+        `[ZD] headers key=${modelKey} http=${resp.status} t=${Math.round((Date.now() - startedAt) / 1000)}s`
+      );
 
       let thinkingStartedAt = 0;
       let thinkingEndedAt = 0;
@@ -720,22 +880,30 @@ export class ZeroDomClient implements ProviderAdapter {
               void reader.cancel().catch(() => {});
               throw new Error(`Zero-DOM overall timeout (${Math.round(totalTimeoutMs / 1000)}s)`);
             }
-            // v1.4.1 Two-Tier Fast-Fail on Silent Stalls:
-            // - If ZERO bytes/frames/thinking arrived after 35s (dead socket or stale model header), abort immediately
-            //   so we evict stale headers & recover in 35s instead of hanging 90s!
-            // - If frames arrived (model is actively thinking), keep the full 90s thinking allowance!
+            // v3.7.5 Model-Aware Thinking Allowance on Zero-DOM:
+            // Deep thinking models (Neon / Pro / Ultra / High / Max) send a legitimate 44B [{"37":[0]}]
+            // keepalive ping at 60s and may stream thinking tokens for 3-5 min on complex prompts.
+            // Cap pure thinking with 0 answer chars at 270s (then check 0-quota [cid] & fall back to
+            // Chrome Tab where Google's native "Answer now" button finishes the turn cleanly!).
+            const isDeepThinkingModel = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
+              params.requestedModel || ""
+            );
+            const zeroFrameLimitMs = isDeepThinkingModel ? 240_000 : 55_000;
+            const thinkingNoAnswerLimitMs = isDeepThinkingModel ? 270_000 : 95_000;
             const elapsedMs = Date.now() - startedAt;
             if (
               st.bestText.length === 0 &&
-              st.thinkingChars === 0 &&
-              ((st.framesParsed === 0 && elapsedMs >= 35_000) || elapsedMs >= 90_000)
+              ((st.framesParsed === 0 && st.thinkingChars === 0 && elapsedMs >= zeroFrameLimitMs) ||
+                elapsedMs >= thinkingNoAnswerLimitMs)
             ) {
               void reader.cancel("ORBIT_ZERO_CONTENT_TIMEOUT").catch(() => {});
               break;
             }
             const chunkTimeoutMs = Math.min(
               remainingOverall,
-              st.framesParsed === 0 && st.thinkingChars === 0 ? 35_000 : 90_000
+              st.bestText.length === 0
+                ? Math.max(15_000, thinkingNoAnswerLimitMs - elapsedMs)
+                : 180_000
             );
             let readTimer: ReturnType<typeof setTimeout> | null = null;
             let onSigAbort: (() => void) | null = null;
@@ -766,9 +934,29 @@ export class ZeroDomClient implements ProviderAdapter {
             const { done, value } = chunk;
             if (done) break;
             if (value && value.byteLength > 0) {
+              const wasFirstChunk = !gotAnyStreamBytes;
               gotAnyStreamBytes = true;
+              streamBytesTotal += value.byteLength;
               const decoded = decoder.decode(value, { stream: true });
               const changed = feedWrbStreamChunk(st, decoded);
+              if (wasFirstChunk) {
+                params.onStatus?.(
+                  `[ZD] chunk1 key=${modelKey} len=${value.byteLength} frames=${st.framesParsed} th=${st.thinkingChars} txt=${st.bestText.length} t=${Math.round((Date.now() - startedAt) / 1000)}s sample=${decoded.replace(/\s+/g, " ").slice(0, 100)}`
+                );
+              }
+              streamFramesTotal = st.framesParsed;
+              streamThinkingTotal = st.thinkingChars;
+              streamTextTotal = st.bestText.length;
+              if (
+                streamBytesTotal <= 128 &&
+                st.bestText.length === 0 &&
+                st.thinkingChars === 0 &&
+                /\{\\?"37\\?":\[0\]\}/.test(decoded)
+              ) {
+                keepaliveOnlyDetected = true;
+              } else if (st.bestText.length > 0 || st.thinkingChars > 0) {
+                keepaliveOnlyDetected = false;
+              }
               const now = Date.now();
               if (st.thinkingChars > 0 && thinkingStartedAt === 0) {
                 thinkingStartedAt = startedAt;
@@ -779,17 +967,21 @@ export class ZeroDomClient implements ProviderAdapter {
               if (changed && params.onStream && (lastEmitAt === 0 || now - lastEmitAt >= 60)) {
                 lastEmitAt = now;
                 const preview = sanitizeLiveStreamPreview(st.bestText);
+                const isTransientPreview =
+                  preview.length < 320 && GEMINI_TRANSIENT_PREVIEW_RE.test(preview);
                 const tSec =
                   thinkingStartedAt > 0
                     ? Math.max(1, Math.round(((thinkingEndedAt || now) - thinkingStartedAt) / 1000))
                     : 0;
-                params.onStream(
-                  preview.slice(0, 60000),
-                  st.thinkingChars,
-                  preview.length,
-                  st.thinkingText.slice(0, 1200),
-                  tSec
-                );
+                if (!isTransientPreview) {
+                  params.onStream(
+                    preview.slice(0, 60000),
+                    st.thinkingChars,
+                    preview.length,
+                    st.thinkingText.slice(0, 1200),
+                    tSec
+                  );
+                }
               }
             }
           }
@@ -798,17 +990,21 @@ export class ZeroDomClient implements ProviderAdapter {
           const flushed = flushWrbStream(st);
           if (flushed && params.onStream && st.bestText.length > 0) {
             const preview = sanitizeLiveStreamPreview(st.bestText);
+            const isTransientPreview =
+              preview.length < 320 && GEMINI_TRANSIENT_PREVIEW_RE.test(preview);
             const tSec =
               thinkingStartedAt > 0
                 ? Math.max(1, Math.round(((thinkingEndedAt || Date.now()) - thinkingStartedAt) / 1000))
                 : 0;
-            params.onStream(
-              preview.slice(0, 60000),
-              st.thinkingChars,
-              preview.length,
-              st.thinkingText.slice(0, 1200),
-              tSec
-            );
+            if (!isTransientPreview) {
+              params.onStream(
+                preview.slice(0, 60000),
+                st.thinkingChars,
+                preview.length,
+                st.thinkingText.slice(0, 1200),
+                tSec
+              );
+            }
           }
         }
       } catch (err) {
@@ -835,14 +1031,18 @@ export class ZeroDomClient implements ProviderAdapter {
             return recovered;
           }
         }
-        if (st.framesParsed === 0 && st.thinkingChars === 0) {
+        if (st.framesParsed === 0 && st.thinkingChars === 0 && params.forceRefreshTokens) {
           void this.evictLearnedModelHeader(modelKey);
         }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        params.onStatus?.(
+          `[ZD] stream_err key=${modelKey} http=${httpStatusSeen} bytes=${streamBytesTotal} frames=${streamFramesTotal} th=${streamThinkingTotal} txt=${streamTextTotal} t=${Math.round((Date.now() - startedAt) / 1000)}s err=${errMsg.slice(0, 80)}`
+        );
         return {
           ok: false,
           fallbackToTab: true,
           error_code: "ZERO_DOM_STREAM_ERROR",
-          detail: err instanceof Error ? err.message : String(err),
+          detail: errMsg,
         };
       }
 
@@ -856,6 +1056,9 @@ export class ZeroDomClient implements ProviderAdapter {
       }
 
       const rawText = st.bestText.trim();
+      params.onStatus?.(
+        `[ZD] eof key=${modelKey} http=${httpStatusSeen} bytes=${streamBytesTotal} frames=${streamFramesTotal} th=${streamThinkingTotal} txt=${rawText.length} t=${Math.round((Date.now() - startedAt) / 1000)}s preview=${rawText.replace(/\s+/g, " ").slice(0, 120)}`
+      );
       if (!rawText) {
         if (st.conversationCtx) {
           this.activeConversations.set(params.jobId, st.conversationCtx);
@@ -949,12 +1152,19 @@ export class ZeroDomClient implements ProviderAdapter {
       // Reject transient Gemini server errors & soft-refusal hiccups (same coverage as completionDetector.ts)
       if (
         rawText.length < 320 &&
-        /(i encountered an error doing what you asked|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|i'm having a hard time fulfilling your request|can i help you with something else instead|seem to be encountering an error|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|đã xảy ra lỗi|không thể xử lý yêu cầu|vui lòng thử lại sau)/i.test(
-          rawText
-        )
+        (GEMINI_TRANSIENT_PREVIEW_RE.test(rawText) ||
+          /(i'm having a hard time fulfilling your request|can i help you with something else instead)/i.test(
+            rawText
+          ))
       ) {
         this.activeConversations.delete(params.jobId);
         this.lastConversationCtx = null;
+        this.tokens = null;
+        // v3.7.0: Only evict learned model header if we ALREADY retried with fresh tokens & fresh UUID;
+        // preserving it on the first transient hiccup lets Fast Self-Heal retry on Zero-DOM in ~10s.
+        if (params.forceRefreshTokens) {
+          void this.evictLearnedModelHeader(modelKey);
+        }
         return {
           ok: false,
           fallbackToTab: true,

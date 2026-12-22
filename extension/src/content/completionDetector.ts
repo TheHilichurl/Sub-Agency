@@ -3,14 +3,14 @@ import {
   parseWorkerResponse,
   sanitizeLiveStreamPreview,
 } from "../shared/delimiter";
-import { AlertCondition, WorkerDomAdapter } from "./domAdapter";
+import { AlertCondition, isUiStatusChromeText, WorkerDomAdapter } from "./domAdapter";
 import type { NetTapEvent } from "./netTap";
 
 const GENERIC_REFUSAL_RE =
-  /(tôi (?:chỉ )?là một mô hình ngôn ngữ|tôi không được lập trình để làm điều đó|nằm ngoài (?:khả năng|mục đích)|chỉ có thể tạo văn bản|công nghệ trí tuệ nhân tạo dựa trên văn bản|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|i'm having a hard time fulfilling your request|can i help you with something else instead|seem to be encountering an error|try something else for you|i(?:'m| am) not programmed to do that|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i;
+  /(tôi (?:chỉ )?là một mô hình ngôn ngữ|tôi không được lập trình để làm điều đó|nằm ngoài (?:khả năng|mục đích)|chỉ có thể tạo văn bản|công nghệ trí tuệ nhân tạo dựa trên văn bản|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|i'm having a hard time fulfilling your request|can i help you with something else instead|try something else for you|i(?:'m| am) not programmed to do that|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i;
 
 const GEMINI_TRANSIENT_ERROR_RE =
-  /(i encountered an error doing what you asked|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|đã xảy ra lỗi(?:\s+khi xử lý|\.|,)?|không thể xử lý yêu cầu|vui lòng thử lại sau)/i;
+  /(i encountered an error doing what you asked|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|seem to be encountering an error|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|tôi gặp lỗi khi thực hiện|gặp sự cố khi thực hiện|bạn có thể thử lại không|có vẻ đang gặp lỗi|đã xảy ra lỗi(?:\s+khi (?:xử lý|thực hiện)|\.|,)?|không thể xử lý yêu cầu|vui lòng thử lại sau)/i;
 
 export interface NetTapHandle {
   getLatest: () => NetTapEvent | null;
@@ -98,7 +98,7 @@ export async function waitForCompletion(
   const debounceMs = opts.debounceMs ?? 220;
   const fastSettleMs = Math.min(debounceMs, 80);
   const malformedGraceMs = opts.malformedGraceMs ?? 15_000;
-  const timeoutMs = opts.timeoutMs ?? 600_000;
+  const timeoutMs = opts.timeoutMs ?? 900_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 60;
   const ObserverCtor = opts.MutationObserverCtor ?? globalThis.MutationObserver;
 
@@ -131,10 +131,37 @@ export async function waitForCompletion(
   let thinkingEndedAt = 0;
   let netBytes = 0;
   let netEndpoint = "";
+  let netCid = "";
   let netLastEventAt = 0;
   let lastStreamEmitAt = 0;
   let lastStreamEmitSig = "";
   let lastRenderNudgeAt = startedAt;
+  let lastThinkingPulseAt = startedAt;
+  let cidFetchRescueAttempted = false;
+
+  // v3.7.5: Read-only lookup of top Gemini sidebar conversation link so 0-quota SSR fetch can
+  // resolve `/app/<cid>` even when the browser URL bar stayed on `/app#orbit_worker=1`.
+  const findTopGeminiSidebarHref = (): string => {
+    try {
+      const doc = adapter.getResponseContainer()?.ownerDocument;
+      if (!doc) return "";
+      const sideRoots = doc.querySelectorAll<HTMLElement>(
+        "conversations-list, conversation-list, .conversations-container, .conversation-items-container, bard-sidenav, mat-sidenav, nav, aside"
+      );
+      for (const root of Array.from(sideRoots)) {
+        const nodes = root.querySelectorAll<HTMLElement>('a[href*="/app/"]');
+        for (const el of Array.from(nodes)) {
+          const href = el.getAttribute("href") || "";
+          if (/\/app\/[a-zA-Z0-9_-]{6,}/.test(href)) {
+            return href;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return "";
+  };
 
   const extractDomThinkingText = (): string => {
     try {
@@ -181,6 +208,10 @@ export async function waitForCompletion(
     if (lastStreamEmitAt > 0 && now - lastStreamEmitAt < 80) return;
 
     const preview = sanitizeLiveStreamPreview(rawCandidate);
+    if (preview.length > 0 && preview.length < 320 && GEMINI_TRANSIENT_ERROR_RE.test(preview)) {
+      // v3.7.0: Never leak transient Gemini error banners into VS Code live chat preview
+      return;
+    }
     const thoughtText = (netThinkingText || extractDomThinkingText()).slice(0, 1200);
     const effectiveThinkingChars = Math.max(thinkingChars, thoughtText.length);
     if (effectiveThinkingChars > 0 && thinkingStartedAt === 0) {
@@ -236,10 +267,14 @@ export async function waitForCompletion(
       }, timeoutMs);
     };
 
+    const isSameAsIgnored = (txt: string): boolean =>
+      opts.ignoreText !== undefined &&
+      txt.replace(/\s+/g, " ").trim() === opts.ignoreText.replace(/\s+/g, " ").trim();
+
     const tryResolveFromNetTap = (isFinal: boolean): boolean => {
       const trimmed = netText.trim();
       if (!trimmed) return false;
-      if (opts.ignoreText !== undefined && trimmed === opts.ignoreText.trim()) return false;
+      if (isSameAsIgnored(trimmed)) return false;
 
       // 1. Zero-render instant strict match (resolves in 0ms without waiting for DOM layout!)
       const strict = parseWorkerResponse(trimmed, opts.jobId, opts.delimiterNonce, false);
@@ -284,7 +319,11 @@ export async function waitForCompletion(
           .replace(/<\/blindbox_out>[\s\S]*$/i, "")
           .replace(/<blindbox_summary\b[\s\S]*$/i, "")
           .trim();
-        if (rescued.length > 0 && !(rescued.length < 260 && GENERIC_REFUSAL_RE.test(rescued))) {
+        if (
+          rescued.length > 0 &&
+          !(rescued.length < 320 && GEMINI_TRANSIENT_ERROR_RE.test(rescued)) &&
+          !(rescued.length < 260 && GENERIC_REFUSAL_RE.test(rescued))
+        ) {
           finish({
             kind: "parsed",
             result: { kind: "success", artifact: rescued, summary: "" },
@@ -300,13 +339,15 @@ export async function waitForCompletion(
       if (typeof data.startedAt === "number" && data.startedAt < startedAt - 5_000) {
         return; // Ignore older turn's stream
       }
-      // v1.1.2: Ignore background Gemini `batchexecute` RPCs (sidebar/quota/telemetry) that carry
-      // 0 candidate text and 0 thinking chars — they must NEVER mark `hasEverStreamed` or `streamEndedAt`!
-      const isEmptyBatchRpc =
-        data.endpoint === "batchexecute" &&
+      // v1.1.2 / v3.6.5: Ignore background Gemini `batchexecute` AND empty `executeGraphqlStream`
+      // subscriptions that carry 0 candidate text, 0 thinking chars, and 0 payload bytes —
+      // they must NEVER mark `netActive` / `hasEverStreamed` or mask a dropped submit!
+      const isEmptyBackgroundRpc =
+        (data.endpoint === "batchexecute" || data.endpoint === "executeGraphqlStream") &&
         !(typeof data.text === "string" && data.text.length > 0) &&
-        !(typeof data.thinkingChars === "number" && data.thinkingChars > 0);
-      if (isEmptyBatchRpc) {
+        !(typeof data.thinkingChars === "number" && data.thinkingChars > 0) &&
+        !(typeof data.bytes === "number" && data.bytes > 0);
+      if (isEmptyBackgroundRpc) {
         return;
       }
       if (netReqId !== null && data.reqId !== netReqId && data.kind !== "start") {
@@ -333,6 +374,9 @@ export async function waitForCompletion(
       }
       if (typeof data.endpoint === "string" && data.endpoint.length > 0) {
         netEndpoint = data.endpoint;
+      }
+      if (Array.isArray(data.conversationCtx) && typeof data.conversationCtx[0] === "string" && data.conversationCtx[0].length > 3) {
+        netCid = data.conversationCtx[0];
       }
       if (typeof data.text === "string" && data.text.length > 0) {
         if (data.text !== netText) {
@@ -484,7 +528,7 @@ export async function waitForCompletion(
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText(opts.delimiterNonce);
           const isOldTurn = opts.ignoreText !== undefined && streamingText === opts.ignoreText;
-          if (!isOldTurn && streamingText !== lastObservedText) {
+          if (!isOldTurn && !isUiStatusChromeText(streamingText) && streamingText !== lastObservedText) {
             lastObservedText = streamingText;
             lastMutationAt = now;
             lastTextChangeAt = now;
@@ -550,14 +594,147 @@ export async function waitForCompletion(
             }
           }
         }
-        // Thinking-Aware Anti-Hang guard:
-        // - If respLen === 0 (e.g. 4 Neon High server-side thinking with collapsed thoughts drawer),
-        //   allow 120s even with 0 DOM mutations, or up to 240s while DOM mutations are actively streaming!
-        // - If respLen > 0 and frozen for 90s, try relaxed parse or rescue before raising DOM_ERROR.
+        // v3.6.4 False-Streaming Stall Guard (ONLY when NO genuine Stop button is active!):
+        // CRITICAL: On Gemini 4 Neon High/Cao, server-side thinking legitimately takes 45-120s before first output
+        // and NetTap may show net=idle on newer streams while the real Stop button ("Ngừng tạo câu trả lời" / "Stop")
+        // is visibly active! NEVER kill a genuinely thinking model at 35s — only fast-fail false-positive streaming!
+        const hasGenuineStopButton = (() => {
+          try {
+            const doc = adapter.getResponseContainer()?.ownerDocument;
+            if (!doc) return false;
+            const stopEls = doc.querySelectorAll<HTMLElement>(
+              'button.stop, button[aria-label*="Stop" i], button[aria-label*="Ngừng" i], button[aria-label*="Dừng" i], [role="button"][aria-label*="Stop" i], [role="button"][aria-label*="Ngừng" i], [role="button"][aria-label*="Dừng" i], mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"]'
+            );
+            for (const el of Array.from(stopEls)) {
+              if (el.closest("header, nav, aside, mat-sidenav, bard-sidenav")) continue;
+              return true;
+            }
+          } catch {
+            // ignore DOM check errors
+          }
+          const diagLower = (opts.getDiag?.() ?? "").toLowerCase();
+          return /\b(stop|ngừng|dừng)\b/i.test(diagLower);
+        })();
+
+        if (
+          opts.netTap !== undefined &&
+          !hasGenuineStopButton &&
+          !netActive &&
+          !netDone &&
+          netBytes === 0 &&
+          netThinkingChars === 0 &&
+          lastObservedText.length === 0
+        ) {
+          if (now - startedAt >= 15_000 && !retriedUnsent && opts.onRetryUnsent) {
+            retriedUnsent = true;
+            try {
+              opts.onRetryUnsent();
+            } catch {
+              // ignore
+            }
+          }
+          if (now - startedAt >= 35_000 && now - lastAnyDomMutationAt >= 20_000) {
+            finish({
+              kind: "alert",
+              alert: {
+                reason: "DOM_ERROR",
+                detail: `False-streaming stall (stream=true, no stop btn, net=idle, respLen=0 after ${Math.round((now - startedAt) / 1000)}s); ${opts.getDiag?.() ?? ""}`,
+              },
+            });
+            return;
+          }
+        }
+        // Thinking-Aware Anti-Hang guard (v3.7.5):
+        // - When genuine Stop button is visibly active (Neon High heavy thinking on multi-file builds),
+        //   periodically nudge hidden DOM render & emit live elapsed thinking pulses so job_timeout_sec stays fresh.
+        // - Also performs a strictly read-only 0-quota GET `/app/<cid>` SSR rescue check (resolved from URL,
+        //   NetTap conversationCtx, or top sidebar link) without ever clicking Stop / interrupting the live stream!
+        // - Allow up to 420s quiet / 600s total while Stop button is active; 150s quiet / 300s total otherwise.
+        const zeroQuietLimitMs = hasGenuineStopButton ? 420_000 : 150_000;
+        const zeroTotalLimitMs = hasGenuineStopButton ? 600_000 : 300_000;
+        if (hasGenuineStopButton && lastObservedText.length === 0) {
+          if (now - lastRenderNudgeAt >= 3_000) {
+            lastRenderNudgeAt = now;
+            nudgeHiddenTabRender();
+          }
+          const elapsedThinkingMs = now - startedAt;
+          const quietThinkingMs = now - lastAnyDomMutationAt;
+          const curHref = targetWin?.location?.href || "";
+          if (
+            !cidFetchRescueAttempted &&
+            curHref.includes("gemini.google.com") &&
+            quietThinkingMs >= 120_000 &&
+            elapsedThinkingMs >= 150_000 &&
+            typeof targetWin?.fetch === "function"
+          ) {
+            const topSideHref = findTopGeminiSidebarHref();
+            const resolvedConvUrl = (() => {
+              if (/\/app\/[a-zA-Z0-9_-]{6,}/.test(curHref)) return curHref;
+              if (topSideHref) {
+                return topSideHref.startsWith("http")
+                  ? topSideHref
+                  : `https://gemini.google.com${topSideHref.startsWith("/") ? "" : "/"}${topSideHref}`;
+              }
+              if (netCid) {
+                const slug = netCid.replace(/^c_/, "");
+                if (slug.length >= 6) return `https://gemini.google.com/app/${encodeURIComponent(slug)}`;
+              }
+              return "";
+            })();
+            if (resolvedConvUrl) {
+              cidFetchRescueAttempted = true;
+              void targetWin
+                .fetch(resolvedConvUrl, { method: "GET", credentials: "include" })
+                .then((r) => (r.ok ? r.text() : ""))
+                .then((html) => {
+                  if (settled || !html || html.length < 400) return;
+                  const norm = html
+                    .replace(/\\u003c/gi, "<")
+                    .replace(/\\u003e/gi, ">")
+                    .replace(/\\u0026/gi, "&")
+                    .replace(/\\"/g, '"')
+                    .replace(/\\n/g, "\n");
+                  const idx = norm.lastIndexOf(opts.delimiterNonce);
+                  if (idx === -1) return;
+                  const snippet = norm.slice(Math.max(0, idx - 2500), Math.min(norm.length, idx + 150_000));
+                  const strictRec = parseWorkerResponse(snippet, opts.jobId, opts.delimiterNonce, false);
+                  const parsedRec =
+                    strictRec.kind !== "incomplete"
+                      ? strictRec
+                      : parseWorkerResponse(snippet, opts.jobId, opts.delimiterNonce, true);
+                  if (parsedRec.kind !== "incomplete") {
+                    finish({ kind: "parsed", result: parsedRec });
+                  }
+                })
+                .catch(() => {});
+            }
+          }
+          if (
+            now - lastThinkingPulseAt >= 10_000 &&
+            typeof chrome !== "undefined" &&
+            chrome.runtime?.sendMessage
+          ) {
+            lastThinkingPulseAt = now;
+            const elapsedSec = Math.max(1, Math.round((now - startedAt) / 1000));
+            try {
+              void chrome.runtime.sendMessage({
+                type: "STREAM_PROGRESS",
+                job_id: opts.jobId,
+                text_preview: "",
+                thinking_chars: netThinkingChars,
+                total_chars: 0,
+                thinking_sec: elapsedSec,
+                status_label: `Thinking… (${elapsedSec}s)`,
+              });
+            } catch {
+              // ignore runtime errors
+            }
+          }
+        }
         const zeroRespFrozen =
           lastObservedText.length === 0 &&
-          ((now - lastAnyDomMutationAt >= 120_000 && now - startedAt >= 120_000) ||
-            now - startedAt >= 240_000);
+          ((now - lastAnyDomMutationAt >= zeroQuietLimitMs && now - startedAt >= zeroQuietLimitMs) ||
+            now - startedAt >= zeroTotalLimitMs);
         const nonEmptyFrozen = lastObservedText.length > 0 && now - lastMutationAt >= 90_000;
         if (zeroRespFrozen || nonEmptyFrozen) {
           const relaxedDone = parseWorkerResponse(
@@ -590,8 +767,8 @@ export async function waitForCompletion(
         nudgeHiddenTabRender();
         const endText = adapter.getLatestResponseText(opts.delimiterNonce);
         if (opts.ignoreText === undefined || endText !== opts.ignoreText) {
-          // Monotonic watermark: never regress non-empty text back to "" when virtualizer swaps nodes!
-          if (endText.trim().length > 0 && endText !== lastObservedText) {
+          // Monotonic watermark: never regress non-empty text back to "" or a UI status chip ("Hoàn thành")!
+          if (endText.trim().length > 0 && !isUiStatusChromeText(endText) && endText !== lastObservedText) {
             lastObservedText = endText;
             lastMutationAt = now;
             resetInactivityTimeout();
@@ -630,7 +807,7 @@ export async function waitForCompletion(
       ) {
         const noNewOutputYet =
           lastObservedText.trim().length === 0 ||
-          (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText);
+          isSameAsIgnored(lastObservedText);
         if (noNewOutputYet) {
           const inpNow = adapter.getInputElement();
           const curInLen = inpNow
@@ -667,7 +844,7 @@ export async function waitForCompletion(
         dirty = false;
         lastExtractAt = now;
         const currentText = adapter.getLatestResponseText(opts.delimiterNonce);
-        if (opts.ignoreText !== undefined && currentText === opts.ignoreText) {
+        if (isSameAsIgnored(currentText)) {
           if (!wasStreaming && now - startedAt >= 90_000) {
             finish({
               kind: "alert",
@@ -679,8 +856,8 @@ export async function waitForCompletion(
           }
           return;
         }
-        // Monotonic watermark: accept non-empty updates; never erase captured text with a transient ""!
-        if (currentText.trim().length > 0 && currentText !== lastObservedText) {
+        // Monotonic watermark: accept non-empty non-status updates; never erase captured text with "" or "Hoàn thành"!
+        if (currentText.trim().length > 0 && !isUiStatusChromeText(currentText) && currentText !== lastObservedText) {
           lastObservedText = currentText;
           lastMutationAt = now;
           resetInactivityTimeout();
@@ -688,7 +865,7 @@ export async function waitForCompletion(
         }
       }
 
-      if (opts.ignoreText !== undefined && lastObservedText === opts.ignoreText) {
+      if (isSameAsIgnored(lastObservedText)) {
         if (!wasStreaming && now - startedAt >= 90_000) {
           finish({
             kind: "alert",
@@ -736,11 +913,15 @@ export async function waitForCompletion(
         }
         // If nonce-scoped extraction missed a drifted-nonce / bare-<file_write> final turn after stream ended,
         // probe the latest turn unconditionally (strictly rejecting opts.ignoreText so old turns never shadow!)
-        if ((hasEverStreamed && streamEndedAt > 0 && now - streamEndedAt >= 2000) || quietElapsed >= 3000) {
+        if (
+          (hasEverStreamed && streamEndedAt > 0 && now - streamEndedAt >= 2000) ||
+          (netDone && quietElapsed >= 1500) ||
+          (opts.ignoreText === undefined && !opts.netTap && quietElapsed >= 3000)
+        ) {
           const latestUnscoped = adapter.getLatestResponseText();
           if (
             latestUnscoped.trim().length > 0 &&
-            (opts.ignoreText === undefined || latestUnscoped !== opts.ignoreText)
+            !isSameAsIgnored(latestUnscoped)
           ) {
             const rescued = parseWorkerResponse(
               latestUnscoped,
@@ -798,7 +979,13 @@ export async function waitForCompletion(
         }
         const isGenericRefusal =
           plainCandidate.length < 260 && GENERIC_REFUSAL_RE.test(plainCandidate);
-        if (plainCandidate.length > 0 && !isOld && !hasPartialXml && !isGenericRefusal) {
+        if (
+          plainCandidate.length > 0 &&
+          !isUiStatusChromeText(plainCandidate) &&
+          !isOld &&
+          !hasPartialXml &&
+          !isGenericRefusal
+        ) {
           finish({
             kind: "parsed",
             result: {
@@ -836,6 +1023,18 @@ export async function waitForCompletion(
         const isOldUnscoped =
           opts.ignoreText !== undefined && latestUnscoped === opts.ignoreText.trim();
         if (latestUnscoped.length > 0 && !isOldUnscoped) {
+          const isTransient =
+            latestUnscoped.length < 320 && GEMINI_TRANSIENT_ERROR_RE.test(latestUnscoped);
+          if (isTransient) {
+            finish({
+              kind: "alert",
+              alert: {
+                reason: "DOM_ERROR",
+                detail: `Gemini returned transient server error (auto-retry): "${latestUnscoped.slice(0, 120)}"`,
+              },
+            });
+            return;
+          }
           const isRefusal =
             latestUnscoped.length < 260 && GENERIC_REFUSAL_RE.test(latestUnscoped);
           if (isRefusal) {
@@ -943,6 +1142,16 @@ export async function waitForCompletion(
     }
     resetInactivityTimeout();
 
-    evaluate();
+    // v3.7.7: Replay any NetTap event buffered during prompt submission (after `finish` is initialized)
+    // so `netActive`/`netEndpoint`/`netBytes` are never stuck on `net=idle`!
+    if (opts.netTap) {
+      const buffered = opts.netTap.getLatest();
+      if (buffered) {
+        handleNetTapEvent(buffered);
+      }
+    }
+    if (!settled) {
+      evaluate();
+    }
   });
 }

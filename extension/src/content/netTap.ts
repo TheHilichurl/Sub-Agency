@@ -305,6 +305,37 @@ export function feedWrbStreamChunk(state: WrbParseState, chunkText: string): boo
             state.framesParsed++;
             changed = true;
           }
+        } else if (obj.data && typeof obj.data === "object") {
+          // v3.6.5 Gemini 4 executeGraphqlStream JSON payload support
+          const gqlTexts: string[] = [];
+          const walkGql = (node: unknown, depth: number) => {
+            if (depth > 8 || !node) return;
+            if (Array.isArray(node)) {
+              for (const item of node) walkGql(item, depth + 1);
+              return;
+            }
+            if (typeof node === "object") {
+              const rec = node as Record<string, unknown>;
+              for (const key of ["text", "markdown", "responseText", "delta", "content"]) {
+                const v = rec[key];
+                if (typeof v === "string" && v.length > 0 && !v.startsWith("http")) {
+                  gqlTexts.push(v);
+                }
+              }
+              for (const v of Object.values(rec)) {
+                if (v && typeof v === "object") walkGql(v, depth + 1);
+              }
+            }
+          };
+          walkGql(obj.data, 0);
+          if (gqlTexts.length > 0) {
+            const longest = gqlTexts.reduce((a, b) => (b.length > a.length ? b : a), "");
+            if (longest.length > state.bestText.length) {
+              state.bestText = longest;
+              state.framesParsed++;
+              changed = true;
+            }
+          }
         }
       }
     } catch {
@@ -367,7 +398,7 @@ function shortEndpointTag(url: string): string {
   }
 }
 
-const NET_TAP_VERSION = "1.0.1";
+const NET_TAP_VERSION = "1.0.3";
 
 function installMainWorldNetTap(): void {
   const g = globalThis as unknown as Window & {
@@ -441,6 +472,7 @@ function installMainWorldNetTap(): void {
       } catch {
         // ignore header inspect errors
       }
+      const isGenEndpoint = /StreamGenerate|GenerateContent|executeGraphqlStream/i.test(url);
       post({
         __orbitNetTap: true,
         kind: "start",
@@ -451,7 +483,7 @@ function installMainWorldNetTap(): void {
         bytes: 0,
         endpoint,
         requestUrl: url.includes("StreamGenerate") ? url.split("?")[0] : undefined,
-        modelHeader,
+        modelHeader: isGenEndpoint ? modelHeader : undefined,
       });
 
       promise
@@ -473,6 +505,7 @@ function installMainWorldNetTap(): void {
                 thinkingChars: st.thinkingChars,
                 thinkingText: st.thinkingText.slice(0, 1200),
                 bytes: full.length,
+                conversationCtx: st.conversationCtx ?? undefined,
               });
               return;
             }
@@ -501,6 +534,7 @@ function installMainWorldNetTap(): void {
                     thinkingText: st.thinkingText.slice(0, 1200),
                     bytes: totalBytes,
                     endpoint,
+                    conversationCtx: st.conversationCtx ?? undefined,
                   });
                 }
               }
@@ -518,6 +552,7 @@ function installMainWorldNetTap(): void {
               thinkingText: st.thinkingText.slice(0, 1200),
               bytes: totalBytes,
               endpoint,
+              conversationCtx: st.conversationCtx ?? undefined,
             });
           } catch (err) {
             post({
@@ -583,6 +618,7 @@ function installMainWorldNetTap(): void {
         let consumed = 0;
         let lastEmitAt = 0;
 
+        const isXhrGenEndpoint = /StreamGenerate|GenerateContent|executeGraphqlStream/i.test(tracked);
         post({
           __orbitNetTap: true,
           kind: "start",
@@ -593,7 +629,7 @@ function installMainWorldNetTap(): void {
           bytes: 0,
           endpoint,
           requestUrl: tracked.includes("StreamGenerate") ? tracked.split("?")[0] : undefined,
-          modelHeader: self.__orbitModelHeader,
+          modelHeader: isXhrGenEndpoint ? self.__orbitModelHeader : undefined,
         });
 
         const ingest = (isFinal: boolean) => {
@@ -618,6 +654,7 @@ function installMainWorldNetTap(): void {
                   thinkingText: st.thinkingText.slice(0, 1200),
                   bytes: consumed,
                   endpoint,
+                  conversationCtx: st.conversationCtx ?? undefined,
                 });
               }
             } else {
@@ -634,6 +671,7 @@ function installMainWorldNetTap(): void {
                   thinkingText: st.thinkingText.slice(0, 1200),
                   bytes: consumed,
                   endpoint,
+                  conversationCtx: st.conversationCtx ?? undefined,
                 });
               }
             }

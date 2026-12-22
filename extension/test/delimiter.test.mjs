@@ -570,7 +570,7 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   const { readFileSync } = await import("node:fs");
   const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "3.4.1");
+  assert.equal(manifest.version, "3.7.7");
 
   const prompt = buildWorkerPrompt("job_v2", "bbx_v2", "Hãy chạy test cargo, đặt breakpoint debugpy và tìm hàm parse_ops đang mở trong editor", {
     isOrchestrator: true,
@@ -597,4 +597,121 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   assert.ok(ocrPrompt.includes("<read_screen"), "Expected <read_screen> tool when user asks to read screen");
   assert.ok(ocrPrompt.includes('mode="ocr|both|image"'), "Expected Hybrid mode attribute");
   assert.equal(sanitizeLiveStreamPreview('Đang đọc chữ <read_screen mode="ocr"'), "Đang đọc chữ");
+
+  // v3.6.0 PC/Process/Window/Skill/Conversation triggers & stream guard
+  const pcPrompt = buildWorkerPrompt("job_pc", "bbx_pc", "Tắt ứng dụng notepad và kiểm tra cổng port đang chạy", {
+    isOrchestrator: true,
+    writeFiles: ["*"],
+    availableSubWorkers: 2,
+  });
+  assert.ok(pcPrompt.includes("<process_kill"), "Expected <process_kill> on Vietnamese PC/process prompt");
+  assert.ok(pcPrompt.includes("<port_list"), "Expected <port_list> on port prompt");
+  assert.ok(pcPrompt.includes("<window_control"), "Expected <window_control> on PC prompt");
+  assert.ok(pcPrompt.includes("LEAD ORCHESTRATOR DELEGATION"), "Expected Orchestrator delegation rule");
+  assert.equal(sanitizeLiveStreamPreview('Đang đóng app <process_kill name="notepad"'), "Đang đóng app");
+  assert.equal(sanitizeLiveStreamPreview('Đang tạo skill <create_skill name="foo"'), "Đang tạo skill");
+});
+
+test("parseWorkerResponse relaxed mode rejects stale previous-turn real job_id/nonce and never rescues bare ops from it", () => {
+  const prevTurnBubble = `<blindbox_ops job_id="job_01MAB79SCYD7SBNBGM2SFD9ZW0" nonce="bbx_62abbf31">
+<file_write path="_e2e_tmp/calc_stats.js" op="create">
+module.exports = { mean: () => 0 };
+</file_write>
+</blindbox_ops>
+<blindbox_summary nonce="bbx_62abbf31">
+- Created _e2e_tmp/calc_stats.js
+</blindbox_summary>`;
+  const res = parseWorkerResponse(
+    prevTurnBubble,
+    "job_01MAB7A97ANB6VYV85TRGYJ53V",
+    "bbx_eb322132",
+    true
+  );
+  assert.equal(res.kind, "incomplete");
+});
+
+test("v3.6.3 hasBinaryMediaPayloads ignores stray .bin snapshots so Zero-DOM stays enabled", async () => {
+  const { hasBinaryMediaPayloads } = await import("../dist/lib/contentPipeline.mjs");
+  const rawBinB64 = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x76, 0x38]).toString("base64");
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]).toString("base64");
+  assert.equal(
+    hasBinaryMediaPayloads([
+      { path: "5333c1dd67/v8_context_snapshot.bin", content_base64: rawBinB64 },
+      { path: "5333c1dd67/snapshot_blob.bin", content_base64: rawBinB64 },
+    ]),
+    false
+  );
+  assert.equal(
+    hasBinaryMediaPayloads([{ path: "screenshots/ui.png", content_base64: pngB64 }]),
+    true
+  );
+});
+
+test("v3.6.4 getSubmitButton ignores Vietnamese sidebar 'Lựa chọn khác' button", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter } = await import("../dist/lib/domAdapter.mjs");
+  const dom = new JSDOM(`<!DOCTYPE html><html><body>
+    <aside class="conversations-container">
+      <button aria-label="Lựa chọn khác cho You are OrbitAgents" class="mdc-icon-button">...</button>
+    </aside>
+    <div class="input-area-container">
+      <div class="ql-editor" contenteditable="true"></div>
+      <button aria-label="Gửi tin nhắn" class="send-button">Send</button>
+    </div>
+  </body></html>`);
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const btn = adapter.getSubmitButton();
+  assert.ok(btn, "Expected composer Send button");
+  assert.equal(btn.getAttribute("aria-label"), "Gửi tin nhắn");
+});
+
+test("v3.7.0 sanitizeGeminiModelHeader strips leaked cid, generates fresh UUID per call, and syncs live bl", async () => {
+  const { sanitizeGeminiModelHeader } = await import("../dist/lib/zeroDomClient.mjs");
+  const dirty = JSON.stringify([
+    1, null, null, null, "56fdd199312815e2", null, "vi", null, [4, 33],
+    null, null, null, null, null, 3, 1, "A5DC02E8-75ED-4DB9-97E2-D2C974CF8C52",
+    ["boq_gemini-web-uiserver_20261218.13_p0"]
+  ]);
+  const r1 = JSON.parse(sanitizeGeminiModelHeader(dirty, "boq_gemini-web-uiserver_20261221.05_p0", false));
+  const r2 = JSON.parse(sanitizeGeminiModelHeader(dirty, "boq_gemini-web-uiserver_20261221.05_p0", false));
+  assert.equal(r1[4], null, "Leaked conversationId at index 4 must be nulled");
+  assert.equal(r1[14], 3, "Model ID at index 14 preserved");
+  assert.equal(r1[15], 1, "Effort ID at index 15 preserved");
+  assert.notEqual(r1[16], "A5DC02E8-75ED-4DB9-97E2-D2C974CF8C52", "Stale frozen UUID must be replaced");
+  assert.notEqual(r1[16], r2[16], "Each request must receive a fresh unique UUID");
+  assert.deepEqual(r1[17], ["boq_gemini-web-uiserver_20261221.05_p0"], "Same-service boq bl synced");
+
+  // Different boq service must NOT overwrite boq_gemini-web-uiserver_
+  const rDiff = JSON.parse(sanitizeGeminiModelHeader(dirty, "boq_assistant-bard-web-server_20261221.05_p0", false));
+  assert.deepEqual(rDiff[17], ["boq_gemini-web-uiserver_20261218.13_p0"], "Cross-service bl must not overwrite");
+
+  // Storage mode replaces UUID with neutral placeholder
+  const rStore = JSON.parse(sanitizeGeminiModelHeader(dirty, null, true));
+  assert.equal(rStore[4], null);
+  assert.equal(rStore[16], "00000000-0000-4000-8000-000000000000");
+
+  // Model-family integrity guard prevents Helium [1,1] poisoning 4_neon_high and vice versa
+  const { isHeaderCompatibleWithModelKey } = await import("../dist/lib/zeroDomClient.mjs");
+  const heliumHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,1,1,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
+  const neonHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,3,2,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
+  assert.equal(isHeaderCompatibleWithModelKey("4_neon_high", heliumHdr), false);
+  assert.equal(isHeaderCompatibleWithModelKey("4_neon_high", neonHdr), true);
+  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", neonHdr), false);
+  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", heliumHdr), true);
+});
+
+test("v3.7.3 extractResponsePreservingCode preserves Python dunders & indented methods inside unfenced <file_write>", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { extractResponsePreservingCode } = await import("../dist/lib/domAdapter.mjs");
+  const dom = new JSDOM(`<!DOCTYPE html><html><body><div id="root">
+    <p>&lt;blindbox_ops job_id="job_py" nonce="bbx_py"&gt;<br>&lt;file_write path="app.py" op="create"&gt;<br>ROOT = Path(<strong>file</strong>).resolve().parent<br>class T:</p>
+    <pre><code>def test_pe(self):
+    return True</code></pre>
+    <p>if <strong>name</strong> == "<strong>main</strong>":<br>    pass<br>&lt;/file_write&gt;&lt;/blindbox_ops&gt;</p>
+  </div></body></html>`);
+  const out = extractResponsePreservingCode(dom.window.document.getElementById("root"));
+  assert.ok(out.includes("Path(__file__)"), `Expected __file__ restored: ${out}`);
+  assert.ok(out.includes('if __name__ == "__main__":'), `Expected __name__/__main__ restored: ${out}`);
+  assert.ok(!out.includes("```"), `Must NOT inject stray code fences inside <file_write>: ${out}`);
+  assert.ok(out.includes("    def test_pe(self):"), `Expected 4-space indentation restored: ${out}`);
 });

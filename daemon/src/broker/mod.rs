@@ -283,6 +283,8 @@ struct QueuedJobMeta {
     sub_applied_files: Vec<String>,
     sub_backup_ids: Vec<String>,
     recent_tool_sigs: Vec<String>,
+    no_progress_streak: u8,
+    last_turn_fingerprint: String,
     last_thought_sec: u32,
     last_thought_text: String,
     original_request_short: String,
@@ -293,6 +295,11 @@ struct QueuedJobMeta {
     queried_paths: HashSet<String>,
     large_data_files: Vec<String>,
     completion_audit_nudged: bool,
+    premature_stop_nudges: u8,
+    refusal_nudges: u8,
+    clean_user_prompt_len: usize,
+    consecutive_syntax_errors: u32,
+    handoff_nudged: bool,
     dispatched_provider: Option<String>,
     dispatched_model: Option<String>,
     dispatched_slot_label: Option<String>,
@@ -319,15 +326,18 @@ struct SessionContextState {
     last_provider: Option<String>,
     #[serde(default)]
     last_model: Option<String>,
-    /// v3.1.0 Durable rolling turn ring (up to 36 `(role, clipped_text)` turns) so every turn behaves
+    /// v3.1.0 Durable rolling turn ring (up to 60 `(role, clipped_text)` turns) so every turn behaves
     /// like a stateless API call across profile rotations, provider switches, and app restarts!
     #[serde(default)]
     rolling_history: Vec<(String, String)>,
+    /// v3.6.0 Structured per-turn action & file provenance ledger (edited files, verify results, key outcomes)
+    #[serde(default)]
+    action_ledger: Vec<String>,
     #[serde(skip)]
     seen_tool_reads: HashMap<String, (u32, String)>,
 }
 
-const MAX_ROLLING_HISTORY_TURNS: usize = 36;
+const MAX_ROLLING_HISTORY_TURNS: usize = 60;
 
 impl SessionContextState {
     fn push_turn(&mut self, role: &str, text: &str, max_chars_per_turn: usize) {
@@ -359,19 +369,41 @@ impl SessionContextState {
         if let Some(summary) = self.pending_handoff.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             sections.push(format!("[COMPACTED SESSION CONTEXT]\n{summary}"));
         }
+        if !self.action_ledger.is_empty() {
+            let start = self.action_ledger.len().saturating_sub(18);
+            let clean_ledger: Vec<String> = self.action_ledger[start..]
+                .iter()
+                .map(|line| {
+                    if looks_like_premature_turn_limit_stop(line) {
+                        "[prior erroneous tool-budget claim omitted — local tool budget IS active]".to_string()
+                    } else {
+                        line.clone()
+                    }
+                })
+                .collect();
+            sections.push(format!(
+                "[SESSION ACTION LEDGER — FILES & VERIFIED ACTIONS]\n{}",
+                clean_ledger.join("\n")
+            ));
+        }
         if include_history && !self.rolling_history.is_empty() {
-            // Scale char budget safely to the target provider's compaction threshold
-            // (Gemini 512k -> 96k chars, DeepSeek 256k -> 48k chars, Claude 128k -> 24k chars).
-            let max_history_chars = (budget_tokens / 5).clamp(16_000, 96_000);
+            // Scale char budget realistically (~45% of token budget in chars):
+            // Gemini 512k -> 230k chars, DeepSeek 256k -> 115k chars, Claude 128k -> 57k chars.
+            let max_history_chars = ((budget_tokens as f64) * 0.45) as usize;
+            let max_history_chars = max_history_chars.clamp(48_000, 240_000);
             let mut picked: Vec<String> = Vec::new();
             let mut used = 0usize;
             for (role, text) in self.rolling_history.iter().rev() {
-                let tag = if role.eq_ignore_ascii_case("user") {
-                    "User"
+                let is_user = role.eq_ignore_ascii_case("user");
+                let tag = if is_user { "User" } else { "Assistant" };
+                let clean_body = if !is_user && looks_like_local_file_access_refusal(text) {
+                    "[prior erroneous capability refusal omitted — OrbitAgents Local Tool Bridge IS active]"
+                } else if !is_user && looks_like_premature_turn_limit_stop(text) {
+                    "[prior erroneous tool-budget claim omitted — OrbitAgents local tool budget IS active with full turns]"
                 } else {
-                    "Assistant"
+                    text.as_str()
                 };
-                let entry = format!("{tag}: {text}");
+                let entry = format!("{tag}: {clean_body}");
                 if used + entry.len() > max_history_chars && !picked.is_empty() {
                     break;
                 }
@@ -401,8 +433,7 @@ impl SessionContextState {
         let budget = budget_tokens.max(16_000);
         let est_tokens = self.est_chars / 4;
         let char_pct = (est_tokens as f32 / budget as f32) * 100.0;
-        let turn_pct = (self.turns as f32 / AUTO_COMPACT_MAX_TURNS as f32) * 100.0;
-        let context_percent = char_pct.max(turn_pct).clamp(0.0, 100.0);
+        let context_percent = char_pct.clamp(0.0, 100.0);
         SessionContextStats {
             session_key: session_key.to_string(),
             turns: self.turns,
@@ -419,17 +450,24 @@ impl SessionContextState {
         if let Some(prev) = self.pending_handoff.as_deref() {
             let trimmed = prev.trim();
             if !trimmed.is_empty() {
-                parts.push(trimmed.chars().take(900).collect());
+                parts.push(trimmed.chars().take(2400).collect());
             }
         }
         if let Some(custom) = extra_summary.map(str::trim).filter(|s| !s.is_empty()) {
-            parts.push(custom.chars().take(1200).collect());
+            parts.push(custom.chars().take(2000).collect());
+        }
+        if !self.recent_files.is_empty() {
+            parts.push(format!("Active files: {}", self.recent_files.join(", ")));
+        }
+        if !self.action_ledger.is_empty() {
+            let start = self.action_ledger.len().saturating_sub(15);
+            parts.push(format!("Recent actions:\n{}", self.action_ledger[start..].join("\n")));
         }
         if !self.recent_notes.is_empty() {
             parts.push(self.recent_notes.join("\n"));
         }
         let joined = parts.join("\n");
-        joined.chars().take(2400).collect()
+        joined.chars().take(8000).collect()
     }
 }
 
@@ -534,11 +572,26 @@ impl Broker {
         if let Some(parent) = path.parent() {
             let hdr_path = parent.join("learned_model_headers.json");
             if let Ok(raw_h) = std::fs::read_to_string(&hdr_path) {
+                let raw_h = raw_h.trim_start_matches('\u{feff}');
                 if let Ok(map) =
-                    serde_json::from_str::<HashMap<String, (String, Option<String>)>>(&raw_h)
+                    serde_json::from_str::<HashMap<String, (String, Option<String>)>>(raw_h)
                 {
+                    let mut cleaned = HashMap::with_capacity(map.len());
+                    let mut changed = false;
+                    for (k, (hdr, ep)) in map {
+                        let san = sanitize_gemini_model_header_for_storage(&hdr);
+                        if san != hdr {
+                            changed = true;
+                        }
+                        cleaned.insert(k, (san, ep));
+                    }
+                    if changed {
+                        if let Ok(json) = serde_json::to_string_pretty(&cleaned) {
+                            let _ = std::fs::write(&hdr_path, json);
+                        }
+                    }
                     let mut guard = self.state.lock().await;
-                    guard.learned_model_headers.extend(map);
+                    guard.learned_model_headers.extend(cleaned);
                 }
             }
             let ledger_path = parent.join("usage_ledger.json");
@@ -1186,6 +1239,7 @@ impl Broker {
             smart_quota_routing: sys.smart_quota_routing,
             smart_effort_routing: sys.smart_effort_routing,
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
+            max_worker_tool_turns: sys.max_worker_tool_turns,
             auto_verify_edits: sys.auto_verify_edits,
             safe_cmd_gate: sys.safe_cmd_gate,
             zero_dom_mode: sys.zero_dom_mode,
@@ -1506,12 +1560,14 @@ impl Broker {
                 };
                 if !effective_read_files.is_empty() {
                     for rf in &effective_read_files {
-                        if !rf.is_empty() && !ctx.recent_files.contains(rf) {
+                        if !rf.is_empty() && !is_sticky_context_binary(rf) && !ctx.recent_files.contains(rf) {
                             ctx.recent_files.insert(0, rf.clone());
                         }
                     }
+                    ctx.recent_files.retain(|rf| !is_sticky_context_binary(rf));
                     ctx.recent_files.truncate(2);
                 } else if !ctx.recent_files.is_empty() {
+                    ctx.recent_files.retain(|rf| !is_sticky_context_binary(rf));
                     for rf in &ctx.recent_files {
                         if canon_ws.join(rf).is_file() && !effective_read_files.contains(rf) {
                             effective_read_files.push(rf.clone());
@@ -1540,17 +1596,20 @@ impl Broker {
                     .as_deref()
                     .unwrap_or(cfg.system.selected_model.as_str());
                 let budget_tokens = cfg.system.compact_threshold_for_model(target_model_hint);
-                let include_history = cfg.system.stateless_turn_mode || !has_started;
+                let include_history =
+                    (cfg.system.stateless_turn_mode || !has_started) && !caller_has_stateless_history;
                 let block = if let Some(ctx) = guard.session_contexts.get_mut(skey) {
                     ctx.auto_compacted = false;
-                    // Build context BEFORE recording this new user turn so current message isn't duplicated
+                    // Build context BEFORE recording this new user turn so current message isn't duplicated.
+                    // Always includes [COMPACTED SESSION CONTEXT] + [SESSION ACTION LEDGER] even when
+                    // VS Code already attached [STATELESS CONVERSATION HISTORY]!
                     let ctx_block = ctx.build_stateless_context_block(budget_tokens, include_history);
                     let turn_record = if clean_user_prompt.is_empty() {
                         task.instruction.as_str()
                     } else {
                         clean_user_prompt.as_str()
                     };
-                    ctx.push_turn("user", turn_record, 2400);
+                    ctx.push_turn("user", turn_record, 5000);
                     self.persist_session_context_to_disk(skey, ctx, Some(&canon_ws));
                     ctx_block
                 } else {
@@ -1562,7 +1621,7 @@ impl Broker {
             };
 
             let mut prefix_blocks = String::new();
-            if !stateless_context_block.is_empty() && !caller_has_stateless_history {
+            if !stateless_context_block.is_empty() {
                 prefix_blocks.push_str(&stateless_context_block);
             }
             let prune_repo_ctx = crud::should_prune_repo_map_for_targets(&raw_target_files.read_only)
@@ -1572,7 +1631,9 @@ impl Broker {
                     && looks_like_casual_chitchat(clean_user_prompt.as_str()));
             if is_fresh_session_turn && (spec.is_orchestrator || session_key_clean.is_some()) {
                 if !prune_repo_ctx {
-                    let mem = crud::load_project_memory_context(&canon_ws);
+                    let mut active_rule_targets = raw_target_files.read_only.clone();
+                    active_rule_targets.extend(raw_target_files.write_intent.iter().cloned());
+                    let mem = crud::load_project_memory_context_for_targets(&canon_ws, &active_rule_targets);
                     if !mem.is_empty() {
                         prefix_blocks.push_str(&mem);
                     }
@@ -1730,6 +1791,8 @@ impl Broker {
                         sub_applied_files: Vec::new(),
                         sub_backup_ids: Vec::new(),
                         recent_tool_sigs: Vec::new(),
+                        no_progress_streak: 0,
+                        last_turn_fingerprint: String::new(),
                         last_thought_sec: 0,
                         last_thought_text: String::new(),
                         original_request_short: orig_goal,
@@ -1740,6 +1803,11 @@ impl Broker {
                         queried_paths: HashSet::new(),
                         large_data_files,
                         completion_audit_nudged: false,
+                        premature_stop_nudges: 0,
+                        refusal_nudges: 0,
+                        clean_user_prompt_len: clean_user_prompt.len().min(12_000),
+                        consecutive_syntax_errors: 0,
+                        handoff_nudged: false,
                         dispatched_provider: None,
                         dispatched_model: None,
                         dispatched_slot_label: None,
@@ -1796,10 +1864,19 @@ impl Broker {
             }
         }
 
-        // Subscribe BEFORE checking current snapshot to prevent missed-wakeup race
+        // Subscribe BEFORE checking current snapshot to prevent missed-wakeup race.
+        // v3.7.4 Unlimited Wall-Clock Wait: `timeout_sec == 0` disables hard wall-clock
+        // cancellation so long multi-turn deep-thinking tasks (e.g. Neon High) run cleanly
+        // until completion, terminal failure, or explicit user Stop / cancel_job.
         let mut rx = self.events_tx.subscribe();
-        let deadline = tokio::time::Instant::now()
-            + tokio::time::Duration::from_secs(timeout_sec.max(1));
+        let deadline = if timeout_sec == 0 {
+            None
+        } else {
+            Some(
+                tokio::time::Instant::now()
+                    + tokio::time::Duration::from_secs(timeout_sec),
+            )
+        };
 
         loop {
             let snapshot = self.collect_await_snapshot(&job_ids).await;
@@ -1814,19 +1891,28 @@ impl Broker {
                 return Ok(snapshot);
             }
 
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(snapshot);
-            }
-
-            let remaining = deadline - now;
-            match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Ok(_event)) => continue,
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Ok(self.collect_await_snapshot(&job_ids).await);
+            if let Some(dl) = deadline {
+                let now = tokio::time::Instant::now();
+                if now >= dl {
+                    return Ok(snapshot);
                 }
-                Err(_) => return Ok(self.collect_await_snapshot(&job_ids).await),
+                let remaining = dl - now;
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Ok(_event)) => continue,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        return Ok(self.collect_await_snapshot(&job_ids).await);
+                    }
+                    Err(_) => return Ok(self.collect_await_snapshot(&job_ids).await),
+                }
+            } else {
+                match rx.recv().await {
+                    Ok(_event) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Ok(self.collect_await_snapshot(&job_ids).await);
+                    }
+                }
             }
         }
     }
@@ -2356,6 +2442,7 @@ impl Broker {
         context_compact_gemini_tokens: Option<usize>,
         context_compact_deepseek_tokens: Option<usize>,
         context_compact_claude_tokens: Option<usize>,
+        max_worker_tool_turns: Option<u32>,
     ) -> Result<serde_json::Value, String> {
         let mut updated_model = false;
         let mut updated_hide: Option<(bool, i32, i32)> = None;
@@ -2526,6 +2613,9 @@ impl Broker {
         if let Some(c_tok) = context_compact_claude_tokens {
             sys.context_compact_claude_tokens = c_tok.clamp(16_000, 1_000_000);
         }
+        if let Some(turns) = max_worker_tool_turns {
+            sys.max_worker_tool_turns = if turns == 0 { 0 } else { turns.clamp(1, 64) };
+        }
         if let Some(bg_id) = stop_bg_process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = crate::crud::stop_bg_process_by_id(bg_id);
         }
@@ -2555,6 +2645,7 @@ impl Broker {
             "smart_quota_routing": snapshot.system.smart_quota_routing,
             "smart_effort_routing": snapshot.system.smart_effort_routing,
             "quota_auto_reset_tracker": snapshot.system.quota_auto_reset_tracker,
+            "max_worker_tool_turns": snapshot.system.max_worker_tool_turns,
             "auto_verify_edits": snapshot.system.auto_verify_edits,
             "safe_cmd_gate": snapshot.system.safe_cmd_gate,
             "zero_dom_mode": snapshot.system.zero_dom_mode,
@@ -2676,6 +2767,97 @@ impl Broker {
         self.reset_session_keep_handoff(session_key).await
     }
 
+    async fn try_send_tool_limit_handoff(
+        self: &Arc<Self>,
+        slot_id: &str,
+        job_id: &str,
+        job_dir: &std::path::Path,
+        meta: &QueuedJobMeta,
+        routed_url: Option<&str>,
+        routed_prov: Option<&str>,
+        routed_model: Option<&str>,
+        reason_hint: Option<&str>,
+    ) -> bool {
+        let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
+        let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
+        let next_turn = meta.tool_turns.saturating_add(1);
+        let lang_lock = if meta.reply_language.is_empty() {
+            "the exact language of [USER GOAL]"
+        } else {
+            meta.reply_language.as_str()
+        };
+        let applied_note = if meta.sub_applied_files.is_empty() {
+            "none yet".to_string()
+        } else {
+            meta.sub_applied_files.join(", ")
+        };
+        let ckpt_excerpt: String = if let Some(last) = meta.tool_checkpoints.last() {
+            last.chars().take(6000).collect()
+        } else {
+            String::new()
+        };
+        let reason_line = reason_hint
+            .map(|r| format!("\nReason: {r}"))
+            .unwrap_or_default();
+        let goal_line = if meta.original_request_short.is_empty() {
+            String::new()
+        } else {
+            format!("\n[USER GOAL]: {}", meta.original_request_short)
+        };
+        let handoff_prompt = format!(
+            "[TOOL TURN BUDGET EXHAUSTED — FINAL SYNTHESIS/HANDOFF TURN ONLY]{reason_line}{goal_line}\n\
+             Applied files so far: {applied_note}\n\
+             Latest gathered tool output:\n{ckpt_excerpt}\n\n\
+             MANDATORY INSTRUCTIONS ({lang_lock}):\n\
+             - Tool-call budget for `<blindbox_request>` is NOW FINISHED. Do NOT emit `<blindbox_request>`.\n\
+             - If you already have enough context to write/patch the deliverable, emit `<blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_ops><blindbox_summary nonce=\"{next_nonce}\">...</blindbox_summary>` right now.\n\
+             - Otherwise, emit `<blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out><blindbox_summary nonce=\"{next_nonce}\">...</blindbox_summary>` with your clear synthesis of all findings so far and concrete remaining next steps in {lang_lock}."
+        );
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(m) = guard.job_meta.get_mut(job_id) {
+                if m.handoff_nudged {
+                    return false;
+                }
+                m.handoff_nudged = true;
+            }
+            if let Some(j) = guard.jobs.get_mut(job_id) {
+                j.delimiter_nonce = next_nonce.clone();
+                j.updated_at = Utc::now();
+                let _ = self.packager.update_manifest_in_dir(job_dir, j);
+            }
+        }
+        match self
+            .transport
+            .send_followup_prompt_with_route(
+                slot_id,
+                job_id,
+                &handoff_prompt,
+                &next_nonce,
+                next_turn,
+                &[],
+                false,
+                routed_url,
+                routed_prov,
+                routed_model,
+            )
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    job_id = %job_id,
+                    turn_index = next_turn,
+                    "sent graceful final synthesis handoff turn before TOOL_TURN_LIMIT_EXCEEDED"
+                );
+                true
+            }
+            Err(err) => {
+                tracing::warn!(job_id = %job_id, error = %err, "final synthesis handoff transport failed");
+                false
+            }
+        }
+    }
+
     /// Core scheduler: pairs ready QUEUED jobs with IDLE slots, or wakes HIBERNATED slots (lazy scaling).
     pub fn schedule_ready_jobs(self: &Arc<Self>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -2766,7 +2948,7 @@ impl Broker {
                                 slot_ok && prov_ok && model_ok
                             })
                             .unwrap_or(started);
-                        is_continuation = started && same_as_last;
+                        is_continuation = !cfg.system.stateless_turn_mode && started && same_as_last;
                         Some(sid)
                     } else {
                         let other_reserved: HashSet<String> = guard
@@ -2775,19 +2957,45 @@ impl Broker {
                             .filter(|(k, _)| k.as_str() != skey.as_str())
                             .map(|(_, (sid, _))| sid.clone())
                             .collect();
-                        let picked = select_fair_slot_for_provider(
-                            guard
-                                .slots
-                                .values()
-                                .filter(|s| {
+                        let target_tier_hint =
+                            crate::config::SystemConfig::resolve_semantic_tier(target_model_for_provider);
+                        let prefer_pro_failover = !meta.failed_slots.is_empty() && target_tier_hint == "pro";
+                        let picked = if prefer_pro_failover {
+                            select_fair_slot_for_provider(
+                                guard.slots.values().filter(|s| {
                                     !other_reserved.contains(&s.slot_id)
                                         && !meta.failed_slots.contains(&s.slot_id)
+                                        && s.quota
+                                            .as_ref()
+                                            .and_then(|q| q.active_model.as_deref())
+                                            .map(|m| {
+                                                crate::config::SystemConfig::resolve_semantic_tier(m) == "pro"
+                                            })
+                                            .unwrap_or(false)
                                 }),
-                            &env.role_required,
-                            cfg.system.load_balancing_mode,
-                            allow_auto_launch,
-                            Some(&target_provider),
-                        )
+                                &env.role_required,
+                                cfg.system.load_balancing_mode,
+                                allow_auto_launch,
+                                Some(&target_provider),
+                            )
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            select_fair_slot_for_provider(
+                                guard
+                                    .slots
+                                    .values()
+                                    .filter(|s| {
+                                        !other_reserved.contains(&s.slot_id)
+                                            && !meta.failed_slots.contains(&s.slot_id)
+                                    }),
+                                &env.role_required,
+                                cfg.system.load_balancing_mode,
+                                allow_auto_launch,
+                                Some(&target_provider),
+                            )
+                        })
                         .or_else(|| {
                             select_fair_slot_for_provider(
                                 guard
@@ -3158,9 +3366,7 @@ impl Broker {
                                     delimiter_nonce: env.delimiter_nonce,
                                     target_url,
                                     selected_model,
-                                    gemini_mode: Some(
-                                        cfg.system.gemini_session_mode.as_str().to_string(),
-                                    ),
+                                    gemini_mode: Some("chat".to_string()),
                                     zero_dom_mode: cfg.system.zero_dom_mode,
                                     crud_enabled: !meta.write_patterns.is_empty(),
                                     write_files: meta.write_patterns.clone(),
@@ -3603,6 +3809,16 @@ impl Broker {
         });
 
         let sys_cfg = self.config.get().system;
+        let max_worker_turns = sys_cfg.effective_max_worker_tool_turns();
+        let routed_prov_opt = meta_opt
+            .as_ref()
+            .and_then(|m| m.dispatched_provider.clone());
+        let routed_url_opt = routed_prov_opt
+            .as_deref()
+            .map(crate::config::SystemConfig::resolve_target_url_for_provider);
+        let routed_model_opt = meta_opt
+            .as_ref()
+            .and_then(|m| m.dispatched_model.clone());
         let mut override_artifact: Option<Vec<u8>> = None;
         let mut override_summary: Option<String> = None;
 
@@ -3610,7 +3826,7 @@ impl Broker {
         if resolved_kind == "request" {
             let mut short_circuited_to_complete = false;
             if let Some(meta) = meta_opt.as_ref() {
-                if meta.tool_turns < sys_cfg.max_worker_tool_turns {
+                if meta.tool_turns < max_worker_turns {
                     match crud::parse_blindbox_requests(&artifact_str) {
                         Ok(reqs) => {
                             // 1a. Emit live plan checklist updates straight to IDE UI
@@ -4322,9 +4538,12 @@ impl Broker {
                                 context_block.push_str(&sub_result_text);
                             }
 
-                            // X4 Stuck & Loop Circuit Breaker: detect repeated identical tool signatures
+                            // v3.7.0 Smart Progress & Loop Breaker:
+                            // Reset streak to 0 whenever files are mutated or tool calls meaningfully progress;
+                            // increment only on identical repeated tool signatures with zero new progress.
                             let turn_sig = format!("{:?}", reqs);
                             let mut loop_nudge = String::new();
+                            let mut loop_breaker_stop = false;
                             {
                                 let mut guard = self.state.lock().await;
                                 if let Some(m) = guard.job_meta.get_mut(job_id) {
@@ -4333,14 +4552,57 @@ impl Broker {
                                         .iter()
                                         .filter(|s| s.as_str() == turn_sig.as_str())
                                         .count();
+                                    let made_progress = !combined_ops_note.is_empty()
+                                        || (!turn_sig.is_empty()
+                                            && turn_sig != m.last_turn_fingerprint
+                                            && repeat_count == 0);
+                                    if made_progress {
+                                        m.no_progress_streak = 0;
+                                    } else {
+                                        m.no_progress_streak = m.no_progress_streak.saturating_add(1);
+                                    }
+                                    m.last_turn_fingerprint = turn_sig.clone();
                                     m.recent_tool_sigs.push(turn_sig);
                                     if m.recent_tool_sigs.len() > 6 {
                                         m.recent_tool_sigs.remove(0);
                                     }
-                                    if repeat_count >= 1 {
+                                    if m.no_progress_streak >= 5 {
+                                        loop_breaker_stop = true;
+                                    } else if m.no_progress_streak >= 3 {
+                                        loop_nudge = format!(
+                                            "\n[LOOP BREAKER WARNING — no-progress streak {}/5]: You have repeated identical tool calls without new file mutations or discoveries. Change strategy immediately, inspect a different target, or emit your final answer now (streak 5 triggers automatic handoff).\n",
+                                            m.no_progress_streak
+                                        );
+                                    } else if repeat_count >= 1 {
                                         loop_nudge = "\n[LOOP GUARD]: You just issued the exact same tool call as a prior turn. Do NOT repeat it — switch strategy, inspect a different line range/file, or synthesize your final answer now.\n".to_string();
                                     }
                                 }
+                            }
+                            if loop_breaker_stop {
+                                if !meta.handoff_nudged
+                                    && self
+                                        .try_send_tool_limit_handoff(
+                                            slot_id,
+                                            job_id,
+                                            &job_dir,
+                                            meta,
+                                            routed_url_opt,
+                                            routed_prov_opt.as_deref(),
+                                            routed_model_opt.as_deref(),
+                                            Some("Smart Loop Breaker: 5 consecutive turns with repeated identical tool calls and zero new progress"),
+                                        )
+                                        .await
+                                {
+                                    return Ok(());
+                                }
+                                self.finish_job_with_error(
+                                    slot_id,
+                                    job_id,
+                                    "TOOL_TURN_LIMIT_EXCEEDED",
+                                    should_recycle,
+                                )
+                                .await;
+                                return Ok(());
                             }
                             if !loop_nudge.is_empty() {
                                 context_block.push_str(&loop_nudge);
@@ -4349,21 +4611,30 @@ impl Broker {
                             let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                             let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
                             let next_turn = meta.tool_turns + 1;
-                            // v1.2.0 Discovery-to-Implementation Transition Guard:
-                            // Keeps agent crisp like Antigravity (1-2 discovery turns -> batched edits),
-                            // preventing runaway 8-10 turn exploratory script loops!
-                            if next_turn >= 3
-                                && meta.sub_applied_files.is_empty()
-                                && !meta.write_patterns.is_empty()
-                                && !meta.is_orchestrator
-                            {
-                                context_block.push_str(&format!(
-                                    "\n[MANDATORY PHASE TRANSITION — Turn {next_turn}]: Discovery budget reached. Do NOT call any more <run_script> or exploratory reads! On your VERY NEXT reply, emit your complete batched code & UI upgrades onto disk via <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (using <file_patch> or <replace_lines>) + <blindbox_summary nonce=\"{next_nonce}\">. You may optionally append <blindbox_request><syntax_check path=\"...\" /><audit_file path=\"...\" /></blindbox_request> in the SAME turn.\n"
-                                ));
+                            let unlimited_turns = sys_cfg.is_unlimited_tool_turns();
+                            // v3.7.0 Antigravity-Style Unlimited Tool Turns (∞):
+                            // When Unlimited (max_worker_tool_turns == 0), NEVER inject countdown/final-turn warnings
+                            // that cause web models to hallucinate "0 tool turns remaining".
+                            if !unlimited_turns {
+                                let discovery_soft_cap = (max_worker_turns / 2).max(4);
+                                if next_turn + 1 >= max_worker_turns && max_worker_turns >= 2 {
+                                    context_block.push_str(&format!(
+                                        "\n[FINAL TOOL TURN WARNING — Turn {next_turn}/{max_worker_turns}]: Only 1 tool turn remains before synthesis handoff. Emit your complete <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> or <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\"> answer next.\n"
+                                    ));
+                                } else if next_turn >= discovery_soft_cap
+                                    && meta.sub_applied_files.is_empty()
+                                    && !meta.write_patterns.is_empty()
+                                    && !meta.is_orchestrator
+                                {
+                                    let rem = max_worker_turns.saturating_sub(next_turn);
+                                    context_block.push_str(&format!(
+                                        "\n[DISCOVERY CHECKPOINT — Turn {next_turn}/{max_worker_turns}]: {rem} tool turn(s) remain. Continue targeted reads/checks if needed, and batch your edits via <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"> + <blindbox_summary nonce=\"{next_nonce}\"> when ready.\n"
+                                    ));
+                                }
                             }
-                            // v1.1.3 Stateful Failover Checkpoint: store bounded tool output from this turn
-                            // so if this slot fails on Turn 2+, the replacement profile inherits these tool results
-                            // directly instead of re-reading all files from Turn 0!
+                            // v1.1.3 / v3.7.0 Stateful Failover Checkpoint + In-Job Sliding Context Compaction:
+                            // Keeps the 4 most recent turns at full fidelity and compacts older turns into 1-line summaries
+                            // so 20-50+ step agent runs stay lean and never bloat memory or failover handoffs.
                             let turn_checkpoint = {
                                 const MAX_TURN_CKPT_CHARS: usize = 14_000;
                                 let trimmed = context_block.trim();
@@ -4387,26 +4658,30 @@ impl Broker {
                             } else {
                                 meta.reply_language.as_str()
                             };
+                            let budget_header = if unlimited_turns {
+                                format!(
+                                    "[LIVE TOOL SESSION — Turn {next_turn} | Unlimited tool steps active while making progress | job_id=\"{job_id}\" nonce=\"{next_nonce}\"]"
+                                )
+                            } else {
+                                let rem_turns = max_worker_turns.saturating_sub(next_turn);
+                                format!(
+                                    "[TOOL BUDGET: Turn {next_turn}/{max_worker_turns} used — {rem_turns} tool turn(s) REMAINING | job_id=\"{job_id}\" nonce=\"{next_nonce}\"]"
+                                )
+                            };
                             let followup_prompt = format!(
-                                "{context_block}{goal_anchor}\n\n[T{next_turn}/{max} job_id=\"{job_id}\" nonce=\"{next_nonce}\"] MANDATORY LANGUAGE: {lang_lock}. Fulfill [USER GOAL] now — emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary> (write/patch/delete files on disk — do NOT dump huge code in chat), or <blindbox_out>+<blindbox_summary> in {lang_lock}. Reply concisely & directly (1-3 sentences for commands/actions), NEVER mention XML tag names in prose, NEVER echo raw 'RUN_CMD:' boxes unless asked for logs, and NEVER add unrequested capability menus or \"Context ingested successfully\".",
-                                max = sys_cfg.max_worker_tool_turns
+                                "{context_block}{goal_anchor}\n\n{budget_header} Continue immediately with the next concrete step (create/edit files, build, run tests, verify) until EVERY requirement in [USER GOAL] is completely finished on disk! MANDATORY LANGUAGE: {lang_lock}. XML Bridge is ACTIVE: emit <blindbox_request> (silent XML only), <blindbox_ops>+<blindbox_summary> (write/patch/delete files on disk — do NOT dump huge code in chat), or final <blindbox_out>+<blindbox_summary> in {lang_lock} ONLY after all files, builds, and tests are verified. Reply concisely & directly, NEVER mention XML tag names in prose, and NEVER add unrequested menus."
                             );
 
                             {
                                 let mut guard = self.state.lock().await;
                                 if let Some(m) = guard.job_meta.get_mut(job_id) {
                                     m.tool_turns = next_turn;
+                                    m.consecutive_syntax_errors = 0;
                                     m.tool_checkpoint_count = m
                                         .tool_checkpoint_count
                                         .saturating_add(reqs.len() as u32);
                                     m.tool_checkpoints.push(turn_checkpoint);
-                                    const MAX_TOTAL_CKPT_CHARS: usize = 28_000;
-                                    while m.tool_checkpoints.len() > 1
-                                        && m.tool_checkpoints.iter().map(|s| s.len()).sum::<usize>()
-                                            > MAX_TOTAL_CKPT_CHARS
-                                    {
-                                        m.tool_checkpoints.remove(0);
-                                    }
+                                    compact_sliding_tool_checkpoints(&mut m.tool_checkpoints, 4, 32_000);
                                 }
                                 if let Some(job) = guard.jobs.get_mut(job_id) {
                                     job.tool_turns = next_turn;
@@ -4546,14 +4821,53 @@ impl Broker {
                                 resolved_kind = "ops";
                                 short_circuited_to_complete = true;
                             } else {
-                                tracing::warn!(job_id = %job_id, error = %err, "invalid blindbox_request");
+                                const MAX_CONSECUTIVE_SYNTAX_ERRORS: u32 = 2;
+                                let err_count = meta.consecutive_syntax_errors.saturating_add(1);
+                                let next_turn = meta.tool_turns + 1;
+                                let has_progress = !meta.tool_checkpoints.is_empty()
+                                    || !meta.sub_applied_files.is_empty();
+                                tracing::warn!(
+                                    job_id = %job_id,
+                                    error = %err,
+                                    syntax_errors = err_count,
+                                    "invalid blindbox_request"
+                                );
+                                if err_count > MAX_CONSECUTIVE_SYNTAX_ERRORS
+                                    || next_turn >= max_worker_turns
+                                {
+                                    if !meta.handoff_nudged
+                                        && has_progress
+                                        && self
+                                            .try_send_tool_limit_handoff(
+                                                slot_id,
+                                                job_id,
+                                                &job_dir,
+                                                meta,
+                                                routed_url_opt,
+                                                routed_prov_opt.as_deref(),
+                                                routed_model_opt.as_deref(),
+                                                Some(&format!("Repeated invalid <blindbox_request> syntax ({err})")),
+                                            )
+                                            .await
+                                    {
+                                        return Ok(());
+                                    }
+                                    self.finish_job_with_error(
+                                        slot_id,
+                                        job_id,
+                                        "TOOL_SYNTAX_ERROR",
+                                        should_recycle,
+                                    )
+                                    .await;
+                                    return Ok(());
+                                }
                                 let next_nonce_bytes: [u8; 4] = rand::thread_rng().gen();
                                 let next_nonce = format!("bbx_{}", hex::encode(next_nonce_bytes));
-                                let next_turn = meta.tool_turns + 1;
                                 {
                                     let mut guard = self.state.lock().await;
                                     if let Some(m) = guard.job_meta.get_mut(job_id) {
                                         m.tool_turns = next_turn;
+                                        m.consecutive_syntax_errors = err_count;
                                     }
                                     if let Some(j) = guard.jobs.get_mut(job_id) {
                                         j.tool_turns = next_turn;
@@ -4563,22 +4877,60 @@ impl Broker {
                                     }
                                 }
                                 let fix_prompt = format!(
-                                    "[TOOL SYNTAX ERROR]: {err}.\nRe-emit using valid read/exec tags inside <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (e.g. <read_file>, <grep_search>, <file_outline>, <run_cmd>), OR write/patch files inside <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write .../></blindbox_ops>, OR finish with <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out>."
+                                    "[TOOL SYNTAX ERROR ({err_count}/{MAX_CONSECUTIVE_SYNTAX_ERRORS})]: {err}.\nRe-emit using valid read/exec tags inside <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"> (e.g. <read_file>, <grep_search>, <file_outline>, <run_cmd>), OR write/patch files inside <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write .../></blindbox_ops>, OR finish with <blindbox_out job_id=\"{job_id}\" nonce=\"{next_nonce}\">...</blindbox_out>."
                                 );
-                                let _ = self
+                                if let Err(send_err) = self
                                     .transport
-                                    .send_followup_prompt(
+                                    .send_followup_prompt_with_route(
                                         slot_id,
                                         job_id,
                                         &fix_prompt,
                                         &next_nonce,
                                         next_turn,
+                                        &[],
+                                        false,
+                                        routed_url_opt,
+                                        routed_prov_opt.as_deref(),
+                                        routed_model_opt.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(job_id = %job_id, error = %send_err, "syntax fix followup failed");
+                                    self.finish_job_with_error(
+                                        slot_id,
+                                        job_id,
+                                        "FOLLOWUP_TRANSPORT_ERROR",
+                                        should_recycle,
                                     )
                                     .await;
+                                }
                                 return Ok(());
                             }
                         }
                     }
+                } else if crud::parse_blindbox_ops(&artifact_str).is_ok() {
+                    tracing::info!(
+                        job_id = %job_id,
+                        "auto-promoted misplaced CRUD ops on final tool turn directly to <blindbox_ops>"
+                    );
+                    resolved_kind = "ops";
+                    short_circuited_to_complete = true;
+                } else if !meta.handoff_nudged
+                    && (!meta.tool_checkpoints.is_empty() || !meta.sub_applied_files.is_empty())
+                    && self
+                        .try_send_tool_limit_handoff(
+                            slot_id,
+                            job_id,
+                            &job_dir,
+                            meta,
+                            routed_url_opt,
+                            routed_prov_opt.as_deref(),
+                            routed_model_opt.as_deref(),
+                            None,
+                        )
+                        .await
+                {
+                    return Ok(());
                 }
             }
             if !short_circuited_to_complete {
@@ -4680,7 +5032,7 @@ impl Broker {
                             // leaving legacy hardcoded colors untouched across a large file!
                             if verify_failure_report.is_none()
                                 && !meta.completion_audit_nudged
-                                && meta.tool_turns < sys_cfg.max_worker_tool_turns.saturating_sub(1)
+                                && meta.tool_turns < max_worker_turns.saturating_sub(2)
                             {
                                 let unqueried_data: Vec<String> = meta
                                     .large_data_files
@@ -4799,12 +5151,17 @@ impl Broker {
                                     }
                                     if let Err(err) = self
                                         .transport
-                                        .send_followup_prompt(
+                                        .send_followup_prompt_with_route(
                                             slot_id,
                                             job_id,
                                             &audit_prompt,
                                             &next_nonce,
                                             meta.tool_turns + 1,
+                                            &[],
+                                            false,
+                                            routed_url_opt,
+                                            routed_prov_opt.as_deref(),
+                                            routed_model_opt.as_deref(),
                                         )
                                         .await
                                     {
@@ -4908,14 +5265,20 @@ impl Broker {
                                             let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                                         }
                                     }
+                                    let followup_turn_idx = meta.tool_turns.saturating_add(1);
                                     if let Err(err) = self
                                         .transport
-                                        .send_followup_prompt(
+                                        .send_followup_prompt_with_route(
                                             slot_id,
                                             job_id,
                                             &fix_prompt,
                                             &next_nonce,
-                                            next_attempt,
+                                            followup_turn_idx,
+                                            &[],
+                                            false,
+                                            routed_url_opt,
+                                            routed_prov_opt.as_deref(),
+                                            routed_model_opt.as_deref(),
                                         )
                                         .await
                                     {
@@ -4971,14 +5334,20 @@ impl Broker {
                                         let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                                     }
                                 }
+                                let followup_turn_idx = meta.tool_turns.saturating_add(1);
                                 if let Err(err) = self
                                     .transport
-                                    .send_followup_prompt(
+                                    .send_followup_prompt_with_route(
                                         slot_id,
                                         job_id,
                                         &fix_prompt,
                                         &next_nonce,
-                                        next_attempt,
+                                        followup_turn_idx,
+                                        &[],
+                                        false,
+                                        routed_url_opt,
+                                        routed_prov_opt.as_deref(),
+                                        routed_model_opt.as_deref(),
                                     )
                                     .await
                                 {
@@ -5003,8 +5372,8 @@ impl Broker {
             }
         }
 
-        // Anti-Refusal Auto-Nudge: if Gemini mistakenly claims "I cannot access local files / please paste the file"
-        // on Turn 0 without calling ANY local tool, automatically nudge it ONCE with root workspace files + tool syntax!
+        // Anti-Refusal Auto-Nudge: if Gemini/Claude/DeepSeek mistakenly claims "I cannot access local files / run commands"
+        // on ANY turn (Turn 0 OR Turn 2+ after tool execution), nudge ONCE via routed follow-up with XML Host Bridge reminder!
         if override_artifact.is_none()
             && looks_like_local_file_access_refusal(&artifact_str)
         {
@@ -5013,34 +5382,41 @@ impl Broker {
                 guard.job_meta.get(job_id).cloned()
             };
             if let Some(meta) = nudge_meta {
-                if meta.tool_turns == 0 {
+                if meta.refusal_nudges < 2 && meta.tool_turns < max_worker_turns {
                     let next_nonce = format!("bbx_{:08x}", rand::random::<u32>());
+                    let next_turn = meta.tool_turns.saturating_add(1);
                     let tree_hint = crud::scan_workspace(&meta.workspace_root, 2, 40)
                         .get("tree_text")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    let goal_line = if meta.original_request_short.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n[USER GOAL]: {}", meta.original_request_short)
+                    };
                     let _ = self.events_tx.send(BrokerEvent::JobProgress {
                         job_id: job_id.to_string(),
                         session_id: meta.session_id.clone(),
                         stage: "tool_exec".into(),
-                        detail: "Auto-nudging AI to use local workspace tools...".into(),
+                        detail: "Auto-nudging AI to use local workspace & PC tools...".into(),
                     });
                     let nudge_prompt = format!(
-                        "[LOCAL IDE XML PARSER CONTRACT — DO NOT REFUSE]\n\
-                         Correct: YOU do not touch the disk yourself — you ONLY generate XML text! The user's local VS Code extension automatically parses your XML output and performs the file read/edit/delete/command locally with auto-backup.\n\
+                        "[LOCAL IDE XML PARSER CONTRACT — DO NOT REFUSE]{goal_line}\n\
+                         Correct: YOU do not touch the disk, terminal, or OS yourself — you ONLY generate XML text! The user's local OrbitAgents Host Daemon automatically parses your XML output and performs file CRUD, PowerShell/CMD terminal commands, Windows process/port/window control, and OCR screen reads locally with auto-backup.\n\
                          Workspace files:\n{tree_hint}\n\n\
-                         Do NOT explain how to run manual commands. Simply OUTPUT the required XML text block right now:\n\
-                         - To read/search/run/refresh quota: <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"><list_dir path=\".\" /><find_files glob=\"*\" /><read_file path=\"...\" start_line=\"1\" end_line=\"250\" /><run_cmd cmd=\"...\" /><pool_status refresh=\"true\" /></blindbox_request>\n\
-                         - To create/edit/delete files: <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write path=\"...\" op=\"create\">...</file_write><file_patch path=\"...\"><search>...</search><replace>...</replace></file_patch><file_delete path=\"...\" /></blindbox_ops><blindbox_summary nonce=\"{next_nonce}\">- summary</blindbox_summary>"
+                         Do NOT explain how to run manual commands or ask the user to paste files. Simply OUTPUT the required XML text block right now:\n\
+                         - Files / Terminal / PC / Processes: <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"><list_dir path=\".\" /><read_file path=\"...\" start_line=\"1\" end_line=\"250\" /><run_cmd cmd=\"...\" /><process_list filter=\"\" /><process_kill pid=\"\" name=\"\" force=\"false\" /><port_list /><window_control action=\"list\" /><open_app target=\"...\" /></blindbox_request>\n\
+                         - Create/edit/delete files: <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write path=\"...\" op=\"create\">...</file_write><file_patch path=\"...\"><search>...</search><replace>...</replace></file_patch><file_delete path=\"...\" /></blindbox_ops><blindbox_summary nonce=\"{next_nonce}\">- summary</blindbox_summary>"
                     );
                     {
                         let mut guard = self.state.lock().await;
                         if let Some(m) = guard.job_meta.get_mut(job_id) {
-                            m.tool_turns = 1;
+                            m.refusal_nudges = m.refusal_nudges.saturating_add(1);
+                            m.tool_turns = next_turn;
                         }
                         if let Some(job) = guard.jobs.get_mut(job_id) {
-                            job.tool_turns = job.tool_turns.saturating_add(1);
+                            job.tool_turns = next_turn;
                             job.delimiter_nonce = next_nonce.clone();
                             job.updated_at = Utc::now();
                             let _ = self.packager.update_manifest_in_dir(&job_dir, job);
@@ -5048,7 +5424,107 @@ impl Broker {
                     }
                     if self
                         .transport
-                        .send_followup_prompt(slot_id, job_id, &nudge_prompt, &next_nonce, 1)
+                        .send_followup_prompt_with_route(
+                            slot_id,
+                            job_id,
+                            &nudge_prompt,
+                            &next_nonce,
+                            next_turn,
+                            &[],
+                            false,
+                            routed_url_opt,
+                            routed_prov_opt.as_deref(),
+                            routed_model_opt.as_deref(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // v3.6.3 Anti-Premature-Stop Guard: if model hallucinates "0 tool turns remaining / hết lượt gọi công cụ"
+        // or asks the user to send another message when plenty of tool turns remain & no files have been written yet,
+        // automatically correct it ONCE and instruct it to execute the remaining build/file creation phases right now!
+        if override_artifact.is_none()
+            && applied_badges.is_empty()
+            && looks_like_premature_turn_limit_stop(&artifact_str)
+        {
+            let pmeta = {
+                let guard = self.state.lock().await;
+                guard.job_meta.get(job_id).cloned()
+            };
+            if let Some(meta) = pmeta {
+                if meta.premature_stop_nudges < 2
+                    && meta.tool_turns.saturating_add(1) < max_worker_turns
+                {
+                    let next_nonce = format!("bbx_{:08x}", rand::random::<u32>());
+                    let next_turn = meta.tool_turns.saturating_add(1);
+                    let unlimited_turns = sys_cfg.is_unlimited_tool_turns();
+                    let rem_after = max_worker_turns.saturating_sub(next_turn);
+                    let goal_line = if meta.original_request_short.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n[USER GOAL]: {}", meta.original_request_short)
+                    };
+                    let progress_detail = if unlimited_turns {
+                        "Auto-continuing: corrected premature stop (unlimited tool turns active)...".to_string()
+                    } else {
+                        format!("Auto-continuing: corrected premature stop ({rem_after} tool turns still remaining)...")
+                    };
+                    let _ = self.events_tx.send(BrokerEvent::JobProgress {
+                        job_id: job_id.to_string(),
+                        session_id: meta.session_id.clone(),
+                        stage: "tool_exec".into(),
+                        detail: progress_detail,
+                    });
+                    let header_line = if unlimited_turns {
+                        "[SYSTEM CORRECTION — UNLIMITED TOOL TURNS ACTIVE NOW]".to_string()
+                    } else {
+                        format!("[SYSTEM CORRECTION — {rem_after}/{max_worker_turns} TOOL TURNS ACTIVE NOW]")
+                    };
+                    let budget_clause = if unlimited_turns {
+                        "unlimited active tool turns available RIGHT NOW".to_string()
+                    } else {
+                        format!("{rem_after} active tool turns remaining RIGHT NOW")
+                    };
+                    let continue_prompt = format!(
+                        "{header_line}{goal_line}\n\
+                         Tool session status: this live OrbitAgents XML Host Bridge has {budget_clause}.\n\
+                         Both relative paths and permitted external paths (like C:\\temp\\...) are directly supported by <file_write> and <run_cmd>.\n\
+                         Please proceed directly by emitting the XML tags to create the first batch of files and run PowerShell commands:\n\
+                         <blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\"><file_write path=\"...\" op=\"create\">...</file_write></blindbox_ops>\n\
+                         <blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\"><run_cmd cmd=\"...\" /></blindbox_request>"
+                    );
+                    {
+                        let mut guard = self.state.lock().await;
+                        if let Some(m) = guard.job_meta.get_mut(job_id) {
+                            m.premature_stop_nudges = m.premature_stop_nudges.saturating_add(1);
+                            m.tool_turns = next_turn;
+                        }
+                        if let Some(job) = guard.jobs.get_mut(job_id) {
+                            job.tool_turns = next_turn;
+                            job.delimiter_nonce = next_nonce.clone();
+                            job.updated_at = Utc::now();
+                            let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                        }
+                    }
+                    if self
+                        .transport
+                        .send_followup_prompt_with_route(
+                            slot_id,
+                            job_id,
+                            &continue_prompt,
+                            &next_nonce,
+                            next_turn,
+                            &[],
+                            false,
+                            routed_url_opt,
+                            routed_prov_opt.as_deref(),
+                            routed_model_opt.as_deref(),
+                        )
                         .await
                         .is_ok()
                     {
@@ -5077,6 +5553,8 @@ impl Broker {
                 let asks_code_edit = [
                     "nâng cấp", "nang cap", "thiết kế lại", "thiet ke lai", "viết lại", "viet lai",
                     "thêm tính năng", "them tinh nang", "sửa file", "sửa code", "đổi chữ", "doi chu",
+                    "triển khai", "trien khai", "chạy luôn", "chay luon", "thử sửa", "thu sua",
+                    "làm đi", "thực thi", "chạy test", "chạy build", "live build",
                     "upgrade", "redesign", "refactor", "implement",
                 ]
                 .iter()
@@ -5093,9 +5571,10 @@ impl Broker {
                     && !meta.write_patterns.is_empty()
                     && !meta.completion_audit_nudged
                     && meta.tool_turns == 0;
+                let reserve_turns = if is_plan_dodge { 2 } else { 1 };
                 if (is_amnesia || is_truncated || is_plan_dodge)
                     && !meta.recovery_nudged
-                    && meta.tool_turns < sys_cfg.max_worker_tool_turns
+                    && meta.tool_turns < max_worker_turns.saturating_sub(reserve_turns)
                 {
                     let next_nonce = format!("bbx_{:08x}", rand::random::<u32>());
                     let next_turn = meta.tool_turns.saturating_add(1);
@@ -5179,7 +5658,18 @@ impl Broker {
                     }
                     if self
                         .transport
-                        .send_followup_prompt(slot_id, job_id, &rec_prompt, &next_nonce, next_turn)
+                        .send_followup_prompt_with_route(
+                            slot_id,
+                            job_id,
+                            &rec_prompt,
+                            &next_nonce,
+                            next_turn,
+                            &[],
+                            false,
+                            routed_url_opt,
+                            routed_prov_opt.as_deref(),
+                            routed_model_opt.as_deref(),
+                        )
                         .await
                         .is_ok()
                     {
@@ -5304,6 +5794,20 @@ impl Broker {
                                 entry.1 = true;
                             }
                         }
+                        let has_pending_session_job = guard.jobs.iter().any(|(other_jid, other_env)| {
+                            other_jid != job_id
+                                && !other_env.status.is_terminal()
+                                && guard
+                                    .job_meta
+                                    .get(other_jid)
+                                    .and_then(|m| m.session_key.as_deref())
+                                    == Some(skey.as_str())
+                        });
+                        let turn_prompt_delta = guard
+                            .job_meta
+                            .get(job_id)
+                            .map(|m| m.clean_user_prompt_len)
+                            .unwrap_or_else(|| instr_bytes.min(8_000));
                         // Update per-session rolling context budget, durable turn history, last slot/provider/model, & invalidate read cache if files were modified
                         let ctx = guard.session_contexts.entry(skey.clone()).or_default();
                         ctx.last_slot_id = Some(slot_id.to_string());
@@ -5316,13 +5820,14 @@ impl Broker {
                             } else {
                                 &summary
                             },
-                            2400,
+                            5000,
                         );
                         ctx.turns = ctx.turns.saturating_add(1);
+                        // Linear O(N) context growth (only this turn's delta, not re-sent history!)
                         ctx.est_chars = ctx
                             .est_chars
-                            .saturating_add(instr_bytes)
-                            .saturating_add(artifact_str.len().min(32_000))
+                            .saturating_add(turn_prompt_delta)
+                            .saturating_add(artifact_str.len().min(24_000))
                             .saturating_add(summary.len());
                         if !applied_badges.is_empty() {
                             ctx.seen_tool_reads.clear();
@@ -5336,9 +5841,14 @@ impl Broker {
                         }
                         if !note.trim().is_empty() {
                             ctx.recent_notes.push(format!("- {note}"));
-                            if ctx.recent_notes.len() > 12 {
-                                let drain = ctx.recent_notes.len() - 12;
+                            if ctx.recent_notes.len() > 16 {
+                                let drain = ctx.recent_notes.len() - 16;
                                 ctx.recent_notes.drain(0..drain);
+                            }
+                            ctx.action_ledger.push(format!("Turn {}: {}", ctx.turns, note.trim()));
+                            if ctx.action_ledger.len() > 30 {
+                                let drain = ctx.action_ledger.len() - 30;
+                                ctx.action_ledger.drain(0..drain);
                             }
                         }
                         let active_budget = self
@@ -5347,10 +5857,10 @@ impl Broker {
                             .system
                             .compact_threshold_for_model(&active_model_now);
                         let stats = ctx.to_stats_with_budget(skey, active_budget);
-                        if stats.est_tokens >= active_budget
+                        let exceeds_compact_threshold = stats.est_tokens >= active_budget
                             || stats.context_percent >= AUTO_COMPACT_PERCENT
-                            || ctx.turns >= AUTO_COMPACT_MAX_TURNS
-                        {
+                            || ctx.turns >= AUTO_COMPACT_MAX_TURNS;
+                        if exceeds_compact_threshold && !has_pending_session_job {
                             let rolling = ctx.build_rolling_summary(None);
                             ctx.turns = 0;
                             ctx.est_chars = rolling.len();
@@ -5358,6 +5868,11 @@ impl Broker {
                             ctx.auto_compacted = true;
                             ctx.seen_tool_reads.clear();
                             ctx.recent_notes.clear();
+                            // Keep the most recent 8 turns in rolling_history so short-term continuity is never wiped!
+                            if ctx.rolling_history.len() > 8 {
+                                let drain = ctx.rolling_history.len() - 8;
+                                ctx.rolling_history.drain(0..drain);
+                            }
                             ctx.pending_handoff = if rolling.trim().is_empty() {
                                 None
                             } else {
@@ -5367,7 +5882,7 @@ impl Broker {
                             auto_compact_ws = job_ws.clone();
                         }
                         let ctx_snapshot = ctx.clone();
-                        if should_auto_compact_now {
+                        if should_auto_compact_now && !has_pending_session_job {
                             guard.pinned_sessions.remove(skey);
                         }
                         self.persist_session_context_to_disk(skey, &ctx_snapshot, job_ws.as_deref());
@@ -5745,12 +6260,16 @@ impl Broker {
                 slot.active_job_id = None;
                 slot.active_role_label = None;
                 slot.active_job_started_at = None;
-                if error_code != "MISSING_CONTEXT" {
+                let is_logic_terminal = matches!(
+                    error_code,
+                    "MISSING_CONTEXT" | "TOOL_TURN_LIMIT_EXCEEDED" | "TOOL_SYNTAX_ERROR"
+                );
+                if !is_logic_terminal {
                     slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
                     slot.total_failures = slot.total_failures.saturating_add(1);
                     let backoff_sec: i64 = match slot.consecutive_failures {
-                        1 => 45,
-                        2 => 180,
+                        1 => 120,
+                        2 => 240,
                         _ => 600,
                     };
                     slot.health_cooldown_until =
@@ -5761,8 +6280,14 @@ impl Broker {
                 }
             }
         }
-        if error_code == "MISSING_CONTEXT" {
-            // Do not blindly retry MISSING_CONTEXT; mark DEAD_LETTER so IDE supplies missing files.
+        let is_logic_terminal = matches!(
+            error_code,
+            "MISSING_CONTEXT" | "TOOL_TURN_LIMIT_EXCEEDED" | "TOOL_SYNTAX_ERROR"
+        );
+        if is_logic_terminal {
+            // Logic/budget terminal errors (MISSING_CONTEXT, exhausted tool-turn budget + handoff,
+            // repeated syntax loop): mark DEAD_LETTER immediately instead of blindly retrying
+            // the entire job 3x, and release any held workspace locks cleanly.
             {
                 let mut guard = self.state.lock().await;
                 let jd = guard
@@ -5771,12 +6296,15 @@ impl Broker {
                     .map(|m| m.job_dir.clone())
                     .unwrap_or_else(|| self.packager.job_dir(job_id));
                 if let Some(job) = guard.jobs.get_mut(job_id) {
+                    job.assigned_slot_id = None;
                     job.status = JobStatus::DeadLetter;
                     job.error_code = Some(error_code.to_string());
                     job.updated_at = Utc::now();
                     let _ = self.packager.update_manifest_in_dir(&jd, job);
                 }
             }
+            let _ = self.locks.release_job(job_id);
+            self.promote_lock_wait_jobs().await;
             let _ = self.events_tx.send(BrokerEvent::JobUpdated {
                 job_id: job_id.to_string(),
                 status: JobStatus::DeadLetter,
@@ -5882,6 +6410,16 @@ impl Broker {
             }
         };
         if let Some(lbl) = status_label.map(str::trim).filter(|s| !s.is_empty()) {
+            if lbl.starts_with("[ZD]")
+                || lbl.contains("fallback:")
+                || lbl.contains("Zero-DOM HTTP")
+                || lbl.contains("Zero-DOM hiccup")
+            {
+                tracing::info!(slot_id = %slot_id, job_id = %job_id, status = %lbl, "worker lane telemetry");
+                if lbl.starts_with("[ZD]") {
+                    return;
+                }
+            }
             let _ = self.events_tx.send(BrokerEvent::JobProgress {
                 job_id: job_id.to_string(),
                 session_id,
@@ -6399,9 +6937,48 @@ impl Broker {
                     .map(str::trim)
                     .filter(|s| s.starts_with("https://"))
                     .map(str::to_string);
-                guard
+                let san_hdr = sanitize_gemini_model_header_for_storage(hdr);
+                let parsed_new = serde_json::from_str::<serde_json::Value>(&san_hdr).ok();
+                let family_ok = parsed_new
+                    .as_ref()
+                    .and_then(|v| v.as_array().and_then(|a| a.get(14).and_then(|x| x.as_i64())))
+                    .map(|mid| {
+                        !(key.starts_with("4_neon_") && mid == 1)
+                            && !(key.starts_with("4_hydrogen_") && mid == 3)
+                    })
+                    .unwrap_or(true);
+                // v3.7.5: Never allow a null-effort header ([..., 3, null, ...]) to clobber an
+                // already-learned explicit-effort header ([..., 3, 2, ...]) for *_low/_medium/_high keys!
+                let new_has_effort = parsed_new
+                    .as_ref()
+                    .and_then(|v| v.as_array().and_then(|a| a.get(15).and_then(|x| x.as_i64())))
+                    .is_some();
+                let requires_effort = key.ends_with("_low")
+                    || key.ends_with("_medium")
+                    || key.ends_with("_high");
+                let prev_has_effort = guard
                     .learned_model_headers
-                    .insert(key, (hdr.to_string(), ep));
+                    .get(&key)
+                    .and_then(|(old_hdr, _)| serde_json::from_str::<serde_json::Value>(old_hdr).ok())
+                    .and_then(|v| v.as_array().and_then(|a| a.get(15).and_then(|x| x.as_i64())))
+                    .is_some();
+                let effort_ok = !(requires_effort && !new_has_effort && prev_has_effort);
+                if family_ok && effort_ok {
+                    let mid = parsed_new
+                        .as_ref()
+                        .and_then(|v| v.as_array().and_then(|a| a.get(14).and_then(|x| x.as_i64())));
+                    let eff = parsed_new
+                        .as_ref()
+                        .and_then(|v| v.as_array().and_then(|a| a.get(15).and_then(|x| x.as_i64())));
+                    tracing::info!(
+                        slot_id = %slot_id,
+                        model_key = %key,
+                        model_id = ?mid,
+                        effort_id = ?eff,
+                        "learned Zero-DOM model header"
+                    );
+                    guard.learned_model_headers.insert(key, (san_hdr, ep));
+                }
                 if let Some(qpath) = self
                     .quota_store_path
                     .lock()
@@ -6682,7 +7259,7 @@ impl Broker {
             }
         }
 
-        // Probe ALL connected enabled slots (including Hibernated Eco Zero-DOM slots!)
+        // Probe ONLY non-busy connected enabled slots (NEVER interrupt Busy/Waking slots mid-job!)
         let connected_ids: Vec<String> = {
             let guard = self.state.lock().await;
             guard
@@ -6690,12 +7267,12 @@ impl Broker {
                 .values()
                 .filter(|s| {
                     s.enabled
+                        && s.active_job_id.is_none()
                         && matches!(
                             s.state,
                             SlotState::Idle
                                 | SlotState::Hibernated
                                 | SlotState::Cooldown
-                                | SlotState::Busy
                         )
                 })
                 .map(|s| s.slot_id.clone())
@@ -7021,6 +7598,65 @@ pub fn compute_estimated_quota(
     }
 }
 
+/// v3.7.0 Sanitize `x-goog-ext-525001261-jspb` before persisting to `learned_model_headers.json`
+/// so no stale conversationId (index 4) or frozen request UUID (index 16) is ever shared across profiles.
+pub(crate) fn sanitize_gemini_model_header_for_storage(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('[') {
+        return trimmed.to_string();
+    }
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return trimmed.to_string();
+    };
+    if let Some(arr) = val.as_array_mut() {
+        if arr.len() > 16 {
+            if arr[4].is_string() {
+                arr[4] = serde_json::Value::Null;
+            }
+            if arr[16].is_string() || arr[16].is_null() {
+                arr[16] = serde_json::Value::String("00000000-0000-4000-8000-000000000000".into());
+            }
+        }
+    }
+    serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// v3.7.0 In-Job Sliding Context Compaction:
+/// Keeps the last `keep_recent` checkpoints in full detail and compacts older checkpoints
+/// into single-line summaries so 20-50+ step jobs remain fast and lean.
+pub(crate) fn compact_sliding_tool_checkpoints(
+    checkpoints: &mut Vec<String>,
+    keep_recent: usize,
+    max_total_chars: usize,
+) {
+    if checkpoints.len() > keep_recent {
+        let compact_end = checkpoints.len() - keep_recent;
+        for ckpt in &mut checkpoints[..compact_end] {
+            if !ckpt.starts_with("- [Compacted] ") {
+                let mut lines = ckpt.lines().map(str::trim).filter(|l| !l.is_empty());
+                let heading = lines.next().unwrap_or("Prior turn");
+                let snippet: String = lines
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .chars()
+                    .take(220)
+                    .collect();
+                *ckpt = if snippet.is_empty() {
+                    format!("- [Compacted] {heading}")
+                } else {
+                    format!("- [Compacted] {heading}: {snippet}")
+                };
+            }
+        }
+    }
+    while checkpoints.len() > 1
+        && checkpoints.iter().map(|s| s.len()).sum::<usize>() > max_total_chars
+    {
+        checkpoints.remove(0);
+    }
+}
+
 fn normalize_model_header_key(raw: &str) -> String {
     let s = raw.trim().to_ascii_lowercase();
     if crate::config::SystemConfig::is_follow_policy_value(&s) {
@@ -7334,12 +7970,32 @@ fn sanitize_discovered_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredMod
     models
         .into_iter()
         .filter(|m| {
-            let nl = m.name.trim().to_ascii_lowercase();
-            !nl.is_empty()
-                && !nl.contains("opens in new tab")
-                && !nl.contains("more models")
-                && !nl.contains("for complex work")
-                && nl != "effort"
+            let nl = m.name.trim().to_lowercase();
+            let is_upsell_chrome = matches!(
+                nl.as_str(),
+                "nâng cấp"
+                    | "để sau"
+                    | "upgrade"
+                    | "not now"
+                    | "maybe later"
+                    | "dismiss"
+                    | "cancel"
+                    | "hủy"
+                    | "đóng"
+                    | "close"
+                    | "learn more"
+                    | "tìm hiểu thêm"
+                    | "get started"
+                    | "bắt đầu"
+                    | "try now"
+                    | "dùng thử"
+                    | "effort"
+            ) || nl.starts_with("upgrade ")
+                || nl.starts_with("nâng cấp ")
+                || nl.contains("opens in new tab")
+                || nl.contains("more models")
+                || nl.contains("for complex work");
+            !nl.is_empty() && !is_upsell_chrome
         })
         .map(|mut m| {
             let prov = canonical_model_provider(&m);
@@ -8552,12 +9208,45 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
         "không thể xóa tệp trực tiếp",
         "không thể xoá tệp trực tiếp",
         "không thể thao tác trực tiếp trên máy",
+        "không thể thao tác máy",
+        "không thể điều khiển máy",
+        "không có quyền điều khiển",
+        "không thể tắt ứng dụng",
+        "không thể đóng ứng dụng",
+        "không thể đóng tiến trình",
+        "không thể dừng tiến trình",
+        "không có quyền truy cập hệ điều hành",
+        "không thể chạy terminal",
+        "không thể tương tác với hệ thống",
+        "không thể kiểm tra tiến trình",
+        "là một mô hình ngôn ngữ",
+        "as an ai language model",
+        "cannot control your computer",
+        "cannot close applications",
+        "cannot kill processes",
+        "cannot interact with your operating system",
         "không thể truy cập vào hệ thống tệp",
+        "không có quyền truy cập filesystem",
+        "không có quyền truy cập filesystem/ide",
+        "không có kết nối trực tiếp tới hệ thống tệp",
+        "không có kết nối trực tiếp",
+        "không thể trực tiếp sửa",
+        "trình chạy lệnh trên máy bạn",
+        "tự ghi đè file hoặc chạy",
+        "không thể chạy lệnh trên",
+        "vì mình không có quyền truy cập",
+        "không có quyền thực thi lệnh",
+        "chạy trực tiếp trên máy bạn",
         "hãy dán trực tiếp nội dung",
         "vui lòng dán nội dung",
         "tải tệp lên vào khung chat",
         "cannot directly access",
         "can't directly access",
+        "cannot directly edit",
+        "cannot execute commands on your machine",
+        "cannot run commands on your",
+        "don't have filesystem access",
+        "no direct access to your filesystem",
         "cannot access files on your",
         "cannot delete files on your",
         "can't delete files",
@@ -8571,6 +9260,75 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
         "upload the file directly",
     ];
     patterns.iter().any(|p| lower.contains(p))
+}
+
+/// v3.6.3: Prevents raw binary/system files (.bin, .dat, .pak, .exe, .dll, etc.) from polluting
+/// sticky `recent_files` session context and accidentally disabling Zero-DOM Fast Lane.
+fn is_sticky_context_binary(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    let blocked_exts = [
+        ".bin", ".dat", ".pak", ".asar", ".node", ".exe", ".dll", ".pdb", ".so", ".dylib",
+        ".wasm", ".sqlite", ".sqlite3", ".db", ".class", ".pyc", ".pyo", ".o", ".obj",
+        ".a", ".lib", ".msi", ".cab", ".iso", ".dmg", ".zip", ".tar", ".gz", ".7z",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot", ".lock",
+    ];
+    blocked_exts.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// v3.6.3: Detects premature-stop hallucinations where a model claims "0 tool turns remaining"
+/// or asks the user to send another message even though tool budget is still available.
+fn looks_like_premature_turn_limit_stop(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let patterns = [
+        "hết lượt gọi công cụ",
+        "0 lượt còn lại",
+        "đạt giới hạn (0 lượt",
+        "đã đạt giới hạn lượt",
+        "chạm giới hạn công cụ",
+        "chạm giới hạn lượt",
+        "đạt giới hạn công cụ",
+        "vượt giới hạn lượt",
+        "giới hạn lượt tool",
+        "giới hạn lượt gọi",
+        "không còn lượt gọi công cụ",
+        "hết lượt thực thi",
+        "đang ở mức 0",
+        "ở mức 0 (không thể",
+        "lượt gọi công cụ trong phiên này đang ở mức 0",
+        "0 lượt gọi công cụ",
+        "không có lượt gọi công cụ",
+        "out of tool turns",
+        "no tool turns remaining",
+        "0 tool turns remaining",
+        "no more tool turns",
+        "tool turn limit reached",
+        "hit the tool limit",
+        "reached the tool limit",
+        "tool calls remaining is 0",
+        "gửi tiếp 1 tin nhắn để mở lượt",
+        "gửi tin nhắn tiếp tục",
+        "nhắn tiếp để mình làm tiếp",
+        "nhắn tiếp để tôi",
+        "trong lượt kế tiếp",
+        "send another message to continue",
+        "reply to continue",
+    ];
+    if patterns.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    let mentions_tool_budget = lower.contains("lượt gọi công cụ")
+        || lower.contains("giới hạn công cụ")
+        || lower.contains("lượt tool")
+        || lower.contains("tool turns")
+        || lower.contains("tool calls");
+    let claims_zero = lower.contains("mức 0")
+        || lower.contains("(0 lượt")
+        || lower.contains("bằng 0")
+        || lower.contains("= 0")
+        || lower.contains("is 0")
+        || lower.contains("tạm dừng")
+        || lower.contains("chưa kịp");
+    mentions_tool_budget && claims_zero
 }
 
 /// Extracts the actual user prompt (stripping [WORKSPACE] / [MATCHED WORKSPACE FILES] envelopes)
@@ -9014,5 +9772,67 @@ mod v106_guard_tests {
         // 5) Vietnamese & English "just a language model" amnesia guard catches blank-acc failover replies
         assert!(looks_like_context_amnesia("Tôi không thể trợ giúp về điều đó, vì tôi chỉ là một mô hình ngôn ngữ."));
         assert!(looks_like_context_amnesia("I'm just a large language model and cannot access files."));
+
+        // 6) v3.5.0 Refusal detector & stateless history sanitizer prevent self-reinforcing refusals
+        let vi_refusal_1 = "Mình không thể trực tiếp sửa, ghi đè hay chạy lệnh trên file trong extension/ của bạn vì mình không có quyền truy cập filesystem/IDE từ phía này.";
+        let vi_refusal_2 = "Mình không có kết nối trực tiếp tới hệ thống tệp hay trình chạy lệnh trên máy bạn để tự ghi đè file hoặc chạy live build/test.";
+        assert!(looks_like_local_file_access_refusal(vi_refusal_1));
+        assert!(looks_like_local_file_access_refusal(vi_refusal_2));
+        let mut ctx = SessionContextState::default();
+        ctx.push_turn("user", "thử sửa xem được không", 2400);
+        ctx.push_turn("assistant", vi_refusal_1, 2400);
+        let hist = ctx.build_stateless_context_block(512_000, true);
+        assert!(
+            hist.contains("prior erroneous capability refusal omitted"),
+            "Refusal turn must be redacted in stateless history: {hist}"
+        );
+        assert!(!hist.contains("không có quyền truy cập filesystem"));
+
+        // 7) v3.6.3/v3.6.4 Anti-Premature-Stop, history redaction & sticky binary filter
+        let vi_zero_turn = "Hiện tại lượt gọi công cụ trong phiên này đang ở mức 0 (không thể thực thi thao tác ghi tệp hoặc chạy lệnh terminal trực tiếp xuống đĩa ngay lúc này).";
+        assert!(looks_like_premature_turn_limit_stop(
+            "Do lượt gọi công cụ trong phiên này đã đạt giới hạn (0 lượt còn lại), mình chưa thể ghi thư mục ./localscope."
+        ));
+        assert!(looks_like_premature_turn_limit_stop(vi_zero_turn));
+        assert!(looks_like_premature_turn_limit_stop(
+            "Out of tool turns — please send another message to continue."
+        ));
+        assert!(!looks_like_premature_turn_limit_stop(
+            "Đã tạo xong ./localscope và chạy toàn bộ test pass."
+        ));
+        let mut ctx2 = SessionContextState::default();
+        ctx2.action_ledger.push("Turn 1: Chưa tạo file do hết lượt gọi công cụ (0 lượt còn lại)".into());
+        ctx2.push_turn("assistant", vi_zero_turn, 2400);
+        let hist2 = ctx2.build_stateless_context_block(512_000, true);
+        assert!(hist2.contains("prior erroneous tool-budget claim omitted"));
+        assert!(!hist2.contains("đang ở mức 0"));
+        assert!(is_sticky_context_binary("5333c1dd67/v8_context_snapshot.bin"));
+        assert!(is_sticky_context_binary("5333c1dd67/snapshot_blob.bin"));
+        assert!(!is_sticky_context_binary("src/main.rs"));
+    }
+
+    #[test]
+    fn test_v370_header_sanitizer_and_sliding_compaction() {
+        let dirty_hdr = r#"[1,null,null,null,"56fdd199312815e2",null,"vi",null,[4,33],null,null,null,null,null,3,null,"A5DC02E8-75ED-4DB9-97E2-D2C974CF8C52",["boq_gemini-web-uiserver_20261218.13_p0"]]"#;
+        let clean = sanitize_gemini_model_header_for_storage(dirty_hdr);
+        let parsed: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert!(parsed[4].is_null(), "Stale conversationId at index 4 must be cleared");
+        assert_eq!(parsed[14], serde_json::json!(3), "Model ID at index 14 must be preserved");
+        assert_eq!(parsed[16], serde_json::json!("00000000-0000-4000-8000-000000000000"));
+
+        let mut ckpts = vec![
+            "### Turn 1 (2 tool call(s))\nRead main.rs\nFound 3 functions".to_string(),
+            "### Turn 2 (1 tool call(s))\nRan cargo check\n0 warnings".to_string(),
+            "### Turn 3 (1 tool call(s))\nEdited lib.rs".to_string(),
+            "### Turn 4 (1 tool call(s))\nEdited config.rs".to_string(),
+            "### Turn 5 (1 tool call(s))\nRan cargo test".to_string(),
+            "### Turn 6 (1 tool call(s))\nAll tests passed".to_string(),
+        ];
+        compact_sliding_tool_checkpoints(&mut ckpts, 4, 32_000);
+        assert_eq!(ckpts.len(), 6);
+        assert!(ckpts[0].starts_with("- [Compacted] ### Turn 1"));
+        assert!(ckpts[1].starts_with("- [Compacted] ### Turn 2"));
+        assert!(ckpts[2].starts_with("### Turn 3"), "Last 4 turns must stay full fidelity");
+        assert!(ckpts[5].starts_with("### Turn 6"));
     }
 }

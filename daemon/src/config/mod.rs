@@ -190,14 +190,14 @@ impl Default for SystemConfig {
             allow_worker_shell: true,
             hide_chrome_windows: true,
             start_with_windows: true,
-            max_worker_tool_turns: 12,
+            max_worker_tool_turns: 0,
             max_verify_retries: 2,
             gemini_session_mode: GeminiSessionMode::Chat,
             selected_model: "4 Neon".to_string(),
             thinking_level: "Medium".to_string(),
             orchestrator_model: "4 Neon".to_string(),
             orchestrator_effort: "High".to_string(),
-            worker_model: "4 Hydrogen".to_string(),
+            worker_model: "Helium".to_string(),
             worker_effort: "Medium".to_string(),
             manual_slot_models: false,
             smart_quota_routing: true,
@@ -226,7 +226,7 @@ impl Default for SystemConfig {
             drive_account: String::new(),
             drive_sync_stability_ms: 1500,
             drive_sync_timeout_sec: 60,
-            job_timeout_sec: 600,
+            job_timeout_sec: 900,
             max_retries: 3,
             idle_ttl_sec: 60,
             cooldown_ms: 500,
@@ -544,8 +544,15 @@ impl SystemConfig {
     }
 
     pub fn effective_worker_model(&self) -> String {
+        let base = if self.worker_model.trim().eq_ignore_ascii_case("4 hydrogen")
+            || self.worker_model.trim().eq_ignore_ascii_case("hydrogen")
+        {
+            "Helium"
+        } else {
+            self.worker_model.as_str()
+        };
         Self::format_model_with_effort(
-            &self.worker_model,
+            base,
             &self.worker_effort,
             self.gemini_session_mode,
         )
@@ -606,6 +613,40 @@ impl SystemConfig {
             "deepseek" => "https://chat.deepseek.com/",
             "chatgpt" => "https://chatgpt.com/",
             _ => "https://gemini.google.com/app",
+        }
+    }
+
+    pub fn is_unlimited_tool_turns(&self) -> bool {
+        self.max_worker_tool_turns == 0
+    }
+
+    pub fn effective_max_worker_tool_turns(&self) -> u32 {
+        if self.max_worker_tool_turns == 0 {
+            u32::MAX
+        } else {
+            self.max_worker_tool_turns
+        }
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        self.apply_env_overrides_with(|key| std::env::var(key).ok());
+    }
+
+    pub fn apply_env_overrides_with<F>(&mut self, mut get_env: F)
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        for key in ["ORBIT_MAX_WORKER_TOOL_TURNS", "BLINDBOX_MAX_WORKER_TOOL_TURNS"] {
+            if let Some(raw) = get_env(key) {
+                if let Ok(parsed) = raw.trim().parse::<u32>() {
+                    self.max_worker_tool_turns = if parsed == 0 {
+                        0
+                    } else {
+                        parsed.clamp(1, 64)
+                    };
+                    break;
+                }
+            }
         }
     }
 }
@@ -693,6 +734,12 @@ impl RuntimeConfig {
                 "max_retries must be >= 1".into(),
             ));
         }
+        // v3.7.0: max_worker_tool_turns == 0 means Unlimited (∞), protected by Smart Loop Breaker.
+        if self.system.max_worker_tool_turns > 64 {
+            return Err(ConfigError::Validation(
+                "max_worker_tool_turns must be 0 (unlimited) or 1..=64".into(),
+            ));
+        }
         let mut seen_ids = HashSet::new();
         let mut seen_profiles = HashSet::new();
         for slot in &self.slots.slots {
@@ -775,7 +822,9 @@ impl ConfigManager {
             path: system_path.to_path_buf(),
             source: e,
         })?;
+        system.gemini_session_mode = GeminiSessionMode::Chat; // v3.6.2: Task (Remote) retired; always use Chat + Zero-DOM
         system.sanitize_model_efforts();
+        system.apply_env_overrides();
 
         let slots_str = std::fs::read_to_string(slots_path).map_err(|e| ConfigError::Io {
             path: slots_path.to_path_buf(),
@@ -984,8 +1033,59 @@ mod tests {
         assert_eq!(deepseek_fmt, "DeepSeek R1");
 
         let sys = SystemConfig::default();
+        assert_eq!(sys.max_worker_tool_turns, 0);
+        assert!(sys.is_unlimited_tool_turns());
+        assert_eq!(sys.effective_max_worker_tool_turns(), u32::MAX);
         assert_eq!(sys.compact_threshold_for_model("Helium"), 512_000);
         assert_eq!(sys.compact_threshold_for_model("DeepSeek R1"), 256_000);
         assert_eq!(sys.compact_threshold_for_model("Claude Opus 4"), 128_000);
+    }
+
+    #[test]
+    fn max_worker_tool_turns_env_override_and_validation() {
+        let mut sys = SystemConfig::default();
+        assert_eq!(sys.max_worker_tool_turns, 0);
+        assert_eq!(sys.effective_max_worker_tool_turns(), u32::MAX);
+
+        sys.apply_env_overrides_with(|k| match k {
+            "ORBIT_MAX_WORKER_TOOL_TURNS" => Some("20".to_string()),
+            _ => None,
+        });
+        assert_eq!(sys.max_worker_tool_turns, 20);
+        assert!(!sys.is_unlimited_tool_turns());
+        assert_eq!(sys.effective_max_worker_tool_turns(), 20);
+
+        // Clamp upper bound to 64
+        sys.apply_env_overrides_with(|k| match k {
+            "BLINDBOX_MAX_WORKER_TOOL_TURNS" => Some("999".to_string()),
+            _ => None,
+        });
+        assert_eq!(sys.max_worker_tool_turns, 64);
+
+        // 0 explicitly enables Unlimited (∞)
+        sys.apply_env_overrides_with(|k| match k {
+            "ORBIT_MAX_WORKER_TOOL_TURNS" => Some("0".to_string()),
+            _ => None,
+        });
+        assert_eq!(sys.max_worker_tool_turns, 0);
+        assert!(sys.is_unlimited_tool_turns());
+
+        let unlimited_cfg = RuntimeConfig {
+            system: SystemConfig {
+                max_worker_tool_turns: 0,
+                ..SystemConfig::default()
+            },
+            slots: SlotsConfig::default(),
+        };
+        assert!(unlimited_cfg.validate().is_ok());
+
+        let invalid_cfg = RuntimeConfig {
+            system: SystemConfig {
+                max_worker_tool_turns: 99,
+                ..SystemConfig::default()
+            },
+            slots: SlotsConfig::default(),
+        };
+        assert!(invalid_cfg.validate().is_err());
     }
 }

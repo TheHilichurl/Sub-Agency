@@ -48,7 +48,6 @@ impl VirtualDesktopManager {
     /// tabs (even if they open Gemini/Claude/DeepSeek) or Setup Chrome windows.
     pub fn is_orbit_worker_window_title(title_lower: &str) -> bool {
         if title_lower.is_empty()
-            || title_lower.contains("orbitagents")
             || title_lower.contains("sub-agents_bridge")
             || title_lower.contains("chrome setup guide")
             || title_lower.contains("microsoft edge")
@@ -56,7 +55,20 @@ impl VirtualDesktopManager {
         {
             return false;
         }
-        title_lower.contains("[orbitworker]") || title_lower.starts_with("orbitworker")
+        let has_marker =
+            title_lower.contains("[orbitworker]") || title_lower.starts_with("orbitworker");
+        if !has_marker {
+            return false;
+        }
+        // Reject the OrbitAgents Desktop GUI window itself, while allowing Chrome worker windows
+        // even if Gemini auto-titled the conversation with "OrbitAgents"
+        if title_lower.contains("orbitagents")
+            && !title_lower.contains("google chrome")
+            && !title_lower.contains("chromium")
+        {
+            return false;
+        }
+        true
     }
 
     pub fn format_guid(g: &Guid) -> String {

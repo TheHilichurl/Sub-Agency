@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 850_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "3.4.1";
+export const EXTENSION_VERSION = "3.7.7";
 
 export type SlotState =
   | "OFFLINE"
@@ -255,6 +255,11 @@ export interface HibernateTabCommand {
   slot_id: string;
 }
 
+export interface ReloadExtensionCommand {
+  type: "RELOAD_EXTENSION";
+  slot_id: string;
+}
+
 export interface ProbeQuotaCommand {
   type: "PROBE_QUOTA";
   slot_id: string;
@@ -308,6 +313,7 @@ export type DaemonToExtMessage =
   | FollowupPromptCommand
   | RecycleTabCommand
   | HibernateTabCommand
+  | ReloadExtensionCommand
   | ProbeQuotaCommand
   | DiscoverModelsCommand
   | CancelJobCommand

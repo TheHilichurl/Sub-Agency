@@ -450,6 +450,37 @@ assert.ok(
   `Unexpected verified badge text: ${lastBadge}`
 );
 
+// Test N (v3.5.0): Single-pass language-aware highlightCode never leaks `class="tok-` HTML or treats CLI `--flag` as comment
+sendMsg({
+  type: "assistantResult",
+  elapsedSec: 3,
+  isOrchestrator: false,
+  markdown:
+    "```powershell\nnpm --prefix extension ci\ncargo test --manifest-path daemon/Cargo.toml --test phase8_crud_plugplay\n```\n\n```lua\nlocal x = 1 -- lua comment\n```",
+  completed: [{ job_id: "j_v350_hl", task_name: "Single Agent 1" }],
+  failed: [],
+});
+const codeEls = Array.from(window.document.querySelectorAll(".code-wrap pre code"));
+const psCode = codeEls[codeEls.length - 2];
+const luaCode = codeEls[codeEls.length - 1];
+assert.ok(psCode && luaCode, "Expected rendered powershell and lua code blocks");
+assert.ok(
+  !psCode.textContent.includes('class="tok-'),
+  `PowerShell code block leaked raw HTML attribute: ${psCode.textContent}`
+);
+assert.ok(
+  psCode.textContent.includes("--prefix") && psCode.textContent.includes("--manifest-path"),
+  `PowerShell CLI flags must stay intact: ${psCode.textContent}`
+);
+assert.ok(
+  !psCode.innerHTML.includes("tok-cmt"),
+  `PowerShell --flags must NOT be highlighted as comments: ${psCode.innerHTML}`
+);
+assert.ok(
+  luaCode.innerHTML.includes('<span class="tok-cmt">-- lua comment</span>'),
+  `Lua -- comment must still be highlighted cleanly: ${luaCode.innerHTML}`
+);
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 14/14 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 15/15 assertions OK, 0 runtime errors)`);
 process.exit(0);

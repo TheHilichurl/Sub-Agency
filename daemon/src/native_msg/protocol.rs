@@ -189,6 +189,8 @@ pub enum DaemonToExtMessage {
     RecycleTab { slot_id: String, mode: RecycleMode },
     #[serde(rename = "HIBERNATE_TAB")]
     HibernateTab { slot_id: String },
+    #[serde(rename = "RELOAD_EXTENSION")]
+    ReloadExtension { slot_id: String },
     #[serde(rename = "PROBE_QUOTA")]
     ProbeQuota {
         slot_id: String,

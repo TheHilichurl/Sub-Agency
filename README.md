@@ -5,12 +5,68 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/Sub-Agency/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v3.4.1.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.4.1.exe) (`10.39 MB` · `SHA-256: 53EF72773063264863CFCD5239B0FBDCDFD0FE2F0B49FA3E12E7C885BFD2DB27`)
-- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v3.4.1.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v3.7.7.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.7.7.exe) (`10.61 MB` · `SHA-256: DA6F1523724F94FBFECD4104BADEC03A7C5777B99338E85DE49866A1575D3C06`)
+- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v3.7.7.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
+
+## What's New in `v3.7.7`
+
+- **External Absolute-Path Diff Stats, Clean Display & Rollback (`crud/mod.rs` + `vscode-extension/extension.js`):** Decodes internal `_abs/<Drive>/...` keys back to real `C:/...` paths across `applied_files`, `inspect_backup_diffs`, `rollback_backup`, `rollback_single_file`, VS Code `collectChangeStats`, `Review All` native diffs, and auto-heals legacy saved chat history cards (fixing `_abs/C/... +0 -0` cards to display real paths and accurate `+added -removed` line counts).
+- **`SET_MODEL` vs `EXECUTE_JOB` Race Lock, BOM-Safe Header Loader, Clean Playbook Intent & Zero-DOM X-Ray (`content/index.ts` + `background/index.ts` + `broker/mod.rs` + `zeroDomClient.ts` + `completionDetector.ts`):** Prevents concurrent background `SET_MODEL` syncs from flipping a busy `Neon` tab back to `Heli` before submission, strips UTF-8 BOM when loading `learned_model_headers.json`, purges cached Unicode upsell buttons (`Nâng cấp`, `Để sau`), stops injecting 4-phase engineering playbooks into short chat prompts (and stops `"neon"` from triggering UI-redesign rules), replays buffered NetTap events on subscribe, and logs wire-level `[ZD]` X-Ray telemetry to `bridge.jsonl`.
+
+## What's New in `v3.7.6`
+
+- **Antigravity-Style Unlimited Wall-Clock Wait (`timeout_sec = 0`) & Live Thinking Pulses (`broker` + `mcp` + `vscode-extension` + `completionDetector.ts`):** Removed the rigid `900s` (15-minute) wall-clock auto-cancellation in VS Code Chat and `await_blindbox`/`spawn_agents` (`timeout_sec = 0` waits passively until terminal completion or user Stop), bumped `job_timeout_sec` to `900s`, added 10-second live `Thinking… (Xs)` pulses on hidden Chrome tabs + read-only 0-quota SSR `/app/<cid>` rescue, and raised deep-thinking Chrome-Tab allowances (`420s` quiet / `600s` total).
+- **StreamGenerate-Only Header Learning, Pink-Elephant Turn-1 Fix & Upsell Filter (`netTap.ts` + `zeroDomClient.ts` + `broker` + `domAdapter.ts`):** Restricted Zero-DOM model header capture strictly to `StreamGenerate`/`GenerateContent` and blocked null-effort `[3, null]` background RPCs from clobbering explicit-effort headers (`4_neon_high` `[3, 2]`), removed the negative `"0 tool turns remaining"` phrase that caused Turn-1 premature stops (expanding Vietnamese/English premature-stop auto-continue patterns), and filtered `"Nâng cấp"` / `"Để sau"` upsell buttons out of the Gemini model menu.
+
+## What's New in `v3.7.3`
+
+- **4-Layer Web Markdown Corruption Immunity (`delimiter.ts` + `domAdapter.ts` + `crud/mod.rs`):** Mandates 4-backtick ```` ```xml ```` code fences around `<blindbox_ops>` / `<blindbox_request>` so Claude, DeepSeek, and Gemini Chrome-Tab Markdown renderers preserve Python `__dunders__`, double backslashes `\\`, 4-space indentation, and nested ` ``` ` blocks verbatim; adds an open-CRUD-tag guard in `extractResponsePreservingCode` (never injects stray ` ``` ` fences inside `<file_write>` and restores indented methods & dunders even if unfenced) plus a Rust `crud` safety net for `.py` files.
+
+## What's New in `v3.7.2`
+
+- **Deep-Thinking Zero-DOM Stability & Prompt Hygiene (`zeroDomClient.ts` + `tabLifecycle.ts` + `completionDetector.ts` + `delimiter.ts`):** Removed the premature 75s keepalive cutoff so `Neon (High)` can think past Google's 60s `[{"37":[0]}]` heartbeat (`timeoutMs=300s`, `firstByteCapMs=150s`, `thinkingLimitMs=240s`), recognized Vietnamese/English transient server errors (preventing `FORMAT_ERROR` & live-preview leaks), eliminated prompt-injection trigger phrasing from system wrappers, and stopped slow 210s tab fallbacks after repeated Zero-DOM transient errors on the same account.
+
+## What's New in `v3.7.0`
+
+- **Antigravity-Style Unlimited Tool Turns (`∞`) + Smart Loop Breaker + In-Job Sliding Compaction (`config` + `broker` + `native_ui.rs`):** Default `max_worker_tool_turns = 0` (`Unlimited ∞`) removes artificial 12-turn countdown cutoffs and premature `"0 tool turns remaining"` hallucinations. Protected by a progress-aware Smart Loop Breaker (warns at 3 repeated zero-progress turns, triggers graceful synthesis handoff at 5) and sliding checkpoint compaction (keeps last 4 turns in full detail, compresses older turns to 1-line summaries), with a `Tool Turns Limit` selector in Desktop App settings.
+- **Root-Cause Zero-DOM Failover & Transient Error Fix (`zeroDomClient.ts` + `tabLifecycle.ts` + `completionDetector.ts` + `broker`):** Added a Per-Request Dynamic Gemini Header Sanitizer (strips leaked `conversationId` at index `4`, generates a fresh UUIDv4 at index `16` per request, syncs live build label at index `17`, and enforces model-family integrity so Helium/Neon headers never cross-contaminate), blocked `"I encountered an error doing what you asked"` from leaking into live previews, added early 60s keepalive-only stall detection + Zero-DOM Fast Self-Heal before opening fallback tabs, and bumped failure cooldown to `120s`.
+
+## What's New in `v3.6.8`
+
+- **Clean Short Model Name in Desktop App (`native_ui.rs`):** Trimmed verbose `[Provider] description • ` prefixes from the Active AI Model ComboBox (`.truncate()` + clean model name only), completely eliminating left-panel horizontal overflow and right-column clipping.
+- **Retired Broken Gemini `Task (Remote)` Mode & Fixed Tab Progress (`native_ui.rs` + `extension.js` + `tabLifecycle.ts`):** Removed the slow remote-VM `Task (Remote)` toggle (which disabled Zero-DOM and stalled 100s+ on `executeGraphqlStream`), and emitted `Thinking (...)` progress before `EXECUTE_JOB` so VS Code never freezes on `"Loading Google Gemini page..."`.
+- **Stateless Multi-Turn Stale-DOM Fix & Thin-Planner Orchestrator (`broker/mod.rs` + `delimiter.ts`):** Disabled stale DOM thread continuation (`is_continuation`) when `stateless_turn_mode` is ON so rapid follow-ups in the same session never read the previous turn's DOM bubble, and enforced strict Thin-Planner Orchestrator delegation (plan once → parallel fast workers execute → verify final result only).
+
+## What's New in `v3.6.1`
+
+- **Desktop App Layout Overflow Fix (`native_ui.rs`):** Bounded all 4 dashboard cards (`set_max_size`), added explicit `max_height` scrolling to `CONTROLS & MODEL` and `BRIDGE SETUP` so bottom buttons never clip, and reserved scrollbar width in the 2-column `CHROME ACCOUNTS` grid so right-edge cards and `—`/`□`/`×` controls always fit cleanly.
+- **VS Code Copilot Chat Secondary Side Bar Docking (`extension.js`):** Auto-docks `OrbitAgents` into VS Code's right-side Copilot Chat panel (`workbench.panel.chat`) and focuses the docked view on `Ctrl+Alt+O` / Status Bar click instead of spawning accidental `#2` editor panels.
+- **Eliminated Passive-Probe Failover Storms (`broker` + `zeroDomClient` + `delimiter`):** Stopped `refresh_all_quotas` from probing `Busy` slots mid-job, replaced aggressive `10s`/`30s` polling with `60s–600s` (`300s` default), cleaned default prompt phrasing to avoid Gemini transient error triggers, suppressed raw `"I encountered an error doing what you asked"` stream flashes, and auto-evicted stale headers + refreshed `SNlM0e` tokens on transient errors.
+
+## What's New in `v3.6.0`
+
+- **Long-Term Context Window Continuity & Action Ledger (`Daemon` + `VS Code`):**
+  - Fixed the 20× history char budget under-allocation (`45%` of token budget, `48 KB–240 KB` across Claude/DeepSeek/Gemini, up to 60 rolling turns), stopped dropping `[COMPACTED SESSION CONTEXT]` (`pending_handoff`) when VS Code sends `[STATELESS CONVERSATION HISTORY]`, fixed quadratic `est_chars` inflation to linear $O(N)$ turn deltas, added a persistent `[SESSION ACTION LEDGER]` tracking edited files & verification status across turns, and retained the last 8 turns verbatim during auto-compaction.
+- **Pro Windows Terminal, Interactive `bg_*`, Process/Port/Window Control & PC Refusal Immunity (`Daemon` + `Extension`):**
+  - Upgraded `<run_cmd>` with automatic PowerShell 5.1 `&&` chain translation (`translate_ps51_chain`), forced UTF-8 encoding (`chcp 65001`), `stdin(null)` hang prevention, full child process-tree kill on timeout, `shell="powershell|cmd|pwsh"`, external `cwd`, and larger `(2500, 5500)` error-preserving output budgets.
+  - Added `<bg_input>`, `<bg_signal>`, tree-aware `<bg_status>` (summing descendant RAM + listening ports), `<process_inspect>`, `<process_kill>` (graceful close + tree kill with IDE/system self-protection), `<port_list>`, `<window_control>`, and expanded multi-turn PC/OS/terminal anti-refusal nudging (up to 2 nudges).
+- **Embedded Built-in Skills Pack, `/create-skill`, Rule `globs` & Conversation Manager Pro:**
+  - Embedded **7 Built-in Skills** directly in the binary (`skill-creator`, `systematic-debugger`, `code-reviewer`, `refactor-architect`, `ui-craftsman`, `windows-ops`, `security-auditor`), added `<create_skill>`, `references/` loading on `<read_skill>`, `/create-skill` + `/skill:<name>` autocomplete, YAML `globs:` triggers for `.agents/rules/*.md`, cross-session `<list_conversations>`/`<read_conversation>`, History Drawer Search / Pin / Rename / Archive, and **Two-Phase Plan → Execute** handoff (`Proceed ✓` delegates to fast `worker_model`, default `Helium`).
+
+## What's New in `v3.5.0`
+
+- **DOM `"Hoàn thành"` / UI Status-Chrome Capture Fix (`Extension MV3`):**
+  - Exported `isUiStatusChromeText` in `domAdapter.ts` to filter standalone Vietnamese/English UI status chips (`Hoàn thành`, `Completed`, `Done`, `Thinking`, `Đang suy nghĩ`, `Show thinking`, `Thought for Ns`), prioritized nonce-matched turns before un-nonced DOM nodes, and blocked `completionDetector.ts` 4s plain-text rescue from ever resolving status chips as final output.
+- **Multi-Turn Refusal Immunity, XML Host Bridge System Prompt & History Sanitizer (`Extension` + `Daemon`):**
+  - Rewrote `buildWorkerPrompt` with an explicit **XML Host Bridge Execution Model** + Antigravity execution discipline so models never hallucinate missing filesystem/IDE permissions after running tools. Extended `Anti-Refusal Auto-Nudge` across multi-turn jobs (`!meta.refusal_nudged && meta.tool_turns < max_worker_turns`), expanded VN/EN refusal detection, and sanitized prior erroneous assistant refusals in both daemon `SessionContextState` and VS Code `_buildRecentConversationBlock` to prevent context poisoning.
+- **Antigravity Lean Global Rule + Auto-Provisioned Companion Skill (`orbitagents-orchestrator`):**
+  - Paired the lean global `~/.gemini/GEMINI.md` rule with an auto-provisioned companion Skill (`~/.gemini/config/skills/orbitagents-orchestrator/SKILL.md` + workspace `.agents/skills/orbitagents-orchestrator/SKILL.md`) covering pre-flight pool audit, per-task model/provider/effort routing, disjoint parallel `write_files`, receipt-first review, and rollback recovery.
+- **VS Code Antigravity Architecture & Single-Pass Syntax Highlighter Fix (`Daemon` + `VS Code Extension`):**
+  - Adopted Antigravity's hierarchical rules (`GEMINI.md` + `.agents/rules/*.md`), progressive-disclosure skill discovery (`<read_skill name="..." />`), `/compact`, and `/skill:<name>` slash commands in VS Code; replaced the multi-pass regex `highlightCode` with a single-pass language-aware tokenizer (fixing corrupted CLI flags like `npm class="tok-cmt">—prefix`).
 
 ## What's New in `v3.4.1`
 
@@ -18,6 +74,8 @@
   - Fixed the dead-code disk-hydration ordering in `Broker::dispatch_blindbox_specs` so persisted `<session_key>.context.json` history always loads BEFORE `.or_default()`, added non-destructive `release_session_pin` (`preserve_context: true`) on panel close/reload/New Chat/Stop so only explicit `Undo` wipes disk context, fixed `vscode-extension/extension.js` `handleUserPrompt` to carry `[STATELESS CONVERSATION HISTORY]` across ALL turns without duplicate injection, pruned heavy `[REPO SYMBOL MAP]` on casual chat follow-ups (`"chào bạn bạn xem được lịch sử chat chưa"`), and deduplicated live Claude models (`Sonnet 5.5` / `Haiku 5.5`) while stripping cross-family alias leakage.
 - **Flexible Per-Task Accessible Model, Provider & Effort Control (`User` / `Antigravity MCP` / `Lead Orchestrator`):**
   - Added full `provider`, `model` / `model_override`, and `effort` selection across `spawn_agents`, `dispatch_blindbox`, and `<spawn_worker>`, removed the `cap_subworker_model` ceiling so any authenticated unlocked model (`Helium`, `Neon`, `Carbon`, `Claude Sonnet 5.5/Opus/Haiku`, `DeepSeek R1/V3`) can be targeted per task over `manual_slot_models` and `smart_effort_routing`, and enforced live pool validation (`resolve_and_validate_task_model`) rejecting locked models or unauthenticated providers with unlocked alternatives.
+- **Resilient Tool-Turn Budget, Syntax Loop Guard, Auto-Compact Separation & Zero-DOM Follow-up Sync (`PLAN_01`–`PLAN_05`):**
+  - Preserved `max_worker_tool_turns = 12` default with safe `ORBIT_MAX_WORKER_TOOL_TURNS` / `BLINDBOX_MAX_WORKER_TOOL_TURNS` env overrides & validation (`>= 1`); removed the aggressive Turn-3 discovery tool ban (`Do NOT call any more`) in favor of constructive budget checkpoints + 1 graceful synthesis/handoff turn before `TOOL_TURN_LIMIT_EXCEEDED`; added consecutive `<blindbox_request>` syntax guard (`TOOL_SYNTAX_ERROR` after 2 repair attempts without 3x retry burn); reserved turns for self-audit/recovery nudges; decoupled token-based `AUTO_COMPACT_PERCENT` (`88.0%`) from `AUTO_COMPACT_MAX_TURNS` (`24`) while preserving `pinned_sessions` when sibling session jobs are active/waiting; and prevented `turn_index === 1` in `TabLifecycleController.sendFollowupPrompt` from hijacking Chrome-tab conversations or aborting Zero-DOM fallback (`fallbackToTab`) when `workerTabId === null`.
 
 ## What's New in `v3.4.0`
 
@@ -32,9 +90,9 @@
 
 ---
 
-## Core Architecture & Features (`v2.0.0` – `v3.4.1`)
+## Core Architecture & Features (`v2.0.0` – `v3.7.7`)
 
-- **Single Portable `.exe` (`10.39 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
+- **Single Portable `.exe` (`10.58 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
 - **Zero-DOM Turbo Fast Lane & Eco Chrome Hosting (`default: ON`):** Executes text turns over authenticated `fetch()` with ~0 MB renderer RAM, 0-quota `GET /app/<cid>` conversation reload recovery on stream drops, seamless fallback to hidden Native Chrome Tabs (`1280×720`) for PDF/image/office/video uploads, and single-process multi-profile Eco Chrome flags.
 - **Hybrid Image + Offline OCR Screen Channel (`<read_screen>` / `<screenshot mode="image|ocr|both">`):** Integrates optional local OCR sidecar (`ocr/OrbitOCR.exe --serve`, `180s` idle auto-shutdown) with `plain` or `blocks` bounding-box output, `lang`, `window`, `region`, and `scale` options (skipping image uploads in `mode="ocr"` so turns stay on Zero-DOM), falling back cleanly to native PowerShell capture when no OCR sidecar is installed.
 - **Lazy Tray GUI, Zero-Stutter FPS & Branded Notifications:** Defers borderless OpenGL `eframe` window creation in `--background` mode until opened from System Tray (0 frame-0 black window flashes), caches already-hidden Win32 Chrome `HWND` state, pauses idle GL/LSP polling, triggers native Win32 toast notifications + sound chime on completion, and persists VS Code `Keep All` / `✓` / `Undo` / `Commit` / `Apply staged` review controls across history reloads.
@@ -50,7 +108,7 @@
 
 ## Quick Start (End Users)
 
-1. **Standalone Download:** Download **[OrbitAgents_v3.4.1.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.4.1.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v3.4.1.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
+1. **Standalone Download:** Download **[OrbitAgents_v3.7.7.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.7.7.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v3.7.7.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
 2. Double-click to run and select your data folder (default `C:\OrbitAgents`). OrbitAgents automatically extracts the Chrome MV3 extension, registers Chrome Native Messaging, installs the VS Code extension, patches Antigravity MCP config, and mirrors sibling `OCR\` runtime files into `<data_dir>\ocr\` when present.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -71,17 +129,17 @@ Full illustrated guide: **https://thehilichurl.github.io/Sub-Agency/**
 git clone https://github.com/TheHilichurl/Sub-Agency.git
 cd Sub-Agency
 
-# 1. Run all Rust unit & integration tests (51 unit + 34 integration = 85 tests)
+# 1. Run all Rust unit & integration tests (52 unit + 38 integration = 90 tests)
 cargo test --manifest-path daemon\Cargo.toml
 
-# 2. Verify VS Code Webview DOM suite (14 assertions)
+# 2. Verify VS Code Webview DOM suite (15 assertions)
 node scripts\test_webview_dom.mjs
 
-# 3. Typecheck, bundle & test Extension MV3 (67 tests) + compile dist\OrbitAgents_v3.4.1.exe
+# 3. Typecheck, bundle & test Extension MV3 (75 tests) + compile dist\OrbitAgents_v3.7.7.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`67` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v3.4.1.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`72` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v3.6.8.exe`.
 
 ---
 
@@ -89,7 +147,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 
 ```text
 Sub-Agency/
-├── dist/                 # Ready-to-run portable executable (OrbitAgents_v3.4.1.exe)
+├── dist/                 # Ready-to-run portable executable (OrbitAgents_v3.7.7.exe)
 ├── OCR/                  # Unpacked OrbitOCR 1.0.0 sidecar (OrbitOCR.exe, ONNX Runtime DLLs, PP-OCRv6/ZaloRec models, C++ source & docs)
 ├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
 ├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Zero-DOM Service Worker)

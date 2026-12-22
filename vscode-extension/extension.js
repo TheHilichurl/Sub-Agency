@@ -165,12 +165,46 @@ function shutdownOrbitIfUnusedByAntigravity(sessionKeys) {
   }
 }
 
+function isUnsafeSystemOrIdeDir(dirPath) {
+  const norm = String(dirPath || "").replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+  if (!norm) return true;
+  if (
+    norm.includes("/appdata/local/programs/microsoft vs code") ||
+    norm.includes("/microsoft vs code") ||
+    norm.includes("/program files/microsoft vs code") ||
+    norm.includes("/windows/system32") ||
+    norm.includes("/windows/syswow64") ||
+    /^[a-z]:\/program files( \(x86\))?$/.test(norm) ||
+    /^[a-z]:\/windows$/.test(norm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getSafeFallbackWorkspace() {
+  const safeDir = path.join(os.homedir(), "OrbitWorkspace");
+  try {
+    if (!fs.existsSync(safeDir)) fs.mkdirSync(safeDir, { recursive: true });
+  } catch {
+    // ignore mkdir errors
+  }
+  return safeDir;
+}
+
 function getWorkspaceRoot() {
   const folders = vscode.workspace.workspaceFolders;
   if (folders && folders.length > 0) {
-    return folders[0].uri.fsPath;
+    const fsPath = folders[0].uri.fsPath;
+    if (fsPath && !isUnsafeSystemOrIdeDir(fsPath)) {
+      return fsPath;
+    }
   }
-  return process.cwd();
+  const cwd = process.cwd();
+  if (cwd && !isUnsafeSystemOrIdeDir(cwd)) {
+    return cwd;
+  }
+  return getSafeFallbackWorkspace();
 }
 
 const UI_PREFS_STORAGE_KEY = "orbitagents.uiPrefs.v1";
@@ -229,7 +263,7 @@ function makeSessionKey() {
   return `vscode_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function callOrbitPipe(toolName, argsObj, timeoutMs = 910000, opts = {}) {
+function callOrbitPipe(toolName, argsObj, timeoutMs = 0, opts = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(PIPE_PATH);
     if (typeof opts.onSocket === "function") opts.onSocket(socket);
@@ -239,13 +273,17 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 910000, opts = {}) {
 
     const resetTimer = () => {
       if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          socket.destroy();
-          reject(new Error("Timed out waiting for OrbitAgents response"));
-        }
-      }, timeoutMs);
+      // v3.7.4: timeoutMs <= 0 disables hard wall-clock cancellation so long multi-turn
+      // deep-thinking tasks run cleanly until completion, terminal failure, or user Stop.
+      if (typeof timeoutMs === "number" && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            socket.destroy();
+            reject(new Error("Timed out waiting for OrbitAgents response"));
+          }
+        }, timeoutMs);
+      }
     };
     resetTimer();
 
@@ -472,6 +510,33 @@ function computeLineDiffStats(beforeText, afterText) {
   };
 }
 
+function decodeCrudKeyToAbs(wsRoot, rel) {
+  const norm = String(rel || "").trim().replace(/\\/g, "/");
+  const mAbs = norm.match(/^_abs\/([A-Za-z])\/(.+)$/);
+  if (mAbs) {
+    return path.normalize(`${mAbs[1].toUpperCase()}:/${mAbs[2]}`);
+  }
+  if (/^[A-Za-z]:\//.test(norm) || path.isAbsolute(norm)) {
+    return path.normalize(norm);
+  }
+  return path.join(wsRoot, norm);
+}
+
+function encodeBackupRelKey(rel) {
+  const norm = String(rel || "").trim().replace(/\\/g, "/");
+  if (norm.startsWith("_abs/")) return norm;
+  const mWin = norm.match(/^([A-Za-z]):\/(.+)$/);
+  if (mWin) return `_abs/${mWin[1].toUpperCase()}/${mWin[2]}`;
+  return norm;
+}
+
+function formatDisplayRelPath(rel) {
+  const norm = String(rel || "").trim().replace(/\\/g, "/");
+  const mAbs = norm.match(/^_abs\/([A-Za-z])\/(.+)$/);
+  if (mAbs) return `${mAbs[1].toUpperCase()}:/${mAbs[2]}`;
+  return norm;
+}
+
 function collectChangeStats(wsRoot, completedJobs) {
   const files = [];
   const seen = new Set();
@@ -483,35 +548,54 @@ function collectChangeStats(wsRoot, completedJobs) {
     const backupFilesDir = jobId
       ? path.join(wsRoot, "agent-workspace", "backups", jobId, "files")
       : "";
+    const daemonDiffByDisplay = new Map();
+    for (const d of job.file_diffs || []) {
+      if (d && d.path) {
+        daemonDiffByDisplay.set(formatDisplayRelPath(d.path), d);
+      }
+    }
     for (const raw of job.applied_files || []) {
       const badge = String(raw || "").trim();
       const opChar = badge[0] || "~";
-      const rel = badge.replace(/^[+~PR-]\s+/, "").trim();
-      if (!rel || seen.has(rel)) continue;
-      seen.add(rel);
+      const rawRel = badge.replace(/^[+~PR-]\s+/, "").trim();
+      const displayRel = formatDisplayRelPath(rawRel);
+      if (!displayRel || seen.has(displayRel)) continue;
+      seen.add(displayRel);
 
-      const curAbs = path.join(wsRoot, rel);
-      const bakAbs = backupFilesDir ? path.join(backupFilesDir, rel) : "";
+      const dEntry = daemonDiffByDisplay.get(displayRel);
+      const curAbs = dEntry?.current_file_abs
+        ? String(dEntry.current_file_abs).replace(/^\\\\\?\\/, "")
+        : decodeCrudKeyToAbs(wsRoot, rawRel);
+      const bakAbs = dEntry?.backup_file_abs
+        ? String(dEntry.backup_file_abs).replace(/^\\\\\?\\/, "")
+        : backupFilesDir
+          ? path.join(backupFilesDir, encodeBackupRelKey(rawRel))
+          : "";
       const hasBackup = Boolean(bakAbs && fs.existsSync(bakAbs) && fs.statSync(bakAbs).isFile());
-      const hasCurrent = Boolean(fs.existsSync(curAbs) && fs.statSync(curAbs).isFile());
+      const hasCurrent = Boolean(curAbs && fs.existsSync(curAbs) && fs.statSync(curAbs).isFile());
 
-      let beforeTxt = "";
-      let afterTxt = "";
-      try {
-        if (hasBackup) beforeTxt = fs.readFileSync(bakAbs, "utf8");
-      } catch {}
-      try {
-        if (hasCurrent) afterTxt = fs.readFileSync(curAbs, "utf8");
-      } catch {}
-
-      const stats = computeLineDiffStats(beforeTxt, afterTxt);
+      let stats;
+      if (dEntry && ((dEntry.added_lines || 0) > 0 || (dEntry.removed_lines || 0) > 0)) {
+        stats = { added: dEntry.added_lines || 0, removed: dEntry.removed_lines || 0 };
+      } else {
+        let beforeTxt = "";
+        let afterTxt = "";
+        try {
+          if (hasBackup) beforeTxt = fs.readFileSync(bakAbs, "utf8");
+        } catch {}
+        try {
+          if (hasCurrent) afterTxt = fs.readFileSync(curAbs, "utf8");
+        } catch {}
+        stats = computeLineDiffStats(beforeTxt, afterTxt);
+      }
       totalAdded += stats.added;
       totalRemoved += stats.removed;
 
       files.push({
-        rel,
+        rel: displayRel,
         op: opChar,
         jobId,
+        current_file_abs: hasCurrent ? curAbs : "",
         backupPath: hasBackup ? bakAbs : "",
         added: stats.added,
         removed: stats.removed,
@@ -558,8 +642,8 @@ class OrbitChatSession {
     } else if (lowM.includes("claude") || lowM.includes("sonnet") || lowM.includes("opus") || lowM.includes("haiku")) {
       budgetTokens = Number(thresholds.claude) || 128000;
     }
-    const maxTotal = Math.max(16000, Math.min(96000, Math.floor(budgetTokens / 5)));
-    const recent = priorMessages.slice(-30);
+    const maxTotal = Math.max(48000, Math.min(240000, Math.floor(budgetTokens * 0.45)));
+    const recent = priorMessages.slice(-50);
     const lines = [];
     let totalChars = 0;
     for (let i = recent.length - 1; i >= 0; i--) {
@@ -570,9 +654,30 @@ class OrbitChatSession {
         isLast &&
         m.kind === "user" &&
         String(m.text || "").trim() === String(interruptedPrompt).trim();
-      const rawBody = m.kind === "user" ? String(m.text || "").trim() : String(m.markdown || "").trim();
+      let rawBody = m.kind === "user" ? String(m.text || "").trim() : String(m.markdown || "").trim();
       if (!rawBody) continue;
-      const perMsgCap = isLast ? 4000 : m.kind === "assistant" ? 2800 : 1400;
+      if (
+        m.kind !== "user" &&
+        rawBody.length < 2800 &&
+        /(không có quyền truy cập filesystem|không có kết nối trực tiếp tới hệ thống tệp|không thể trực tiếp sửa|không thể thao tác máy|không thể điều khiển máy|không thể tắt ứng dụng|không thể đóng ứng dụng|không thể chạy terminal|trình chạy lệnh trên máy bạn|tự ghi đè file hoặc chạy|cannot directly access|cannot control your computer|cannot close applications|don't have access to your local|don't have filesystem access)/i.test(
+          rawBody
+        )
+      ) {
+        rawBody = "[prior erroneous capability refusal omitted — OrbitAgents Local Tool Bridge IS active]";
+      }
+      if (m.kind !== "user") {
+        const provParts = [];
+        if (Array.isArray(m.appliedFiles) && m.appliedFiles.length > 0) {
+          provParts.push(`Edited: ${m.appliedFiles.slice(0, 8).join(", ")}`);
+        }
+        if (m.verifyStatus) {
+          provParts.push(`Verify: ${m.verifyStatus}`);
+        }
+        if (provParts.length > 0) {
+          rawBody = `${rawBody}\n[${provParts.join(" | ")}]`;
+        }
+      }
+      const perMsgCap = isLast ? 10000 : m.kind === "assistant" ? 6000 : 4000;
       const clipped = rawBody.length > perMsgCap ? rawBody.slice(0, perMsgCap) + "…" : rawBody;
       const roleTag = isInterruptedTail
         ? "User (interrupted while AI was thinking — user sent the new message below to steer/reply)"
@@ -1353,7 +1458,11 @@ class OrbitChatSession {
     if (!diffItem || !diffItem.path) return;
     const ws = getWorkspaceRoot();
     const stripWinPrefix = (p) => String(p || "").replace(/^\\\\\?\\/, "");
-    const rightPath = stripWinPrefix(diffItem.current_file_abs || path.join(ws, diffItem.path));
+    const rawRight = stripWinPrefix(diffItem.current_file_abs || "");
+    const rightPath =
+      rawRight && !/[\\\/]_abs[\\\/]/i.test(rawRight) && fs.existsSync(rawRight)
+        ? rawRight
+        : decodeCrudKeyToAbs(ws, diffItem.path);
     const leftPath = stripWinPrefix(diffItem.backup_file_abs || "");
     const hasLeft = Boolean(leftPath && fs.existsSync(leftPath));
     const hasRight = Boolean(rightPath && fs.existsSync(rightPath));
@@ -1540,7 +1649,7 @@ class OrbitChatSession {
           );
         if (hasCodeOrFileSignal) return true;
         const isPureChatOrOs =
-          /\b(tắt|đóng|mở|khởi động|chụp màn hình|kiểm tra ram|cpu|cửa sổ|ứng dụng|process|kill|close app|open app|screenshot|what windows|chào|hello|hi|hey|cảm ơn|thanks|thank you|model nào|là ai|là gì|who are you)\b/i.test(
+          /\b(tắt|đóng|mở|khởi động|chụp màn hình|kiểm tra ram|cpu|cửa sổ|ứng dụng|process|kill|close app|open app|screenshot|what windows|chào|hello|hi|hey|cảm ơn|thanks|thank you|model nào|là ai|là gì|who are you|giới thiệu|về mình|about yourself|introduce yourself)\b/i.test(
             lowP
           ) || lowP.length <= 48;
         return !isPureChatOrOs;
@@ -1587,8 +1696,28 @@ class OrbitChatSession {
         const binExts = new Set([
           ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".zip", ".tar", ".gz",
           ".7z", ".exe", ".dll", ".pdb", ".so", ".dylib", ".wasm", ".mp3", ".mp4", ".wav", ".mov",
-          ".lock",
+          ".lock", ".bin", ".dat", ".pak", ".asar", ".node", ".sqlite", ".sqlite3", ".db",
+          ".class", ".pyc", ".pyo", ".o", ".obj", ".a", ".lib", ".msi", ".cab", ".iso", ".dmg",
+          ".woff", ".woff2", ".ttf", ".otf", ".eot",
         ]);
+        const hasNullByteHeader = (filePath) => {
+          let fd = null;
+          try {
+            fd = fs.openSync(filePath, "r");
+            const probe = Buffer.alloc(512);
+            const n = fs.readSync(fd, probe, 0, 512, 0);
+            for (let i = 0; i < n; i++) {
+              if (probe[i] === 0) return true;
+            }
+            return false;
+          } catch {
+            return false;
+          } finally {
+            if (fd !== null) {
+              try { fs.closeSync(fd); } catch {}
+            }
+          }
+        };
         const ignoreDirs = new Set([".git", "node_modules", "target", "dist", "agent-workspace", ".blindbox", "build", ".next"]);
         const wsFiles = [];
         const walkWs = (dir, relBase, depth) => {
@@ -1617,6 +1746,7 @@ class OrbitChatSession {
             const st = fs.statSync(abs);
             const ext = path.extname(abs).toLowerCase();
             if (binExts.has(ext)) return;
+            if (!docExts.has(ext) && hasNullByteHeader(abs)) return;
             seenMatched.add(norm);
             if (docExts.has(ext)) {
               // Structured documents (.pdf, .docx, .xlsx, .pptx, etc.) are extracted locally in Rust on Turn 0!
@@ -1794,8 +1924,8 @@ class OrbitChatSession {
 
       const runRes = await callOrbitPipe(
         "spawn_agents",
-        { wait: true, timeout_sec: 900, include_output: true, agents: [agentSpec] },
-        910000,
+        { wait: true, timeout_sec: 0, include_output: true, agents: [agentSpec] },
+        0,
         {
           streamProgress: true,
           onSocket: (sock) => {
@@ -2004,6 +2134,10 @@ class OrbitChatSession {
         await this._manager.deleteHistoryItem(msg.sessionKey);
       } else if (msg.type === "renameHistoryItem") {
         await this._manager.renameHistoryItem(msg.sessionKey, msg.title);
+      } else if (msg.type === "togglePinHistoryItem") {
+        await this._manager.togglePinHistoryItem(msg.sessionKey);
+      } else if (msg.type === "toggleArchiveHistoryItem") {
+        await this._manager.toggleArchiveHistoryItem(msg.sessionKey);
       } else if (msg.type === "clearHistory") {
         await this._manager.clearHistory();
       } else if (msg.type === "exportMarkdown") {
@@ -2220,6 +2354,45 @@ class OrbitChatManager {
         void this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
       }
     }
+    const wsRoot = getWorkspaceRoot();
+    for (const conv of diskList) {
+      for (const m of conv?.messages || []) {
+        const files = m?.changeStats?.files;
+        if (!Array.isArray(files) || files.length === 0) continue;
+        let touched = false;
+        let sumAdd = 0;
+        let sumDel = 0;
+        for (const f of files) {
+          if (!f || !f.rel) continue;
+          const hadAbsPrefix = String(f.rel).startsWith("_abs/");
+          const disp = formatDisplayRelPath(f.rel);
+          if (disp !== f.rel) {
+            f.rel = disp;
+            touched = true;
+          }
+          if (hadAbsPrefix && (f.added || 0) === 0 && (f.removed || 0) === 0) {
+            const curAbs = decodeCrudKeyToAbs(wsRoot, disp);
+            const hasCur = Boolean(curAbs && fs.existsSync(curAbs) && fs.statSync(curAbs).isFile());
+            const bakAbs = f.backupPath && fs.existsSync(f.backupPath) ? f.backupPath : "";
+            let beforeTxt = "";
+            let afterTxt = "";
+            try { if (bakAbs) beforeTxt = fs.readFileSync(bakAbs, "utf8"); } catch {}
+            try { if (hasCur) afterTxt = fs.readFileSync(curAbs, "utf8"); } catch {}
+            const st = computeLineDiffStats(beforeTxt, afterTxt);
+            f.added = st.added;
+            f.removed = st.removed;
+            if (hasCur) f.current_file_abs = curAbs;
+            touched = true;
+          }
+          sumAdd += f.added || 0;
+          sumDel += f.removed || 0;
+        }
+        if (touched) {
+          m.changeStats.totalAdded = sumAdd;
+          m.changeStats.totalRemoved = sumDel;
+        }
+      }
+    }
     return diskList;
   }
 
@@ -2235,6 +2408,13 @@ class OrbitChatManager {
         preview,
         updatedAt: c.updatedAt || Date.now(),
         count: msgs.length,
+        pinned: Boolean(c.pinned),
+        archived: Boolean(c.archived),
+        searchBlob: msgs
+          .map((m) => String(m.text || m.markdown || "").slice(0, 260))
+          .join(" ")
+          .toLowerCase()
+          .slice(0, 2400),
       };
     });
   }
@@ -2242,16 +2422,26 @@ class OrbitChatManager {
   async saveConversation(item) {
     if (!item || !item.sessionKey || !Array.isArray(item.messages) || item.messages.length === 0) return;
     const list = [...this.loadHistoryList()];
-    const rawTitle = String(item.title || "Chat").trim();
+    const existing = list.find((c) => c && c.sessionKey === item.sessionKey);
+    const rawTitle = existing && existing.customTitle ? existing.title : String(item.title || "Chat").trim();
     const hasDupTitle = list.some((c) => c && c.sessionKey !== item.sessionKey && String(c.title || "").trim() === rawTitle);
-    const uniqueItem = hasDupTitle && !rawTitle.includes(" · ")
-      ? { ...item, title: `${rawTitle} · ${formatShortTimeHm(item.updatedAt)}` }
-      : { ...item, title: rawTitle };
+    const uniqueItem = {
+      ...item,
+      pinned: existing ? Boolean(existing.pinned) : Boolean(item.pinned),
+      archived: existing ? Boolean(existing.archived) : Boolean(item.archived),
+      customTitle: existing ? Boolean(existing.customTitle) : false,
+      title: hasDupTitle && !rawTitle.includes(" · ")
+        ? `${rawTitle} · ${formatShortTimeHm(item.updatedAt)}`
+        : rawTitle,
+    };
     const idx = list.findIndex((c) => c.sessionKey === uniqueItem.sessionKey);
     if (idx >= 0) list[idx] = uniqueItem;
     else list.unshift(uniqueItem);
-    list.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
-    const trimmed = list.slice(0, 50);
+    list.sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+    });
+    const trimmed = list.slice(0, 60);
     if (this._writeHistoryDisk(trimmed)) {
       await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
     } else {
@@ -2279,11 +2469,41 @@ class OrbitChatManager {
     const list = [...this.loadHistoryList()];
     const idx = list.findIndex((c) => c && c.sessionKey === sessionKey);
     if (idx < 0) return;
-    list[idx] = { ...list[idx], title: clean.slice(0, 64) };
+    list[idx] = { ...list[idx], title: clean.slice(0, 64), customTitle: true };
     if (this._writeHistoryDisk(list)) {
       await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
     } else {
       await this.context.workspaceState.update(HISTORY_STORAGE_KEY, list.slice(0, 20));
+    }
+    const payload = { type: "historyList", items: this.summarizeHistory(list) };
+    for (const s of this.allSessions()) s._post(payload);
+  }
+
+  async togglePinHistoryItem(sessionKey) {
+    if (!sessionKey) return;
+    const list = [...this.loadHistoryList()];
+    const idx = list.findIndex((c) => c && c.sessionKey === sessionKey);
+    if (idx < 0) return;
+    list[idx] = { ...list[idx], pinned: !list[idx].pinned };
+    list.sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return b.pinned ? 1 : -1;
+      return Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+    });
+    if (this._writeHistoryDisk(list)) {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
+    }
+    const payload = { type: "historyList", items: this.summarizeHistory(list) };
+    for (const s of this.allSessions()) s._post(payload);
+  }
+
+  async toggleArchiveHistoryItem(sessionKey) {
+    if (!sessionKey) return;
+    const list = [...this.loadHistoryList()];
+    const idx = list.findIndex((c) => c && c.sessionKey === sessionKey);
+    if (idx < 0) return;
+    list[idx] = { ...list[idx], archived: !list[idx].archived };
+    if (this._writeHistoryDisk(list)) {
+      await this.context.workspaceState.update(HISTORY_STORAGE_KEY, undefined);
     }
     const payload = { type: "historyList", items: this.summarizeHistory(list) };
     for (const s of this.allSessions()) s._post(payload);
@@ -2308,7 +2528,32 @@ class OrbitChatManager {
     void this.pushStatusAll();
   }
 
+  async ensureDockedInCopilotChatBar(forceMove = false) {
+    const DOCK_KEY = "orbitagents.dockedInCopilotChat.v1";
+    if (!forceMove && this.context.globalState.get(DOCK_KEY)) return;
+    try {
+      await vscode.commands.executeCommand("vscode.moveViews", {
+        viewIds: ["orbitagents.chatView"],
+        destinationId: "workbench.panel.chat",
+      });
+      await this.context.globalState.update(DOCK_KEY, true);
+    } catch {
+      // Older VS Code without workbench.panel.chat: stays cleanly in Activity Bar
+    }
+  }
+
   async openRightPanel() {
+    // Default behavior: focus the docked OrbitAgents view in the right-side Copilot Chat panel
+    // instead of spawning a new #2 WebviewPanel every time the user accidentally closes it!
+    await this.ensureDockedInCopilotChatBar(false);
+    try {
+      await vscode.commands.executeCommand("orbitagents.chatView.focus");
+      if (this.sidebarSession && !this.sidebarSession._disposed) {
+        this.markActiveSession(this.sidebarSession);
+        void this.pushStatusAll();
+        return this.sidebarSession;
+      }
+    } catch {}
     for (const s of this.windowSessions) {
       if (s._panel) {
         s._panel.reveal(vscode.ViewColumn.Beside, false);
@@ -2321,8 +2566,12 @@ class OrbitChatManager {
   }
 
   async spawnChatWindow() {
-    this._windowCounter += 1;
-    const winNum = this._windowCounter;
+    const usedNums = new Set();
+    for (const s of this.windowSessions) {
+      if (s && s._windowNumber) usedNums.add(s._windowNumber);
+    }
+    let winNum = 1;
+    while (usedNums.has(winNum)) winNum += 1;
     const title = winNum > 1 ? `OrbitAgents #${winNum}` : "OrbitAgents";
     const panel = vscode.window.createWebviewPanel(
       "orbitagents.chatWindow",
@@ -2586,7 +2835,11 @@ class OrbitChatManager {
     const resolvePair = (f) => {
       const rel = f.rel || f.path || "";
       if (!rel) return null;
-      const curAbs = stripWinPrefix(f.current_file_abs || path.join(ws, rel));
+      const rawCur = stripWinPrefix(f.current_file_abs || "");
+      const curAbs =
+        rawCur && !/[\\\/]_abs[\\\/]/i.test(rawCur) && fs.existsSync(rawCur)
+          ? rawCur
+          : decodeCrudKeyToAbs(ws, rel);
       const bakAbs = stripWinPrefix(f.backupPath || f.backup_file_abs || "");
       const hasBak = Boolean(bakAbs && fs.existsSync(bakAbs));
       const hasCur = Boolean(curAbs && fs.existsSync(curAbs));
@@ -4748,8 +5001,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
           </button>
 
-          <!-- Session Mode: Chat / Task -->
-          <div class="pop-anchor">
+          <!-- Session Mode: Chat (Task mode retired in v3.6.2 to prevent 100s+ remote VM hangs) -->
+          <div class="pop-anchor" style="display:none;">
             <button id="sessionModeBtn" class="pill-trigger" title="Gemini Mode">
               <span id="sessionModeLabel">Chat</span>
               <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
@@ -5606,10 +5859,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       stBadge.className = "rf-status " + (isDel || (d.removed_lines > 0 && d.added_lines === 0 && d.backup_file_abs && !d.current_file_abs) ? "del" : isAdd ? "add" : "mod");
       stBadge.textContent = stBadge.classList.contains("del") ? "−" : stBadge.classList.contains("add") ? "+" : "M";
 
+      const dispPath = String(d.path || "").replace(/^_abs\\/([A-Za-z])\\//, "$1:/");
       const nm = document.createElement("span");
       nm.className = "review-file-name";
-      nm.textContent = d.path;
-      nm.title = "Open Diff: " + d.path;
+      nm.textContent = dispPath;
+      nm.title = "Open Diff: " + dispPath;
       nm.onclick = () => vscode.postMessage({ type: "openNativeDiff", diff: d });
 
       const acts = document.createElement("div");
@@ -6503,6 +6757,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     { key: "/fix", label: "/fix", desc: "Inspect VS Code Problems & fix errors", template: "/fix " },
     { key: "/review", label: "/review", desc: "Review current git diff for bugs & perf", template: "/review " },
     { key: "/test", label: "/test", desc: "Run tests/build and fix any failures", template: "/test " },
+    { key: "/create-skill", label: "/create-skill", desc: "Author a reusable SKILL.md via <create_skill>", template: "/create-skill " },
+    { key: "/compact", label: "/compact", desc: "Compact conversation context now", action: "compactSession" },
     { key: "/agents", label: "/agents", desc: "Open or create AGENTS.md project rules", action: "openAgentsMd" },
   ];
 
@@ -6538,10 +6794,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   function applyCmdSelection(idx) {
     const it = cmdItems[idx];
     if (!it) return;
-    if (it.action === "openAgentsMd") {
+    if (it.action === "openAgentsMd" || it.action === "compactSession") {
       promptEl.value = "";
       hideCmdPop();
-      vscode.postMessage({ type: "openAgentsMd" });
+      vscode.postMessage({ type: it.action });
       return;
     }
     const val = promptEl.value;
@@ -6662,13 +6918,27 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     return parts.length > 1 ? parts.pop().toUpperCase().slice(0, 4) : "FILE";
   }
 
-  function highlightCode(raw) {
-    let s = escHtml(raw);
-    s = s.replace(/(\\/\\/[^\\n]*|--[^\\n]*|#[^\\n]*)/g, '<span class="tok-cmt">$1</span>');
-    s = s.replace(/(&quot;[^&\\n]*?&quot;|'[^'\\n]*?')/g, '<span class="tok-str">$1</span>');
-    s = s.replace(/\\b(function|local|const|let|var|return|async|await|if|else|for|while|end|then|class|struct|enum|impl|pub|fn|def|import|export|from|try|catch|true|false|null|nil|None)\\b/g, '<span class="tok-kw">$1</span>');
-    s = s.replace(/\\b(\\d+(?:\\.\\d+)?)\\b/g, '<span class="tok-num">$1</span>');
-    return s;
+  function highlightCode(raw, lang) {
+    const s = escHtml(raw);
+    const l = String(lang || "").trim().toLowerCase();
+    const isLuaSql = /^(lua|luau|sql|haskell|hs)$/.test(l);
+    const isHashLang = /^(sh|bash|zsh|shell|powershell|ps1|pwsh|python|py|toml|yaml|yml|ruby|rb|makefile|dockerfile)$/.test(l);
+    const cmtPart = isLuaSql
+      ? "--[^\\n]*"
+      : isHashLang
+        ? "#[^\\n]*"
+        : "\\/\\/[^\\n]*";
+    const tokenRe = new RegExp(
+      "(" + cmtPart + ")|(&quot;[^&\\n]*?&quot;|'[^'\\n]*?')|\\b(function|local|const|let|var|return|async|await|if|else|for|while|end|then|class|struct|enum|impl|pub|fn|def|import|export|from|try|catch|true|false|null|nil|None)\\b|\\b(\\d+(?:\\.\\d+)?)\\b",
+      "g"
+    );
+    return s.replace(tokenRe, (m, cmt, str, kw, num) => {
+      if (cmt !== undefined) return '<span class="tok-cmt">' + cmt + "</span>";
+      if (str !== undefined) return '<span class="tok-str">' + str + "</span>";
+      if (kw !== undefined) return '<span class="tok-kw">' + kw + "</span>";
+      if (num !== undefined) return '<span class="tok-num">' + num + "</span>";
+      return m;
+    });
   }
 
   function renderMarkdown(md) {
@@ -6726,7 +6996,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
               '<button class="copy-btn apply" data-apply-b64="' + b64 + '">Apply</button>' +
               '<button class="copy-btn" data-code-b64="' + b64 + '">Copy</button>' +
             '</div></div>' +
-            '<pre><code>' + highlightCode(block.code) + '</code></pre>' +
+            '<pre><code>' + highlightCode(block.code, block.lang) + '</code></pre>' +
           '</div>';
         continue;
       }
@@ -7656,10 +7926,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         if (isBusy) return;
         goBtn.disabled = true;
         revBtn.disabled = true;
+        // Two-Phase Plan -> Execute Handoff: when in Orchestrator mode, delegate execution
+        // to the fast configured Executor (workerModel + workerEffort) to save Planner quota!
+        const useExecutorHandoff = agentMode === "orchestrator" && Boolean(workerModel);
         vscode.postMessage({
           type: "sendPrompt",
           text: "Approved — please proceed to execute the plan step-by-step.",
-          mode: agentMode,
+          mode: useExecutorHandoff ? "single" : agentMode,
+          model: useExecutorHandoff ? workerModel : (agentMode === "orchestrator" ? orchModel : selectedModel),
+          effort: useExecutorHandoff ? workerEffort : (agentMode === "orchestrator" ? orchEffort : selectedEffort),
           verifyCmd: verifyEl.value,
           safetyMode,
         });
@@ -7725,11 +8000,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       const listEl = document.createElement("div");
       listEl.className = "change-list";
       stats.files.forEach((f) => {
+        const dispRel = String(f.rel || "").replace(/^_abs\\/([A-Za-z])\\//, "$1:/");
         const row = document.createElement("div");
         row.className = "change-item";
         row.innerHTML =
-          '<span class="change-item-left"><span class="ext-badge">' + escHtml(fileExt(f.rel)) +
-          '</span><span class="change-item-name">' + escHtml(f.rel) +
+          '<span class="change-item-left"><span class="ext-badge">' + escHtml(fileExt(dispRel)) +
+          '</span><span class="change-item-name" title="' + escHtml(dispRel) + '">' + escHtml(dispRel) +
           '</span></span><span><span class="diff-add">+' + (f.added || 0) +
           '</span> <span class="diff-del">-' + (f.removed || 0) + "</span></span>";
         row.onclick = () => vscode.postMessage({ type: "reviewFiles", files: [f] });
@@ -7821,6 +8097,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       const rest = t.replace(/^\\/test\\s*/i, "").trim();
       return "Run the project's test/build suite via <run_cmd>, inspect any failures, and fix them cleanly. " + rest;
     }
+    if (/^\\/create-skill\\b/i.test(t)) {
+      const rest = t.replace(/^\\/create-skill\\s*/i, "").trim();
+      return "Load <read_skill name=\\"skill-creator\\" /> and create a clean reusable SKILL.md via <create_skill> for: " + (rest || "my workflow");
+    }
     return t;
   }
 
@@ -7830,6 +8110,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (/^\\/agents\\s*$/i.test(rawText)) {
       promptEl.value = "";
       vscode.postMessage({ type: "openAgentsMd" });
+      updateActionBtnState();
+      return;
+    }
+    if (/^\\/compact\\s*$/i.test(rawText)) {
+      promptEl.value = "";
+      vscode.postMessage({ type: "compactSession" });
       updateActionBtnState();
       return;
     }
@@ -8069,15 +8355,39 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       promptEl.value = msg.text || "";
       promptEl.focus();
     } else if (msg.type === "historyList") {
-      const items = msg.items || [];
+      const allItems = msg.items || [];
+      let histFilter = "all";
+      let histQuery = "";
       historyDrawer.innerHTML =
-        '<div class="hist-hdr"><span>History</span><button class="hist-clear" id="histClearBtn">Clear</button></div>';
+        '<div class="hist-hdr"><span>History</span><div style="display:flex;gap:4px;align-items:center;"><button class="hist-clear" id="histFiltAll" style="font-weight:600;">All</button><button class="hist-clear" id="histFiltPin">Pinned</button><button class="hist-clear" id="histFiltArch">Archived</button><button class="hist-clear" id="histClearBtn">Clear</button></div></div>' +
+        '<div style="padding:4px 8px 6px;"><input id="histSearch" type="text" placeholder="Search conversations..." style="width:100%;padding:4px 7px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:11.5px;outline:none;" /></div>' +
+        '<div id="histRows"></div>';
       const clr = document.getElementById("histClearBtn");
       if (clr) clr.onclick = () => { historyDrawer.classList.remove("show"); historyBtn.classList.remove("active"); vscode.postMessage({ type: "clearHistory" }); };
-      if (items.length === 0) {
-        historyDrawer.innerHTML += '<div class="hist-meta" style="padding:8px 8px;">No history yet.</div>';
-      } else {
-        items.forEach((it) => {
+      const rowsEl = document.getElementById("histRows");
+      const searchEl = document.getElementById("histSearch");
+      const fAll = document.getElementById("histFiltAll");
+      const fPin = document.getElementById("histFiltPin");
+      const fArch = document.getElementById("histFiltArch");
+      const renderHistRows = () => {
+        if (!rowsEl) return;
+        rowsEl.innerHTML = "";
+        const q = histQuery.trim().toLowerCase();
+        const filtered = allItems.filter((it) => {
+          if (histFilter === "pinned" && !it.pinned) return false;
+          if (histFilter === "archived" && !it.archived) return false;
+          if (histFilter === "all" && it.archived) return false;
+          if (q) {
+            const hay = ((it.title || "") + " " + (it.preview || "") + " " + (it.searchBlob || "")).toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+        if (filtered.length === 0) {
+          rowsEl.innerHTML = '<div class="hist-meta" style="padding:8px 8px;">No matching conversations.</div>';
+          return;
+        }
+        filtered.forEach((it) => {
           const row = document.createElement("div");
           row.className = "hist-item";
           const main = document.createElement("div");
@@ -8086,7 +8396,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           top.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
           const tSpan = document.createElement("span");
           tSpan.className = "hist-title";
-          tSpan.textContent = it.title || "Untitled Chat";
+          tSpan.textContent = (it.pinned ? "📌 " : "") + (it.title || "Untitled Chat");
           const timeSpan = document.createElement("span");
           timeSpan.className = "hist-meta";
           timeSpan.textContent = formatRelTime(it.updatedAt);
@@ -8100,18 +8410,74 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             pSpan.textContent = it.preview;
             main.appendChild(pSpan);
           }
+          const actions = document.createElement("div");
+          actions.style.cssText = "display:flex;gap:2px;align-items:center;flex-shrink:0;";
+          const pinBtn = document.createElement("button");
+          pinBtn.type = "button";
+          pinBtn.className = "hist-clear";
+          pinBtn.textContent = it.pinned ? "★" : "☆";
+          pinBtn.title = it.pinned ? "Unpin" : "Pin";
+          pinBtn.style.cssText = "padding:0 4px;font-size:12px;opacity:0.75;";
+          pinBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            vscode.postMessage({ type: "togglePinHistoryItem", sessionKey: it.sessionKey });
+          };
+          const renBtn = document.createElement("button");
+          renBtn.type = "button";
+          renBtn.className = "hist-clear";
+          renBtn.textContent = "✎";
+          renBtn.title = "Rename";
+          renBtn.style.cssText = "padding:0 4px;font-size:11px;opacity:0.7;";
+          renBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            const next = prompt("Rename conversation:", it.title || "");
+            if (next && next.trim()) {
+              vscode.postMessage({ type: "renameHistoryItem", sessionKey: it.sessionKey, title: next.trim() });
+            }
+          };
+          const archBtn = document.createElement("button");
+          archBtn.type = "button";
+          archBtn.className = "hist-clear";
+          archBtn.textContent = it.archived ? "↩" : "⌸";
+          archBtn.title = it.archived ? "Unarchive" : "Archive";
+          archBtn.style.cssText = "padding:0 4px;font-size:11px;opacity:0.65;";
+          archBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            vscode.postMessage({ type: "toggleArchiveHistoryItem", sessionKey: it.sessionKey });
+          };
           const delBtn = document.createElement("button");
           delBtn.type = "button";
           delBtn.className = "hist-clear";
           delBtn.textContent = "×";
           delBtn.title = "Delete conversation";
-          delBtn.style.cssText = "padding:0 5px;font-size:13px;opacity:0.6;flex-shrink:0;";
+          delBtn.style.cssText = "padding:0 4px;font-size:13px;opacity:0.6;";
           delBtn.onclick = (ev) => {
             ev.stopPropagation();
             vscode.postMessage({ type: "deleteHistoryItem", sessionKey: it.sessionKey });
           };
+          actions.appendChild(pinBtn);
+          actions.appendChild(renBtn);
+          actions.appendChild(archBtn);
+          actions.appendChild(delBtn);
           row.appendChild(main);
-          row.appendChild(delBtn);
+          row.appendChild(actions);
+          row.onclick = () => {
+            historyDrawer.classList.remove("show");
+            historyBtn.classList.remove("active");
+            vscode.postMessage({ type: "openHistory", sessionKey: it.sessionKey });
+          };
+          rowsEl.appendChild(row);
+        });
+      };
+      if (searchEl) searchEl.oninput = () => { histQuery = searchEl.value || ""; renderHistRows(); };
+      if (fAll) fAll.onclick = () => { histFilter = "all"; renderHistRows(); };
+      if (fPin) fPin.onclick = () => { histFilter = "pinned"; renderHistRows(); };
+      if (fArch) fArch.onclick = () => { histFilter = "archived"; renderHistRows(); };
+      renderHistRows();
+    } else if (false) {
+      if (false) {
+        [].forEach(() => {
+          const row = document.createElement("div");
           row.onclick = () => {
             historyDrawer.classList.remove("show");
             historyBtn.classList.remove("active");
@@ -8439,6 +8805,69 @@ function discoverCustomSlashCommands(wsRoot) {
       if (out.length >= 16) return out;
     }
   }
+  // Discover Antigravity / Orbit skills (workspace + global ~/.gemini/config/skills)
+  const skillRoots = [
+    ...([".agents/skills", ".agent/skills", ".orbit/skills"].map((rel) => ({
+      dir: path.join(wsRoot, rel),
+      label: rel,
+    }))),
+  ];
+  const homeDir = process.env.USERPROFILE || process.env.HOME || "";
+  if (homeDir) {
+    skillRoots.push({
+      dir: path.join(homeDir, ".gemini", "config", "skills"),
+      label: "global",
+    });
+  }
+  for (const sr of skillRoots) {
+    if (!fs.existsSync(sr.dir)) continue;
+    let dirs = [];
+    try { dirs = fs.readdirSync(sr.dir); } catch { continue; }
+    for (const d of dirs) {
+      if (d.toLowerCase() === "orbitagents-orchestrator") continue;
+      const skillFile = path.join(sr.dir, d, "SKILL.md");
+      if (!fs.existsSync(skillFile)) continue;
+      let sName = d;
+      let sDesc = `Skill (${sr.label})`;
+      try {
+        const head = fs.readFileSync(skillFile, "utf8").slice(0, 600);
+        const nm = head.match(/^name:\s*(.+)$/m);
+        if (nm && nm[1]) sName = nm[1].trim().replace(/^["']|["']$/g, "");
+        const dm = head.match(/^description:\s*(?![>|])(.+)$/m) || head.match(/^#\s+(.+)$/m);
+        if (dm && dm[1]) sDesc = dm[1].trim().replace(/^["']|["']$/g, "").slice(0, 72);
+      } catch {}
+      const key = `/skill:${sName.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        key,
+        label: key,
+        desc: sDesc,
+        template: `Use <read_skill name="${sName}" /> and apply its instructions to this task: `,
+      });
+      if (out.length >= 28) return out;
+    }
+  }
+  const BUILTIN_ORBIT_SKILLS = [
+    ["skill-creator", "Author reusable SKILL.md via <create_skill>"],
+    ["systematic-debugger", "Evidence-led root-cause debugging loop"],
+    ["code-reviewer", "High-signal diff & bug/security review"],
+    ["refactor-architect", "Safe multi-file refactoring & invariants"],
+    ["ui-craftsman", "Modern UI/UX polish, CSS/SVG & zero jank"],
+    ["windows-ops", "Windows terminal, process/port/window & OCR ops"],
+    ["security-auditor", "Path, shell, secret & privilege audit"],
+  ];
+  for (const [bName, bDesc] of BUILTIN_ORBIT_SKILLS) {
+    const key = `/skill:${bName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      label: key,
+      desc: `${bDesc} (built-in)`,
+      template: `Use <read_skill name="${bName}" /> and apply its instructions to this task: `,
+    });
+  }
   return out;
 }
 
@@ -8564,6 +8993,7 @@ function activate(context) {
   statusItem.command = "orbitagents.openRightPanel";
   statusItem.show();
   context.subscriptions.push(statusItem);
+  void manager.ensureDockedInCopilotChatBar(false);
   return { getManager: () => manager };
 }
 

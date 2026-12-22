@@ -188,6 +188,8 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     quota_auto_reset_tracker: Option<bool>,
     #[serde(default)]
+    max_worker_tool_turns: Option<u32>,
+    #[serde(default)]
     auto_verify_edits: Option<bool>,
     #[serde(default)]
     safe_cmd_gate: Option<bool>,
@@ -272,7 +274,7 @@ struct SpawnAgentsArgs {
 }
 
 fn default_spawn_timeout() -> u64 {
-    300
+    0
 }
 
 const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents (Gemini, Claude, DeepSeek) without CDP. Act as a Thin Orchestrator: call list_capabilities (check available_models where locked=false, provider_matrix & context_compact_thresholds), workspace_snapshot (git/diag/bg/backups < 4 KB), or tool_health, then delegate via spawn_agents(wait: true) with read_files, write_files, optional model/provider/effort (freely choose or switch any accessible unlocked model per task or per user request), and verify_cmd. In autonomous_crud mode, review compact receipts rather than re-emitting worker code. Use rollback_blindbox to revert any job.";
@@ -474,7 +476,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "job_ids": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["all", "any", "first_error"] },
-                    "timeout_sec": { "type": "integer", "minimum": 1 }
+                    "timeout_sec": { "type": "integer", "minimum": 0, "description": "0 = unlimited wall-clock wait until terminal completion or cancel_job." }
                 }
             }
         },
@@ -520,7 +522,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "batch_id": { "type": "string" },
                     "wait": { "type": "boolean" },
-                    "timeout_sec": { "type": "integer", "minimum": 1 },
+                    "timeout_sec": { "type": "integer", "minimum": 0, "description": "0 = unlimited wall-clock wait until all agents finish or user stops." },
                     "include_output": { "type": "boolean" },
                     "agents": {
                         "type": "array",
@@ -606,6 +608,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "auto_verify_edits": { "type": "boolean" },
                     "safe_cmd_gate": { "type": "boolean" },
                     "quota_auto_reset_tracker": { "type": "boolean" },
+                    "max_worker_tool_turns": { "type": "integer", "minimum": 0, "maximum": 64 },
                     "notify_on_complete": { "type": "boolean" },
                     "completion_sound": { "type": "boolean" },
                     "stop_bg_process": { "type": "string" },
@@ -1261,6 +1264,7 @@ async fn dispatch_tool_call(
                     args.context_compact_gemini_tokens,
                     args.context_compact_deepseek_tokens,
                     args.context_compact_claude_tokens,
+                    args.max_worker_tool_turns,
                 )
                 .await
                 .map_err(|e| (-32000, e))?;

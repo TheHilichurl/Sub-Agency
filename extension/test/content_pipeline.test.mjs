@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
-import { executeFollowupTurn, executeWorkerJob } from "../dist/lib/contentPipeline.mjs";
+import { executeFollowupTurn, executeWorkerJob, waitForCompletion } from "../dist/lib/contentPipeline.mjs";
 import { computeSha256Hex } from "../dist/lib/delimiter.mjs";
 import { DefaultDomAdapter } from "../dist/lib/domAdapter.mjs";
 
@@ -438,4 +438,55 @@ test("v2.5.0 Per-provider effort matrix: Claude Opus (Max) vs Haiku (none) vs De
   const haiku = claudeModels.find((m) => /haiku/i.test(m.name));
   assert.ok(opus && opus.supports_effort && opus.efforts.includes("Max"), "Claude Opus should include Max effort");
   assert.ok(haiku && !haiku.supports_effort && haiku.efforts.length === 0, "Claude Haiku should not expose efforts");
+});
+
+test("v3.5.0 DefaultDomAdapter & waitForCompletion ignore standalone 'Hoàn thành' / UI status chips and extract real response", async () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <user-query>Phân tích cấu trúc dự án</user-query>
+      <model-response>
+        <message-content><p>Kết quả phân tích chi tiết: dự án có 3 tầng chính (daemon, extension, vscode-extension).</p></message-content>
+        <message-content><p>Hoàn thành</p></message-content>
+      </model-response>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app" }
+  );
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const text = adapter.getLatestResponseText();
+  assert.ok(
+    text.includes("Kết quả phân tích chi tiết"),
+    `Must skip trailing 'Hoàn thành' status chip and extract real answer, got: ${text}`
+  );
+  assert.notEqual(text.trim(), "Hoàn thành");
+
+  // When ONLY "Hoàn thành" is initially rendered, waitForCompletion must NOT resolve "Hoàn thành" as final output
+  const dom2 = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <user-query>Chào bạn</user-query>
+      <model-response>
+        <message-content><p>Hoàn thành</p></message-content>
+      </model-response>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app" }
+  );
+  const adapter2 = new DefaultDomAdapter(dom2.window.document);
+  assert.equal(adapter2.getLatestResponseText(), "");
+
+  setTimeout(() => {
+    const mc = dom2.window.document.querySelector("model-response message-content");
+    mc.innerHTML = `<p>&lt;blindbox_out job_id="job_ht1" nonce="bbx_ht1"&gt;Nội dung trả lời thật sự.&lt;/blindbox_out&gt;&lt;blindbox_summary nonce="bbx_ht1"&gt;- ok&lt;/blindbox_summary&gt;</p>`;
+  }, 60);
+
+  const outcome = await waitForCompletion(adapter2, {
+    jobId: "job_ht1",
+    delimiterNonce: "bbx_ht1",
+    debounceMs: 60,
+    timeoutMs: 2500,
+    pollIntervalMs: 20,
+    win: dom2.window,
+    MutationObserverCtor: dom2.window.MutationObserver,
+  });
+  assert.equal(outcome.kind, "parsed");
+  assert.equal(outcome.result.kind, "success");
+  assert.equal(outcome.result.artifact, "Nội dung trả lời thật sự.");
 });

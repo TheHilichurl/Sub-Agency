@@ -633,7 +633,7 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
     if (!contentReady) {
       await new Promise((r) => setTimeout(r, 600));
     }
-    if (client?.getState() === "BUSY") {
+    if (client?.getState() === "BUSY" || client?.getActiveJobId() !== null) {
       return;
     }
 
@@ -646,6 +646,9 @@ async function syncModelToGeminiTab(tabId: number, model: string): Promise<void>
       discovered_models?: DiscoveredModel[];
     } | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (client?.getState() === "BUSY" || client?.getActiveJobId() !== null) {
+        return;
+      }
       setRes = (await chrome.tabs
         .sendMessage(tabId, {
           type: "SET_MODEL",
@@ -950,9 +953,9 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
       }
       syncedTabModel.clear();
       autoSyncAttempts.clear();
-      // Sync ONLY when a dedicated worker tab is already open in Native Tab mode;
-      // idle slots and user's personal Chrome tabs remain completely untouched until DISPATCH_JOB!
-      if (!activeZeroDomMode && lifecycle.getWorkerTabId() !== null) {
+      // Sync ONLY when a dedicated worker tab is already open in Native Tab mode AND slot is idle;
+      // never race against an active job with its own per-task model_override!
+      if (!activeZeroDomMode && lifecycle.getWorkerTabId() !== null && client?.getState() !== "BUSY" && client?.getActiveJobId() === null) {
         await ensureGeminiTabSynced(true);
       }
       break;
@@ -972,6 +975,13 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     case "HIBERNATE_TAB":
       lastSyncDiag = "";
       await lifecycle.hibernateTab();
+      break;
+    case "RELOAD_EXTENSION":
+      try {
+        chrome.runtime.reload();
+      } catch {
+        // ignore if unavailable in mock environment
+      }
       break;
     case "PROBE_QUOTA": {
       const isBusy = client?.getState() === "BUSY";

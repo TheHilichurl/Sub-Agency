@@ -78,6 +78,7 @@ pub enum WorkerContextRequest {
         cmd: String,
         cwd: Option<String>,
         timeout_sec: Option<u64>,
+        shell: Option<String>,
     },
     FindFiles {
         glob: String,
@@ -253,6 +254,56 @@ pub enum WorkerContextRequest {
     /// v1.4.0 Lazy Tool Discovery: fetches exact XML usage for extended tool groups on demand
     ToolHelp {
         group: String,
+    },
+    /// v3.5.0 / v3.6.0 Antigravity Progressive-Disclosure Skill Loader & Creator
+    ReadSkill {
+        name: String,
+        ref_file: Option<String>,
+    },
+    CreateSkill {
+        name: String,
+        description: String,
+        scope: String,
+        content: String,
+    },
+    /// v3.6.0 Interactive Background Process Input/Signal, Pro Windows Process/Port/Window Control & Cross-Conversation Tools
+    BgInput {
+        id: String,
+        text: String,
+        enter: bool,
+    },
+    BgSignal {
+        id: String,
+        signal: String,
+    },
+    ProcessInspect {
+        pid: u32,
+    },
+    ProcessKill {
+        pid: Option<u32>,
+        name: Option<String>,
+        force: bool,
+        tree: bool,
+    },
+    PortList {
+        port: Option<u16>,
+    },
+    WindowControl {
+        action: String,
+        window: Option<String>,
+        pid: Option<u32>,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<i32>,
+        h: Option<i32>,
+    },
+    ListConversations {
+        query: Option<String>,
+        limit: usize,
+    },
+    ReadConversation {
+        id: String,
+        max_turns: usize,
     },
     /// v2.0.0 Native Test Runner, Linter/Formatter, Dry-Run Patch Preview, IDE Open Editors,
     /// Workspace Symbol Search, Advanced Git, BG Observability, Windows UI Automation, & MCP Health
@@ -576,6 +627,32 @@ fn decode_xml_payload(raw: &str, encoding: Option<&str>) -> Result<String, Strin
     Ok(strip_single_outer_fence(raw))
 }
 
+/// v3.7.3 Defense-in-depth: restore Python dunder identifiers (`__file__`, `__name__`, `__main__`,
+/// `__init__`, etc.) if a web Markdown renderer ever converted them to `**file**` / `**name**`.
+fn repair_python_markdown_dunders(path: &str, content: &str) -> String {
+    let low = path.to_ascii_lowercase();
+    if !(low.ends_with(".py") || low.ends_with(".pyi")) || !content.contains("**") {
+        return content.to_string();
+    }
+    const DUNDERS: &[&str] = &[
+        "file", "name", "main", "init", "new", "del", "repr", "str", "bytes", "format",
+        "eq", "ne", "lt", "le", "gt", "ge", "hash", "bool", "len", "iter", "next",
+        "getitem", "setitem", "delitem", "contains", "call", "enter", "exit",
+        "aenter", "aexit", "doc", "dict", "class", "slots", "all", "version",
+        "path", "package", "spec", "module", "qualname", "annotations", "future",
+        "builtins", "debug",
+    ];
+    let mut out = content.to_string();
+    for d in DUNDERS {
+        let bad = format!("**{d}**");
+        if out.contains(&bad) {
+            let good = format!("__{d}__");
+            out = out.replace(&bad, &good);
+        }
+    }
+    out
+}
+
 fn strip_single_outer_fence(raw: &str) -> String {
     let mut s = raw;
     if let Some(rest) = s.strip_prefix("\r\n") {
@@ -782,7 +859,8 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                         return Err(format!("unclosed </file_write> for path '{path}'"));
                     };
                     let body_end = body_start + close_rel;
-                    let content = decode_xml_payload(&text[body_start..body_end], encoding)?;
+                    let raw_content = decode_xml_payload(&text[body_start..body_end], encoding)?;
+                    let content = repair_python_markdown_dunders(&path, &raw_content);
                     ops.push(CrudOp::Write { path, op, content });
                     cursor = body_end + "</file_write>".len();
                 }
@@ -808,7 +886,10 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                     return Err(format!("unclosed </file_patch> for path '{path}'"));
                 };
                 let body_end = body_start + close_rel;
-                let hunks = parse_patch_hunks(&text[body_start..body_end])?;
+                let mut hunks = parse_patch_hunks(&text[body_start..body_end])?;
+                for h in &mut hunks {
+                    h.replace = repair_python_markdown_dunders(&path, &h.replace);
+                }
                 ops.push(CrudOp::Patch { path, hunks });
                 cursor = body_end + "</file_patch>".len();
             }
@@ -948,6 +1029,16 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
     let mut cursor = 0usize;
     let tags = [
         "<read_file",
+        "<read_skill",
+        "<create_skill",
+        "<list_conversations",
+        "<read_conversation",
+        "<bg_input",
+        "<bg_signal",
+        "<process_inspect",
+        "<process_kill",
+        "<port_list",
+        "<window_control",
         "<list_dir",
         "<grep_search",
         "<run_cmd",
@@ -1119,10 +1210,15 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                             .or_else(|| attrs.get("timeout"))
                             .and_then(|s| s.trim().parse::<u64>().ok())
                             .map(|t| t.clamp(5, 300));
+                        let shell = attrs
+                            .get("shell")
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty());
                         requests.push(WorkerContextRequest::RunCmd {
                             cmd,
                             cwd,
                             timeout_sec,
+                            shell,
                         });
                     }
                 }
@@ -1855,6 +1951,186 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                     .unwrap_or_else(|| "all".to_string());
                 requests.push(WorkerContextRequest::ToolHelp { group });
             }
+            "<read_skill" => {
+                let name = attrs
+                    .get("name")
+                    .or_else(|| attrs.get("skill"))
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let ref_file = attrs
+                    .get("ref")
+                    .or_else(|| attrs.get("file"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                if !name.is_empty() {
+                    requests.push(WorkerContextRequest::ReadSkill { name, ref_file });
+                }
+            }
+            "<create_skill" => {
+                let name = attrs.get("name").cloned().unwrap_or_default().trim().to_string();
+                let description = attrs
+                    .get("description")
+                    .or_else(|| attrs.get("desc"))
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let scope = attrs
+                    .get("scope")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "workspace".to_string());
+                let mut content = attrs.get("content").cloned().unwrap_or_default();
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</create_skill>") {
+                        content = text[gt_idx + 1..gt_idx + 1 + close_rel].trim().to_string();
+                        cursor = gt_idx + 1 + close_rel + "</create_skill>".len();
+                        if !name.is_empty() && !content.is_empty() {
+                            requests.push(WorkerContextRequest::CreateSkill {
+                                name,
+                                description,
+                                scope,
+                                content,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !name.is_empty() && !content.trim().is_empty() {
+                    requests.push(WorkerContextRequest::CreateSkill {
+                        name,
+                        description,
+                        scope,
+                        content,
+                    });
+                }
+            }
+            "<bg_input" => {
+                let id = attrs.get("id").cloned().unwrap_or_default().trim().to_string();
+                let mut text_val = attrs.get("text").cloned().unwrap_or_default();
+                let enter = attrs
+                    .get("enter")
+                    .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+                    .unwrap_or(true);
+                if !is_self_closing {
+                    if let Some(close_rel) = text[gt_idx + 1..].find("</bg_input>") {
+                        if text_val.is_empty() {
+                            text_val = text[gt_idx + 1..gt_idx + 1 + close_rel].to_string();
+                        }
+                        cursor = gt_idx + 1 + close_rel + "</bg_input>".len();
+                        if !id.is_empty() {
+                            requests.push(WorkerContextRequest::BgInput {
+                                id,
+                                text: text_val,
+                                enter,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !id.is_empty() {
+                    requests.push(WorkerContextRequest::BgInput {
+                        id,
+                        text: text_val,
+                        enter,
+                    });
+                }
+            }
+            "<bg_signal" => {
+                let id = attrs.get("id").cloned().unwrap_or_default().trim().to_string();
+                let signal = attrs
+                    .get("signal")
+                    .or_else(|| attrs.get("sig"))
+                    .cloned()
+                    .unwrap_or_else(|| "term".to_string());
+                if !id.is_empty() {
+                    requests.push(WorkerContextRequest::BgSignal { id, signal });
+                }
+            }
+            "<process_inspect" => {
+                if let Some(pid) = attrs.get("pid").and_then(|s| s.trim().parse::<u32>().ok()) {
+                    if pid > 0 {
+                        requests.push(WorkerContextRequest::ProcessInspect { pid });
+                    }
+                }
+            }
+            "<process_kill" => {
+                let pid = attrs.get("pid").and_then(|s| s.trim().parse::<u32>().ok()).filter(|p| *p > 0);
+                let name = attrs
+                    .get("name")
+                    .or_else(|| attrs.get("process"))
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty());
+                let force = attrs
+                    .get("force")
+                    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                    .unwrap_or(false);
+                let tree = attrs
+                    .get("tree")
+                    .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+                    .unwrap_or(true);
+                if pid.is_some() || name.is_some() {
+                    requests.push(WorkerContextRequest::ProcessKill {
+                        pid,
+                        name,
+                        force,
+                        tree,
+                    });
+                }
+            }
+            "<port_list" => {
+                let port = attrs.get("port").and_then(|s| s.trim().parse::<u16>().ok()).filter(|p| *p > 0);
+                requests.push(WorkerContextRequest::PortList { port });
+            }
+            "<window_control" => {
+                let action = attrs
+                    .get("action")
+                    .cloned()
+                    .unwrap_or_else(|| "list".to_string());
+                let window = attrs.get("window").or_else(|| attrs.get("title")).cloned().filter(|s| !s.trim().is_empty());
+                let pid = attrs.get("pid").and_then(|s| s.trim().parse::<u32>().ok()).filter(|p| *p > 0);
+                let x = attrs.get("x").and_then(|s| s.trim().parse::<i32>().ok());
+                let y = attrs.get("y").and_then(|s| s.trim().parse::<i32>().ok());
+                let w = attrs.get("w").or_else(|| attrs.get("width")).and_then(|s| s.trim().parse::<i32>().ok());
+                let h = attrs.get("h").or_else(|| attrs.get("height")).and_then(|s| s.trim().parse::<i32>().ok());
+                requests.push(WorkerContextRequest::WindowControl {
+                    action,
+                    window,
+                    pid,
+                    x,
+                    y,
+                    w,
+                    h,
+                });
+            }
+            "<list_conversations" => {
+                let query = attrs.get("query").or_else(|| attrs.get("q")).cloned().filter(|s| !s.trim().is_empty());
+                let limit = attrs
+                    .get("limit")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(15)
+                    .clamp(1, 50);
+                requests.push(WorkerContextRequest::ListConversations { query, limit });
+            }
+            "<read_conversation" => {
+                let id = attrs
+                    .get("id")
+                    .or_else(|| attrs.get("session_key"))
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let max_turns = attrs
+                    .get("max_turns")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(20)
+                    .clamp(1, 60);
+                if !id.is_empty() {
+                    requests.push(WorkerContextRequest::ReadConversation { id, max_turns });
+                }
+            }
             "<run_tests" => {
                 let filter = attrs
                     .get("filter")
@@ -2339,11 +2615,135 @@ pub fn matches_glob(pattern: &str, path: &str) -> bool {
     rec(&pat_segs, &path_segs)
 }
 
+/// v3.6.5: Allows explicit absolute paths into safe user/temp working directories (e.g. `C:\temp\localscope-bench\...`)
+/// ONLY when wildcard write scope (`*`) is active, while strictly forbidding OS/IDE/sensitive paths!
+fn validate_safe_external_abs_path(raw_path: &str) -> Option<Result<(String, PathBuf), String>> {
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
+    let bytes = trimmed.as_bytes();
+    let is_win_abs = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !is_win_abs {
+        return None;
+    }
+    let normalized_slash = trimmed.replace('\\', "/");
+    let lower = normalized_slash.to_ascii_lowercase();
+    if normalized_slash.contains("..") {
+        return Some(Err(format!("SCOPE_VIOLATION: path traversal in '{trimmed}' is forbidden")));
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    let after_drive = normalized_slash[3..].trim_start_matches('/');
+    if after_drive.is_empty() || !after_drive.contains('/') {
+        return Some(Err(format!(
+            "SCOPE_VIOLATION: writing directly to drive root '{trimmed}' is forbidden"
+        )));
+    }
+    let forbidden_parts = [
+        "/windows/",
+        "/program files/",
+        "/program files (x86)/",
+        "/programdata/",
+        "/microsoft vs code",
+        "/appdata/roaming",
+        "/appdata/local/programs",
+        "/system32",
+        "/syswow64",
+        "/.git/",
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.kube/",
+        "ntuser.dat",
+    ];
+    let lower_padded = format!("/{}", lower.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == ':').trim_start_matches('/'));
+    if forbidden_parts.iter().any(|p| lower_padded.contains(p)) || is_sensitive_or_reserved_path(after_drive) {
+        return Some(Err(format!(
+            "SCOPE_VIOLATION: access to protected/sensitive external path '{trimmed}' is forbidden"
+        )));
+    }
+    let allowed_roots = [
+        "/temp/",
+        "/tmp/",
+        "/users/",
+        "/projects/",
+        "/workspace/",
+        "/work/",
+        "/dev/",
+    ];
+    if !allowed_roots.iter().any(|r| lower_padded.starts_with(r)) {
+        return Some(Err(format!(
+            "SCOPE_VIOLATION: external absolute path '{trimmed}' is outside allowed user/temp directories"
+        )));
+    }
+    let safe_key = format!("_abs/{drive}/{}", after_drive.trim_end_matches('/'));
+    let abs_path = PathBuf::from(trimmed.replace('/', "\\"));
+    Some(Ok((safe_key, abs_path)))
+}
+
+/// Decodes an internal `_abs/<Drive>/...` CRUD key (or direct Windows absolute path)
+/// back to the real absolute filesystem path; relative keys join against `canon_ws`.
+pub fn resolve_crud_key_to_abs(canon_ws: &Path, raw_key: &str) -> PathBuf {
+    let norm = raw_key.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./");
+    if let Some(rest) = stripped.strip_prefix("_abs/") {
+        let mut parts = rest.splitn(2, '/');
+        if let (Some(drv), Some(sub)) = (parts.next(), parts.next()) {
+            if drv.len() == 1 && drv.as_bytes()[0].is_ascii_alphabetic() && !sub.is_empty() {
+                let d = drv.to_ascii_uppercase();
+                return PathBuf::from(format!("{d}:\\{}", sub.replace('/', "\\")));
+            }
+        }
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        return PathBuf::from(stripped.replace('/', "\\"));
+    }
+    canon_ws.join(stripped)
+}
+
+/// Formats an internal `_abs/<Drive>/...` CRUD key into a clean user-facing path (`C:/...`).
+pub fn format_crud_key_for_display(raw_key: &str) -> String {
+    let norm = raw_key.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./");
+    if let Some(rest) = stripped.strip_prefix("_abs/") {
+        let mut parts = rest.splitn(2, '/');
+        if let (Some(drv), Some(sub)) = (parts.next(), parts.next()) {
+            if drv.len() == 1 && drv.as_bytes()[0].is_ascii_alphabetic() && !sub.is_empty() {
+                return format!("{}:/{sub}", drv.to_ascii_uppercase());
+            }
+        }
+    }
+    stripped.to_string()
+}
+
+/// Converts either a clean external path (`C:/...`) or an internal `_abs/<Drive>/...` key
+/// into the canonical backup-manifest key (`_abs/<Drive>/...`) or relative workspace path.
+pub fn crud_key_to_backup_rel(raw_key: &str) -> Result<String, String> {
+    let norm = raw_key.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./");
+    if stripped.starts_with("_abs/") {
+        return Ok(stripped.trim_end_matches('/').to_string());
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let drv = (bytes[0] as char).to_ascii_uppercase();
+        let after = stripped[3..].trim_start_matches('/').trim_end_matches('/');
+        if !after.is_empty() && !after.contains("..") {
+            return Ok(format!("_abs/{drv}/{after}"));
+        }
+    }
+    normalize_rel_path(stripped, false)
+}
+
 pub fn validate_crud_path(
     workspace_root: &Path,
     raw_path: &str,
     allowed_patterns: &[String],
 ) -> Result<(String, PathBuf), String> {
+    let has_wildcard = allowed_patterns.iter().any(|p| p.trim() == "*" || p.trim() == "**");
+    if has_wildcard {
+        if let Some(ext_res) = validate_safe_external_abs_path(raw_path) {
+            return ext_res;
+        }
+    }
     let rel = normalize_rel_path(raw_path, false)?;
     if is_sensitive_or_reserved_path(&rel) {
         return Err(format!(
@@ -2527,7 +2927,7 @@ fn apply_patch_hunks_in_memory(
             }
         }
 
-        // Contextual error hint (v1.1.0): multi-line similarity window scan (±10 lines) so AI fixes patch on next turn without extra <read_file>!
+        // Contextual error hint (v1.1.0): multi-line similarity window scan (Â±10 lines) so AI fixes patch on next turn without extra <read_file>!
         let mut hints = Vec::new();
         let needle_set: Vec<String> = srch_lines
             .iter()
@@ -2676,15 +3076,16 @@ pub fn apply_crud_ops(
                 }
                 let bytes = content.as_bytes().to_vec();
                 virtual_contents.insert(rel.clone(), Some(bytes.clone()));
+                let disp = format_crud_key_for_display(&rel);
                 if existed && op_kind != "create" {
-                    report.updated.push(rel.clone());
-                    preview_lines.push(format!("~ update {rel} ({} bytes)", bytes.len()));
+                    report.updated.push(disp.clone());
+                    preview_lines.push(format!("~ update {disp} ({} bytes)", bytes.len()));
                 } else if !existed {
-                    report.created.push(rel.clone());
-                    preview_lines.push(format!("+ create {rel} ({} bytes)", bytes.len()));
+                    report.created.push(disp.clone());
+                    preview_lines.push(format!("+ create {disp} ({} bytes)", bytes.len()));
                 } else {
-                    report.updated.push(rel.clone());
-                    preview_lines.push(format!("~ overwrite {rel} ({} bytes)", bytes.len()));
+                    report.updated.push(disp.clone());
+                    preview_lines.push(format!("~ overwrite {disp} ({} bytes)", bytes.len()));
                 }
                 mutations.push(PlannedMutation::WriteFile {
                     abs,
@@ -2714,8 +3115,9 @@ pub fn apply_crud_ops(
                 touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
                 let next_bytes = next_str.into_bytes();
                 virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
-                report.patched.push(rel.clone());
-                preview_lines.push(format!("P patch {rel} ({} hunk(s))", hunks.len()));
+                let disp = format_crud_key_for_display(&rel);
+                report.patched.push(disp.clone());
+                preview_lines.push(format!("P patch {disp} ({} hunk(s))", hunks.len()));
                 mutations.push(PlannedMutation::WriteFile {
                     abs,
                     bytes: next_bytes,
@@ -2755,8 +3157,9 @@ pub fn apply_crud_ops(
                 touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
                 let next_bytes = next_str.into_bytes();
                 virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
-                report.patched.push(rel.clone());
-                preview_lines.push(format!("P replace_lines {rel}#L{start_line}-L{end_line}"));
+                let disp = format_crud_key_for_display(&rel);
+                report.patched.push(disp.clone());
+                preview_lines.push(format!("P replace_lines {disp}#L{start_line}-L{end_line}"));
                 mutations.push(PlannedMutation::WriteFile {
                     abs,
                     bytes: next_bytes,
@@ -2798,9 +3201,10 @@ pub fn apply_crud_ops(
                 touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
                 let next_bytes = cur_str.into_bytes();
                 virtual_contents.insert(rel.clone(), Some(next_bytes.clone()));
-                report.patched.push(rel.clone());
+                let disp = format_crud_key_for_display(&rel);
+                report.patched.push(disp.clone());
                 preview_lines.push(format!(
-                    "P batch_replace {rel} ({total_replacements} replacements across {} rules)",
+                    "P batch_replace {disp} ({total_replacements} replacements across {} rules)",
                     subs.len()
                 ));
                 mutations.push(PlannedMutation::WriteFile {
@@ -2819,8 +3223,9 @@ pub fn apply_crud_ops(
                 }
                 touched_for_backup.entry(rel.clone()).or_insert_with(|| abs.clone());
                 virtual_contents.insert(rel.clone(), None);
-                report.deleted.push(rel.clone());
-                preview_lines.push(format!("- delete {rel}"));
+                let disp = format_crud_key_for_display(&rel);
+                report.deleted.push(disp.clone());
+                preview_lines.push(format!("- delete {disp}"));
                 mutations.push(PlannedMutation::DeleteFile { abs });
             }
             CrudOp::Rename { from, to } => {
@@ -2851,8 +3256,10 @@ pub fn apply_crud_ops(
                 }
                 virtual_contents.insert(from_rel.clone(), None);
                 virtual_contents.insert(to_rel.clone(), Some(src_bytes));
-                report.renamed.push(format!("{from_rel} -> {to_rel}"));
-                preview_lines.push(format!("R rename {from_rel} -> {to_rel}"));
+                let from_disp = format_crud_key_for_display(&from_rel);
+                let to_disp = format_crud_key_for_display(&to_rel);
+                report.renamed.push(format!("{from_disp} -> {to_disp}"));
+                preview_lines.push(format!("R rename {from_disp} -> {to_disp}"));
                 mutations.push(PlannedMutation::RenameFile {
                     from_abs,
                     to_abs,
@@ -3021,12 +3428,13 @@ pub fn rollback_backup(workspace_root: &Path, job_id: &str) -> Result<Vec<String
 
     let mut restored = Vec::new();
     for created_rel in &manifest.created_paths {
-        if let Ok(rel) = normalize_rel_path(created_rel, false) {
-            let target = canon_ws.join(&rel);
+        if let Ok(rel) = crud_key_to_backup_rel(created_rel) {
+            let target = resolve_crud_key_to_abs(&canon_ws, &rel);
+            let disp = format_crud_key_for_display(&rel);
             if target.is_file() {
                 std::fs::remove_file(&target)
-                    .map_err(|e| format!("failed to remove created file '{rel}': {e}"))?;
-                restored.push(format!("- {rel}"));
+                    .map_err(|e| format!("failed to remove created file '{disp}': {e}"))?;
+                restored.push(format!("- {disp}"));
             }
         }
     }
@@ -3040,15 +3448,16 @@ pub fn rollback_backup(workspace_root: &Path, job_id: &str) -> Result<Vec<String
             continue;
         };
         let src = files_dir.join(b_rel);
-        let dst = canon_ws.join(&entry.rel_path);
+        let dst = resolve_crud_key_to_abs(&canon_ws, &entry.rel_path);
+        let disp = format_crud_key_for_display(&entry.rel_path);
         if src.is_file() {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to recreate parent for '{}': {e}", entry.rel_path))?;
+                    .map_err(|e| format!("failed to recreate parent for '{disp}': {e}"))?;
             }
             std::fs::copy(&src, &dst)
-                .map_err(|e| format!("failed to restore '{}': {e}", entry.rel_path))?;
-            restored.push(format!("~ {}", entry.rel_path));
+                .map_err(|e| format!("failed to restore '{disp}': {e}"))?;
+            restored.push(format!("~ {disp}"));
         }
     }
 
@@ -3118,7 +3527,8 @@ pub fn rollback_single_file(
     backup_id: &str,
     rel_raw: &str,
 ) -> Result<String, String> {
-    let rel = normalize_rel_path(rel_raw, false)?;
+    let rel = crud_key_to_backup_rel(rel_raw)?;
+    let disp = format_crud_key_for_display(&rel);
     let canon_ws =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let backup_dir = canon_ws
@@ -3137,33 +3547,37 @@ pub fn rollback_single_file(
     if manifest
         .created_paths
         .iter()
-        .any(|p| normalize_rel_path(p, false).ok().as_deref() == Some(rel.as_str()))
+        .any(|p| crud_key_to_backup_rel(p).ok().as_deref() == Some(rel.as_str()))
     {
-        let target = canon_ws.join(&rel);
+        let target = resolve_crud_key_to_abs(&canon_ws, &rel);
         if target.is_file() {
             std::fs::remove_file(&target)
-                .map_err(|e| format!("failed to remove created file '{rel}': {e}"))?;
+                .map_err(|e| format!("failed to remove created file '{disp}': {e}"))?;
         }
-        return Ok(format!("- {rel}"));
+        return Ok(format!("- {disp}"));
     }
 
     let files_dir = backup_dir.join("files");
-    if let Some(entry) = manifest.entries.iter().find(|e| e.rel_path == rel && e.existed) {
+    if let Some(entry) = manifest
+        .entries
+        .iter()
+        .find(|e| crud_key_to_backup_rel(&e.rel_path).ok().as_deref() == Some(rel.as_str()) && e.existed)
+    {
         if let Some(b_rel) = &entry.backup_rel {
             let src = files_dir.join(b_rel);
-            let dst = canon_ws.join(&rel);
+            let dst = resolve_crud_key_to_abs(&canon_ws, &rel);
             if src.is_file() {
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("failed to recreate parent for '{rel}': {e}"))?;
+                        .map_err(|e| format!("failed to recreate parent for '{disp}': {e}"))?;
                 }
                 std::fs::copy(&src, &dst)
-                    .map_err(|e| format!("failed to restore '{rel}': {e}"))?;
-                return Ok(format!("~ {rel}"));
+                    .map_err(|e| format!("failed to restore '{disp}': {e}"))?;
+                return Ok(format!("~ {disp}"));
             }
         }
     }
-    Err(format!("file '{rel}' not found in backup '{backup_id}'"))
+    Err(format!("file '{disp}' not found in backup '{backup_id}'"))
 }
 
 /// Inspects pre-edit backup snapshots vs current files across one or more backup IDs for VS Code Native Diff Editor.
@@ -3195,19 +3609,20 @@ pub fn inspect_backup_diffs(
         let files_dir = backup_dir.join("files");
 
         for created_rel in &manifest.created_paths {
-            let Ok(rel) = normalize_rel_path(created_rel, false) else {
+            let Ok(rel) = crud_key_to_backup_rel(created_rel) else {
                 continue;
             };
-            if by_path.contains_key(&rel) {
+            let display_path = format_crud_key_for_display(&rel);
+            if by_path.contains_key(&display_path) {
                 continue;
             }
-            let cur_abs = canon_ws.join(&rel);
+            let cur_abs = resolve_crud_key_to_abs(&canon_ws, &rel);
             let cur_bytes = std::fs::read(&cur_abs).unwrap_or_default();
             let (added, removed) = count_line_delta(&[], &cur_bytes);
             by_path.insert(
-                rel.clone(),
+                display_path.clone(),
                 BackupDiffEntry {
-                    path: rel,
+                    path: display_path,
                     op: "created".to_string(),
                     backup_id: clean.to_string(),
                     backup_file_abs: None,
@@ -3219,7 +3634,11 @@ pub fn inspect_backup_diffs(
         }
 
         for entry in &manifest.entries {
-            if !entry.existed || by_path.contains_key(&entry.rel_path) {
+            if !entry.existed {
+                continue;
+            }
+            let display_path = format_crud_key_for_display(&entry.rel_path);
+            if by_path.contains_key(&display_path) {
                 continue;
             }
             let Some(b_rel) = &entry.backup_rel else {
@@ -3229,15 +3648,15 @@ pub fn inspect_backup_diffs(
             if !bak_abs.is_file() {
                 continue;
             }
-            let cur_abs = canon_ws.join(&entry.rel_path);
+            let cur_abs = resolve_crud_key_to_abs(&canon_ws, &entry.rel_path);
             let old_bytes = std::fs::read(&bak_abs).unwrap_or_default();
             let cur_bytes = std::fs::read(&cur_abs).unwrap_or_default();
             let op = if cur_abs.is_file() { "modified" } else { "deleted" };
             let (added, removed) = count_line_delta(&old_bytes, &cur_bytes);
             by_path.insert(
-                entry.rel_path.clone(),
+                display_path.clone(),
                 BackupDiffEntry {
-                    path: entry.rel_path.clone(),
+                    path: display_path,
                     op: op.to_string(),
                     backup_id: clean.to_string(),
                     backup_file_abs: Some(bak_abs.to_string_lossy().to_string()),
@@ -3468,7 +3887,7 @@ fn read_workspace_file_smart(
                     let kb_per_page = (file_len / 1024) / pages;
                     if kb_per_page >= 120 {
                         format!(
-                            " [Hybrid slide PDF ~{kb_per_page} KB/page — call <read_file path=\"{rel}\" visual=\"true\" /> if you need Gemini Vision to inspect embedded diagrams/charts]"
+                            " [Hybrid slide PDF ~{kb_per_page} KB/page â€” call <read_file path=\"{rel}\" visual=\"true\" /> if you need Gemini Vision to inspect embedded diagrams/charts]"
                         )
                     } else {
                         String::new()
@@ -3497,7 +3916,7 @@ fn read_workspace_file_smart(
                 if file_len <= MAX_MEDIA_BYTES {
                     return (
                         format!(
-                            "\n--- READ_FILE '{rel}' ({format}): {reason} — natively attached ({:.1} KB) for Gemini Vision inspection in this turn ---\n",
+                            "\n--- READ_FILE '{rel}' ({format}): {reason} â€” natively attached ({:.1} KB) for Gemini Vision inspection in this turn ---\n",
                             file_len as f64 / 1024.0
                         ),
                         Some((rel, canon_file)),
@@ -3897,7 +4316,7 @@ fn read_workspace_file_smart(
             long_line_hit = true;
             let prefix: String = line.chars().take(2000).collect();
             format!(
-                "{prefix}...[line truncated, {} chars — use byte_offset=\"2000\" to read further]",
+                "{prefix}...[line truncated, {} chars â€” use byte_offset=\"2000\" to read further]",
                 line.len()
             )
         } else {
@@ -4070,6 +4489,31 @@ fn fulfill_worker_requests_sync_inner(
                 used_bytes += res.len();
                 out.push_str(&res);
             }
+            WorkerContextRequest::ReadSkill { name, ref_file } => {
+                let res = read_discovered_skill(workspace_root, name, ref_file.as_deref());
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::CreateSkill {
+                name,
+                description,
+                scope,
+                content,
+            } => {
+                let res = create_skill_tool(workspace_root, name, description, scope, content);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::ListConversations { query, limit } => {
+                let res = list_conversations_tool(query.as_deref(), *limit);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
+            WorkerContextRequest::ReadConversation { id, max_turns } => {
+                let res = read_conversation_tool(id, *max_turns);
+                used_bytes += res.len();
+                out.push_str(&res);
+            }
             WorkerContextRequest::QueryData {
                 path,
                 mode,
@@ -4223,7 +4667,13 @@ fn fulfill_worker_requests_sync_inner(
             | WorkerContextRequest::RunTests { .. }
             | WorkerContextRequest::LintFormat { .. }
             | WorkerContextRequest::SystemInfo
-            | WorkerContextRequest::ProcessList { .. } => {}
+            | WorkerContextRequest::ProcessList { .. }
+            | WorkerContextRequest::ProcessInspect { .. }
+            | WorkerContextRequest::ProcessKill { .. }
+            | WorkerContextRequest::PortList { .. }
+            | WorkerContextRequest::WindowControl { .. }
+            | WorkerContextRequest::BgInput { .. }
+            | WorkerContextRequest::BgSignal { .. } => {}
         }
     }
 
@@ -4413,7 +4863,7 @@ pub fn compress_cmd_output(raw: &str, head_chars: usize, tail_chars: usize) -> S
         .skip(total.saturating_sub(tail_chars))
         .collect();
     let omitted = total.saturating_sub(head_chars + tail_chars);
-    format!("{head}\n... [{omitted} chars omitted — showing tail] ...\n{tail}")
+    format!("{head}\n... [{omitted} chars omitted â€” showing tail] ...\n{tail}")
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -4472,7 +4922,7 @@ fn line_matches_query(line: &str, query: &str, case_sensitive: bool) -> bool {
 }
 
 /// Streaming BufReader grep supporting multi-100MB files (up to 256MB), binary detection,
-/// alternation (`a|b`), wildcards (`*`), optional case sensitivity, ±context_lines, and enclosing function name!
+/// alternation (`a|b`), wildcards (`*`), optional case sensitivity, Â±context_lines, and enclosing function name!
 fn extract_enclosing_symbol_name(trimmed: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
         return None;
@@ -4674,7 +5124,7 @@ fn grep_workspace_files(
 
 /// v1.1.5 Line-Range Surgical Replacement (`<replace_lines>`):
 /// Replaces inclusive 1-based lines `[start_line..=end_line]` with `replacement`, preserving CRLF/LF.
-/// When `anchor_start` is provided, verifies the start line (auto-healing ±8 lines drift safely!).
+/// When `anchor_start` is provided, verifies the start line (auto-healing Â±8 lines drift safely!).
 pub fn apply_replace_lines_in_memory(
     rel: &str,
     orig: &str,
@@ -4703,7 +5153,7 @@ pub fn apply_replace_lines_in_memory(
     if let Some(anchor_raw) = anchor_start {
         let needle = anchor_raw.trim();
         if !needle.is_empty() && !lines[eff_start - 1].contains(needle) {
-            // Auto-heal ±8 line drift if unique match found nearby
+            // Auto-heal Â±8 line drift if unique match found nearby
             let lo = eff_start.saturating_sub(8).max(1);
             let hi = (eff_start + 8).min(total);
             let mut found: Vec<usize> = Vec::new();
@@ -4990,7 +5440,7 @@ pub fn spill_long_tool_output(canon_ws: &Path, tag: &str, raw: &str) -> String {
     };
     let pointer = if saved_ok {
         format!(
-            "[Full output ({:.1} KB) saved to `{rel_saved}` — inspect via <grep_search path=\"{rel_saved}\" /> or <read_file path=\"{rel_saved}\" /> if needed]",
+            "[Full output ({:.1} KB) saved to `{rel_saved}` â€” inspect via <grep_search path=\"{rel_saved}\" /> or <read_file path=\"{rel_saved}\" /> if needed]",
             clean.len() as f64 / 1024.0
         )
     } else {
@@ -5118,7 +5568,7 @@ pub fn execute_query_data(
             }
             let pretty = serde_json::to_string_pretty(cur).unwrap_or_default();
             if pretty.len() > 6000 {
-                let mut schema = format!("(value is {} bytes — schema summary + head):\n", pretty.len());
+                let mut schema = format!("(value is {} bytes â€” schema summary + head):\n", pretty.len());
                 summarize_json_value(cur, 0, 3, &mut schema, 3200);
                 let head: String = pretty.chars().take(2200).collect();
                 format!("\n--- QUERY_DATA '{rel}' json_path '{walked}' ---\n{schema}\n--- Head ---\n{head}\n...[truncated]...\n")
@@ -5794,7 +6244,7 @@ fn preview_file_patch_dry_run(canon_ws: &Path, path_raw: &str, hunks: &[PatchHun
         let count = orig.matches(&h.search).count();
         if count > 1 {
             warnings.push(format!(
-                "hunk #{}: ambiguous exact match ({count} occurrences; only the 1st will be patched — add surrounding context if unintended)",
+                "hunk #{}: ambiguous exact match ({count} occurrences; only the 1st will be patched â€” add surrounding context if unintended)",
                 idx + 1
             ));
         }
@@ -5999,7 +6449,7 @@ fn extract_file_outline(canon_ws: &Path, rel_raw: &str) -> String {
         // Capture major section banner comments (e.g. `-- === UI ===`, `// === CORE ===`, `# --- Config ---`)
         // and Markdown headings (`# `, `## `, `### `) so large scripts & .txt files expose clear landmarks!
         let is_section_banner = ((trimmed.starts_with("--") || trimmed.starts_with("//") || trimmed.starts_with('#'))
-            && (trimmed.contains("===") || trimmed.contains("───") || trimmed.contains("━━━") || trimmed.contains("--- ")))
+            && (trimmed.contains("===") || trimmed.contains("â”€â”€â”€") || trimmed.contains("â”â”â”") || trimmed.contains("--- ")))
             || trimmed.starts_with("# ")
             || trimmed.starts_with("## ")
             || trimmed.starts_with("### ");
@@ -6295,7 +6745,7 @@ fn extract_large_json_keys_streaming(
         }
         out.push_str(&line);
         for (ck, cln, _coff) in &sec.children {
-            let cline = format!("    • \"{ck}\" (L{cln})\n");
+            let cline = format!("    â€¢ \"{ck}\" (L{cln})\n");
             if out.len() + cline.len() + 180 > max_chars {
                 break;
             }
@@ -6309,7 +6759,7 @@ fn extract_large_json_keys_streaming(
 }
 
 /// v1.1.4 Smart JSON Schema Extractor:
-/// Compresses multi-MB JSON files into a ~2–4 KB structural tree (keys, array counts, sample scalars)
+/// Compresses multi-MB JSON files into a ~2â€“4 KB structural tree (keys, array counts, sample scalars)
 /// in <25ms so the AI navigates huge JSON data cleanly via <grep_search> / targeted <read_file>.
 pub fn build_json_schema_summary(
     abs_path: &Path,
@@ -6339,9 +6789,9 @@ pub fn build_json_schema_summary(
 
 /// v1.1.4 Antigravity-Style Smart Turn-0 `@file` Preview:
 /// - Small text files (<= 16 KB): full line-numbered content marked `[COMPLETE FILE]` (prevents redundant <read_file>).
-/// - Large JSON files (> 12 KB): `[JSON SCHEMA MAP]` + 20-line head preview (~2–4 KB instead of 32 KB truncated JSON).
+/// - Large JSON files (> 12 KB): `[JSON SCHEMA MAP]` + 20-line head preview (~2â€“4 KB instead of 32 KB truncated JSON).
 /// - Large code/text files (> 16 KB): `[SMART FILE MANIFEST]` with exact line count, full upgraded symbol/section
-///   outline, and 30-line top header preview (~2–4 KB instead of half-truncated 36 KB that forces double-reading!).
+///   outline, and 30-line top header preview (~2â€“4 KB instead of half-truncated 36 KB that forces double-reading!).
 pub fn build_smart_turn0_file_preview(
     abs_path: &Path,
     rel: &str,
@@ -6374,7 +6824,7 @@ pub fn build_smart_turn0_file_preview(
         let is_minified = lines.iter().any(|l| l.len() > 4_000);
         if !is_minified {
             let mut out = format!(
-                "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) — ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
+                "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) â€” ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
                 lines.len()
             );
             for (idx, ln) in lines.iter().enumerate() {
@@ -6453,8 +6903,8 @@ pub fn build_smart_turn0_file_preview(
                     || trimmed.starts_with("//")
                     || trimmed.starts_with('#'))
                     && (trimmed.contains("===")
-                        || trimmed.contains("───")
-                        || trimmed.contains("━━━")
+                        || trimmed.contains("â”€â”€â”€")
+                        || trimmed.contains("â”â”â”")
                         || trimmed.contains("--- ")))
                     || trimmed.starts_with("# ")
                     || trimmed.starts_with("## ")
@@ -6505,7 +6955,7 @@ pub fn build_smart_turn0_file_preview(
     }
 
     let mut out = format!(
-        "/* [SMART FILE MANIFEST: '{rel}' ({total_lines} lines, {kb:.1} KB) — NOT inlined in full to keep Turn 1 fast. Use targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search>, and prefer <file_patch> for surgical edits.] */\n"
+        "/* [SMART FILE MANIFEST: '{rel}' ({total_lines} lines, {kb:.1} KB) â€” NOT inlined in full to keep Turn 1 fast. Use targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search>, and prefer <file_patch> for surgical edits.] */\n"
     );
     if !symbols.is_empty() {
         out.push_str(&format!("--- Outline ({} symbols/sections) ---\n", symbols.len()));
@@ -6552,17 +7002,490 @@ fn append_project_memory(canon_ws: &Path, note: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DiscoveredSkillEntry {
+    name: String,
+    folder: String,
+    description: String,
+    source_label: String,
+    abs_path: PathBuf,
+}
+
+fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
+    let mut s_name = fallback_name.to_string();
+    let mut s_desc = String::new();
+    let mut lines = raw.lines().take(40).peekable();
+    let mut in_desc_block = false;
+    while let Some(ln) = lines.next() {
+        let trimmed = ln.trim();
+        if trimmed == "---" && !s_desc.is_empty() {
+            break;
+        }
+        if in_desc_block {
+            if ln.starts_with(' ') || ln.starts_with('\t') {
+                if !trimmed.is_empty() {
+                    if !s_desc.is_empty() {
+                        s_desc.push(' ');
+                    }
+                    s_desc.push_str(trimmed);
+                }
+                continue;
+            } else {
+                in_desc_block = false;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("name:") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() {
+                s_name = v.to_string();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("description:") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if matches!(v, ">-" | ">" | "|" | "|-") {
+                in_desc_block = true;
+            } else if !v.is_empty() {
+                s_desc = v.to_string();
+            }
+        } else if s_desc.is_empty() && trimmed.starts_with("# ") {
+            s_desc = trimmed.trim_start_matches("# ").to_string();
+        }
+    }
+    let clipped_desc: String = s_desc.chars().take(180).collect();
+    (s_name, clipped_desc)
+}
+
+fn discover_available_skills(workspace_root: &Path) -> Vec<DiscoveredSkillEntry> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. Workspace skills (highest priority, matching Antigravity discovery order)
+    for root_rel in [".agents/skills", ".agent/skills", ".orbit/skills"] {
+        let dir = workspace_root.join(root_rel);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let skill_file = p.join("SKILL.md");
+            if !skill_file.is_file() {
+                continue;
+            }
+            let folder = entry.file_name().to_string_lossy().to_string();
+            let raw = std::fs::read_to_string(&skill_file).unwrap_or_default();
+            let (s_name, s_desc) = parse_skill_frontmatter(&raw, &folder);
+            let key = s_name.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(DiscoveredSkillEntry {
+                name: s_name,
+                folder: folder.clone(),
+                description: s_desc,
+                source_label: format!("{root_rel}/{folder}/SKILL.md"),
+                abs_path: skill_file,
+            });
+            if out.len() >= 18 {
+                return out;
+            }
+        }
+    }
+
+    // 2. Global Antigravity skills (~/.gemini/config/skills/*/SKILL.md)
+    if let Some(home) = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let global_dir = PathBuf::from(home.trim())
+            .join(".gemini")
+            .join("config")
+            .join("skills");
+        if let Ok(rd) = std::fs::read_dir(&global_dir) {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let skill_file = p.join("SKILL.md");
+                if !skill_file.is_file() {
+                    continue;
+                }
+                let folder = entry.file_name().to_string_lossy().to_string();
+                if folder.eq_ignore_ascii_case("orbitagents-orchestrator") {
+                    continue;
+                }
+                let raw = std::fs::read_to_string(&skill_file).unwrap_or_default();
+                let (s_name, s_desc) = parse_skill_frontmatter(&raw, &folder);
+                if s_name.eq_ignore_ascii_case("orbitagents-orchestrator") {
+                    continue;
+                }
+                let key = s_name.to_ascii_lowercase();
+                if !seen.insert(key) {
+                    continue;
+                }
+                out.push(DiscoveredSkillEntry {
+                    name: s_name,
+                    folder: folder.clone(),
+                    description: s_desc,
+                    source_label: format!("global:~/.gemini/config/skills/{folder}/SKILL.md"),
+                    abs_path: skill_file,
+                });
+                if out.len() >= 18 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Built-in embedded OrbitAgents skills (always available on any machine)
+    for bi in crate::skills::BUILTIN_SKILLS {
+        let key = bi.name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(DiscoveredSkillEntry {
+            name: bi.name.to_string(),
+            folder: bi.name.to_string(),
+            description: bi.description.to_string(),
+            source_label: format!("builtin:{}/SKILL.md", bi.name),
+            abs_path: PathBuf::new(),
+        });
+        if out.len() >= 28 {
+            break;
+        }
+    }
+
+    out
+}
+
+fn read_discovered_skill(workspace_root: &Path, raw_name: &str, ref_file: Option<&str>) -> String {
+    let clean = raw_name.trim();
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains(':')
+    {
+        return format!(
+            "\n--- READ_SKILL '{clean}' BLOCKED: invalid skill name (use bare skill name without path separators) ---\n"
+        );
+    }
+    let skills = discover_available_skills(workspace_root);
+    if let Some(found) = skills
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(clean) || s.folder.eq_ignore_ascii_case(clean))
+    {
+        if found.abs_path.as_os_str().is_empty() {
+            if let Some(bi) = crate::skills::BUILTIN_SKILLS
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&found.name))
+            {
+                return format!(
+                    "\n--- SKILL `{}` ({}) ---\n{}\n",
+                    bi.name, found.source_label, bi.body
+                );
+            }
+        }
+        let skill_dir = found.abs_path.parent().unwrap_or(workspace_root);
+        if let Some(rf_raw) = ref_file.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_rf = rf_raw.replace('\\', "/");
+            if norm_rf.contains("..") || norm_rf.starts_with('/') || norm_rf.contains(':') {
+                return format!("\n--- READ_SKILL '{}' ref='{rf_raw}' BLOCKED: invalid relative ref path ---\n", found.name);
+            }
+            let candidates = [
+                skill_dir.join(&norm_rf),
+                skill_dir.join("references").join(&norm_rf),
+                skill_dir.join("scripts").join(&norm_rf),
+                skill_dir.join("assets").join(&norm_rf),
+            ];
+            if let Some(target_p) = candidates.into_iter().find(|p| p.is_file()) {
+                match std::fs::read_to_string(&target_p) {
+                    Ok(raw) => {
+                        const MAX_REF_CHARS: usize = 20_000;
+                        let body: String = raw.chars().take(MAX_REF_CHARS).collect();
+                        let trunc = if raw.chars().count() > MAX_REF_CHARS { "\n...(truncated)" } else { "" };
+                        return format!("\n--- SKILL `{}` REF `{}` ---\n{}{}\n", found.name, norm_rf, body, trunc);
+                    }
+                    Err(e) => return format!("\n--- READ_SKILL '{}' REF '{}' ERROR: {e} ---\n", found.name, norm_rf),
+                }
+            } else {
+                return format!("\n--- READ_SKILL '{}' REF '{}' NOT FOUND ---\n", found.name, norm_rf);
+            }
+        }
+        match std::fs::read_to_string(&found.abs_path) {
+            Ok(raw) => {
+                const MAX_SKILL_CHARS: usize = 24_000;
+                let body: String = raw.chars().take(MAX_SKILL_CHARS).collect();
+                let trunc = if raw.chars().count() > MAX_SKILL_CHARS {
+                    "\n...(truncated)"
+                } else {
+                    ""
+                };
+                let mut aux_files = Vec::new();
+                for sub in ["references", "scripts"] {
+                    if let Ok(rd) = std::fs::read_dir(skill_dir.join(sub)) {
+                        for e in rd.flatten() {
+                            if e.path().is_file() {
+                                aux_files.push(format!("{sub}/{}", e.file_name().to_string_lossy()));
+                            }
+                        }
+                    }
+                }
+                let aux_hint = if aux_files.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n[Skill auxiliary files â€” load via <read_skill name=\"{}\" ref=\"...\" />]: {}",
+                        found.name,
+                        aux_files.join(", ")
+                    )
+                };
+                format!(
+                    "\n--- SKILL `{}` ({}) ---\n{}{}{}\n",
+                    found.name, found.source_label, body, trunc, aux_hint
+                )
+            }
+            Err(err) => format!("\n--- READ_SKILL '{}' ERROR: {err} ---\n", found.name),
+        }
+    } else {
+        let avail: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        format!(
+            "\n--- READ_SKILL '{clean}' NOT FOUND. Available skills: [{}] ---\n",
+            avail.join(", ")
+        )
+    }
+}
+
+fn create_skill_tool(
+    workspace_root: &Path,
+    raw_name: &str,
+    description: &str,
+    scope: &str,
+    content: &str,
+) -> String {
+    let slug: String = raw_name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if slug.is_empty() || slug.len() > 64 {
+        return format!("\n--- CREATE_SKILL '{raw_name}' ERROR: invalid skill name ---\n");
+    }
+    let base_dir = if scope.eq_ignore_ascii_case("global") {
+        let Some(home) = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return "\n--- CREATE_SKILL ERROR: cannot resolve home directory for global scope ---\n".to_string();
+        };
+        PathBuf::from(home.trim()).join(".gemini").join("config").join("skills")
+    } else {
+        workspace_root.join(".agents").join("skills")
+    };
+    let skill_dir = base_dir.join(&slug);
+    if let Err(e) = std::fs::create_dir_all(&skill_dir) {
+        return format!("\n--- CREATE_SKILL '{slug}' ERROR: {e} ---\n");
+    }
+    let skill_file = skill_dir.join("SKILL.md");
+    let desc_clean = if description.trim().is_empty() {
+        format!("Custom reusable skill for {slug}")
+    } else {
+        description.trim().replace('\n', " ")
+    };
+    let final_md = if content.trim_start().starts_with("---") {
+        content.trim().to_string()
+    } else {
+        format!(
+            "---\nname: {slug}\ndescription: {desc_clean}\n---\n\n{}\n",
+            content.trim()
+        )
+    };
+    match std::fs::write(&skill_file, &final_md) {
+        Ok(()) => format!(
+            "\n--- CREATE_SKILL '{slug}' OK ---\nSaved to `{}` ({} bytes). Invoke anytime via `/skill:{slug}` or `<read_skill name=\"{slug}\" />`.\n",
+            skill_file.display(),
+            final_md.len()
+        ),
+        Err(e) => format!("\n--- CREATE_SKILL '{slug}' WRITE ERROR: {e} ---\n"),
+    }
+}
+
+fn resolve_orbit_sessions_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("BLINDBOX_DATA_DIR") {
+        let p = PathBuf::from(env_dir.trim()).join("config").join("sessions");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    for cand in [r"C:\SubAgentsBridge", r"C:\OrbitAgents"] {
+        let p = PathBuf::from(cand).join("config").join("sessions");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn list_conversations_tool(query: Option<&str>, limit: usize) -> String {
+    let Some(sess_dir) = resolve_orbit_sessions_dir() else {
+        return "\n--- LIST_CONVERSATIONS: no persisted sessions directory found ---\n".to_string();
+    };
+    let q_low = query.map(|q| q.trim().to_ascii_lowercase()).filter(|q| !q.is_empty());
+    let mut rows: Vec<(std::time::SystemTime, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&sess_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.ends_with(".context.json") {
+                continue;
+            }
+            let sid = fname.trim_end_matches(".context.json").to_string();
+            let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let raw = std::fs::read_to_string(&p).unwrap_or_default();
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue; };
+            let turns = v.get("turns").and_then(|x| x.as_u64()).unwrap_or(0);
+            let model = v.get("last_model").and_then(|x| x.as_str()).unwrap_or("-");
+            let files: Vec<&str> = v.get("recent_files")
+                .and_then(|x| x.as_array())
+                .map(|arr| arr.iter().filter_map(|s| s.as_str()).collect())
+                .unwrap_or_default();
+            let preview = v.get("rolling_history")
+                .and_then(|x| x.as_array())
+                .and_then(|arr| arr.iter().find(|t| t.as_array().and_then(|a| a.first()).and_then(|r| r.as_str()) == Some("user")))
+                .and_then(|t| t.as_array().and_then(|a| a.get(1)).and_then(|s| s.as_str()))
+                .unwrap_or("")
+                .chars()
+                .take(100)
+                .collect::<String>()
+                .replace('\n', " ");
+            if let Some(ref ql) = q_low {
+                if !sid.to_ascii_lowercase().contains(ql)
+                    && !raw.to_ascii_lowercase().contains(ql)
+                {
+                    continue;
+                }
+            }
+            let line = format!(
+                "- id=`{sid}` | turns={turns} | model={model} | files=[{}] | preview=\"{preview}\"",
+                files.join(", ")
+            );
+            rows.push((mtime, line));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(limit.clamp(1, 50));
+    if rows.is_empty() {
+        return "\n--- LIST_CONVERSATIONS: 0 matching conversations ---\n".to_string();
+    }
+    let body = rows.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n");
+    format!("\n--- LIST_CONVERSATIONS ({}) ---\n{body}\n", body.lines().count())
+}
+
+fn read_conversation_tool(id: &str, max_turns: usize) -> String {
+    let clean = id.trim();
+    if clean.is_empty() || clean.contains("..") || clean.contains('/') || clean.contains('\\') {
+        return format!("\n--- READ_CONVERSATION '{clean}' BLOCKED: invalid session id ---\n");
+    }
+    let Some(sess_dir) = resolve_orbit_sessions_dir() else {
+        return "\n--- READ_CONVERSATION: sessions directory not found ---\n".to_string();
+    };
+    let path = sess_dir.join(format!("{clean}.context.json"));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return format!("\n--- READ_CONVERSATION '{clean}' NOT FOUND ---\n");
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return format!("\n--- READ_CONVERSATION '{clean}' ERROR: invalid JSON ---\n");
+    };
+    let mut out = format!("\n--- CONVERSATION `{clean}` ---\n");
+    if let Some(handoff) = v.get("pending_handoff").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+        out.push_str(&format!("[Compacted Handoff]\n{}\n\n", handoff.chars().take(3000).collect::<String>()));
+    }
+    if let Some(ledger) = v.get("action_ledger").and_then(|x| x.as_array()).filter(|a| !a.is_empty()) {
+        let lines: Vec<&str> = ledger.iter().filter_map(|x| x.as_str()).collect();
+        out.push_str(&format!("[Action Ledger]\n{}\n\n", lines.join("\n")));
+    }
+    if let Some(hist) = v.get("rolling_history").and_then(|x| x.as_array()) {
+        let start = hist.len().saturating_sub(max_turns.clamp(1, 60));
+        for item in &hist[start..] {
+            if let Some(arr) = item.as_array() {
+                let role = arr.first().and_then(|x| x.as_str()).unwrap_or("user");
+                let text = arr.get(1).and_then(|x| x.as_str()).unwrap_or("");
+                let clipped: String = text.chars().take(1200).collect();
+                out.push_str(&format!("{role}: {clipped}\n\n"));
+            }
+        }
+    }
+    out
+}
+
+fn parse_rule_frontmatter_globs(raw: &str) -> (bool, Vec<String>, String) {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("---") {
+        return (true, Vec::new(), trimmed.to_string());
+    }
+    let after = &trimmed[3..];
+    let Some(end_idx) = after.find("\n---") else {
+        return (true, Vec::new(), trimmed.to_string());
+    };
+    let fm = &after[..end_idx];
+    let body = after[end_idx + 4..].trim().to_string();
+    let mut always_on = true;
+    let mut globs = Vec::new();
+    for line in fm.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("trigger:") {
+            let tv = rest.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+            if tv == "glob" || tv == "globs" || tv == "manual" {
+                always_on = false;
+            }
+        } else if let Some(rest) = l.strip_prefix("globs:") {
+            let rv = rest.trim().trim_matches(|c| c == '[' || c == ']');
+            for part in rv.split(',') {
+                let g = part.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !g.is_empty() {
+                    globs.push(g.to_string());
+                }
+            }
+        }
+    }
+    if !globs.is_empty() {
+        always_on = false;
+    }
+    (always_on, globs, body)
+}
+
 pub fn load_project_memory_context(workspace_root: &Path) -> String {
+    load_project_memory_context_for_targets(workspace_root, &[])
+}
+
+pub fn load_project_memory_context_for_targets(
+    workspace_root: &Path,
+    active_files: &[String],
+) -> String {
     let mut sections = Vec::new();
+    let mut seen_rule_paths = std::collections::HashSet::new();
     let has_agents_md = workspace_root.join("AGENTS.md").is_file();
     let candidates: Vec<(&str, usize)> = if has_agents_md {
         vec![
             ("AGENTS.md", 4500),
+            ("GEMINI.md", 2500),
             (".orbitrules", 2500),
             ("agent-workspace/memory.md", 2500),
         ]
     } else {
         vec![
+            ("GEMINI.md", 3500),
             ("CLAUDE.md", 3500),
             (".orbitrules", 2500),
             ("agent-workspace/memory.md", 2500),
@@ -6571,6 +7494,10 @@ pub fn load_project_memory_context(workspace_root: &Path) -> String {
     for (candidate, max_chars) in candidates {
         let p = workspace_root.join(candidate);
         if p.is_file() {
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen_rule_paths.insert(canon) {
+                continue;
+            }
             if let Ok(raw) = std::fs::read_to_string(&p) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
@@ -6586,62 +7513,65 @@ pub fn load_project_memory_context(workspace_root: &Path) -> String {
         }
     }
 
-    // Auto-discover Antigravity / Orbit workspace skills (.agent/skills/*/SKILL.md, .agents/skills/*/SKILL.md, .orbit/skills/*/SKILL.md)
-    let mut skill_lines = Vec::new();
-    let mut seen_skills = std::collections::HashSet::new();
-    for root_rel in [".agent/skills", ".agents/skills", ".orbit/skills"] {
-        let dir = workspace_root.join(root_rel);
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
+    // Antigravity workspace rules (.agents/rules/*.md)
+    let rules_dir = workspace_root.join(".agents").join("rules");
+    if let Ok(rd) = std::fs::read_dir(&rules_dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut loaded_rules = 0usize;
+        for entry in entries {
             let p = entry.path();
-            if !p.is_dir() {
+            if !p.is_file() || p.extension().and_then(|s| s.to_str()) != Some("md") {
                 continue;
             }
-            let skill_file = p.join("SKILL.md");
-            if !skill_file.is_file() {
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen_rule_paths.insert(canon) {
                 continue;
             }
-            let folder = entry.file_name().to_string_lossy().to_string();
-            let key = folder.to_ascii_lowercase();
-            if !seen_skills.insert(key) {
-                continue;
-            }
-            let mut s_name = folder.clone();
-            let mut s_desc = String::new();
-            if let Ok(raw) = std::fs::read_to_string(&skill_file) {
-                for ln in raw.lines().take(24) {
-                    let t = ln.trim();
-                    if let Some(rest) = t.strip_prefix("name:") {
-                        let v = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !v.is_empty() {
-                            s_name = v.to_string();
-                        }
-                    } else if let Some(rest) = t.strip_prefix("description:") {
-                        let v = rest.trim().trim_matches('"').trim_matches('\'');
-                        if !v.is_empty() {
-                            s_desc = v.chars().take(160).collect();
-                        }
-                    } else if s_desc.is_empty() && t.starts_with("# ") {
-                        s_desc = t.trim_start_matches("# ").chars().take(120).collect();
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let (always_on, globs, body) = parse_rule_frontmatter_globs(&raw);
+                let matched = always_on
+                    || (!active_files.is_empty()
+                        && globs.iter().any(|g| {
+                            active_files.iter().any(|f| matches_glob(g, f))
+                        }));
+                if !matched {
+                    continue;
+                }
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let excerpt: String = trimmed.chars().take(3000).collect();
+                    let trunc = if trimmed.chars().count() > 3000 {
+                        "\n...(truncated)"
+                    } else {
+                        ""
+                    };
+                    sections.push(format!("[.agents/rules/{fname}]\n{excerpt}{trunc}"));
+                    loaded_rules += 1;
+                    if loaded_rules >= 4 {
+                        break;
                     }
                 }
             }
-            let rel_path = format!("{root_rel}/{folder}/SKILL.md");
-            if s_desc.is_empty() {
-                skill_lines.push(format!("- {s_name} ({rel_path})"));
-            } else {
-                skill_lines.push(format!("- {s_name} ({rel_path}): {s_desc}"));
-            }
-            if skill_lines.len() >= 12 {
-                break;
-            }
         }
     }
-    if !skill_lines.is_empty() {
+
+    // Progressive-disclosure skills (Workspace + Global Antigravity ~/.gemini/config/skills)
+    let skills = discover_available_skills(workspace_root);
+    if !skills.is_empty() {
+        let skill_lines: Vec<String> = skills
+            .iter()
+            .map(|s| {
+                if s.description.is_empty() {
+                    format!("- {} ({})", s.name, s.source_label)
+                } else {
+                    format!("- {} ({}): {}", s.name, s.source_label, s.description)
+                }
+            })
+            .collect();
         sections.push(format!(
-            "[WORKSPACE SKILLS — call <read_file path=\"...\" /> when relevant]\n{}",
+            "[AVAILABLE SKILLS â€” call <read_skill name=\"...\" /> before specialized workflows]\n{}",
             skill_lines.join("\n")
         ));
     }
@@ -6706,6 +7636,7 @@ struct BgProcEntry {
     cmd: String,
     log_path: PathBuf,
     child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
     started_at: Instant,
     exited_at: Option<Instant>,
 }
@@ -6811,8 +7742,12 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
     let mut command = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps_cmd = format!(
+            "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); chcp 65001 > $null; {}",
+            translate_ps51_chain(cmd)
+        );
         let mut c = std::process::Command::new("powershell.exe");
-        c.args(["-NoProfile", "-Command", cmd]);
+        c.args(["-NoProfile", "-Command", &ps_cmd]);
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -6824,12 +7759,14 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
     };
     command
         .current_dir(&work_dir)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(log_err));
 
     match command.spawn() {
-        Ok(child) => {
+        Ok(mut child) => {
             let pid = child.id();
+            let stdin_pipe = child.stdin.take();
             let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut old) = guard.remove(&safe_id) {
                 kill_pid_tree(old.pid, &mut old.child, false);
@@ -6841,6 +7778,7 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
                     cmd: cmd.to_string(),
                     log_path,
                     child,
+                    stdin: stdin_pipe,
                     started_at: Instant::now(),
                     exited_at: None,
                 },
@@ -6848,6 +7786,67 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
             format!("\n--- BG_START '{safe_id}': running (pid={pid}) `{cmd}` ---\n")
         }
         Err(e) => format!("\n--- BG_START '{id}' FAILED: {e} ---\n"),
+    }
+}
+
+fn bg_send_input(id: &str, text: &str, enter: bool) -> String {
+    use std::io::Write;
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.get_mut(&safe_id) else {
+        return format!("\n--- BG_INPUT '{safe_id}': not found ---\n");
+    };
+    let Some(stdin) = entry.stdin.as_mut() else {
+        return format!("\n--- BG_INPUT '{safe_id}': stdin pipe closed ---\n");
+    };
+    let payload = if enter { format!("{text}\n") } else { text.to_string() };
+    match stdin.write_all(payload.as_bytes()).and_then(|_| stdin.flush()) {
+        Ok(()) => format!("\n--- BG_INPUT '{safe_id}': sent {} byte(s) ---\n", payload.len()),
+        Err(e) => format!("\n--- BG_INPUT '{safe_id}' ERROR: {e} ---\n"),
+    }
+}
+
+fn bg_signal_process(id: &str, signal: &str) -> String {
+    use std::io::Write;
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let sig = signal.trim().to_ascii_lowercase();
+    let mut guard = bg_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = guard.get_mut(&safe_id) else {
+        return format!("\n--- BG_SIGNAL '{safe_id}': not found ---\n");
+    };
+    match sig.as_str() {
+        "ctrl_c" | "sigint" | "int" => {
+            if let Some(stdin) = entry.stdin.as_mut() {
+                let _ = stdin.write_all(&[3u8]);
+                let _ = stdin.flush();
+                return format!("\n--- BG_SIGNAL '{safe_id}': sent Ctrl+C (SIGINT) to pid={} ---\n", entry.pid);
+            }
+            let pid = entry.pid;
+            kill_pid_tree(pid, &mut entry.child, true);
+            format!("\n--- BG_SIGNAL '{safe_id}': graceful stop sent to pid={pid} ---\n")
+        }
+        "kill" | "sigkill" => {
+            if let Some(mut e) = guard.remove(&safe_id) {
+                kill_pid_tree(e.pid, &mut e.child, false);
+                format!("\n--- BG_SIGNAL '{safe_id}': force-killed pid={} ---\n", e.pid)
+            } else {
+                format!("\n--- BG_SIGNAL '{safe_id}': not found ---\n")
+            }
+        }
+        _ => {
+            if let Some(mut e) = guard.remove(&safe_id) {
+                kill_pid_tree(e.pid, &mut e.child, true);
+                format!("\n--- BG_SIGNAL '{safe_id}': graceful term sent to pid={} ---\n", e.pid)
+            } else {
+                format!("\n--- BG_SIGNAL '{safe_id}': not found ---\n")
+            }
+        }
     }
 }
 
@@ -6949,12 +7948,27 @@ async fn bg_status_tool(id_opt: Option<&str>) -> String {
         let script = format!(
             r#"
 $pids = @({pid_csv})
-foreach ($pidVal in $pids) {{
-    $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
-    $ram = if ($p) {{ [math]::Round($p.WorkingSet64 / 1MB, 1) }} else {{ 0 }}
-    $ports = @(Get-NetTCPConnection -OwningProcess $pidVal -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty LocalPort -Unique)
+$allProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+$conns = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue
+foreach ($rootPid in $pids) {{
+    $tree = New-Object System.Collections.Generic.HashSet[int]
+    $queue = New-Object System.Collections.Generic.Queue[int]
+    [void]$tree.Add([int]$rootPid); $queue.Enqueue([int]$rootPid)
+    while ($queue.Count -gt 0) {{
+        $cur = $queue.Dequeue()
+        foreach ($cp in ($allProcs | Where-Object {{ $_.ParentProcessId -eq $cur }})) {{
+            if ($tree.Add([int]$cp.ProcessId)) {{ $queue.Enqueue([int]$cp.ProcessId) }}
+        }}
+    }}
+    $ramBytes = 0
+    foreach ($tp in $tree) {{
+        $gp = Get-Process -Id $tp -ErrorAction SilentlyContinue
+        if ($gp) {{ $ramBytes += $gp.WorkingSet64 }}
+    }}
+    $ram = [math]::Round($ramBytes / 1MB, 1)
+    $ports = @($conns | Where-Object {{ $tree.Contains([int]$_.OwningProcess) }} | Select-Object -ExpandProperty LocalPort -Unique)
     $pStr = if ($ports.Count -gt 0) {{ ($ports -join ',') }} else {{ '-' }}
-    Write-Output "$pidVal|$ram|$pStr"
+    Write-Output "$rootPid|$ram|$pStr"
 }}
 "#
         );
@@ -7569,7 +8583,7 @@ pub async fn fulfill_worker_requests_async(
     max_total_bytes: usize,
 ) -> FulfillWithMedia {
     let mut non_cmd = Vec::new();
-    let mut cmds: Vec<(String, Option<String>, Option<u64>)> = Vec::new();
+    let mut cmds: Vec<(String, Option<String>, Option<u64>, Option<String>)> = Vec::new();
     let mut want_git_status = false;
     let mut git_diffs: Vec<Option<String>> = Vec::new();
     let mut git_logs: Vec<(usize, Option<String>)> = Vec::new();
@@ -7600,8 +8614,8 @@ pub async fn fulfill_worker_requests_async(
             WorkerContextRequest::LspReferences { path, line, col } => {
                 lsp_ops.push(("references", path.clone(), *line, *col));
             }
-            WorkerContextRequest::RunCmd { cmd, cwd, timeout_sec } => {
-                cmds.push((cmd.clone(), cwd.clone(), *timeout_sec))
+            WorkerContextRequest::RunCmd { cmd, cwd, timeout_sec, shell } => {
+                cmds.push((cmd.clone(), cwd.clone(), *timeout_sec, shell.clone()))
             }
             WorkerContextRequest::RunTests { filter, target, timeout_sec } => {
                 run_tests_ops.push((filter.clone(), target.clone(), *timeout_sec))
@@ -7638,6 +8652,8 @@ pub async fn fulfill_worker_requests_async(
             WorkerContextRequest::McpReconnect { server } => mcp_reconnects.push(server.clone()),
             WorkerContextRequest::BgStart { .. }
             | WorkerContextRequest::BgLogs { .. }
+            | WorkerContextRequest::BgInput { .. }
+            | WorkerContextRequest::BgSignal { .. }
             | WorkerContextRequest::BgStop { .. }
             | WorkerContextRequest::BgStatus { .. }
             | WorkerContextRequest::BgWait { .. } => bg_ops.push(r.clone()),
@@ -7651,7 +8667,11 @@ pub async fn fulfill_worker_requests_async(
             | WorkerContextRequest::ClipboardSet { .. }
             | WorkerContextRequest::RunScript { .. }
             | WorkerContextRequest::SystemInfo
-            | WorkerContextRequest::ProcessList { .. } => pc_ops.push(r.clone()),
+            | WorkerContextRequest::ProcessList { .. }
+            | WorkerContextRequest::ProcessInspect { .. }
+            | WorkerContextRequest::ProcessKill { .. }
+            | WorkerContextRequest::PortList { .. }
+            | WorkerContextRequest::WindowControl { .. } => pc_ops.push(r.clone()),
             WorkerContextRequest::DebugStart { .. }
             | WorkerContextRequest::DebugBreakpoint { .. }
             | WorkerContextRequest::DebugStep { .. }
@@ -7754,6 +8774,12 @@ pub async fn fulfill_worker_requests_async(
             }
             WorkerContextRequest::BgLogs { id, tail } => {
                 out.push_str(&redact_secrets(&bg_read_logs(&id, tail)));
+            }
+            WorkerContextRequest::BgInput { id, text, enter } => {
+                out.push_str(&bg_send_input(&id, &text, enter));
+            }
+            WorkerContextRequest::BgSignal { id, signal } => {
+                out.push_str(&bg_signal_process(&id, &signal));
             }
             WorkerContextRequest::BgStop { id } => {
                 out.push_str(&bg_stop_process(&id));
@@ -7939,7 +8965,7 @@ pub async fn fulfill_worker_requests_async(
 
     // Run batched <run_cmd> commands in parallel for faster multi-check execution!
     let mut join_set = tokio::task::JoinSet::new();
-    for (idx, (cmd, cwd, timeout_opt)) in cmds.into_iter().enumerate() {
+    for (idx, (cmd, cwd, timeout_opt, shell_opt)) in cmds.into_iter().enumerate() {
         if !allow_shell {
             out.push_str(&format!(
                 "\n--- RUN_CMD `{cmd}` BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n"
@@ -7953,16 +8979,28 @@ pub async fn fulfill_worker_requests_async(
             continue;
         }
         let work_dir = match cwd {
-            Some(ref c) if !c.trim().is_empty() => match normalize_rel_path(c, true) {
-                Ok(rel) if rel.is_empty() => workspace_root.to_path_buf(),
-                Ok(rel) if !is_sensitive_or_reserved_path(&rel) => workspace_root.join(rel),
-                _ => workspace_root.to_path_buf(),
-            },
+            Some(ref c) if !c.trim().is_empty() => {
+                let p_raw = PathBuf::from(c.trim());
+                if p_raw.is_absolute() && p_raw.is_dir() {
+                    let low_p = c.trim().to_ascii_lowercase();
+                    if low_p.contains("\\windows\\system32") || low_p.contains("\\windows\\syswow64") {
+                        workspace_root.to_path_buf()
+                    } else {
+                        p_raw
+                    }
+                } else {
+                    match normalize_rel_path(c, true) {
+                        Ok(rel) if rel.is_empty() => workspace_root.to_path_buf(),
+                        Ok(rel) if !is_sensitive_or_reserved_path(&rel) => workspace_root.join(rel),
+                        _ => workspace_root.to_path_buf(),
+                    }
+                }
+            }
             _ => workspace_root.to_path_buf(),
         };
         let t_sec = timeout_opt.unwrap_or(60).clamp(5, 300);
         join_set.spawn(async move {
-            let res = run_verify_command(&work_dir, &cmd, t_sec).await;
+            let res = run_cmd_with_shell(&work_dir, &cmd, t_sec, shell_opt.as_deref()).await;
             (idx, res)
         });
     }
@@ -8324,6 +9362,22 @@ if ($null -eq $v) { Write-Output '(clipboard is empty)' } else {
             let res = list_client_processes_tool(filter.as_deref()).await;
             (format!("\n{res}"), None)
         }
+        WorkerContextRequest::ProcessInspect { pid } => {
+            let res = inspect_client_process_tool(*pid).await;
+            (format!("\n{res}"), None)
+        }
+        WorkerContextRequest::ProcessKill { pid, name, force, tree } => {
+            let res = kill_client_process_tool(*pid, name.as_deref(), *force, *tree, allow_shell).await;
+            (format!("\n{res}"), None)
+        }
+        WorkerContextRequest::PortList { port } => {
+            let res = list_listening_ports_tool(*port).await;
+            (format!("\n{res}"), None)
+        }
+        WorkerContextRequest::WindowControl { action, window, pid, x, y, w, h } => {
+            let res = window_control_tool(action, window.as_deref(), *pid, *x, *y, *w, *h, allow_shell).await;
+            (format!("\n{res}"), None)
+        }
         WorkerContextRequest::GuiWaitFor { window, timeout_sec } => {
             let res = gui_wait_for_window_tool(window, *timeout_sec).await;
             (format!("\n{res}"), None)
@@ -8549,7 +9603,7 @@ fn format_orbit_ocr_result(
 
     if format == "blocks" {
         if let Some(blocks) = ocr_obj.get("blocks").and_then(|v| v.as_array()) {
-            out.push_str(&format!("[OCR BLOCKS ({}) — physical screen pixels]\n", blocks.len()));
+            out.push_str(&format!("[OCR BLOCKS ({}) â€” physical screen pixels]\n", blocks.len()));
             for b in blocks.iter().take(60) {
                 let row = b["row"].as_i64().unwrap_or(0);
                 let bt = b["text"].as_str().unwrap_or("");
@@ -9551,7 +10605,54 @@ pub fn scan_workspace(
     })
 }
 
+/// Translates top-level unquoted `&&` chains into Windows PowerShell 5.1 compatible
+/// `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ` sequences so LLM-generated
+/// shell chains (`cd app && npm test`) never fail with PS 5.1 syntax errors.
+pub fn translate_ps51_chain(cmd: &str) -> String {
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len() + 32);
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && i + 1 < bytes.len() && bytes[i] == b'&' && bytes[i + 1] == b'&' {
+            out.push_str("; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ");
+            i += 2;
+            continue;
+        }
+        if let Some(c) = cmd[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u64) -> VerifyResult {
+    run_cmd_with_shell(workspace_root, cmd, timeout_sec, None).await
+}
+
+pub async fn run_cmd_with_shell(
+    workspace_root: &Path,
+    cmd: &str,
+    timeout_sec: u64,
+    shell_opt: Option<&str>,
+) -> VerifyResult {
     let start = Instant::now();
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -9564,11 +10665,24 @@ pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u
         };
     }
 
+    let shell_kind = shell_opt.unwrap_or("powershell").trim().to_ascii_lowercase();
     #[cfg(windows)]
     let mut command = {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = tokio::process::Command::new("powershell.exe");
-        c.args(["-NoProfile", "-Command", trimmed]);
+        let mut c = if shell_kind == "cmd" || shell_kind == "cmd.exe" {
+            let mut cc = tokio::process::Command::new("cmd.exe");
+            cc.args(["/D", "/C", &format!("chcp 65001 > nul & {trimmed}")]);
+            cc
+        } else {
+            let ps_exe = if shell_kind == "pwsh" { "pwsh.exe" } else { "powershell.exe" };
+            let translated = translate_ps51_chain(trimmed);
+            let ps_script = format!(
+                "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); chcp 65001 > $null; {translated}"
+            );
+            let mut pc = tokio::process::Command::new(ps_exe);
+            pc.args(["-NoProfile", "-Command", &ps_script]);
+            pc
+        };
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -9579,12 +10693,28 @@ pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u
         c
     };
 
-    command.current_dir(workspace_root);
-    command.kill_on_drop(true);
+    command
+        .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
-    let fut = command.output();
+    let child = match command.spawn() {
+        Ok(ch) => ch,
+        Err(err) => {
+            return VerifyResult {
+                command: trimmed.to_string(),
+                passed: false,
+                exit_code: -1,
+                output_excerpt: format!("failed to spawn command: {err}"),
+                duration_ms: start.elapsed().as_millis() as u64,
+            };
+        }
+    };
+    let child_pid = child.id();
     let timeout = tokio::time::Duration::from_secs(timeout_sec.max(5));
-    match tokio::time::timeout(timeout, fut).await {
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -9594,7 +10724,7 @@ pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u
                 }
                 combined.push_str(&stderr);
             }
-            let excerpt = compress_cmd_output(&combined, 1200, 3200);
+            let excerpt = compress_cmd_output(&combined, 2500, 5500);
             VerifyResult {
                 command: trimmed.to_string(),
                 passed: out.status.success(),
@@ -9607,16 +10737,27 @@ pub async fn run_verify_command(workspace_root: &Path, cmd: &str, timeout_sec: u
             command: trimmed.to_string(),
             passed: false,
             exit_code: -1,
-            output_excerpt: format!("failed to spawn verify command: {err}"),
+            output_excerpt: format!("command execution error: {err}"),
             duration_ms: start.elapsed().as_millis() as u64,
         },
-        Err(_) => VerifyResult {
-            command: trimmed.to_string(),
-            passed: false,
-            exit_code: -2,
-            output_excerpt: format!("verify command timed out after {}s", timeout_sec.max(5)),
-            duration_ms: start.elapsed().as_millis() as u64,
-        },
+        Err(_) => {
+            #[cfg(windows)]
+            if let Some(pid) = child_pid {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            VerifyResult {
+                command: trimmed.to_string(),
+                passed: false,
+                exit_code: -2,
+                output_excerpt: format!("command timed out after {}s (process tree terminated)", timeout_sec.max(5)),
+                duration_ms: start.elapsed().as_millis() as u64,
+            }
+        }
     }
 }
 
@@ -9808,7 +10949,7 @@ pub fn build_zero_turn_file_bundle(
         String::new()
     } else {
         format!(
-            "[PRE-LOADED FILE OUTLINES & DIGESTS — skip <file_outline> and use directly or read tight surgical ranges]\n{}\n\n",
+            "[PRE-LOADED FILE OUTLINES & DIGESTS â€” skip <file_outline> and use directly or read tight surgical ranges]\n{}\n\n",
             sections.join("\n\n")
         )
     }
@@ -10453,7 +11594,7 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
         }
         WorkerContextRequest::McpCall { server, tool, .. } => Some(serde_json::json!({
             "kind": "mcp",
-            "label": format!("{tool} · {server}"),
+            "label": format!("{tool} Â· {server}"),
         })),
         WorkerContextRequest::McpList { .. } => Some(serde_json::json!({
             "kind": "mcp",
@@ -10484,7 +11625,7 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
         })),
         WorkerContextRequest::CopyFile { from, to } => Some(serde_json::json!({
             "kind": "edit",
-            "label": format!("Copied {from} → {to}"),
+            "label": format!("Copied {from} â†’ {to}"),
             "file": to,
         })),
         WorkerContextRequest::Screenshot { window, mode, find, .. } => Some(serde_json::json!({
@@ -10568,6 +11709,10 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
         WorkerContextRequest::ToolHelp { group } => Some(serde_json::json!({
             "kind": "read",
             "label": format!("Loaded tool schema ({group})"),
+        })),
+        WorkerContextRequest::ReadSkill { name, .. } => Some(serde_json::json!({
+            "kind": "read",
+            "label": format!("Loaded skill {name}"),
         })),
         WorkerContextRequest::RunTests { filter, .. } => Some(serde_json::json!({
             "kind": "verify",
@@ -11219,7 +12364,7 @@ fn run_audit_file_tool(
     let mut out = format!("--- AUDIT_FILE '{norm}' ({bytes} bytes, {line_count} lines) ---\n");
     if let Some(rep) = verify_file_syntax_builtin(workspace_root, &norm) {
         out.push_str(&format!(
-            "Syntax [{}]: {} — {}\n",
+            "Syntax [{}]: {} â€” {}\n",
             rep.language,
             if rep.passed { "PASS" } else { "FAIL" },
             rep.detail
@@ -11405,34 +12550,259 @@ async fn collect_system_info_tool(workspace_root: &Path) -> String {
 }
 
 async fn list_client_processes_tool(filter: Option<&str>) -> String {
-    let mut cmd = tokio::process::Command::new("powershell");
-    let script = if let Some(f) = filter {
-        let safe: String = f
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .take(40)
-            .collect();
-        format!(
-            "Get-Process | Where-Object {{ $_.ProcessName -match '{safe}' }} | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 Id, ProcessName, @{{N='MB';E={{[math]::Round($_.WorkingSet64/1MB,1)}}}} | Format-Table -AutoSize | Out-String -Width 120"
-        )
-    } else {
-        "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 20 Id, ProcessName, @{N='MB';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize | Out-String -Width 120".to_string()
-    };
-    cmd.args(["-NoProfile", "-Command", &script]);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output()).await {
-        Ok(Ok(out)) => {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            format!("--- PROCESS_LIST ---\n{}\n", txt.trim())
-        }
-        Ok(Err(e)) => format!("--- PROCESS_LIST ERROR: {e} ---\n"),
-        Err(_) => "--- PROCESS_LIST TIMEOUT ---\n".to_string(),
+    let safe_filter: String = filter
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        .take(48)
+        .collect();
+    let filter_ps = ps_single_quote(safe_filter.trim());
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$f = {filter_ps}
+$conns = Get-NetTCPConnection -State Listen
+$portMap = @{{}}
+foreach ($c in $conns) {{
+    $op = [int]$c.OwningProcess
+    if (-not $portMap.ContainsKey($op)) {{ $portMap[$op] = New-Object System.Collections.Generic.List[int] }}
+    if (-not $portMap[$op].Contains([int]$c.LocalPort)) {{ $portMap[$op].Add([int]$c.LocalPort) }}
+}}
+$procs = Get-Process | Sort-Object WorkingSet64 -Descending
+if ($f -ne '') {{
+    $procs = $procs | Where-Object {{ $_.ProcessName -like "*$f*" -or $_.MainWindowTitle -like "*$f*" -or "$($_.Id)" -eq $f }}
+}}
+$procs | Select-Object -First 30 | ForEach-Object {{
+    $mb = [math]::Round($_.WorkingSet64 / 1MB, 1)
+    $cpu = if ($_.CPU) {{ [math]::Round($_.CPU, 1) }} else {{ 0 }}
+    $pts = if ($portMap.ContainsKey($_.Id)) {{ ($portMap[$_.Id] -join ',') }} else {{ '-' }}
+    $win = if ($_.MainWindowTitle) {{ " | win=`"$($_.MainWindowTitle.Substring(0, [math]::Min(48, $_.MainWindowTitle.Length)))`"" }} else {{ '' }}
+    Write-Output ("PID={{0}} | {{1}} | RAM={{2}}MB | CPU={{3}}s | ports=[{{4}}]{{5}}" -f $_.Id, $_.ProcessName, $mb, $cpu, $pts, $win)
+}}
+"#
+    );
+    match run_hidden_powershell(&script, 10).await {
+        Ok(txt) => format!(
+            "--- PROCESS_LIST ---\n{}\n",
+            if txt.trim().is_empty() { "(no matching processes)" } else { txt.trim() }
+        ),
+        Err(e) => format!("--- PROCESS_LIST ERROR: {e} ---\n"),
     }
 }
+
+async fn inspect_client_process_tool(pid: u32) -> String {
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$p = Get-Process -Id {pid}
+if (-not $p) {{ Write-Output "NOT_FOUND pid={pid}"; exit 0 }}
+$w = Get-CimInstance Win32_Process -Filter "ProcessId = {pid}"
+$children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = {pid}" | ForEach-Object {{ "$($_.ProcessId):$($_.Name)" }})
+$ports = @(Get-NetTCPConnection -OwningProcess {pid} -State Listen | Select-Object -ExpandProperty LocalPort -Unique)
+$mb = [math]::Round($p.WorkingSet64 / 1MB, 1)
+$cpu = if ($p.CPU) {{ [math]::Round($p.CPU, 1) }} else {{ 0 }}
+Write-Output ("PID={{0}} | Name={{1}} | ParentPID={{2}} | RAM={{3}}MB | CPU={{4}}s" -f $p.Id, $p.ProcessName, $w.ParentProcessId, $mb, $cpu)
+Write-Output ("Path={{0}}" -f $w.ExecutablePath)
+Write-Output ("CmdLine={{0}}" -f $w.CommandLine)
+Write-Output ("Window={{0}}" -f $p.MainWindowTitle)
+Write-Output ("Ports=[{{0}}] | Children=[{{1}}]" -f ($ports -join ','), ($children -join ', '))
+"#
+    );
+    match run_hidden_powershell(&script, 10).await {
+        Ok(txt) => format!("--- PROCESS_INSPECT {pid} ---\n{}\n", redact_secrets(txt.trim())),
+        Err(e) => format!("--- PROCESS_INSPECT {pid} ERROR: {e} ---\n"),
+    }
+}
+
+pub fn is_protected_process_target(pid: Option<u32>, name: Option<&str>, self_pid: u32) -> Option<&'static str> {
+    if pid == Some(self_pid) {
+        return Some("cannot kill active OrbitAgents broker PID");
+    }
+    if let Some(n) = name {
+        let low = n.trim().trim_end_matches(".exe").to_ascii_lowercase();
+        let protected = [
+            "orbitagents", "blindbox-broker", "code", "antigravity",
+            "csrss", "lsass", "wininit", "services", "smss", "system", "dwm", "explorer",
+        ];
+        if protected.iter().any(|p| low == *p || low.starts_with("orbitagents")) {
+            return Some("killing protected IDE, OrbitAgents broker, or critical Windows system process is forbidden");
+        }
+    }
+    None
+}
+
+async fn kill_client_process_tool(
+    pid: Option<u32>,
+    name: Option<&str>,
+    force: bool,
+    tree: bool,
+    allow_shell: bool,
+) -> String {
+    if !allow_shell {
+        return "--- PROCESS_KILL BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n".to_string();
+    }
+    let self_pid = std::process::id();
+    if let Some(reason) = is_protected_process_target(pid, name, self_pid) {
+        return format!("--- PROCESS_KILL BLOCKED: {reason} ---\n");
+    }
+    let script = if let Some(p) = pid {
+        if force && tree {
+            format!("taskkill /PID {p} /T /F 2>&1 | Out-String")
+        } else if force {
+            format!("Stop-Process -Id {p} -Force -ErrorAction Stop; Write-Output 'KILLED PID={p}'")
+        } else {
+            format!(
+                r#"
+$proc = Get-Process -Id {p} -ErrorAction Stop
+if ($proc.MainWindowHandle -ne 0) {{
+    $proc.CloseMainWindow() | Out-Null
+    if ($proc.WaitForExit(1800)) {{ Write-Output "CLOSED_GRACEFULLY PID={p} ($($proc.ProcessName))"; exit 0 }}
+}}
+taskkill /PID {p} /T /F 2>&1 | Out-String
+"#
+            )
+        }
+    } else if let Some(n) = name {
+        let safe_n: String = n
+            .trim()
+            .trim_end_matches(".exe")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(48)
+            .collect();
+        if safe_n.is_empty() {
+            return "--- PROCESS_KILL ERROR: invalid process name ---\n".to_string();
+        }
+        let n_ps = ps_single_quote(&safe_n);
+        if force {
+            format!("Stop-Process -Name {n_ps} -Force -ErrorAction Stop; Write-Output \"KILLED name={safe_n}\"")
+        } else {
+            format!(
+                r#"
+$procs = @(Get-Process -Name {n_ps} -ErrorAction Stop)
+foreach ($pr in $procs) {{
+    if ($pr.MainWindowHandle -ne 0) {{ $pr.CloseMainWindow() | Out-Null }}
+}}
+Start-Sleep -Milliseconds 1200
+$still = @(Get-Process -Name {n_ps} -ErrorAction SilentlyContinue)
+if ($still.Count -eq 0) {{
+    Write-Output "CLOSED_GRACEFULLY name={safe_n} count=$($procs.Count)"
+}} else {{
+    $still | Stop-Process -Force -ErrorAction SilentlyContinue
+    Write-Output "TERMINATED name={safe_n} count=$($procs.Count)"
+}}
+"#
+            )
+        }
+    } else {
+        return "--- PROCESS_KILL ERROR: provide pid or name ---\n".to_string();
+    };
+    match run_hidden_powershell(&script, 12).await {
+        Ok(txt) => format!("--- PROCESS_KILL ---\n{}\n", txt.trim()),
+        Err(e) => format!("--- PROCESS_KILL ERROR: {e} ---\n"),
+    }
+}
+
+async fn list_listening_ports_tool(port_opt: Option<u16>) -> String {
+    let filter_clause = match port_opt {
+        Some(p) => format!("| Where-Object {{ $_.LocalPort -eq {p} }}"),
+        None => String::new(),
+    };
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$conns = Get-NetTCPConnection -State Listen {filter_clause} | Sort-Object LocalPort | Select-Object -First 40
+foreach ($c in $conns) {{
+    $p = Get-Process -Id $c.OwningProcess
+    $pname = if ($p) {{ $p.ProcessName }} else {{ '?' }}
+    Write-Output ("PORT={{0}} | {{1}} | PID={{2}} | {{3}}" -f $c.LocalPort, $c.LocalAddress, $c.OwningProcess, $pname)
+}}
+"#
+    );
+    match run_hidden_powershell(&script, 10).await {
+        Ok(txt) => format!(
+            "--- PORT_LIST ---\n{}\n",
+            if txt.trim().is_empty() { "(no listening TCP ports matched)" } else { txt.trim() }
+        ),
+        Err(e) => format!("--- PORT_LIST ERROR: {e} ---\n"),
+    }
+}
+
+async fn window_control_tool(
+    action: &str,
+    window: Option<&str>,
+    pid: Option<u32>,
+    x: Option<i32>,
+    y: Option<i32>,
+    w: Option<i32>,
+    h: Option<i32>,
+    allow_shell: bool,
+) -> String {
+    let act = action.trim().to_ascii_lowercase();
+    if act != "list" && !allow_shell {
+        return format!("--- WINDOW_CONTROL '{act}' BLOCKED: Worker Shell is OFF ---\n");
+    }
+    if act == "close" {
+        if let Some(reason) = is_protected_process_target(pid, window, std::process::id()) {
+            return format!("--- WINDOW_CONTROL 'close' BLOCKED: {reason} ---\n");
+        }
+        if let Some(wn) = window {
+            let wl = wn.to_ascii_lowercase();
+            if wl.contains("orbitagents") || wl.contains("visual studio code") || wl.contains("antigravity") {
+                return format!("--- WINDOW_CONTROL 'close' BLOCKED: protected app '{wn}' ---\n");
+            }
+        }
+    }
+    let win_ps = ps_single_quote(window.unwrap_or("").trim());
+    let pid_val = pid.unwrap_or(0);
+    let act_ps = ps_single_quote(&act);
+    let (xv, yv, wv, hv) = (x.unwrap_or(100), y.unwrap_or(100), w.unwrap_or(1200), h.unwrap_or(800));
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class OrbitWinCtl {{
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}}
+"@
+$act = {act_ps}
+$w = {win_ps}
+$targetPid = {pid_val}
+if ($act -eq 'list') {{
+    Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' }} | Select-Object -First 35 | ForEach-Object {{
+        Write-Output ("PID=$($_.Id) | $($_.ProcessName) | $($_.MainWindowTitle)")
+    }}
+    exit 0
+}}
+$proc = if ($targetPid -gt 0) {{
+    Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+}} else {{
+    Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and ($_.MainWindowTitle -like "*$w*" -or $_.ProcessName -like "*$w*") }} | Select-Object -First 1
+}}
+if (-not $proc -or $proc.MainWindowHandle -eq 0) {{ throw "Target window not found" }}
+$hwnd = $proc.MainWindowHandle
+switch ($act) {{
+    'focus' {{ [OrbitWinCtl]::ShowWindow($hwnd, 9) | Out-Null; [OrbitWinCtl]::SetForegroundWindow($hwnd) | Out-Null; Write-Output "FOCUSED PID=$($proc.Id) $($proc.MainWindowTitle)" }}
+    'minimize' {{ [OrbitWinCtl]::ShowWindow($hwnd, 6) | Out-Null; Write-Output "MINIMIZED PID=$($proc.Id)" }}
+    'maximize' {{ [OrbitWinCtl]::ShowWindow($hwnd, 3) | Out-Null; Write-Output "MAXIMIZED PID=$($proc.Id)" }}
+    'restore' {{ [OrbitWinCtl]::ShowWindow($hwnd, 9) | Out-Null; Write-Output "RESTORED PID=$($proc.Id)" }}
+    'move' {{ [OrbitWinCtl]::MoveWindow($hwnd, {xv}, {yv}, {wv}, {hv}, $true) | Out-Null; Write-Output "MOVED PID=$($proc.Id) to ({xv},{yv} {wv}x{hv})" }}
+    'close' {{ [OrbitWinCtl]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Write-Output "CLOSED PID=$($proc.Id) $($proc.MainWindowTitle)" }}
+    default {{ throw "Unsupported window_control action: $act" }}
+}}
+"#
+    );
+    match run_hidden_powershell(&script, 10).await {
+        Ok(txt) => format!("--- WINDOW_CONTROL '{act}' ---\n{}\n", txt.trim()),
+        Err(e) => format!("--- WINDOW_CONTROL '{act}' ERROR: {e} ---\n"),
+    }
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LearnedPlaybook {
@@ -11556,30 +12926,30 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
 
 /// v1.3.0 / v1.4.1 Intent-Aware Clean Prompt Classifier:
 /// Inspects ONLY the latest [USER PROMPT] (never [RECENT CONVERSATION]!) so casual follow-up Q&A
-/// ("ủa thế nó có tự đổi phe... chỗ nào trong code làm cái đó?") never gets polluted with UI-redesign playbooks!
+/// ("á»§a tháº¿ nÃ³ cÃ³ tá»± Ä‘á»•i phe... chá»— nÃ o trong code lÃ m cÃ¡i Ä‘Ã³?") never gets polluted with UI-redesign playbooks!
 pub fn is_simple_qa_prompt(user_prompt: &str) -> bool {
     let latest = extract_latest_user_prompt_slice(user_prompt);
     let low = latest.to_ascii_lowercase();
     let edit_verbs = [
-        "sửa", "sua ", "viết lại", "viet lai", "nâng cấp", "nang cap", "thiết kế lại",
-        "thiet ke lai", "thêm tính năng", "them tinh nang", "thêm luôn", "them luon",
-        "tạo file", "tao file", "tạo app", "tao app", "xóa", "xoa ",
-        "đổi thành", "doi thanh", "đổi từ", "doi tu", "thay đổi", "thay doi",
+        "sá»­a", "sua ", "viáº¿t láº¡i", "viet lai", "nÃ¢ng cáº¥p", "nang cap", "thiáº¿t káº¿ láº¡i",
+        "thiet ke lai", "thÃªm tÃ­nh nÄƒng", "them tinh nang", "thÃªm luÃ´n", "them luon",
+        "táº¡o file", "tao file", "táº¡o app", "tao app", "xÃ³a", "xoa ",
+        "Ä‘á»•i thÃ nh", "doi thanh", "Ä‘á»•i tá»«", "doi tu", "thay Ä‘á»•i", "thay doi",
         "refactor", "implement", "upgrade", "redesign", "rewrite",
         "create ", "delete ", "build ", "fix ", "patch ",
-        "chỉnh sửa", "chinh sua", "cải tiến", "cai tien", "tối ưu", "toi uu",
+        "chá»‰nh sá»­a", "chinh sua", "cáº£i tiáº¿n", "cai tien", "tá»‘i Æ°u", "toi uu",
     ];
     if edit_verbs.iter().any(|v| low.contains(v)) {
         return false;
     }
     let qa_signals = [
-        "là cái gì", "la cai gi", "là gì", "la gi", "làm gì", "lam gi", "làm cái gì", "lam cai gi",
-        "cho tôi biết", "cho toi biet", "giải thích", "giai thich", "tóm tắt", "tom tat",
-        "đọc file", "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
-        "trả lời ngắn", "tra loi ngan", "trả lời nhanh", "tra loi nhanh",
-        "sẵn sàng chưa", "san sang chua", "có bao nhiêu", "là bao nhiêu", "la bao nhieu",
-        "chỗ nào", "cho nao", "đoạn nào", "doan nao", "ở đâu", "o dau",
-        "hoạt động ra sao", "hoat dong ra sao", "như thế nào", "nhu the nao", "?",
+        "lÃ  cÃ¡i gÃ¬", "la cai gi", "lÃ  gÃ¬", "la gi", "lÃ m gÃ¬", "lam gi", "lÃ m cÃ¡i gÃ¬", "lam cai gi",
+        "cho tÃ´i biáº¿t", "cho toi biet", "giáº£i thÃ­ch", "giai thich", "tÃ³m táº¯t", "tom tat",
+        "Ä‘á»c file", "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
+        "tráº£ lá»i ngáº¯n", "tra loi ngan", "tráº£ lá»i nhanh", "tra loi nhanh",
+        "sáºµn sÃ ng chÆ°a", "san sang chua", "cÃ³ bao nhiÃªu", "lÃ  bao nhiÃªu", "la bao nhieu",
+        "chá»— nÃ o", "cho nao", "Ä‘oáº¡n nÃ o", "doan nao", "á»Ÿ Ä‘Ã¢u", "o dau",
+        "hoáº¡t Ä‘á»™ng ra sao", "hoat dong ra sao", "nhÆ° tháº¿ nÃ o", "nhu the nao", "?",
     ];
     qa_signals.iter().any(|q| low.contains(q))
 }
@@ -11602,40 +12972,58 @@ pub fn select_antigravity_playbooks(
         fl.ends_with(".json") || fl.ends_with(".csv") || fl.ends_with(".log")
     }) || low.contains("data.json")
         || low.contains("file data");
-    let is_ui_redesign = low.contains("giao diện")
+    let is_ui_redesign = low.contains("giao diá»‡n")
         || low.contains("giao dien")
         || contains_ascii_word(&low, "ui")
         || contains_ascii_word(&low, "theme")
-        || low.contains("màu sắc")
-        || low.contains("đổi màu")
-        || contains_ascii_word(&low, "neon")
+        || low.contains("mÃ u sáº¯c")
+        || low.contains("Ä‘á»•i mÃ u")
         || contains_ascii_word(&low, "purple")
         || low.contains("redesign")
-        || low.contains("thiết kế lại");
-    let is_feature_upgrade = low.contains("nâng cấp")
+        || low.contains("thiáº¿t káº¿ láº¡i");
+    let is_feature_upgrade = low.contains("nÃ¢ng cáº¥p")
         || low.contains("nang cap")
-        || low.contains("tính năng")
+        || low.contains("tÃ­nh nÄƒng")
         || low.contains("tinh nang")
-        || low.contains("hữu ích")
+        || low.contains("há»¯u Ã­ch")
         || low.contains("upgrade")
         || low.contains("add feature")
-        || low.contains("cải tiến");
-    let is_debug_fix = low.contains("lỗi")
+        || low.contains("cáº£i tiáº¿n");
+    let is_debug_fix = low.contains("lá»—i")
         || low.contains("loi ")
         || low.contains("bug")
         || low.contains("fix")
-        || low.contains("sửa lỗi")
+        || low.contains("sá»­a lá»—i")
         || low.contains("crash")
         || low.contains("error");
+    // v3.7.7: Never inject heavy 4-phase engineering boilerplate into short greetings / pure chat
+    // prompts that have no file context and no coding/build/edit/debug intent (cuts Neon thinking time!).
+    let has_engineering_intent = !read_files.is_empty()
+        || has_large_data
+        || is_ui_redesign
+        || is_feature_upgrade
+        || is_debug_fix
+        || latest.len() > 260
+        || [
+            "code", "file", "script", "build", "test", "implement", "refactor", "create",
+            "patch", "delete", "rename", "debug", "compile", "server", "api", "html", "css",
+            "python", "rust", "node", "powershell", "cmd", "git", "src/", ".py", ".rs", ".ts",
+            ".js", "tạo ", "sửa ", "viết ", "xóa ", "chạy ", "kiểm tra", "biên dịch",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+    if !has_engineering_intent {
+        return String::new();
+    }
 
     let mut lines: Vec<String> = Vec::new();
-    lines.push("[ANTIGRAVITY EXECUTION PLAYBOOK — MANDATORY ENGINEERING LOOP]".to_string());
+    lines.push("[ANTIGRAVITY EXECUTION PLAYBOOK â€” MANDATORY ENGINEERING LOOP]".to_string());
     lines.push(
         "Follow 4 disciplined phases (batch parallel tool calls per turn; NEVER skip discovery or exit early with a shallow patch):".to_string()
     );
     if has_large_data && (is_feature_upgrade || is_ui_redesign) {
         lines.push(
-            "1. FAST TARGETED DATA DISCOVERY (1-2 TURNS MAX): Inspect the large JSON/data file with ONE comprehensive <run_script lang=\"node\"> (or 1-2 <query_data> calls) that extracts ONLY the relevant domain APIs/remotes/UI modules in a single shot (skip unrelated security/anti-cheat sections). Do NOT spend >2 turns exploring — move swiftly to implementation!".to_string()
+            "1. FAST TARGETED DATA DISCOVERY (1-2 TURNS MAX): Inspect the large JSON/data file with ONE comprehensive <run_script lang=\"node\"> (or 1-2 <query_data> calls) that extracts ONLY the relevant domain APIs/remotes/UI modules in a single shot (skip unrelated security/anti-cheat sections). Do NOT spend >2 turns exploring â€” move swiftly to implementation!".to_string()
         );
     }
     if is_ui_redesign {
@@ -11753,7 +13141,7 @@ pub fn render_tool_help_group(group: &str) -> String {
         out.push_str("sub_agent: <spawn_worker name=\"w1\" role=\"coder|reviewer|researcher|architect|tester\" provider=\"gemini|claude|deepseek\" model=\"\" effort=\"Low|Medium|High|Max\" read_files=\"a,b\" write_files=\"out\" verify_cmd=\"\">subtask</spawn_worker> | <pool_status refresh=\"false\" />\n");
     }
     if show("fs") || show("memory") || show("ux") {
-        out.push_str("fs/ux: <list_dir path=\".\" /> | <find_files glob=\"**\" /> | <file_outline path=\"f\" /> | <file_info path=\"f\" /> | <mkdir path=\"d\" /> | <copy_file from=\"a\" to=\"b\" /> | <save_memory note=\"...\" /> | <read_playbooks /> | <save_playbook category=\"general\" title=\"...\">lesson</save_playbook> | <write_artifact name=\"doc.md\" title=\"Title\">...</write_artifact> | <rollback_last />\n");
+        out.push_str("fs/ux: <list_dir path=\".\" /> | <find_files glob=\"**\" /> | <file_outline path=\"f\" /> | <file_info path=\"f\" /> | <read_skill name=\"...\" /> | <mkdir path=\"d\" /> | <copy_file from=\"a\" to=\"b\" /> | <save_memory note=\"...\" /> | <read_playbooks /> | <save_playbook category=\"general\" title=\"...\">lesson</save_playbook> | <write_artifact name=\"doc.md\" title=\"Title\">...</write_artifact> | <rollback_last />\n");
         out.push_str("crud_extra: <file_write path=\"f\" encoding=\"base64\" expected_mtime=\"...\"><![CDATA[...]]></file_write> | <file_patch path=\"f\" expected_mtime=\"...\"><search>...</search><replace>...</replace></file_patch>\n");
     }
     if out.lines().count() <= 1 {
@@ -11857,7 +13245,7 @@ pub fn build_code_skeleton(abs_path: &Path, rel: &str, max_bytes: usize) -> Opti
 }
 
 /// v1.4.0 Read-Only Natural Predictive Pre-Fetch:
-/// NEVER modifies code locally — 100% read-only context staging so the AI skips Turn-1 lookup calls!
+/// NEVER modifies code locally â€” 100% read-only context staging so the AI skips Turn-1 lookup calls!
 /// - Natural error/bug phrasing + live VS Code red diagnostics -> attaches exact errors + +/-20 lines.
 /// - Natural git/review phrasing -> attaches compact `git status --short` + `git diff --stat`.
 pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &str) -> String {
@@ -11866,8 +13254,8 @@ pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &st
 
     // 1. Live IDE red error diagnostics + surrounding lines when user naturally mentions fixing errors/bugs
     let mentions_error = [
-        "lỗi", "loi ", "báo đỏ", "bao do", "bug", "fix", "crash", "error", "không chạy",
-        "khong chay", "problems", "warning", "sửa giúp", "sua giup",
+        "lá»—i", "loi ", "bÃ¡o Ä‘á»", "bao do", "bug", "fix", "crash", "error", "khÃ´ng cháº¡y",
+        "khong chay", "problems", "warning", "sá»­a giÃºp", "sua giup",
     ]
     .iter()
     .any(|kw| low.contains(kw));
@@ -11917,7 +13305,7 @@ pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &st
 
     // 2. Compact git diff stat when user naturally asks to review recent edits
     let mentions_git = [
-        "vừa sửa", "vua sua", "diff", "git", "thay đổi gần đây", "thay doi gan day",
+        "vá»«a sá»­a", "vua sua", "diff", "git", "thay Ä‘á»•i gáº§n Ä‘Ã¢y", "thay doi gan day",
         "review code", "review diff", "commit",
     ]
     .iter()
@@ -11948,6 +13336,51 @@ pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &st
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn external_abs_paths_report_clean_display_line_diffs_and_rollback() {
+        let ws_dir = TempDir::new().unwrap();
+        let ext_root = PathBuf::from(format!(
+            "C:\\temp\\orbit_abs_diff_test_{}",
+            ulid::Ulid::new()
+        ));
+        std::fs::create_dir_all(&ext_root).unwrap();
+        let ext_file = ext_root.join("hello.py");
+        let ext_file_str = ext_file.to_string_lossy().to_string();
+
+        let xml = format!(
+            "<blindbox_ops><file_write path=\"{}\" op=\"create\">line1\nline2\nline3\n</file_write></blindbox_ops>",
+            ext_file_str
+        );
+        let ops = parse_blindbox_ops(&xml).unwrap();
+        let report = apply_crud_ops(
+            ws_dir.path(),
+            "job_abs_diff_1",
+            &ops,
+            &["*".to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.created.len(), 1);
+        assert!(
+            !report.created[0].starts_with("_abs/"),
+            "display path must not leak _abs/: {}",
+            report.created[0]
+        );
+        assert!(report.created[0].starts_with("C:/temp/"));
+
+        let diffs = inspect_backup_diffs(ws_dir.path(), &["job_abs_diff_1".to_string()]);
+        assert_eq!(diffs.len(), 1);
+        assert!(!diffs[0].path.starts_with("_abs/"));
+        assert_eq!(diffs[0].added_lines, 3);
+        assert_eq!(diffs[0].removed_lines, 0);
+        assert!(PathBuf::from(&diffs[0].current_file_abs).is_file());
+
+        let restored = rollback_backup(ws_dir.path(), "job_abs_diff_1").unwrap();
+        assert_eq!(restored.len(), 1);
+        assert!(!ext_file.exists());
+        let _ = std::fs::remove_dir_all(&ext_root);
+    }
 
     #[test]
     fn test_parse_ops_write_patch_rename_delete() {
@@ -12043,6 +13476,13 @@ const a = 2;
         assert!(validate_crud_path(tmp.path(), ".env", &["*".into()]).is_err());
         assert!(validate_crud_path(tmp.path(), ".git/config", &["*".into()]).is_err());
         assert!(validate_crud_path(tmp.path(), "README.md", &allowed).is_err());
+        // v3.6.5 safe external absolute workdir (e.g. C:\temp\localscope-bench) under wildcard scope
+        let ok_ext = validate_crud_path(tmp.path(), r"C:\temp\localscope-bench\localscope\app.py", &["*".into()]);
+        assert!(ok_ext.is_ok(), "Expected safe C:\\temp path allowed under wildcard: {ok_ext:?}");
+        assert!(validate_crud_path(tmp.path(), r"C:\temp\localscope-bench\localscope\app.py", &allowed).is_err());
+        assert!(validate_crud_path(tmp.path(), r"C:\Windows\System32\evil.txt", &["*".into()]).is_err());
+        assert!(validate_crud_path(tmp.path(), r"C:\Users\Giang\AppData\Local\Programs\Microsoft VS Code\x.py", &["*".into()]).is_err());
+        assert!(validate_crud_path(tmp.path(), r"C:\temp\localscope-bench\.env", &["*".into()]).is_err());
     }
 
     #[test]
@@ -12360,9 +13800,15 @@ const a = 2;
         )
         .unwrap();
         let mem = load_project_memory_context(ws);
-        assert!(mem.contains("[WORKSPACE SKILLS"));
+        assert!(mem.contains("[AVAILABLE SKILLS"));
         assert!(mem.contains("perf-auditor"));
         assert!(mem.contains(".agent/skills/perf-auditor/SKILL.md"));
+
+        // v3.5.0 <read_skill name="..." /> loads skill content & blocks path traversal
+        let rs_reqs = parse_blindbox_requests(r#"<read_skill name="perf-auditor" /><read_skill name="../secret" />"#).unwrap();
+        let rs_out = fulfill_worker_requests(ws, &rs_reqs, 32768);
+        assert!(rs_out.contains("SKILL `perf-auditor`") && rs_out.contains("# Perf"), "Got: {rs_out}");
+        assert!(rs_out.contains("BLOCKED: invalid skill name"), "Got: {rs_out}");
     }
 
     #[test]
@@ -12541,7 +13987,7 @@ pub fn extra() {}
 <screenshot window="Code" region="10,20,800,600" scale="0.5" />
 <open_app target="notepad.exe" args="notes.txt" />
 <gui_action action="click" x="420" y="310" window="Notepad" />
-<gui_action action="type" text="Xin chào Orbit" />
+<gui_action action="type" text="Xin chÃ o Orbit" />
 <clipboard_get />
 <clipboard_set text="hello world" />
 "#;
@@ -12551,7 +13997,7 @@ pub fn extra() {}
         assert!(matches!(&reqs[1], WorkerContextRequest::Screenshot { window: Some(w), region: Some((10, 20, 800, 600)), scale_pct: Some(50), .. } if w == "Code"));
         assert!(matches!(&reqs[2], WorkerContextRequest::OpenApp { target, args: Some(a) } if target == "notepad.exe" && a == "notes.txt"));
         assert!(matches!(&reqs[3], WorkerContextRequest::GuiAction { action, x: Some(420), y: Some(310), window: Some(w), .. } if action == "click" && w == "Notepad"));
-        assert!(matches!(&reqs[4], WorkerContextRequest::GuiAction { action, text: Some(t), .. } if action == "type" && t == "Xin chào Orbit"));
+        assert!(matches!(&reqs[4], WorkerContextRequest::GuiAction { action, text: Some(t), .. } if action == "type" && t == "Xin chÃ o Orbit"));
         assert!(matches!(reqs[5], WorkerContextRequest::ClipboardGet));
         assert!(matches!(&reqs[6], WorkerContextRequest::ClipboardSet { text } if text == "hello world"));
 
@@ -12818,9 +14264,9 @@ end
         assert!(!ui_after.contains("Color3.fromRGB"), "all colors must be replaced: {ui_after}");
         assert_eq!(ui_after.matches("Theme.Surface").count(), 2);
 
-        assert!(is_simple_qa_prompt("đọc file janus rồi cho tôi biết file đó là cái gì"));
-        assert!(!is_simple_qa_prompt("đọc file message và data rồi nâng cấp tính năng và thiết kế lại giao diện"));
-        assert!(select_antigravity_playbooks(ws, "đọc file janus rồi cho tôi biết file đó là cái gì", &[]).is_empty());
+        assert!(is_simple_qa_prompt("Ä‘á»c file janus rá»“i cho tÃ´i biáº¿t file Ä‘Ã³ lÃ  cÃ¡i gÃ¬"));
+        assert!(!is_simple_qa_prompt("Ä‘á»c file message vÃ  data rá»“i nÃ¢ng cáº¥p tÃ­nh nÄƒng vÃ  thiáº¿t káº¿ láº¡i giao diá»‡n"));
+        assert!(select_antigravity_playbooks(ws, "Ä‘á»c file janus rá»“i cho tÃ´i biáº¿t file Ä‘Ã³ lÃ  cÃ¡i gÃ¬", &[]).is_empty());
     }
 
     #[tokio::test]
@@ -12868,22 +14314,22 @@ end
             r#"[{"severity":"error","file":"broken_app.ts","line":2,"message":"Type 'string' is not assignable to type 'number'."}]"#,
         )
         .unwrap();
-        let prefetch_bug = build_predictive_prefetch_context(ws, "hãy fix lỗi đỏ trong project giúp tôi");
+        let prefetch_bug = build_predictive_prefetch_context(ws, "hÃ£y fix lá»—i Ä‘á» trong project giÃºp tÃ´i");
         assert!(prefetch_bug.contains("PRE-FETCHED IDE RED ERRORS"), "must attach read-only LSP errors: {prefetch_bug}");
         assert!(prefetch_bug.contains("broken_app.ts#L2"), "must include exact file#line: {prefetch_bug}");
         // Non-error prompt should NOT blindly dump diagnostics
-        let prefetch_plain = build_predictive_prefetch_context(ws, "giới thiệu tổng quan kiến trúc dự án");
+        let prefetch_plain = build_predictive_prefetch_context(ws, "giá»›i thiá»‡u tá»•ng quan kiáº¿n trÃºc dá»± Ã¡n");
         assert!(prefetch_plain.is_empty(), "plain overview prompt should not trigger bug pre-fetch: {prefetch_plain}");
 
-        // 4. v1.4.1: Follow-up Q&A containing [RECENT CONVERSATION] ("Blox Fruits") & "tự đổi phe ... không?"
+        // 4. v1.4.1: Follow-up Q&A containing [RECENT CONVERSATION] ("Blox Fruits") & "tá»± Ä‘á»•i phe ... khÃ´ng?"
         // must classify as simple Q&A and NEVER trigger UI-redesign playbooks!
-        let follow_qa = "[RECENT CONVERSATION]\nUser: đọc file janus\nAssistant: Script treo máy Blox Fruits UI mobile.\n\n[USER PROMPT]\nủa thế nó có tự đổi phe với tự chống văng game không? chỗ nào trong code làm cái đó";
+        let follow_qa = "[RECENT CONVERSATION]\nUser: Ä‘á»c file janus\nAssistant: Script treo mÃ¡y Blox Fruits UI mobile.\n\n[USER PROMPT]\ná»§a tháº¿ nÃ³ cÃ³ tá»± Ä‘á»•i phe vá»›i tá»± chá»‘ng vÄƒng game khÃ´ng? chá»— nÃ o trong code lÃ m cÃ¡i Ä‘Ã³";
         assert!(is_simple_qa_prompt(follow_qa), "follow-up Q&A must be detected as simple Q&A");
         assert!(
             select_antigravity_playbooks(ws, follow_qa, &["JanusMonitorBot.lua".into()]).is_empty(),
             "follow-up Q&A must NOT inject UI redesign playbook!"
         );
-        let real_edit = "[RECENT CONVERSATION]\nUser: đọc file janus\n\n[USER PROMPT]\nsửa mặc định lên 24 fps đi với đổi từ 14 tiếng xuống 12 tiếng";
+        let real_edit = "[RECENT CONVERSATION]\nUser: Ä‘á»c file janus\n\n[USER PROMPT]\nsá»­a máº·c Ä‘á»‹nh lÃªn 24 fps Ä‘i vá»›i Ä‘á»•i tá»« 14 tiáº¿ng xuá»‘ng 12 tiáº¿ng";
         assert!(!is_simple_qa_prompt(real_edit), "casual edit request must NOT be misclassified as simple Q&A");
     }
 
@@ -13024,7 +14470,7 @@ end
 
         // 8. v2.3.0 Hybrid Image + OCR parsing, safe image path guard, and result formatting
         let ocr_xml = r#"<blindbox_request job_id="o1" nonce="no1">
-            <read_screen mode="ocr" lang="vie+eng" format="blocks" find="Đăng nhập" region="10,20,400,300" />
+            <read_screen mode="ocr" lang="vie+eng" format="blocks" find="ÄÄƒng nháº­p" region="10,20,400,300" />
             <screenshot image="agent-workspace/screenshots/sample.png" />
             <read_screen window="Code" scale="0.75" />
         </blindbox_request>"#;
@@ -13039,7 +14485,7 @@ end
                 find: Some(q),
                 region: Some((10, 20, 400, 300)),
                 ..
-            } if m == "ocr" && l == "vie+eng" && f == "blocks" && q == "Đăng nhập"
+            } if m == "ocr" && l == "vie+eng" && f == "blocks" && q == "ÄÄƒng nháº­p"
         ));
         assert!(matches!(
             &ocr_reqs[1],
@@ -13069,15 +14515,15 @@ end
             "ocr": {
                 "duration_ms": 230,
                 "count": 1,
-                "text": "Đăng nhập ngay",
+                "text": "ÄÄƒng nháº­p ngay",
                 "blocks": [
-                    { "row": 0, "text": "Đăng nhập ngay", "bbox": [100.0, 200.0, 120.0, 28.0], "click": [160.0, 214.0], "conf": 0.98 }
+                    { "row": 0, "text": "ÄÄƒng nháº­p ngay", "bbox": [100.0, 200.0, 120.0, 28.0], "click": [160.0, 214.0], "conf": 0.98 }
                 ],
                 "find": {
                     "query": "Dang nhap",
                     "folded": true,
                     "count": 1,
-                    "best": { "row": 0, "text": "Đăng nhập ngay", "bbox": [100.0, 200.0, 120.0, 28.0], "click": [160.0, 214.0], "conf": 0.98 },
+                    "best": { "row": 0, "text": "ÄÄƒng nháº­p ngay", "bbox": [100.0, 200.0, 120.0, 28.0], "click": [160.0, 214.0], "conf": 0.98 },
                     "matches": []
                 }
             }
@@ -13085,6 +14531,6 @@ end
         let rendered = format_orbit_ocr_result(&canon_ws, "ocr", "blocks", "", &mock_resp);
         assert!(rendered.contains("0 image tokens"), "{rendered}");
         assert!(rendered.contains("BEST click=[160, 214]"), "{rendered}");
-        assert!(rendered.contains("Đăng nhập ngay"), "{rendered}");
+        assert!(rendered.contains("ÄÄƒng nháº­p ngay"), "{rendered}");
     }
 }

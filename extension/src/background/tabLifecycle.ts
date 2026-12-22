@@ -132,6 +132,8 @@ export class TabLifecycleController {
     this.zeroDomMode = enabled;
   }
 
+  private tabOwnedJobs = new Set<string>();
+
   public isZeroDomMode(): boolean {
     return this.zeroDomMode;
   }
@@ -715,14 +717,19 @@ export class TabLifecycleController {
           availableSubWorkers: cmd.available_sub_workers,
         }
       );
-      const zRes = await this.zeroDom.executePrompt({
+      const isDeepThinking = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
+        cmd.selected_model || ""
+      );
+      const zTimeoutMs = isDeepThinking ? 720_000 : 180_000;
+      const zStart = Date.now();
+      let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
         promptText: wrappedPrompt,
         delimiterNonce: cmd.delimiter_nonce,
         requestedModel: cmd.selected_model,
         modelHeaderHint: cmd.model_header_hint,
         modelEndpointHint: cmd.model_endpoint_hint,
-        timeoutMs: 180_000,
+        timeoutMs: zTimeoutMs,
         onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
         onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
           this.client.sendStreamProgress(
@@ -737,6 +744,59 @@ export class TabLifecycleController {
       });
       if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
         return;
+      }
+      // v3.7.1 Zero-DOM Fast Self-Heal on Turn 0:
+      // If Gemini returned an explicit transient error or quick empty response, cool off 2.5s,
+      // refresh SNlM0e tokens + fresh UUIDv4, and retry ONCE on Zero-DOM before ever touching a Chrome tab!
+      if (
+        !zRes.ok &&
+        (zRes.error_code === "GEMINI_TRANSIENT_ERROR" ||
+          (zRes.error_code === "ZERO_DOM_EMPTY" && Date.now() - zStart < 45_000))
+      ) {
+        this.client.sendLoadingStatus(
+          cmd.job_id,
+          "⚡ Zero-DOM hiccup — refreshing token & retrying…"
+        );
+        await new Promise((r) => setTimeout(r, 2500));
+        if (this.client.getActiveJobId() !== cmd.job_id) return;
+        zRes = await this.zeroDom.executePrompt({
+          jobId: cmd.job_id,
+          promptText: wrappedPrompt,
+          delimiterNonce: cmd.delimiter_nonce,
+          requestedModel: cmd.selected_model,
+          forceRefreshTokens: true,
+          modelHeaderHint: cmd.model_header_hint,
+          modelEndpointHint: cmd.model_endpoint_hint,
+          timeoutMs: zTimeoutMs,
+          onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
+          onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
+            this.client.sendStreamProgress(
+              cmd.job_id,
+              preview,
+              thinkingChars,
+              totalChars,
+              thinkingText,
+              thinkingSec
+            );
+          },
+        });
+        if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
+          return;
+        }
+        // v3.7.1: If BOTH Zero-DOM attempts (with fresh SNlM0e & fresh UUID) got explicit
+        // GEMINI_TRANSIENT_ERROR on this Google account, do NOT open a Chrome tab on the exact
+        // same overloaded account to stall another 210s — report SLOT_ALERT cleanly!
+        if (!zRes.ok && zRes.error_code === "GEMINI_TRANSIENT_ERROR") {
+          this.client.setState("HIBERNATED", null);
+          this.client.send({
+            type: "SLOT_ALERT",
+            slot_id: cmd.slot_id,
+            job_id: cmd.job_id,
+            reason: "DOM_ERROR",
+            detail: `Zero-DOM transient error persisted after token refresh retry: ${zRes.detail}`,
+          });
+          return;
+        }
       }
       if (zRes.ok) {
         await this.client.sendJobResult(
@@ -772,10 +832,12 @@ export class TabLifecycleController {
       }
       this.client.sendLoadingStatus(
         cmd.job_id,
-        `${loadingLabelForProvider(effectiveProvider, "tab").replace(/…$/, "")} (fallback)…`
+        `${loadingLabelForProvider(effectiveProvider, "tab").replace(/…$/, "")} (fallback: ${zRes.error_code})…`
       );
     }
 
+    this.zeroDom.clearConversation(cmd.job_id);
+    this.tabOwnedJobs.add(cmd.job_id);
     const routedUrl = withOrbitWorkerHash(effectiveTargetUrl);
     const targetOrigin = expectedOriginOf(routedUrl);
     if (this.workerTabId === null) {
@@ -794,8 +856,27 @@ export class TabLifecycleController {
           // Slow network: tab is STILL spinning — wait cleanly instead of failing!
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
         } else if (/\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/.test(curUrl)) {
+          const oldConvRe = /\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/;
           await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" }).catch(() => {});
-          await new Promise((r) => setTimeout(r, 250));
+          let stillOld = true;
+          const resetDeadline = Date.now() + 800;
+          while (Date.now() < resetDeadline) {
+            await new Promise((r) => setTimeout(r, 150));
+            try {
+              const tCheck = await this.tabs.get(this.workerTabId);
+              const uCheck = tCheck?.url || tCheck?.pendingUrl || "";
+              if (!oldConvRe.test(uCheck)) {
+                stillOld = false;
+                break;
+              }
+            } catch {
+              break;
+            }
+          }
+          if (stillOld) {
+            await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
+            await this.waitForTabComplete(this.workerTabId, targetOrigin, 60_000, cmd.job_id);
+          }
         }
         void this.tabs.sendMessage(this.workerTabId, { type: "MARK_WORKER_WINDOW" }).catch(() => {});
       } catch {
@@ -835,6 +916,9 @@ export class TabLifecycleController {
       });
       return;
     }
+
+    // Transition status from "Loading ... page" -> "Thinking..." before EXECUTE_JOB
+    this.client.sendLoadingStatus(cmd.job_id, `Thinking (${this.activeProvider})…`);
 
     try {
       let res:
@@ -922,6 +1006,9 @@ export class TabLifecycleController {
               availableSubWorkers: cmd.available_sub_workers,
             }
           );
+          const isDeepUpgrade = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
+            cmd.selected_model || ""
+          );
           const zUpgrade = await this.zeroDom.executePrompt({
             jobId: cmd.job_id,
             promptText: wrappedPrompt,
@@ -929,7 +1016,7 @@ export class TabLifecycleController {
             requestedModel: cmd.selected_model,
             modelHeaderHint: cmd.model_header_hint,
             modelEndpointHint: cmd.model_endpoint_hint,
-            timeoutMs: 180_000,
+            timeoutMs: isDeepUpgrade ? 720_000 : 180_000,
             onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
             onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
               this.client.sendStreamProgress(
@@ -1026,24 +1113,33 @@ export class TabLifecycleController {
       this.activeRequestedModel = cmd.selected_model;
     }
     const isGeminiFollowup = followupProvider === "gemini";
+    const hasActiveDomTabOwner =
+      this.tabOwnedJobs.has(cmd.job_id) ||
+      (this.workerTabId !== null && !this.zeroDom.hasConversation(cmd.job_id));
 
-    // v3.4.0 Strict Provider Isolation: ONLY use Zero-DOM when the follow-up is genuinely Gemini!
-    // Never hijack Claude/DeepSeek Turn 2+ into Gemini ZeroDomClient.
+    // v3.4.1 Strict Provider & Lane Isolation: ONLY use Zero-DOM when the follow-up is genuinely Gemini
+    // AND this job is not already owned by a live Chrome Tab!
     const canZeroDomFollowup =
       isGeminiFollowup &&
       !hasBinaryMediaPayloads(cmd.context_payloads) &&
+      !hasActiveDomTabOwner &&
       (this.zeroDom.hasConversation(cmd.job_id) ||
         (this.zeroDomMode &&
           cmd.turn_index === 1 &&
           (await this.zeroDom.canHandleModel(followupModel))));
     if (canZeroDomFollowup) {
+      const isDeepFollowup = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
+        (followupModel ?? this.zeroDom.getLastRequestedModel()) || ""
+      );
+      const zFollowTimeoutMs = isDeepFollowup ? 720_000 : 180_000;
+      const zStart = Date.now();
       let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
         promptText: cmd.prompt_text,
         delimiterNonce: cmd.delimiter_nonce,
-        requestedModel: this.zeroDom.getLastRequestedModel(),
+        requestedModel: followupModel ?? this.zeroDom.getLastRequestedModel(),
         preferLowEffort: Boolean(cmd.adaptive_low_effort),
-        timeoutMs: 180_000,
+        timeoutMs: zFollowTimeoutMs,
         onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
         onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
           this.client.sendStreamProgress(
@@ -1056,12 +1152,14 @@ export class TabLifecycleController {
           );
         },
       });
+      const zElapsedMs = Date.now() - zStart;
       if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
         return;
       }
-      // v1.1.2 Self-Healing Turn-2+ Retry: if Zero-DOM returned empty or transient stream error on a
-      // follow-up turn, refresh SNlM0e/f.sid tokens and retry ONCE on the same conversation instead of
-      // throwing away all Turn-1 work and failing over from scratch!
+      // v1.1.2 / v3.6.5 Self-Healing Turn-2+ Recovery:
+      // 1) Always try Zero-Quota [cid] reload first (~2s, 0 quota) to see if server finished!
+      // 2) Only run a second blind Zero-DOM retry if attempt 1 failed quickly (< 60s, e.g. expired SNlM0e token);
+      //    if attempt 1 already waited >= 60s (long thinking timeout), fall through immediately instead of burning another 95s!
       if (
         !zRes.ok &&
         (zRes.error_code === "ZERO_DOM_EMPTY" ||
@@ -1069,7 +1167,6 @@ export class TabLifecycleController {
           zRes.error_code === "ZERO_DOM_FETCH_ERROR" ||
           zRes.error_code === "GEMINI_TRANSIENT_ERROR")
       ) {
-        // v1.4.0 Zero-Quota [cid] Reload Recovery FIRST before burning a retry turn!
         this.client.sendLoadingStatus(cmd.job_id, "⚡ Reloading conversation [cid] (0 quota)…");
         const recovered = await this.zeroDom.recoverCompletedResponseFromCid(
           cmd.job_id,
@@ -1077,16 +1174,16 @@ export class TabLifecycleController {
         );
         if (recovered && recovered.ok) {
           zRes = recovered;
-        } else {
+        } else if (zElapsedMs < 60_000) {
           this.client.sendLoadingStatus(cmd.job_id, "⚡ Refreshing Gemini session & retrying turn…");
           zRes = await this.zeroDom.executePrompt({
             jobId: cmd.job_id,
             promptText: cmd.prompt_text,
             delimiterNonce: cmd.delimiter_nonce,
-            requestedModel: this.zeroDom.getLastRequestedModel(),
+            requestedModel: followupModel ?? this.zeroDom.getLastRequestedModel(),
             preferLowEffort: Boolean(cmd.adaptive_low_effort),
             forceRefreshTokens: true,
-            timeoutMs: 180_000,
+            timeoutMs: zFollowTimeoutMs,
             onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
             onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
               this.client.sendStreamProgress(
@@ -1101,6 +1198,20 @@ export class TabLifecycleController {
           });
         }
         if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
+          return;
+        }
+        // v3.7.1: If BOTH Zero-DOM attempts (with fresh SNlM0e & fresh UUID) got explicit
+        // GEMINI_TRANSIENT_ERROR on this Google account, do NOT open a Chrome tab on the exact
+        // same overloaded account to stall another 210s — report SLOT_ALERT cleanly!
+        if (!zRes.ok && zRes.error_code === "GEMINI_TRANSIENT_ERROR") {
+          this.client.setState("HIBERNATED", null);
+          this.client.send({
+            type: "SLOT_ALERT",
+            slot_id: cmd.slot_id,
+            job_id: cmd.job_id,
+            reason: "DOM_ERROR",
+            detail: `Zero-DOM transient error persisted after token refresh retry: ${zRes.detail}`,
+          });
           return;
         }
       }
@@ -1121,7 +1232,7 @@ export class TabLifecycleController {
         void this.client.emitHeartbeat();
         return;
       }
-      if (!zRes.fallbackToTab || this.workerTabId === null) {
+      if (!zRes.fallbackToTab) {
         this.client.send({
           type: "JOB_RESULT",
           slot_id: cmd.slot_id,
@@ -1136,10 +1247,21 @@ export class TabLifecycleController {
         void this.client.emitHeartbeat();
         return;
       }
+      const priorCid = this.zeroDom.getConversationCid(cmd.job_id);
+      if (isGeminiFollowup && priorCid) {
+        const cleanCid = priorCid.replace(/^c_/, "");
+        this.activeTargetUrl = `https://gemini.google.com/app/${cleanCid}`;
+      }
+      this.zeroDom.clearConversation(cmd.job_id);
+      this.tabOwnedJobs.add(cmd.job_id);
     }
+    const effectiveFollowupUrl =
+      isGeminiFollowup && this.activeTargetUrl.includes("/app/")
+        ? this.activeTargetUrl
+        : followupTargetUrl;
     // If Turn 1 ran via Zero-DOM (so no tab was open yet) or provider/origin changed,
     // wake & hydrate a hidden worker tab on the target provider instead of hardcoding Gemini!
-    const followupOrigin = expectedOriginOf(followupTargetUrl);
+    const followupOrigin = expectedOriginOf(effectiveFollowupUrl);
     let tabReady = false;
     if (this.workerTabId !== null) {
       try {
@@ -1151,7 +1273,7 @@ export class TabLifecycleController {
       }
     }
     if (!tabReady) {
-      await this.wakeTab(followupTargetUrl, cmd.job_id);
+      await this.wakeTab(effectiveFollowupUrl, cmd.job_id);
       if (this.workerTabId !== null) {
         if (isGeminiFollowup) {
           void this.ensureMainWorldNetTap(this.workerTabId);
@@ -1170,6 +1292,9 @@ export class TabLifecycleController {
       });
       return;
     }
+
+    // Transition status from "Loading ... page" -> "Thinking..." before EXECUTE_JOB
+    this.client.sendLoadingStatus(cmd.job_id, `Thinking (${this.activeProvider})…`);
 
     try {
       let res:

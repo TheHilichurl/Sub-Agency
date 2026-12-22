@@ -51,8 +51,11 @@ export function formatContextFilesForPrompt(payloads: ContextFilePayload[]): str
         }
       }
       if (isBinary) {
+        const note = isUploadableMediaPayload(item)
+          ? "[Media/document file attached via browser upload]"
+          : `[Raw binary file on disk (${bytes.length} bytes) — NOT browser-uploaded; inspect via local <run_script> / <run_cmd> if needed]`;
         sections.push(
-          `<<<FILE path="${item.path}" binary="true" bytes="${bytes.length}">>>\n[Binary file attached via browser upload if supported]\n<<<END_FILE>>>`
+          `<<<FILE path="${item.path}" binary="true" bytes="${bytes.length}">>>\n${note}\n<<<END_FILE>>>`
         );
         continue;
       }
@@ -146,12 +149,14 @@ function guessMimeType(filePath: string): string {
   return map[ext] ?? "text/plain";
 }
 
+export function isUploadableMediaPayload(item: ContextFilePayload): boolean {
+  return /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
+    item.path
+  );
+}
+
 export function isBinaryOrMediaPayload(item: ContextFilePayload): boolean {
-  if (
-    /\.(png|jpe?g|webp|gif|bmp|heic|heif|pdf|docx?|xlsx?|pptx?|mp3|wav|ogg|flac|m4a|mp4|webm|mov|avi)$/i.test(
-      item.path
-    )
-  ) {
+  if (isUploadableMediaPayload(item)) {
     return true;
   }
   const bytes = base64ToBytes(item.content_base64);
@@ -162,9 +167,14 @@ export function isBinaryOrMediaPayload(item: ContextFilePayload): boolean {
   return false;
 }
 
+/**
+ * Only genuine uploadable media/document attachments (images, PDF, Office, audio, video)
+ * should trigger browser-tab upload and bypass Zero-DOM Fast Lane.
+ * Stray raw binary files (.bin, .exe, .dat) must NEVER kill Zero-DOM or stall Gemini's uploader!
+ */
 export function hasBinaryMediaPayloads(payloads?: ContextFilePayload[]): boolean {
   if (!payloads || payloads.length === 0) return false;
-  return payloads.some(isBinaryOrMediaPayload);
+  return payloads.some(isUploadableMediaPayload);
 }
 
 export function attachContextFiles(
@@ -192,7 +202,7 @@ export function attachContextFiles(
   const seenNames = new Set<string>();
   const uploadCandidates: ContextFilePayload[] = [];
   for (const item of payloads) {
-    if (!isBinaryOrMediaPayload(item)) continue;
+    if (!isUploadableMediaPayload(item)) continue;
     const fileName = (item.path.split("/").pop() || item.path.replace(/\//g, "__")).trim();
     const key = fileName.toLowerCase();
     if (seenNames.has(key)) continue;

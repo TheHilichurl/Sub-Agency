@@ -471,3 +471,45 @@ test("ZeroDomClient v1.4.1 auto-evicts stale learned model header when response 
   // Stale header must now be evicted so the next retry primes cleanly instead of hanging again!
   assert.equal(await zc.canHandleModel("4 Hydrogen (High)"), false);
 });
+
+test("ZeroDomClient v3.7.5 refuses to clobber explicit effort header [3,2] with null-effort [3,null]", async () => {
+  const capturedHdrs = [];
+  const fakeFetch = async (url, init) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_EFF","cfb2h":"bl_eff","FdrFJe":"55"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    capturedHdrs.push(init?.headers?.["x-goog-ext-525001261-jspb"]);
+    const inner = JSON.stringify([
+      null,
+      ["c_eff", "r_eff"],
+      null,
+      null,
+      [["rc_eff", ['<blindbox_out job_id="job_eff" nonce="bbx_eff">OK</blindbox_out><blindbox_summary nonce="bbx_eff">- ok</blindbox_summary>']]],
+    ]);
+    return new Response(
+      ")]}'\n\n120\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n",
+      { status: 200 }
+    );
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  const explicitHigh =
+    '[1,null,null,null,null,null,"en",null,[4,33],null,null,null,null,null,3,2,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]';
+  const nullEffort =
+    '[1,null,null,null,null,null,"en",null,[4,33],null,null,null,null,null,3,null,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]';
+  await zc.recordLearnedModelHeader("Neon (High)", explicitHigh);
+  // Attempted clobber from background RPC must be rejected
+  await zc.recordLearnedModelHeader("Neon (High)", nullEffort);
+  const res = await zc.executePrompt({
+    jobId: "job_eff",
+    promptText: "Hi",
+    delimiterNonce: "bbx_eff",
+    requestedModel: "Neon (High)",
+  });
+  assert.equal(res.ok, true);
+  const sent = JSON.parse(capturedHdrs[0]);
+  assert.equal(sent[14], 3);
+  assert.equal(sent[15], 2, "Neon High effort ID (2) must NOT be clobbered to null!");
+});

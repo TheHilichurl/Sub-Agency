@@ -396,6 +396,8 @@ pub struct CapabilitiesReport {
     #[serde(default)]
     pub quota_auto_reset_tracker: bool,
     #[serde(default)]
+    pub max_worker_tool_turns: u32,
+    #[serde(default)]
     pub auto_verify_edits: bool,
     #[serde(default)]
     pub safe_cmd_gate: bool,

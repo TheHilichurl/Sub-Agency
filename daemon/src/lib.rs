@@ -15,4 +15,5 @@ pub mod mcp;
 pub mod mcp_client;
 pub mod native_msg;
 pub mod ocr;
+pub mod skills;
 pub mod storage;

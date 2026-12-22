@@ -8,7 +8,7 @@ import {
 } from "../shared/protocol";
 import { createNetTapHandle, waitForCompletion } from "./completionDetector";
 export { waitForCompletion } from "./completionDetector";
-export { injectAndSubmitPrompt } from "./injector";
+export { hasBinaryMediaPayloads, injectAndSubmitPrompt } from "./injector";
 import { detectQuotaFromDocument } from "./quotaDetector";
 import { detectProviderFromUrl, resolveSemanticTier } from "../shared/provider";
 import {
@@ -99,27 +99,35 @@ export interface ExecuteJobOptions {
 let activeSelectorConfig: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS;
 let lastVerifiedEffort: { baseKind: string; effort: string } | null = null;
 let activeJobAbort: { aborted: boolean } | null = null;
+let jobExecutionActive = false;
 let isDedicatedWorkerMarked = false;
 
 function enableDedicatedWorkerTitleTag(): void {
-  if (isDedicatedWorkerMarked || typeof document === "undefined") return;
-  isDedicatedWorkerMarked = true;
-  const tag = " [OrbitWorker]";
+  if (typeof document === "undefined") return;
+  const prefix = "[OrbitWorker] ";
   const applyTag = () => {
     try {
-      if (!document.title.includes("[OrbitWorker]")) {
-        document.title = `${document.title || "OrbitAgents"}${tag}`;
+      const cur = (document.title || "Worker").replace(/orbitagents/gi, "Worker");
+      if (!cur.startsWith(prefix)) {
+        const clean = cur.replace(/\s*\[OrbitWorker\]\s*/g, " ").trim() || "Worker";
+        document.title = `${prefix}${clean}`;
       }
     } catch {
       // ignore title write errors
     }
   };
   applyTag();
+  if (isDedicatedWorkerMarked) return;
+  isDedicatedWorkerMarked = true;
   try {
-    const titleEl = document.querySelector("title") ?? document.head ?? document.documentElement;
-    if (titleEl && typeof MutationObserver !== "undefined") {
+    const observeRoot = document.head ?? document.documentElement;
+    if (observeRoot && typeof MutationObserver !== "undefined") {
       const obs = new MutationObserver(() => applyTag());
-      obs.observe(titleEl, { childList: true, characterData: true, subtree: true });
+      obs.observe(observeRoot, { childList: true, characterData: true, subtree: true });
+    }
+    if (typeof window !== "undefined" && typeof setInterval === "function") {
+      const t = setInterval(applyTag, 1500) as unknown as { unref?: () => void };
+      t?.unref?.();
     }
   } catch {
     // ignore observer error
@@ -231,6 +239,19 @@ export async function executeWorkerJob(
   cmd: DispatchJobCommand,
   opts: ExecuteJobOptions = {}
 ): Promise<ContentJobResponse> {
+  jobExecutionActive = true;
+  try {
+    return await executeWorkerJobInner(cmd, opts);
+  } finally {
+    jobExecutionActive = false;
+  }
+}
+
+async function executeWorkerJobInner(
+  cmd: DispatchJobCommand,
+  opts: ExecuteJobOptions = {}
+): Promise<ContentJobResponse> {
+  enableDedicatedWorkerTitleTag();
   // Abort any prior orphaned job wait loop in this tab immediately at entry so timers never collide
   if (activeJobAbort) {
     activeJobAbort.aborted = true;
@@ -275,13 +296,28 @@ export async function executeWorkerJob(
     if (requestedModel && reqLower !== "follow" && reqLower !== "global") {
       if (typeof adapter.selectModelDetailed === "function") {
         let mRes = await adapter.selectModelDetailed(requestedModel);
+        const retryDelays = [450, 650, 850, 1000];
         for (
           let retry = 0;
-          retry < 2 && (!mRes.ok || !mRes.base_matched) && !mRes.downgraded_to_auto;
+          retry < retryDelays.length && (!mRes.ok || !mRes.base_matched) && !mRes.downgraded_to_auto;
           retry++
         ) {
-          await new Promise((r) => setTimeout(r, 420));
+          await new Promise((r) => setTimeout(r, retryDelays[retry]));
           mRes = await adapter.selectModelDetailed(requestedModel);
+        }
+        // v3.6.3 Strict Tier Lock: NEVER silently execute a Pro/Neon/Opus request on a Fast/Heli tab
+        // when the model picker failed to switch (unless genuinely downgraded_to_auto due to 0% quota).
+        const wantsProTier = /\b(neon|pro|ultra|opus|sonnet|r1|reasoner)\b/i.test(reqLower);
+        const actualLower = (mRes.active_model || adapter.getActiveModelName() || "").toLowerCase();
+        const stuckOnFastTier = /\b(heli|helium|hydro|hydrogen|flash|haiku|fast|v3)\b/i.test(actualLower);
+        if (wantsProTier && stuckOnFastTier && !mRes.base_matched && !mRes.downgraded_to_auto) {
+          netTap.dispose();
+          return {
+            ok: false,
+            error_code: "MODEL_SWITCH_MISMATCH",
+            detail: `Requested "${requestedModel}" but tab remained on "${mRes.active_model || actualLower}" after ${retryDelays.length + 1} attempts`,
+            alert_reason: "DOM_ERROR",
+          };
         }
       } else {
         await adapter.selectModel(requestedModel);
@@ -335,9 +371,12 @@ export async function executeWorkerJob(
         availableSubWorkers: cmd.available_sub_workers,
       }
     );
-    // Learn live Gemini 4 model header from real StreamGenerate traffic for Zero-DOM Fast Lane
+    // Learn live Gemini 4 model header strictly from real StreamGenerate/GenerateContent traffic (never batchexecute!)
     const learnedHeaderUnsub = netTap.subscribe((ev) => {
-      if (ev.modelHeader && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      const isGenStream =
+        Boolean(ev.requestUrl && ev.requestUrl.includes("StreamGenerate")) ||
+        Boolean(ev.endpoint && /StreamGenerate|GenerateContent/i.test(ev.endpoint));
+      if (ev.modelHeader && isGenStream && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
         const activeLabel = requestedModel || detectQuotaFromDocument(win.document)?.active_model || "";
         if (activeLabel) {
           try {
@@ -788,6 +827,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     }
 
     if (message?.type === "SET_MODEL" && typeof message.model === "string") {
+      // v3.7.7: Never allow an asynchronous background SET_MODEL sync to race against an active
+      // EXECUTE_JOB and silently flip a Neon tab back to Heli right before prompt submission!
+      if (jobExecutionActive || activeJobAbort !== null) {
+        sendResponse({ ok: false, skipped_busy: true, diag: "skipped_busy_job" });
+        return true;
+      }
       const adapter = new DefaultDomAdapter(
         document,
         compileSelectorProfile(activeSelectorConfig)

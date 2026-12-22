@@ -303,6 +303,48 @@ impl NativeMessagingMultiplexer {
 
                 let sys = broker.config_manager().get().system;
                 let slot_model = Some(sys.effective_model_for_slot(&runtime.slot_id));
+                let daemon_ver = env!("CARGO_PKG_VERSION");
+                let disk_ext_matches_daemon = [
+                    "C:\\SubAgentsBridge\\extension\\manifest.json",
+                    "C:\\OrbitAgents\\extension\\manifest.json",
+                ]
+                .iter()
+                .any(|p| {
+                    std::fs::read_to_string(p)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s == daemon_ver))
+                        .unwrap_or(false)
+                });
+                let disk_reload_nonce = [
+                    "C:\\SubAgentsBridge\\extension\\.reload_nonce",
+                    "C:\\OrbitAgents\\extension\\.reload_nonce",
+                ]
+                .iter()
+                .find_map(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+                let nonce_requests_reload = if let Some(ref nonce) = disk_reload_nonce {
+                    static RELOADED_NONCES: std::sync::OnceLock<
+                        std::sync::Mutex<std::collections::HashSet<String>>,
+                    > = std::sync::OnceLock::new();
+                    let set = RELOADED_NONCES
+                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                    let key = format!("{}:{}", runtime.slot_id, nonce);
+                    let mut g = set.lock().unwrap();
+                    if g.contains(&key) {
+                        false
+                    } else {
+                        g.insert(key);
+                        true
+                    }
+                } else {
+                    false
+                };
+                let needs_ext_reload = nonce_requests_reload
+                    || (!extension_version.trim().is_empty()
+                        && extension_version.trim() != daemon_ver
+                        && disk_ext_matches_daemon);
                 let _ = tx.send(DaemonToExtMessage::RegisterAck {
                     slot_id: runtime.slot_id.clone(),
                     role: runtime.role,
@@ -314,6 +356,17 @@ impl NativeMessagingMultiplexer {
                     gemini_mode: Some(sys.gemini_session_mode.as_str().to_string()),
                     zero_dom_mode: Some(sys.zero_dom_mode),
                 });
+                if needs_ext_reload {
+                    tracing::info!(
+                        slot_id = %runtime.slot_id,
+                        ext_version = %extension_version,
+                        daemon_version = %daemon_ver,
+                        "extension version mismatch with updated disk bundle — requesting live chrome.runtime.reload()"
+                    );
+                    let _ = tx.send(DaemonToExtMessage::ReloadExtension {
+                        slot_id: runtime.slot_id.clone(),
+                    });
+                }
                 tracing::info!(
                     slot_id = %runtime.slot_id,
                     profile = %profile_dir,

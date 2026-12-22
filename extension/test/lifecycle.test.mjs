@@ -432,3 +432,140 @@ test("v3.4.0 sendFollowupPrompt strictly isolates DeepSeek/Claude from Gemini Ze
     client.stop();
   }
 });
+
+test("v3.4.1 sendFollowupPrompt locks Chrome-tab Turn 0 jobs off Zero-DOM on turn_index=1 and falls back from Zero-DOM to Chrome tab with cid URL & nonce sync", async () => {
+  const sent = [];
+  let msgCb = null;
+  const client = new NativeClient({
+    profileDir: "Default",
+    connectNative: () => ({
+      postMessage(m) {
+        sent.push(m);
+      },
+      disconnect() {},
+      onMessage: { addListener(cb) { msgCb = cb; } },
+      onDisconnect: { addListener() {} },
+    }),
+    onCommand: async () => {},
+  });
+  client.start();
+  try {
+    msgCb({
+      type: "REGISTER_ACK",
+      slot_id: "slot_v341_sync",
+      role: "coder",
+      proxy_url: null,
+      target_url: "https://gemini.google.com/app",
+      heartbeat_interval_sec: 60,
+    });
+
+    const tabsState = createFakeTabs();
+    const zeroDomCalls = [];
+    const clearedJobs = [];
+    let hasConv = false;
+    let fakeCid = null;
+    const fakeZeroDom = {
+      abortActive() {},
+      clearConversation(jid) {
+        clearedJobs.push(jid ?? "*");
+        if (!jid) hasConv = false;
+        else hasConv = false;
+      },
+      recordLearnedModelHeader: async () => {},
+      probeQuotaZeroDom: async () => null,
+      hasConversation() { return hasConv; },
+      getConversationCid() { return fakeCid; },
+      recoverCompletedResponseFromCid: async () => null,
+      getLastRequestedModel() { return "Neon (High)"; },
+      async canHandleModel() { return true; },
+      async executePrompt(params) {
+        zeroDomCalls.push(params);
+        if (params.jobId === "job_zfallback") {
+          hasConv = true;
+          fakeCid = "c_resume9876";
+          return {
+            ok: false,
+            error_code: "ZERO_DOM_FETCH_ERROR",
+            detail: "stream dropped",
+            fallbackToTab: true,
+          };
+        }
+        return { ok: true, artifact: "ZeroDOM OK", summary: "-", checksum_sha256: "abc" };
+      },
+    };
+    const tabExecPayloads = [];
+    const origSendMsg = tabsState.api.sendMessage;
+    tabsState.api.sendMessage = async (tabId, msg) => {
+      if (msg.type === "EXECUTE_JOB" || msg.type === "EXECUTE_FOLLOWUP") {
+        tabExecPayloads.push({ type: msg.type, payload: msg.payload });
+        return {
+          ok: true,
+          artifact: "Tab OK",
+          summary: "- ok",
+          checksum_sha256: "tabsha",
+          executed_provider: "gemini",
+          executed_model: msg.payload.selected_model ?? "Neon (High)",
+          executed_lane: "chrome_tab",
+        };
+      }
+      return origSendMsg(tabId, msg);
+    };
+
+    const controller = new TabLifecycleController(client, tabsState.api, undefined, fakeZeroDom);
+
+    // Scenario A: Dispatch with binary attachment -> Chrome Tab owns Turn 0;
+    // Follow-up turn_index=1 (even without attachment) MUST stay in Chrome Tab with exact nonce & turn_index!
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_v341_sync",
+      job_id: "job_tab_turn0",
+      instruction_path: "instruction.md",
+      instruction_text: "Analyze image",
+      context_files: ["shot.png"],
+      context_payloads: [{ path: "shot.png", content_base64: "iVBORw0KGgo=" }],
+      drive_refs: [],
+      delimiter_nonce: "bbx_tab_0",
+      target_url: "https://gemini.google.com/app",
+      selected_model: "Neon (High)",
+      zero_dom_mode: true,
+    });
+    await controller.sendFollowupPrompt({
+      slot_id: "slot_v341_sync",
+      job_id: "job_tab_turn0",
+      prompt_text: "Followup step",
+      delimiter_nonce: "bbx_tab_1",
+      turn_index: 1,
+      selected_model: "Neon (High)",
+    });
+    assert.equal(zeroDomCalls.length, 0, "Turn 1 after Chrome-tab Turn 0 must NEVER hijack to Zero-DOM!");
+    const tabF1 = tabExecPayloads.find((x) => x.type === "EXECUTE_FOLLOWUP" && x.payload.job_id === "job_tab_turn0");
+    assert.ok(tabF1);
+    assert.equal(tabF1.payload.delimiter_nonce, "bbx_tab_1");
+    assert.equal(tabF1.payload.turn_index, 1);
+
+    // Scenario B: Follow-up on Zero-DOM job (no open tab yet -> workerTabId=null, hasConversation=true)
+    // falls back with fallbackToTab=true -> clears zeroDom conv, wakes /app/<cid>, keeps nonce & turn_index!
+    await controller.recycleTab("new_chat").catch(() => {});
+    hasConv = true;
+    fakeCid = "c_resume9876";
+    tabsState.calls.length = 0;
+    await controller.sendFollowupPrompt({
+      slot_id: "slot_v341_sync",
+      job_id: "job_zfallback",
+      prompt_text: "Retry after stream drop",
+      delimiter_nonce: "bbx_z_2",
+      turn_index: 2,
+      selected_model: "Neon (Medium)",
+    });
+    assert.ok(zeroDomCalls.some((z) => z.delimiterNonce === "bbx_z_2" && z.requestedModel === "Neon (Medium)"));
+    assert.ok(clearedJobs.includes("job_zfallback"), "Stale Zero-DOM conv must clear on fallbackToTab");
+    assert.ok(
+      tabsState.calls.some((c) => typeof c.url === "string" && c.url.includes("/app/resume9876")),
+      `Fallback tab must open resumed /app/<cid> URL, got: ${JSON.stringify(tabsState.calls)}`
+    );
+    const tabF2 = tabExecPayloads.find((x) => x.type === "EXECUTE_FOLLOWUP" && x.payload.job_id === "job_zfallback");
+    assert.ok(tabF2 && tabF2.payload.delimiter_nonce === "bbx_z_2" && tabF2.payload.turn_index === 2);
+  } finally {
+    client.stop();
+  }
+});

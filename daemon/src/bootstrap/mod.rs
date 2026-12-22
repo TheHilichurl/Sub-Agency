@@ -916,13 +916,108 @@ const AUTO_MCP_RULE_BODY: &str = r#"<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->
 When starting any multi-file implementation, refactoring, code review, architecture, debugging, or parallel sub-agent task in ANY workspace:
 1. Call `blindbox-broker.list_capabilities` first (`OrbitAgents` runs in the background automatically even when its GUI window is closed).
 2. If `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`:
-   - Act as an **ultra-thin Orchestrator**: use `blindbox-broker.scan_workspace` when needed to map large repos in one lightweight call, then delegate execution to Chrome worker accounts via `blindbox-broker.spawn_agents` (`wait: true`) instead of built-in `invoke_subagent` or writing all code yourself (Round-Robin spreads load evenly, highest remaining quota first).
-   - **Per-Task Accessible Model Control:** You can freely choose or switch `model` (`model_override`), `provider` (`gemini` | `claude` | `deepseek`), and `effort` (`Low` | `Medium` | `High` | `Max` | `Extended`) for each task or parallel sub-agent using any unlocked (`locked == false`) model on connected providers reported in `list_capabilities.available_models` & `provider_matrix`. Whenever the user asks to use or switch to a specific model for a main agent or sub-agent, honor that exact accessible model/provider.
-   - Always pass canonical relative paths or globs in `read_files` / `write_files` (Pass-by-Reference; never inline full file contents into prompts), and supply `verify_cmd` (e.g., `npm run build`, `npx tsc --noEmit`, `cargo check`) whenever applicable.
-   - In **`autonomous_crud`** mode (`worker_write_mode == "autonomous_crud"`), Chrome workers read extra files, apply scoped CRUD (`create`/`update`/`patch`/`rename`/`delete` via Local Daemon with auto-backup in hidden `<workspace>/agent-workspace/backups/`), and self-fix `verify_cmd` failures automatically, returning compact receipts (`applied_files`, `backup_id`, `verify_status`, `summary`). **Do NOT re-read full generated files or re-emit worker code through `write_file`/`edit_file`** — review the compact receipt/test status and call `rollback_blindbox` if a job needs to be reverted. In `staged` mode, use `apply_blindbox` then `release_lock`.
-   - **Workspace hygiene (`agent-workspace/`):** Store internal specs, scratch plans, backups, and intermediate artifacts inside `<workspace>/agent-workspace/` (hidden); place ONLY final user-facing deliverables outside `agent-workspace/` inside `<workspace>`.
+   - Activate the companion skill `orbitagents-orchestrator` (`~/.gemini/config/skills/orbitagents-orchestrator/SKILL.md`) for model/provider routing, parallel disjoint-write decomposition, and failure recovery playbooks.
+   - Act as an **ultra-thin Orchestrator**: use `blindbox-broker.scan_workspace` when needed, then delegate execution via `blindbox-broker.spawn_agents` (`wait: true`) instead of built-in `invoke_subagent` or writing all code yourself.
+   - **Per-Task Accessible Model Control:** Freely select `model` (`model_override`), `provider` (`gemini` | `claude` | `deepseek`), and `effort` (`Low` | `Medium` | `High` | `Max` | `Extended`) from any unlocked (`locked == false`) model on connected providers in `list_capabilities.available_models` & `provider_matrix`, honoring any user-requested model switch.
+   - Always pass canonical relative paths/globs in `read_files` / `write_files` (Pass-by-Reference; never paste full files) and supply `verify_cmd` whenever applicable.
+   - In **`autonomous_crud`** mode, Chrome workers apply scoped CRUD with auto-backup in `<workspace>/agent-workspace/backups/` and self-fix `verify_cmd` failures, returning compact receipts (`applied_files`, `backup_id`, `verify_status`, `summary`). Do NOT re-read full generated files or re-emit worker code — review receipts and use `rollback_blindbox` if needed (`apply_blindbox` + `release_lock` in `staged` mode).
+   - **Workspace hygiene:** Keep internal plans/scratch/backups inside `<workspace>/agent-workspace/`; place ONLY final deliverables outside it.
 3. If `app_active == false` or `auto_mcp_delegation == false` or `total_slots == 0`: proceed normally with standard IDE tools.
 <!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->"#;
+
+pub const ORBITAGENTS_SKILL_MARKER: &str = "<!-- ORBITAGENTS_MANAGED_SKILL -->";
+
+const ORBITAGENTS_SKILL_BODY: &str = r#"---
+name: orbitagents-orchestrator
+description: >-
+  Companion orchestration playbook for OrbitAgents (blindbox-broker MCP).
+  Use when delegating multi-file coding, refactoring, debugging, code review, or
+  parallel sub-agent tasks to connected Chrome worker slots via blindbox-broker.
+---
+
+<!-- ORBITAGENTS_MANAGED_SKILL -->
+# OrbitAgents Orchestrator Playbook
+
+Use this skill alongside the global `OrbitAgents` rule whenever `blindbox-broker.list_capabilities` reports `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`.
+
+## 1. Pre-Flight Pool Audit
+1. Call `blindbox-broker.list_capabilities` once at task start.
+2. Inspect:
+   - `available_models`: unlocked (`locked == false`) models per provider (`gemini`, `claude`, `deepseek`) and their supported `efforts`.
+   - `provider_matrix`: which providers are `CONNECTED` vs `LOGIN_REQUIRED` per Chrome profile.
+   - `slots_info` / `quota_by_model`: remaining 5h & weekly quota percentages.
+3. If the target repository is unfamiliar or large, call `blindbox-broker.scan_workspace` once (do not manually `list_dir` dozens of folders).
+
+## 2. Per-Task Model, Provider & Effort Routing
+You may choose any unlocked model/provider/effort on connected slots per agent in `spawn_agents` / `dispatch_blindbox`:
+- **User-requested model/provider:** Always honor the exact accessible model/provider/effort requested by the user.
+- **Complex architecture, multi-file debugging, deep review:** Prefer high-capability unlocked models (`Neon (High)`, `Carbon`, `Sonnet 5.5 (High)`, `Claude Opus 4 (Max)`, `DeepSeek R1`).
+- **Fast parallel edits, focused refactors, discovery:** Prefer fast unlocked models (`Helium (Medium/High)`, `Haiku 5.5`, `DeepSeek V3`).
+- Never request a `locked == true` model or a `LOGIN_REQUIRED` provider.
+
+## 3. Parallel Decomposition & Disjoint Write Scopes
+- Split independent modules/files across multiple agents in a single `spawn_agents` (`wait: true`) call so Chrome profiles execute in parallel (LRU Round-Robin, highest quota first).
+- **Disjoint `write_files`:** Give each parallel agent non-overlapping `write_files` paths or globs (e.g., `["daemon/src/config/**"]` vs `["extension/src/**"]`) to eliminate `LOCK_WAIT` contention.
+- **Pass-by-Reference:** Pass canonical relative paths in `read_files` / `write_files`. Never inline full source files into `task` prompts.
+- **Verification:** Attach `verify_cmd` (e.g., `cargo check`, `npm --prefix extension run test`, `npx tsc --noEmit`) whenever the task edits compilable/testable code.
+
+## 4. High-Reliability Worker Prompting
+Each worker `task` string should be concise and concrete:
+- Exact goal and acceptance criteria.
+- Target files/symbols to inspect or modify.
+- Expected verification command or test assertions.
+- Note that workers already have full local XML tools (`<read_file>`, `<grep_search>`, `<run_cmd>`, `<blindbox_ops>`) — never tell them to "output code in chat for me to copy".
+
+## 5. Receipt-First Review & Failure Recovery
+- In `autonomous_crud` mode, inspect compact receipts (`applied_files`, `backup_id`, `verify_status`, `summary`). Do NOT re-read entire unchanged files or re-write worker edits manually.
+- In `staged` mode, review `read_summary` / `apply_blindbox(dry_run: true)`, then call `apply_blindbox(dry_run: false)` and `release_lock`.
+- **Error recovery:**
+  - `MISSING_CONTEXT`: re-dispatch with the missing relative paths added to `read_files`.
+  - `TOOL_TURN_LIMIT_EXCEEDED` / `TOOL_SYNTAX_ERROR`: split the task into smaller, focused parallel slices with explicit `read_files`.
+  - Unwanted or broken edits: call `blindbox-broker.rollback_blindbox` with the job's `job_id` to restore pre-write backups from `<workspace>/agent-workspace/backups/`.
+
+## 6. Workspace Hygiene
+- Store internal plans, scratch artifacts, and backups inside `<workspace>/agent-workspace/`.
+- Place ONLY final user-facing deliverables outside `agent-workspace/`.
+"#;
+
+pub fn global_antigravity_skill_path() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|home| {
+            PathBuf::from(home.trim())
+                .join(".gemini")
+                .join("config")
+                .join("skills")
+                .join("orbitagents-orchestrator")
+                .join("SKILL.md")
+        })
+}
+
+pub fn sync_global_antigravity_skill(path: &Path, enabled: bool) -> std::io::Result<bool> {
+    if enabled {
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if existing == ORBITAGENTS_SKILL_BODY {
+                return Ok(false);
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, ORBITAGENTS_SKILL_BODY)?;
+        return Ok(true);
+    }
+    if path.is_file() {
+        let existing = std::fs::read_to_string(path)?;
+        if existing.contains(ORBITAGENTS_SKILL_MARKER) {
+            std::fs::remove_file(path)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 pub fn global_gemini_rules_path() -> Option<PathBuf> {
     std::env::var("USERPROFILE")
@@ -1122,6 +1217,9 @@ pub fn run_zero_touch_bootstrap(
             .unwrap_or(true);
         if let Some(rules_path) = global_gemini_rules_path() {
             let _ = sync_global_auto_mcp_rule(&rules_path, auto_mcp_enabled);
+        }
+        if let Some(skill_path) = global_antigravity_skill_path() {
+            let _ = sync_global_antigravity_skill(&skill_path, auto_mcp_enabled);
         }
         let _ = sync_windows_startup(&effective_exe, start_with_win);
         let _ = install_cli_wrapper_and_path(app_data_dir);

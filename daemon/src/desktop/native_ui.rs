@@ -1,7 +1,8 @@
 use crate::bootstrap::{
     auto_provision_mcp_configs, build_single_exe_mcp_entry, check_extension_readiness_in_dir,
-    default_c_drive_install_root, global_gemini_rules_path, provision_native_messaging,
-    run_zero_touch_bootstrap, save_install_root, sync_global_auto_mcp_rule, sync_windows_startup,
+    default_c_drive_install_root, global_antigravity_skill_path, global_gemini_rules_path,
+    provision_native_messaging, run_zero_touch_bootstrap, save_install_root,
+    sync_global_antigravity_skill, sync_global_auto_mcp_rule, sync_windows_startup,
     validate_c_drive_folder, McpPatchResult, ProfileExtensionReadiness,
 };
 use crate::broker::compute_pool_catalog;
@@ -215,6 +216,7 @@ pub struct BridgeSnapshot {
     pub allow_worker_shell: bool,
     pub smart_quota_routing: bool,
     pub quota_auto_reset_tracker: bool,
+    pub max_worker_tool_turns: u32,
     pub hide_chrome_windows: bool,
     pub zero_dom_mode: bool,
     pub notify_on_complete: bool,
@@ -343,6 +345,7 @@ impl BridgeUiService {
             allow_worker_shell: sys.allow_worker_shell,
             smart_quota_routing: sys.smart_quota_routing,
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
+            max_worker_tool_turns: sys.max_worker_tool_turns,
             hide_chrome_windows: sys.hide_chrome_windows,
             zero_dom_mode: sys.zero_dom_mode,
             notify_on_complete: sys.notify_on_complete,
@@ -593,6 +596,14 @@ impl BridgeUiService {
         Ok(val)
     }
 
+    pub fn set_max_worker_tool_turns(&self, max_turns: u32) -> Result<u32, String> {
+        let mut sys = self.config.get().system;
+        let clamped = if max_turns == 0 { 0 } else { max_turns.clamp(1, 64) };
+        sys.max_worker_tool_turns = clamped;
+        self.config.save_system(sys).map_err(|e| e.to_string())?;
+        Ok(clamped)
+    }
+
     pub fn cancel_slot_job(&self, job_id: &str) -> Result<(), String> {
         let jid = job_id.to_string();
         self.runtime.block_on(async {
@@ -678,6 +689,9 @@ impl BridgeUiService {
         if std::env::var("BLINDBOX_SKIP_HOST_PROVISION").ok().as_deref() != Some("1") {
             if let Some(rules_path) = global_gemini_rules_path() {
                 sync_global_auto_mcp_rule(&rules_path, val).map_err(|e| e.to_string())?;
+            }
+            if let Some(skill_path) = global_antigravity_skill_path() {
+                sync_global_antigravity_skill(&skill_path, val).map_err(|e| e.to_string())?;
             }
         }
         Ok(val)
@@ -1770,7 +1784,8 @@ impl RunningState {
                         |ui| {
                             card_frame().show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(left_w - 30.0, top_h - 30.0));
-                                let inner_w = (left_w - 32.0).max(220.0);
+                                ui.set_max_size(egui::vec2(left_w - 28.0, top_h - 28.0));
+                                let inner_w = (left_w - 36.0).max(210.0);
                                 let half_w = ((inner_w - 8.0) / 2.0).max(102.0);
                                 let third_w = ((inner_w - 16.0) / 3.0).max(64.0);
 
@@ -1802,8 +1817,10 @@ impl RunningState {
                                 }
                                 ui.separator();
 
+                                let left_top_scroll_h = ui.available_height().max(80.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("left_top_scroll")
+                                    .max_height(left_top_scroll_h)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let master_on = self.snapshot.master_switch;
@@ -1829,58 +1846,6 @@ impl RunningState {
                                                 Err(e) => self.toast = format!("Error: {e}"),
                                             }
                                         }
-
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            egui::RichText::new("Gemini Mode:")
-                                                .small()
-                                                .color(TEXT_MUTED),
-                                        );
-                                        let cur_gmode = self.snapshot.gemini_session_mode;
-                                        ui.horizontal(|ui| {
-                                            let chat_btn = egui::Button::new("Normal (Chat)").fill(
-                                                if cur_gmode == GeminiSessionMode::Chat {
-                                                    ACCENT_PURPLE
-                                                } else {
-                                                    BTN_IDLE
-                                                },
-                                            );
-                                            if ui
-                                                .add_sized([half_w, 26.0], chat_btn)
-                                                .on_hover_text(
-                                                    "Standard Gemini conversation mode (Hydrogen, Neon + Effort, Carbon Ultra)",
-                                                )
-                                                .clicked()
-                                                && cur_gmode != GeminiSessionMode::Chat
-                                            {
-                                                let _ = self
-                                                    .svc
-                                                    .set_gemini_session_mode(GeminiSessionMode::Chat);
-                                                self.toast = "Switched to Normal (Chat) mode".into();
-                                                self.reload_now();
-                                            }
-                                            let task_btn = egui::Button::new("Task (Remote)").fill(
-                                                if cur_gmode == GeminiSessionMode::Task {
-                                                    ACCENT_PURPLE
-                                                } else {
-                                                    BTN_IDLE
-                                                },
-                                            );
-                                            if ui
-                                                .add_sized([half_w, 26.0], task_btn)
-                                                .on_hover_text(
-                                                    "Gemini Task mode for remote computer execution (Hydrogen / Neon, auto-approves permission prompts)",
-                                                )
-                                                .clicked()
-                                                && cur_gmode != GeminiSessionMode::Task
-                                            {
-                                                let _ = self
-                                                    .svc
-                                                    .set_gemini_session_mode(GeminiSessionMode::Task);
-                                                self.toast = "Switched to Task (Remote) mode".into();
-                                                self.reload_now();
-                                            }
-                                        });
 
                                         ui.add_space(4.0);
                                         ui.label(
@@ -1966,15 +1931,23 @@ impl RunningState {
                                             .or_else(|| allowed_catalog.first().map(|m| m.name.clone()))
                                             .unwrap_or_else(|| self.snapshot.selected_model.clone());
                                         let prev_resolved_model = chosen_model.clone();
-                                        let selected_label = match_discovered_model(&allowed_catalog, &chosen_model, None)
-                                            .map(|m| format_catalog_entry_label(m, multi_prov))
-                                            .unwrap_or_else(|| chosen_model.clone());
+                                        let selected_label = truncate_chars(&chosen_model, 24);
                                         egui::ComboBox::from_id_salt("global_model_combo")
                                             .width(inner_w)
+                                            .truncate()
                                             .selected_text(selected_label)
                                             .show_ui(ui, |ui| {
                                                 for m in &allowed_catalog {
-                                                    let lbl = format_catalog_entry_label(m, multi_prov);
+                                                    let lbl = if multi_prov {
+                                                        let ptag = match m.provider.as_str() {
+                                                            "claude" => "Claude",
+                                                            "deepseek" => "DeepSeek",
+                                                            _ => "Gemini",
+                                                        };
+                                                        format!("{} ({ptag})", truncate_chars(&m.name, 24))
+                                                    } else {
+                                                        truncate_chars(&m.name, 26)
+                                                    };
                                                     ui.selectable_value(
                                                         &mut chosen_model,
                                                         m.name.clone(),
@@ -2060,9 +2033,9 @@ impl RunningState {
                                             .show_ui(ui, |ui| {
                                                 for (val, lbl) in [
                                                     (300u64, "Every 5m (Default)"),
-                                                    (120, "Every 2m"),
+                                                    (180, "Every 3m"),
                                                     (60, "Every 60s"),
-                                                    (30, "Every 30s"),
+                                                    (600, "Every 10m"),
                                                     (0, "Off"),
                                                 ] {
                                                     ui.selectable_value(&mut qsec, val, lbl);
@@ -2098,6 +2071,42 @@ impl RunningState {
                                                     "Quota Auto-Reset Tracker: {}",
                                                     if on { "ON" } else { "OFF" }
                                                 );
+                                                self.reload_now();
+                                            }
+                                        }
+
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new("Tool Turns Limit:")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let mut tlim = self.snapshot.max_worker_tool_turns;
+                                        let t_label = if tlim == 0 {
+                                            "Unlimited (∞) — Smart Loop Breaker".to_string()
+                                        } else {
+                                            format!("{tlim} turns / job")
+                                        };
+                                        egui::ComboBox::from_id_salt("tool_turns_limit_combo")
+                                            .width(inner_w)
+                                            .selected_text(t_label)
+                                            .show_ui(ui, |ui| {
+                                                for (val, lbl) in [
+                                                    (0u32, "Unlimited (∞) — Smart Loop Breaker"),
+                                                    (24, "24 turns / job"),
+                                                    (48, "48 turns / job"),
+                                                    (64, "64 turns / job"),
+                                                ] {
+                                                    ui.selectable_value(&mut tlim, val, lbl);
+                                                }
+                                            });
+                                        if tlim != self.snapshot.max_worker_tool_turns {
+                                            if let Ok(saved) = self.svc.set_max_worker_tool_turns(tlim) {
+                                                self.toast = if saved == 0 {
+                                                    "Tool turns: Unlimited (∞)".to_string()
+                                                } else {
+                                                    format!("Tool turns limit: {saved}")
+                                                };
                                                 self.reload_now();
                                             }
                                         }
@@ -2493,8 +2502,9 @@ impl RunningState {
                         |ui| {
                             card_frame().show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(left_w - 30.0, bot_h - 30.0));
-                                let inner_w = (left_w - 32.0).max(220.0);
-                                let half_w = ((inner_w - 8.0) / 2.0).max(102.0);
+                                ui.set_max_size(egui::vec2(left_w - 28.0, bot_h - 28.0));
+                                let inner_w = (left_w - 36.0).max(210.0);
+                                let half_w = ((inner_w - 8.0) / 2.0).max(98.0);
 
                                 ui.label(
                                     egui::RichText::new("BRIDGE SETUP")
@@ -2503,8 +2513,10 @@ impl RunningState {
                                 );
                                 ui.separator();
 
+                                let left_bot_scroll_h = ui.available_height().max(80.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("left_bot_scroll")
+                                    .max_height(left_bot_scroll_h)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let dir_str = self.svc.bridge_root.display().to_string();
@@ -2739,6 +2751,7 @@ impl RunningState {
                         |ui| {
                             card_frame().show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(right_w - 30.0, right_top_h - 30.0));
+                                ui.set_max_size(egui::vec2(right_w - 28.0, right_top_h - 28.0));
                                 let hdr_rect_resp = ui
                                     .horizontal(|ui| {
                                         let online_cnt = self
@@ -2908,10 +2921,10 @@ impl RunningState {
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let slots_clone = self.snapshot.slots.clone();
-                                            let row_w = ui.available_width().max(320.0);
+                                            let row_w = (ui.available_width() - 14.0).max(260.0);
                                             let col_gap = 10.0;
-                                            let num_cols = if row_w >= 680.0 { 2 } else { 1 };
-                                            let col_w = ((row_w - col_gap * (num_cols as f32 - 1.0) - 4.0) / num_cols as f32).max(290.0);
+                                            let num_cols = if row_w >= 620.0 { 2 } else { 1 };
+                                            let col_w = ((row_w - col_gap * (num_cols as f32 - 1.0)) / num_cols as f32).floor().max(240.0);
                                             let card_body_h = if self.snapshot.manual_slot_models { 268.0 } else { 236.0 };
 
                                             for pair in slots_clone.chunks(num_cols) {
@@ -2970,10 +2983,10 @@ impl RunningState {
                                                         });
 
                                                         subcard_frame().show(ui, |ui| {
-                                                            ui.set_min_width(col_w - 22.0);
-                                                            ui.set_max_width(col_w - 22.0);
+                                                            ui.set_min_width((col_w - 22.0).max(210.0));
+                                                            ui.set_max_width((col_w - 22.0).max(210.0));
                                                             ui.set_min_height(card_body_h);
-                                                            let inner_w = (col_w - 26.0).max(240.0);
+                                                            let inner_w = (col_w - 26.0).max(200.0);
 
                                                             ui.vertical(|ui| {
                                                                 ui.spacing_mut().item_spacing.y = 5.0;
