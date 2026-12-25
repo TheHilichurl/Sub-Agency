@@ -139,6 +139,8 @@ pub struct SystemConfig {
     pub hide_chrome_windows: bool,
     pub start_with_windows: bool,
     pub max_worker_tool_turns: u32,
+    #[serde(default)]
+    pub max_concurrent_tasks: usize,
     pub max_verify_retries: u32,
     pub gemini_session_mode: GeminiSessionMode,
     pub selected_model: String,
@@ -214,6 +216,7 @@ impl Default for SystemConfig {
             hide_chrome_windows: true,
             start_with_windows: true,
             max_worker_tool_turns: 0,
+            max_concurrent_tasks: 0,
             max_verify_retries: 2,
             gemini_session_mode: GeminiSessionMode::Chat,
             selected_model: "4 Neon".to_string(),
@@ -271,6 +274,20 @@ impl Default for SystemConfig {
 }
 
 impl SystemConfig {
+    /// v4.0.0 Mức 1 Multi-Task Concurrency Cap:
+    /// When `max_concurrent_tasks == 0` (auto) and `online_slots >= 2`, reserves 1 warm spare slot
+    /// for instant failover & sub-workers (`online_slots - 1`). Explicit values clamp to `[1, online_slots]`.
+    pub fn effective_max_concurrent_tasks(&self, online_slots: usize) -> usize {
+        if online_slots <= 1 {
+            return online_slots.max(1);
+        }
+        if self.max_concurrent_tasks == 0 {
+            online_slots.saturating_sub(1).max(1)
+        } else {
+            self.max_concurrent_tasks.min(online_slots).max(1)
+        }
+    }
+
     pub fn resolve_semantic_tier(raw: &str) -> &'static str {
         let lower = raw.trim().to_ascii_lowercase();
         if lower.is_empty() {

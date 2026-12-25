@@ -190,6 +190,8 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     max_worker_tool_turns: Option<u32>,
     #[serde(default)]
+    max_concurrent_tasks: Option<usize>,
+    #[serde(default)]
     auto_verify_edits: Option<bool>,
     #[serde(default)]
     safe_cmd_gate: Option<bool>,
@@ -612,6 +614,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "safe_cmd_gate": { "type": "boolean" },
                     "quota_auto_reset_tracker": { "type": "boolean" },
                     "max_worker_tool_turns": { "type": "integer", "minimum": 0, "maximum": 64 },
+                    "max_concurrent_tasks": { "type": "integer", "minimum": 0, "maximum": 64 },
                     "notify_on_complete": { "type": "boolean" },
                     "completion_sound": { "type": "boolean" },
                     "stop_bg_process": { "type": "string" },
@@ -1446,6 +1449,7 @@ async fn dispatch_tool_call(
                     args.context_compact_deepseek_tokens,
                     args.context_compact_claude_tokens,
                     args.max_worker_tool_turns,
+                    args.max_concurrent_tasks,
                 )
                 .await
                 .map_err(|e| (-32000, e))?;

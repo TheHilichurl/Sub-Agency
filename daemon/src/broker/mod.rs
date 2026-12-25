@@ -287,6 +287,7 @@ struct QueuedJobMeta {
     sub_backup_ids: Vec<String>,
     recent_tool_sigs: Vec<String>,
     no_progress_streak: u8,
+    read_only_streak: u8,
     last_turn_fingerprint: String,
     last_thought_sec: u32,
     last_thought_text: String,
@@ -310,6 +311,10 @@ struct QueuedJobMeta {
     failover_history: Vec<String>,
     upstream_error_count: u8,
     stream_preview_acc: String,
+    has_incomplete_plan: bool,
+    latest_plan_steps: Vec<(String, String)>,
+    loaded_skills: Vec<(String, String)>,
+    progress_ledger: Vec<String>,
 }
 
 const SOFT_CONTEXT_TOKEN_BUDGET: usize = 512_000;
@@ -634,6 +639,12 @@ impl Broker {
                         sanitize_slot_quota_and_accounts(slot);
                         slot.jobs_dispatched = st.jobs_dispatched;
                         slot.last_dispatched_at = st.last_dispatched_at;
+                        if st.ui_engine.is_some() {
+                            slot.ui_engine = st.ui_engine;
+                        }
+                        if st.ema_turn_sec.is_some() {
+                            slot.ema_turn_sec = st.ema_turn_sec;
+                        }
                     }
                 }
                 self.persist_quota_snapshot(&guard.slots);
@@ -676,6 +687,8 @@ impl Broker {
                     jobs_dispatched: s.jobs_dispatched,
                     last_dispatched_at: s.last_dispatched_at,
                     provider_accounts: s.provider_accounts.clone(),
+                    ui_engine: s.ui_engine.clone(),
+                    ema_turn_sec: s.ema_turn_sec,
                 },
             );
         }
@@ -836,6 +849,31 @@ impl Broker {
 
     pub async fn record_ext_console(&self, slot_id: &str, level: &str, source: &str, message: &str) {
         let mut guard = self.state.lock().await;
+        // v4.0.0 Classic-First / React-Fallback Auto-Detection from live wire/DOM telemetry:
+        // Detects whether each Chrome profile is served Gemini Classic Angular (`processSession`)
+        // vs Gemini 4 React/StyleX (`executeGraphqlStream` / `div.x9f619`) without changing wire schemas.
+        let mut engine_changed = false;
+        if let Some(slot) = guard.slots.get_mut(slot_id) {
+            let detected = if message.contains("executeGraphqlStream")
+                || message.contains("GEMINI_WEB_GRAPHQL")
+                || message.contains("div.x9f619")
+            {
+                Some("react")
+            } else if message.contains("net=processSession:") && !message.contains("div.x9f619") {
+                Some("classic")
+            } else {
+                None
+            };
+            if let Some(eng) = detected {
+                if slot.ui_engine.as_deref() != Some(eng) {
+                    slot.ui_engine = Some(eng.to_string());
+                    engine_changed = true;
+                }
+            }
+        }
+        if engine_changed {
+            self.persist_quota_snapshot(&guard.slots);
+        }
         guard
             .ext_telemetry
             .entry(slot_id.to_string())
@@ -1149,6 +1187,8 @@ impl Broker {
                 manual_model: sys.slot_models.get(&s.slot_id).cloned(),
                 active_model: s.quota.as_ref().and_then(|q| q.active_model.clone()),
                 plan_tier: s.quota.as_ref().and_then(|q| q.plan_tier.clone()),
+                ui_engine: s.ui_engine.clone(),
+                ema_turn_sec: s.ema_turn_sec.map(|v| (v * 10.0).round() / 10.0),
             })
             .collect();
 
@@ -1250,6 +1290,13 @@ impl Broker {
         context_compact_thresholds.insert("deepseek".to_string(), sys.compact_threshold_for_model("deepseek"));
         context_compact_thresholds.insert("claude".to_string(), sys.compact_threshold_for_model("claude"));
 
+        let online_cap_slots = slots_info
+            .iter()
+            .filter(|s| !matches!(s.state, SlotState::Offline | SlotState::Quarantined))
+            .count();
+        let effective_max_concurrent_tasks =
+            sys.effective_max_concurrent_tasks(online_cap_slots.max(total_slots));
+
         CapabilitiesReport {
             app_version: crate::APP_VERSION.to_string(),
             app_active: true,
@@ -1259,6 +1306,8 @@ impl Broker {
             smart_effort_routing: sys.smart_effort_routing,
             quota_auto_reset_tracker: sys.quota_auto_reset_tracker,
             max_worker_tool_turns: sys.max_worker_tool_turns,
+            max_concurrent_tasks: sys.max_concurrent_tasks,
+            effective_max_concurrent_tasks,
             auto_verify_edits: sys.auto_verify_edits,
             safe_cmd_gate: sys.safe_cmd_gate,
             zero_dom_mode: sys.zero_dom_mode,
@@ -1424,9 +1473,18 @@ impl Broker {
             let mut write_lock_keys = Vec::with_capacity(task.write_files.len());
             let write_patterns = task.write_files.clone();
             for raw in &task.write_files {
-                let resolved = resolve_write_lock_target(&canon_ws, raw)?;
-                write_intent.push(resolved.context_rel);
-                write_lock_keys.push(resolved.lock_key);
+                // v4.0.0 Mức 1 Multi-Task Lazy Per-File Locking:
+                // Whole-workspace wildcards (`*`, `**`) used by VS Code chat threads must NOT acquire
+                // an upfront exclusive `<workspace>/_all` lock — otherwise 2+ parallel tasks in the same
+                // workspace deadlock into sequential LOCK_WAIT. Concrete file locks are acquired atomically
+                // on demand right when `<file_write>` / `<file_patch>` executes via `acquire_crud_op_write_locks`.
+                if is_whole_workspace_wildcard(raw) {
+                    write_intent.push("*".to_string());
+                } else {
+                    let resolved = resolve_write_lock_target(&canon_ws, raw)?;
+                    write_intent.push(resolved.context_rel);
+                    write_lock_keys.push(resolved.lock_key);
+                }
             }
 
             let apply_mode = spec
@@ -1662,7 +1720,11 @@ impl Broker {
                 if !prune_repo_ctx {
                     let mut active_rule_targets = raw_target_files.read_only.clone();
                     active_rule_targets.extend(raw_target_files.write_intent.iter().cloned());
-                    let mem = crud::load_project_memory_context_for_targets(&canon_ws, &active_rule_targets);
+                    let mem = crud::load_project_memory_context_selective(
+                        &canon_ws,
+                        &active_rule_targets,
+                        &clean_user_prompt,
+                    );
                     if !mem.is_empty() {
                         prefix_blocks.push_str(&mem);
                     }
@@ -1689,7 +1751,7 @@ impl Broker {
                         ));
                     }
                 }
-                if spec.is_orchestrator || (session_key_clean.is_some() && spec.spawn_depth == 0) {
+                if spec.is_orchestrator {
                     let pool_line = self.format_pool_capacity_summary().await;
                     if !pool_line.is_empty() {
                         prefix_blocks.push_str(&pool_line);
@@ -1828,6 +1890,7 @@ impl Broker {
                         sub_backup_ids: Vec::new(),
                         recent_tool_sigs: Vec::new(),
                         no_progress_streak: 0,
+                        read_only_streak: 0,
                         last_turn_fingerprint: String::new(),
                         last_thought_sec: 0,
                         last_thought_text: String::new(),
@@ -1851,6 +1914,10 @@ impl Broker {
                         failover_history: Vec::new(),
                         upstream_error_count: 0,
                         stream_preview_acc: String::new(),
+                        has_incomplete_plan: false,
+                        latest_plan_steps: Vec::new(),
+                        loaded_skills: Vec::new(),
+                        progress_ledger: Vec::new(),
                     },
                 );
                 if initial_status == JobStatus::Queued {
@@ -2199,7 +2266,7 @@ impl Broker {
             let _ = self.transport.send_cancel_job(sid, jid).await;
             let _ = self
                 .transport
-                .send_recycle_tab(sid, RecycleMode::NewChat)
+                .send_recycle_tab(sid, RecycleMode::Reload)
                 .await;
         }
         if !slots_to_abort.is_empty() {
@@ -2484,6 +2551,7 @@ impl Broker {
         context_compact_deepseek_tokens: Option<usize>,
         context_compact_claude_tokens: Option<usize>,
         max_worker_tool_turns: Option<u32>,
+        max_concurrent_tasks: Option<usize>,
     ) -> Result<serde_json::Value, String> {
         let mut updated_model = false;
         let mut updated_hide: Option<(bool, i32, i32)> = None;
@@ -2662,6 +2730,9 @@ impl Broker {
         if let Some(turns) = max_worker_tool_turns {
             sys.max_worker_tool_turns = if turns == 0 { 0 } else { turns.clamp(1, 64) };
         }
+        if let Some(mct) = max_concurrent_tasks {
+            sys.max_concurrent_tasks = mct.min(64);
+        }
         if let Some(bg_id) = stop_bg_process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = crate::crud::stop_bg_process_by_id(bg_id);
         }
@@ -2692,6 +2763,7 @@ impl Broker {
             "smart_effort_routing": snapshot.system.smart_effort_routing,
             "quota_auto_reset_tracker": snapshot.system.quota_auto_reset_tracker,
             "max_worker_tool_turns": snapshot.system.max_worker_tool_turns,
+            "max_concurrent_tasks": snapshot.system.max_concurrent_tasks,
             "auto_verify_edits": snapshot.system.auto_verify_edits,
             "safe_cmd_gate": snapshot.system.safe_cmd_gate,
             "zero_dom_mode": snapshot.system.zero_dom_mode,
@@ -3045,6 +3117,40 @@ impl Broker {
                 let Some(meta) = guard.job_meta.get(&jid).cloned() else {
                     continue;
                 };
+
+                // v4.0.0 Mức 1 Multi-Task Concurrency Cap & Failover Reserve:
+                // Enforce `max_concurrent_tasks` (default 0 = auto `online_slots - 1`, reserving 1 warm spare
+                // profile for instant failover & sub-workers) ONLY for brand-new top-level jobs (`spawn_depth == 0`,
+                // `attempt <= 1`). Failover retries and `<spawn_worker>` sub-tasks ALWAYS bypass this cap!
+                if meta.spawn_depth == 0 && env.attempt <= 1 {
+                    let online_slots = guard
+                        .slots
+                        .values()
+                        .filter(|s| {
+                            s.enabled
+                                && !matches!(s.state, SlotState::Offline | SlotState::Quarantined)
+                        })
+                        .count();
+                    if online_slots >= 2 {
+                        let effective_cap = cfg.system.effective_max_concurrent_tasks(online_slots);
+                        let busy_top_level = guard
+                            .slots
+                            .values()
+                            .filter(|s| {
+                                s.state == SlotState::Busy
+                                    && s.active_job_id
+                                        .as_deref()
+                                        .and_then(|ajid| guard.job_meta.get(ajid))
+                                        .map(|am| am.spawn_depth == 0)
+                                        .unwrap_or(true)
+                            })
+                            .count();
+                        if busy_top_level >= effective_cap {
+                            unscheduled.push_back(jid);
+                            continue;
+                        }
+                    }
+                }
 
                 // Strict Same-Provider Routing: resolve target provider from explicit model_override /
                 // role policy so Gemini, Claude, and DeepSeek NEVER silently cross-failover!
@@ -4046,8 +4152,10 @@ impl Broker {
             if let Some(l) = executed_lane.map(str::trim).filter(|s| !s.is_empty()) {
                 job.executed_lane = Some(l.to_string());
             }
-            if job.executed_slot_label.is_none() {
-                job.executed_slot_label = Some(slot_label);
+            // v4.0.0: Always reflect the LATEST slot that executed a turn (not stale Turn 0 after Ping-Pong rotation!)
+            job.executed_slot_label = Some(slot_label.clone());
+            if let Some(m) = guard.job_meta.get_mut(job_id) {
+                m.dispatched_slot_label = Some(slot_label);
             }
         }
     }
@@ -4097,17 +4205,12 @@ impl Broker {
                 .as_ref()
                 .map(|m| m.job_dir.clone())
                 .unwrap_or_else(|| self.packager.job_dir(job_id));
-            let heap = guard
-                .slots
-                .get(slot_id)
-                .and_then(|s| s.heap_mb)
-                .unwrap_or(0.0);
-            let threshold = self.config.get().system.heap_recycle_threshold_mb as f64;
-            let recycle = if heap > threshold {
-                RecycleMode::Reload
-            } else {
-                RecycleMode::NewChat
-            };
+            // v4.0.0: Always use RecycleMode::Reload after Chrome-Tab jobs instead of SPA NewChat.
+            // On Gemini Classic Angular, SPA NewChat leaves stale `processSession` / `multi-watch`
+            // state in JS memory that hangs the next >30KB prompt at 267B forever, whereas hard reload
+            // runs asynchronously in background cooldown (0ms dispatch penalty) and guarantees a fresh WebChannel.
+            let _ = self.config.get().system.heap_recycle_threshold_mb;
+            let recycle = RecycleMode::Reload;
             (recycle, jd, meta_opt)
         };
 
@@ -4201,12 +4304,44 @@ impl Broker {
                 if meta.tool_turns < max_worker_turns {
                     match crud::parse_blindbox_requests(&artifact_str) {
                         Ok(reqs) => {
-                            // 1a. Emit live plan checklist updates straight to IDE UI
+                            // 1a. Emit live plan checklist updates straight to IDE UI & pin in stateless job state
                             let mut has_plan_update = false;
+                            let mut latest_plan_snapshot: Vec<(String, String)> = Vec::new();
                             for r in &reqs {
                                 if let crud::WorkerContextRequest::UpdatePlan { steps_raw } = r {
                                     has_plan_update = true;
                                     let plan_json = crud::parse_plan_steps_json(steps_raw);
+                                    let parsed_steps: Vec<(String, String)> = plan_json
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|s| {
+                                                    let title = s.get("title")?.as_str()?.trim();
+                                                    let status = s.get("status")?.as_str()?.trim();
+                                                    if title.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some((title.to_string(), status.to_string()))
+                                                    }
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let incomplete = parsed_steps
+                                        .iter()
+                                        .any(|(_, st)| matches!(st.as_str(), "pending" | "in_progress"));
+                                    if !parsed_steps.is_empty() {
+                                        latest_plan_snapshot = parsed_steps.clone();
+                                    }
+                                    {
+                                        let mut guard = self.state.lock().await;
+                                        if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                            m.has_incomplete_plan = incomplete;
+                                            if !parsed_steps.is_empty() {
+                                                m.latest_plan_steps = parsed_steps;
+                                            }
+                                        }
+                                    }
                                     let _ = self.events_tx.send(BrokerEvent::JobProgress {
                                         job_id: job_id.to_string(),
                                         session_id: meta.session_id.clone(),
@@ -4393,13 +4528,22 @@ impl Broker {
                             if has_inline_file_ops && meta.apply_mode == ApplyMode::Auto {
                                 match crud::parse_blindbox_ops(&artifact_str) {
                                     Ok(ops) if !ops.is_empty() => {
-                                        match crud::apply_crud_ops(
-                                            &meta.workspace_root,
-                                            job_id,
-                                            &ops,
-                                            &meta.write_patterns,
-                                            false,
-                                        ) {
+                                        let lock_res = self
+                                            .acquire_crud_op_write_locks(
+                                                job_id,
+                                                &meta.workspace_root,
+                                                &ops,
+                                            )
+                                            .await;
+                                        match lock_res.and_then(|_| {
+                                            crud::apply_crud_ops(
+                                                &meta.workspace_root,
+                                                job_id,
+                                                &ops,
+                                                &meta.write_patterns,
+                                                false,
+                                            )
+                                        }) {
                                             Ok(rep) => {
                                                 let badges = rep.summary_badges();
                                                 if !badges.is_empty() {
@@ -4475,6 +4619,47 @@ impl Broker {
                             } else {
                                 HashMap::new()
                             };
+                            // v4.0.0 Stateless Anti-Ghost-Cache Guard:
+                            // In stateless fresh-chat mode (Gemini Neon), NEVER return
+                            // "UNCHANGED since Turn N (reuse earlier output above)" if Turn N's
+                            // full-fidelity checkpoint was compacted or evicted! Keep `SKILL:`
+                            // entries because loaded skills are permanently pinned in the
+                            // `### Loaded Skills Reference` section of every stateless prompt.
+                            let is_stateless_neon_job = routed_prov_opt.as_deref().unwrap_or("gemini") == "gemini"
+                                && routed_model_opt
+                                    .as_deref()
+                                    .map(|m| crate::config::SystemConfig::resolve_semantic_tier(m) == "pro")
+                                    .unwrap_or(false);
+                            if is_stateless_neon_job {
+                                let (full_turns, pinned_skill_names) = {
+                                    let guard = self.state.lock().await;
+                                    if let Some(m) = guard.job_meta.get(job_id) {
+                                        let turns: HashSet<u32> = m
+                                            .tool_checkpoints
+                                            .iter()
+                                            .filter(|c| !c.starts_with("- [Compacted] "))
+                                            .filter_map(|c| {
+                                                let first = c.lines().next()?.trim();
+                                                let rest = first.strip_prefix("### Turn ")?;
+                                                rest.split_whitespace().next()?.parse::<u32>().ok()
+                                            })
+                                            .collect();
+                                        let skills: Vec<String> =
+                                            m.loaded_skills.iter().map(|(n, _)| n.clone()).collect();
+                                        (turns, skills)
+                                    } else {
+                                        (HashSet::new(), Vec::new())
+                                    }
+                                };
+                                dedup_cache.retain(|k, (prev_turn, _)| {
+                                    k.starts_with("SKILL:") || full_turns.contains(prev_turn)
+                                });
+                                for sname in pinned_skill_names {
+                                    dedup_cache
+                                        .entry(format!("SKILL:{}:", sname.to_ascii_lowercase()))
+                                        .or_insert_with(|| (1, "pinned".to_string()));
+                                }
+                            }
                             // Track explored files for v1.2.0 Completion Audit
                             {
                                 let mut touched_queries: Vec<String> = Vec::new();
@@ -4572,7 +4757,18 @@ impl Broker {
                                 ));
                             }
                             if has_plan_update {
-                                context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
+                                if latest_plan_snapshot.is_empty() {
+                                    context_block.push_str("\n--- UPDATE_PLAN: checklist updated in IDE ---\n");
+                                } else {
+                                    let lines: Vec<String> = latest_plan_snapshot
+                                        .iter()
+                                        .map(|(t, s)| format!("- [{s}] {t}"))
+                                        .collect();
+                                    context_block.push_str(&format!(
+                                        "\n--- UPDATE_PLAN (saved in IDE) ---\n{}\n",
+                                        lines.join("\n")
+                                    ));
+                                }
                             }
                             for r in &reqs {
                                 match r {
@@ -4988,12 +5184,36 @@ impl Broker {
                                     if m.recent_tool_sigs.len() > 6 {
                                         m.recent_tool_sigs.remove(0);
                                     }
+                                    let pure_read_only_turn = !m.write_patterns.is_empty()
+                                        && combined_ops_note.is_empty()
+                                        && !reqs.is_empty()
+                                        && reqs.iter().all(|r| {
+                                            matches!(
+                                                r,
+                                                crud::WorkerContextRequest::ReadFile { .. }
+                                                    | crud::WorkerContextRequest::GrepSearch { .. }
+                                                    | crud::WorkerContextRequest::ListDir { .. }
+                                                    | crud::WorkerContextRequest::FindFiles { .. }
+                                                    | crud::WorkerContextRequest::FileOutline { .. }
+                                                    | crud::WorkerContextRequest::FileInfo { .. }
+                                            )
+                                        });
+                                    if pure_read_only_turn {
+                                        m.read_only_streak = m.read_only_streak.saturating_add(1);
+                                    } else {
+                                        m.read_only_streak = 0;
+                                    }
                                     if m.no_progress_streak >= 5 {
                                         loop_breaker_stop = true;
                                     } else if m.no_progress_streak >= 3 {
                                         loop_nudge = format!(
                                             "\n[LOOP BREAKER WARNING — no-progress streak {}/5]: You have repeated identical tool calls without new file mutations or discoveries. Change strategy immediately, inspect a different target, or emit your final answer now (streak 5 triggers automatic handoff).\n",
                                             m.no_progress_streak
+                                        );
+                                    } else if m.read_only_streak >= 3 {
+                                        loop_nudge = format!(
+                                            "\n[ACTION REQUIRED — {} consecutive read-only turns]: You already inspected the needed project files across the turns above. Do NOT re-read those files again — immediately emit `<blindbox_ops>` to create/edit the next file(s) or run your verification commands now.\n",
+                                            m.read_only_streak
                                         );
                                     } else if repeat_count >= 1 {
                                         loop_nudge = "\n[LOOP GUARD]: You just issued the exact same tool call as a prior turn. Do NOT repeat it — switch strategy, inspect a different line range/file, or synthesize your final answer now.\n".to_string();
@@ -5054,12 +5274,26 @@ impl Broker {
                                     ));
                                 }
                             }
-                            // v1.1.3 / v3.7.0 Stateful Failover Checkpoint + In-Job Sliding Context Compaction:
-                            // Keeps the 4 most recent turns at full fidelity and compacts older turns into 1-line summaries
-                            // so 20-50+ step agent runs stay lean and never bloat memory or failover handoffs.
+                            // v4.0.0 Separate Loaded Skill Bodies + Build Progress Ledger Entries:
+                            // Extract full `--- SKILL ... ---` blocks so skills are pinned ONCE in
+                            // `m.loaded_skills` (compact <= 3,500 chars/skill) instead of bloating
+                            // `tool_checkpoints` and triggering amnesia eviction of real work turns!
+                            let (checkpoint_context_body, extracted_skills) =
+                                strip_and_extract_skill_blocks_for_checkpoint(&context_block);
+                            let turn_ledger_entries = collect_turn_progress_ledger_entries(
+                                &reqs,
+                                &combined_ops_note,
+                                &meta.workspace_root,
+                            );
+
+                            // v4.0.0 Anti-Amnesia Stateless Checkpoint + Sliding Compaction:
+                            // Keeps the 4 most recent turns rich (newest <= 36 KB, prior kept <= 24 KB,
+                            // sliding total <= 72 KB — well under the 96 KB direct-paste threshold!) so
+                            // multi-file frontend/backend builds can hold HTML + CSS + Backend + JSON schemas
+                            // simultaneously without falling into an infinite re-read loop!
                             let turn_checkpoint = {
                                 const MAX_TURN_CKPT_CHARS: usize = 36_000;
-                                let trimmed = context_block.trim();
+                                let trimmed = checkpoint_context_body.trim();
                                 let body: String = if trimmed.chars().count() > MAX_TURN_CKPT_CHARS {
                                     let head: String = trimmed.chars().take(MAX_TURN_CKPT_CHARS - 200).collect();
                                     format!("{head}\n... [checkpoint truncated; original turn output was {} chars]", trimmed.len())
@@ -5100,7 +5334,18 @@ impl Broker {
                                 let mut guard = self.state.lock().await;
                                 let total_enabled = guard.slots.values().filter(|s| s.enabled).count();
                                 let pinned_len = guard.pinned_sessions.len().max(1);
-                                let mut snap: Option<(PathBuf, Vec<String>, u32, PathBuf, Vec<String>, bool, usize)> = None;
+                                let mut snap: Option<(
+                                    PathBuf,
+                                    Vec<String>,
+                                    u32,
+                                    PathBuf,
+                                    Vec<String>,
+                                    bool,
+                                    usize,
+                                    Vec<(String, String)>,
+                                    Vec<(String, String)>,
+                                    Vec<String>,
+                                )> = None;
                                 if let Some(m) = guard.job_meta.get_mut(job_id) {
                                     m.tool_turns = next_turn;
                                     m.consecutive_syntax_errors = 0;
@@ -5108,11 +5353,26 @@ impl Broker {
                                     // and failed_slots so a later turn never prematurely trips the 3-error circuit breaker!
                                     m.upstream_error_count = 0;
                                     m.failed_slots.clear();
+                                    for (sname, sbody) in &extracted_skills {
+                                        if !m.loaded_skills.iter().any(|(n, _)| n.eq_ignore_ascii_case(sname))
+                                            && m.loaded_skills.len() < 4
+                                        {
+                                            m.loaded_skills.push((sname.clone(), sbody.clone()));
+                                        }
+                                    }
+                                    for entry in &turn_ledger_entries {
+                                        if !m.progress_ledger.iter().any(|e| e == entry) {
+                                            m.progress_ledger.push(entry.clone());
+                                            if m.progress_ledger.len() > 48 {
+                                                m.progress_ledger.remove(0);
+                                            }
+                                        }
+                                    }
                                     m.tool_checkpoint_count = m
                                         .tool_checkpoint_count
                                         .saturating_add(reqs.len() as u32);
                                     m.tool_checkpoints.push(turn_checkpoint);
-                                    compact_sliding_tool_checkpoints(&mut m.tool_checkpoints, 4, 64_000);
+                                    compact_sliding_tool_checkpoints(&mut m.tool_checkpoints, 4, 72_000);
                                     let avail_subs = if m.spawn_depth < 2 {
                                         total_enabled.saturating_sub(pinned_len)
                                     } else {
@@ -5126,6 +5386,9 @@ impl Broker {
                                         m.write_patterns.clone(),
                                         m.is_orchestrator,
                                         avail_subs,
+                                        m.latest_plan_steps.clone(),
+                                        m.loaded_skills.clone(),
+                                        m.progress_ledger.clone(),
                                     ));
                                 }
                                 if let Some(job) = guard.jobs.get_mut(job_id) {
@@ -5248,30 +5511,19 @@ impl Broker {
                                     write_pats,
                                     is_orch,
                                     avail_subs,
+                                    plan_steps,
+                                    pinned_skills,
+                                    ledger_items,
                                 )) = stateless_turn_snapshot
                                 {
                                     let base_inst = std::fs::read_to_string(&base_inst_path).unwrap_or_default();
-                                    let mut dedup_ckpts: Vec<String> = Vec::new();
-                                    let mut seen_bodies = std::collections::HashSet::new();
-                                    for ckpt in &ckpts {
-                                        let cleaned: String = ckpt
-                                            .lines()
-                                            .filter(|l| !l.trim_start().starts_with("[LOOP GUARD]"))
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                            .trim()
-                                            .to_string();
-                                        let body_sig = cleaned
-                                            .split_once('\n')
-                                            .map(|(_, rest)| rest.trim().to_string())
-                                            .unwrap_or_else(|| cleaned.clone());
-                                        if !body_sig.is_empty() && seen_bodies.insert(body_sig) {
-                                            dedup_ckpts.push(cleaned);
-                                        }
-                                    }
-                                    let ckpt_body = dedup_ckpts.join("\n\n");
-                                    let stateless_text = format!(
-                                        "Continuing this local workspace task from saved tool results ({total_calls} completed call(s)). Reuse the results below without repeating completed commands, run any remaining needed steps via `<blindbox_request>` / `<blindbox_ops>`, and return the final `<blindbox_out>` response.\n\n{base_inst}\n\n---\nCompleted tool outputs so far:\n\n{ckpt_body}\n"
+                                    let stateless_text = build_stateless_continuation_prompt(
+                                        &base_inst,
+                                        total_calls,
+                                        &plan_steps,
+                                        &ledger_items,
+                                        &pinned_skills,
+                                        &ckpts,
                                     );
                                     let turn_inst_path = job_dir.join(format!("instruction_turn_{next_turn}.md"));
                                     if std::fs::write(&turn_inst_path, &stateless_text).is_ok() {
@@ -5292,21 +5544,56 @@ impl Broker {
                                                 .map(|j| j.role_required.clone())
                                                 .unwrap_or_else(|| "coder".to_string());
                                             let lb_mode = self.config.get().system.load_balancing_mode;
+                                            // v4.0.0 Classic-First Ping-Pong Rotation:
+                                            // 1) Fast Classic warm `Idle` alternate slot
+                                            // 2) Fast Classic `Hibernated` alternate slot (beats warm React slot!)
+                                            // 3) Fallback to any healthy `Idle | Hibernated` slot (incl. React/slow)
                                             let candidate = select_fair_slot_for_provider(
                                                 guard.slots.values().filter(|s| {
                                                     s.slot_id != slot_id
                                                         && s.active_job_id.is_none()
                                                         && !slot_in_cooldown(s, now)
-                                                        && matches!(s.state, SlotState::Idle | SlotState::Hibernated)
+                                                        && crate::broker::lifecycle::slot_engine_speed_tier(s) == 0
+                                                        && s.state == SlotState::Idle
                                                 }),
                                                 &role_req,
                                                 lb_mode,
                                                 false,
                                                 Some("gemini"),
                                             )
+                                            .or_else(|| {
+                                                select_fair_slot_for_provider(
+                                                    guard.slots.values().filter(|s| {
+                                                        s.slot_id != slot_id
+                                                            && s.active_job_id.is_none()
+                                                            && !slot_in_cooldown(s, now)
+                                                            && crate::broker::lifecycle::slot_engine_speed_tier(s) == 0
+                                                            && s.state == SlotState::Hibernated
+                                                    }),
+                                                    &role_req,
+                                                    lb_mode,
+                                                    false,
+                                                    Some("gemini"),
+                                                )
+                                            })
+                                            .or_else(|| {
+                                                select_fair_slot_for_provider(
+                                                    guard.slots.values().filter(|s| {
+                                                        s.slot_id != slot_id
+                                                            && s.active_job_id.is_none()
+                                                            && !slot_in_cooldown(s, now)
+                                                            && matches!(s.state, SlotState::Idle | SlotState::Hibernated)
+                                                    }),
+                                                    &role_req,
+                                                    lb_mode,
+                                                    false,
+                                                    Some("gemini"),
+                                                )
+                                            })
                                             .map(|s| s.slot_id.clone());
                                             if let Some(ref alt_sid) = candidate {
                                                 if let Some(old_s) = guard.slots.get_mut(slot_id) {
+                                                    record_slot_turn_latency(old_s, now);
                                                     old_s.active_job_id = None;
                                                     old_s.active_role_label = None;
                                                     old_s.active_job_started_at = None;
@@ -5317,6 +5604,11 @@ impl Broker {
                                                         old_s.state = SlotState::Recycling;
                                                     }
                                                 }
+                                                let alt_label = guard
+                                                    .slots
+                                                    .get(alt_sid)
+                                                    .map(|s| s.profile_directory.clone())
+                                                    .unwrap_or_else(|| alt_sid.clone());
                                                 if let Some(new_s) = guard.slots.get_mut(alt_sid) {
                                                     new_s.state = SlotState::Busy;
                                                     new_s.active_job_id = Some(job_id.to_string());
@@ -5326,8 +5618,12 @@ impl Broker {
                                                     new_s.last_heartbeat = Some(now);
                                                     new_s.jobs_dispatched = new_s.jobs_dispatched.saturating_add(1);
                                                 }
+                                                if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                                    m.dispatched_slot_label = Some(alt_label.clone());
+                                                }
                                                 if let Some(job) = guard.jobs.get_mut(job_id) {
                                                     job.assigned_slot_id = Some(alt_sid.clone());
+                                                    job.executed_slot_label = Some(alt_label);
                                                     job.updated_at = now;
                                                     let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                                                 }
@@ -5356,6 +5652,10 @@ impl Broker {
                                             let bg_broker = Arc::clone(self);
                                             let old_sid = slot_id.to_string();
                                             tokio::spawn(async move {
+                                                // v4.0.0: Hard-reload the previous Ping-Pong slot asynchronously in
+                                                // the background while `alt_sid` executes the current turn (0ms added
+                                                // latency). SPA `NewChat` on Gemini Classic Angular leaves stale
+                                                // `processSession` state that hangs subsequent >30KB turns at 267B.
                                                 bg_broker
                                                     .recycle_and_cooldown_slot(&old_sid, RecycleMode::Reload)
                                                     .await;
@@ -5630,13 +5930,19 @@ impl Broker {
                 if meta.apply_mode == ApplyMode::Auto {
                     let parsed_ops = crud::parse_blindbox_ops(&artifact_str);
                     let apply_res = match parsed_ops {
-                        Ok(ref ops) => crud::apply_crud_ops(
-                            &meta.workspace_root,
-                            job_id,
-                            ops,
-                            &meta.write_patterns,
-                            false,
-                        ),
+                        Ok(ref ops) => match self
+                            .acquire_crud_op_write_locks(job_id, &meta.workspace_root, ops)
+                            .await
+                        {
+                            Ok(()) => crud::apply_crud_ops(
+                                &meta.workspace_root,
+                                job_id,
+                                ops,
+                                &meta.write_patterns,
+                                false,
+                            ),
+                            Err(lock_err) => Err(lock_err),
+                        },
                         Err(e) => Err(e),
                     };
 
@@ -6181,6 +6487,146 @@ impl Broker {
                             let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                         }
                     }
+                    // v4.0.0 Stateless Fresh-Chat Anti-Refusal Recovery for Gemini:
+                    // Sending an in-place follow-up into a Gemini 4 Neon chat that just refused
+                    // ("Là một mô hình ngôn ngữ...") ALWAYS triggers a stronger refusal AND causes
+                    // same-cid `hNvQHb` to re-read Turn 1's refusal. Instead, dispatch a clean
+                    // stateless continuation onto a fresh healthy Gemini slot (or recycle cleanly)!
+                    if routed_prov_opt.as_deref().unwrap_or("gemini") == "gemini" {
+                        let base_inst = std::fs::read_to_string(&meta.base_instruction_path).unwrap_or_default();
+                        let stateless_body = if meta.tool_checkpoint_count > 0 || !meta.tool_checkpoints.is_empty() {
+                            build_stateless_continuation_prompt(
+                                &base_inst,
+                                meta.tool_checkpoint_count,
+                                &meta.latest_plan_steps,
+                                &meta.progress_ledger,
+                                &meta.loaded_skills,
+                                &meta.tool_checkpoints,
+                            )
+                        } else {
+                            format!("{base_inst}\n\n{nudge_prompt}")
+                        };
+                        let nudge_inst_path = job_dir.join(format!("instruction_nudge_{next_turn}.md"));
+                        if std::fs::write(&nudge_inst_path, &stateless_body).is_ok() {
+                            let alt_picked: Option<String> = {
+                                let mut guard = self.state.lock().await;
+                                let now = Utc::now();
+                                let role_req = guard
+                                    .jobs
+                                    .get(job_id)
+                                    .map(|j| j.role_required.clone())
+                                    .unwrap_or_else(|| "coder".to_string());
+                                let lb_mode = self.config.get().system.load_balancing_mode;
+                                let cand = select_fair_slot_for_provider(
+                                    guard.slots.values().filter(|s| {
+                                        s.slot_id != slot_id
+                                            && s.active_job_id.is_none()
+                                            && !slot_in_cooldown(s, now)
+                                            && s.state == SlotState::Idle
+                                    }),
+                                    &role_req,
+                                    lb_mode,
+                                    false,
+                                    Some("gemini"),
+                                )
+                                .or_else(|| {
+                                    select_fair_slot_for_provider(
+                                        guard.slots.values().filter(|s| {
+                                            s.slot_id != slot_id
+                                                && s.active_job_id.is_none()
+                                                && !slot_in_cooldown(s, now)
+                                                && s.state == SlotState::Hibernated
+                                        }),
+                                        &role_req,
+                                        lb_mode,
+                                        false,
+                                        Some("gemini"),
+                                    )
+                                })
+                                .map(|s| s.slot_id.clone());
+                                if let Some(ref alt_sid) = cand {
+                                    if let Some(old_s) = guard.slots.get_mut(slot_id) {
+                                        old_s.active_job_id = None;
+                                        old_s.active_role_label = None;
+                                        old_s.active_job_started_at = None;
+                                        old_s.last_completed_at = Some(now);
+                                        if old_s.state != SlotState::Quarantined && old_s.state != SlotState::Offline {
+                                            old_s.state = SlotState::Recycling;
+                                        }
+                                    }
+                                    let alt_label = guard
+                                        .slots
+                                        .get(alt_sid)
+                                        .map(|s| s.profile_directory.clone())
+                                        .unwrap_or_else(|| alt_sid.clone());
+                                    if let Some(new_s) = guard.slots.get_mut(alt_sid) {
+                                        new_s.state = SlotState::Busy;
+                                        new_s.active_job_id = Some(job_id.to_string());
+                                        new_s.active_role_label = Some(meta.role_badge.clone());
+                                        new_s.active_job_started_at = Some(now);
+                                        new_s.last_dispatched_at = Some(now);
+                                        new_s.last_heartbeat = Some(now);
+                                        new_s.jobs_dispatched = new_s.jobs_dispatched.saturating_add(1);
+                                    }
+                                    if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                        m.dispatched_slot_label = Some(alt_label.clone());
+                                    }
+                                    if let Some(job) = guard.jobs.get_mut(job_id) {
+                                        job.assigned_slot_id = Some(alt_sid.clone());
+                                        job.executed_slot_label = Some(alt_label);
+                                        job.updated_at = now;
+                                        let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                    }
+                                }
+                                cand
+                            };
+                            let target_sid = if let Some(alt_sid) = alt_picked {
+                                let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                    slot_id: slot_id.to_string(),
+                                    state: SlotState::Recycling,
+                                });
+                                let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                    slot_id: alt_sid.clone(),
+                                    state: SlotState::Busy,
+                                });
+                                let bg_broker = Arc::clone(self);
+                                let old_sid = slot_id.to_string();
+                                tokio::spawn(async move {
+                                    bg_broker.recycle_and_cooldown_slot(&old_sid, RecycleMode::Reload).await;
+                                });
+                                alt_sid
+                            } else {
+                                // No alternate slot free: hard-reload current slot for a fresh WebChannel before re-dispatch
+                                let _ = self.transport.send_recycle_tab(slot_id, RecycleMode::Reload).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                                slot_id.to_string()
+                            };
+                            let payload = DispatchPayload {
+                                slot_id: target_sid,
+                                job_id: job_id.to_string(),
+                                instruction_path: nudge_inst_path,
+                                context_dir: meta.context_dir.clone(),
+                                context_files: Vec::new(),
+                                drive_refs: Vec::new(),
+                                delimiter_nonce: next_nonce.clone(),
+                                target_url: routed_url_opt
+                                    .unwrap_or("https://gemini.google.com/app")
+                                    .to_string(),
+                                selected_model: routed_model_opt.clone(),
+                                gemini_mode: Some("chat".to_string()),
+                                zero_dom_mode: false,
+                                crud_enabled: !meta.write_patterns.is_empty(),
+                                write_files: meta.write_patterns.clone(),
+                                is_orchestrator: meta.is_orchestrator,
+                                available_sub_workers: 0,
+                                model_header_hint: None,
+                                model_endpoint_hint: None,
+                            };
+                            if self.transport.send_dispatch_job(payload).await.is_ok() {
+                                return Ok(());
+                            }
+                        }
+                    }
                     if self
                         .transport
                         .send_followup_prompt_with_route(
@@ -6272,6 +6718,145 @@ impl Broker {
                             let _ = self.packager.update_manifest_in_dir(&job_dir, job);
                         }
                     }
+                    // v4.0.0 Stateless Fresh-Chat Recovery for Gemini premature-stop guard
+                    if routed_prov_opt.as_deref().unwrap_or("gemini") == "gemini" {
+                        let base_inst = std::fs::read_to_string(&meta.base_instruction_path).unwrap_or_default();
+                        let stateless_body = if meta.tool_checkpoint_count > 0 || !meta.tool_checkpoints.is_empty() {
+                            format!(
+                                "{continue_prompt}\n\n---\n{}",
+                                build_stateless_continuation_prompt(
+                                    &base_inst,
+                                    meta.tool_checkpoint_count,
+                                    &meta.latest_plan_steps,
+                                    &meta.progress_ledger,
+                                    &meta.loaded_skills,
+                                    &meta.tool_checkpoints,
+                                )
+                            )
+                        } else {
+                            format!("{base_inst}\n\n{continue_prompt}")
+                        };
+                        let nudge_inst_path = job_dir.join(format!("instruction_premature_{next_turn}.md"));
+                        if std::fs::write(&nudge_inst_path, &stateless_body).is_ok() {
+                            let alt_picked: Option<String> = {
+                                let mut guard = self.state.lock().await;
+                                let now = Utc::now();
+                                let role_req = guard
+                                    .jobs
+                                    .get(job_id)
+                                    .map(|j| j.role_required.clone())
+                                    .unwrap_or_else(|| "coder".to_string());
+                                let lb_mode = self.config.get().system.load_balancing_mode;
+                                let cand = select_fair_slot_for_provider(
+                                    guard.slots.values().filter(|s| {
+                                        s.slot_id != slot_id
+                                            && s.active_job_id.is_none()
+                                            && !slot_in_cooldown(s, now)
+                                            && s.state == SlotState::Idle
+                                    }),
+                                    &role_req,
+                                    lb_mode,
+                                    false,
+                                    Some("gemini"),
+                                )
+                                .or_else(|| {
+                                    select_fair_slot_for_provider(
+                                        guard.slots.values().filter(|s| {
+                                            s.slot_id != slot_id
+                                                && s.active_job_id.is_none()
+                                                && !slot_in_cooldown(s, now)
+                                                && s.state == SlotState::Hibernated
+                                        }),
+                                        &role_req,
+                                        lb_mode,
+                                        false,
+                                        Some("gemini"),
+                                    )
+                                })
+                                .map(|s| s.slot_id.clone());
+                                if let Some(ref alt_sid) = cand {
+                                    if let Some(old_s) = guard.slots.get_mut(slot_id) {
+                                        old_s.active_job_id = None;
+                                        old_s.active_role_label = None;
+                                        old_s.active_job_started_at = None;
+                                        old_s.last_completed_at = Some(now);
+                                        if old_s.state != SlotState::Quarantined && old_s.state != SlotState::Offline {
+                                            old_s.state = SlotState::Recycling;
+                                        }
+                                    }
+                                    let alt_label = guard
+                                        .slots
+                                        .get(alt_sid)
+                                        .map(|s| s.profile_directory.clone())
+                                        .unwrap_or_else(|| alt_sid.clone());
+                                    if let Some(new_s) = guard.slots.get_mut(alt_sid) {
+                                        new_s.state = SlotState::Busy;
+                                        new_s.active_job_id = Some(job_id.to_string());
+                                        new_s.active_role_label = Some(meta.role_badge.clone());
+                                        new_s.active_job_started_at = Some(now);
+                                        new_s.last_dispatched_at = Some(now);
+                                        new_s.last_heartbeat = Some(now);
+                                        new_s.jobs_dispatched = new_s.jobs_dispatched.saturating_add(1);
+                                    }
+                                    if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                        m.dispatched_slot_label = Some(alt_label.clone());
+                                    }
+                                    if let Some(job) = guard.jobs.get_mut(job_id) {
+                                        job.assigned_slot_id = Some(alt_sid.clone());
+                                        job.executed_slot_label = Some(alt_label);
+                                        job.updated_at = now;
+                                        let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                    }
+                                }
+                                cand
+                            };
+                            let target_sid = if let Some(alt_sid) = alt_picked {
+                                let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                    slot_id: slot_id.to_string(),
+                                    state: SlotState::Recycling,
+                                });
+                                let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                    slot_id: alt_sid.clone(),
+                                    state: SlotState::Busy,
+                                });
+                                let bg_broker = Arc::clone(self);
+                                let old_sid = slot_id.to_string();
+                                tokio::spawn(async move {
+                                    bg_broker.recycle_and_cooldown_slot(&old_sid, RecycleMode::Reload).await;
+                                });
+                                alt_sid
+                            } else {
+                                // No alternate slot free: hard-reload current slot for a fresh WebChannel before re-dispatch
+                                let _ = self.transport.send_recycle_tab(slot_id, RecycleMode::Reload).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                                slot_id.to_string()
+                            };
+                            let payload = DispatchPayload {
+                                slot_id: target_sid,
+                                job_id: job_id.to_string(),
+                                instruction_path: nudge_inst_path,
+                                context_dir: meta.context_dir.clone(),
+                                context_files: Vec::new(),
+                                drive_refs: Vec::new(),
+                                delimiter_nonce: next_nonce.clone(),
+                                target_url: routed_url_opt
+                                    .unwrap_or("https://gemini.google.com/app")
+                                    .to_string(),
+                                selected_model: routed_model_opt.clone(),
+                                gemini_mode: Some("chat".to_string()),
+                                zero_dom_mode: false,
+                                crud_enabled: !meta.write_patterns.is_empty(),
+                                write_files: meta.write_patterns.clone(),
+                                is_orchestrator: meta.is_orchestrator,
+                                available_sub_workers: 0,
+                                model_header_hint: None,
+                                model_endpoint_hint: None,
+                            };
+                            if self.transport.send_dispatch_job(payload).await.is_ok() {
+                                return Ok(());
+                            }
+                        }
+                    }
                     if self
                         .transport
                         .send_followup_prompt_with_route(
@@ -6306,23 +6891,27 @@ impl Broker {
             if let Some(meta) = rec_meta {
                 let is_amnesia = looks_like_context_amnesia(&artifact_str);
                 let is_truncated = looks_like_truncated_code_dump(&artifact_str);
-                // v1.2.0 Text-Only Plan Dodge Guard: if the user explicitly asked to edit/upgrade/redesign
-                // files on disk (not just ask a question), and the model replied with a text-only plan
-                // in <blindbox_out> without running any tools or applying any <blindbox_ops>, nudge ONCE
-                // to actually execute discovery + disk edits!
+                // v1.2.0 Text-Only Plan Dodge & v4.0.0 Degenerate-Artifact Recovery Guards:
+                // - Plan Dodge: Turn 0 replied with text-only plan instead of editing disk.
+                // - Degenerate Artifact: multi-step build/edit task (tool_turns > 0 or pending TASK PLAN)
+                //   with 0 applied files returned a tiny UI-chip/garbage fragment (e.g. "SVG", "HTML")
+                //   with empty summary — auto-recover via fresh-chat stateless turn (preserving checkpoints)!
+                //   Strictly skips casual Q&A (tool_turns == 0, no build plan, no code-edit intent).
                 let low_goal = meta.original_request_short.to_ascii_lowercase();
                 let asks_code_edit = [
                     "nâng cấp", "nang cap", "thiết kế lại", "thiet ke lai", "viết lại", "viet lai",
                     "thêm tính năng", "them tinh nang", "sửa file", "sửa code", "đổi chữ", "doi chu",
                     "triển khai", "trien khai", "chạy luôn", "chay luon", "thử sửa", "thu sua",
                     "làm đi", "thực thi", "chạy test", "chạy build", "live build",
-                    "upgrade", "redesign", "refactor", "implement",
+                    "xây dựng", "xay dung", "tạo ứng dụng", "tao ung dung", "bàn giao", "ban giao",
+                    "benchmark", "viết chương trình", "hoàn thiện",
+                    "upgrade", "redesign", "refactor", "implement", "build", "create app",
                 ]
                 .iter()
                 .any(|kw| low_goal.contains(kw));
                 let asks_discussion_only = [
                     "chỉ phân tích", "trả lời thôi", "thảo luận", "trả lời ngắn gọn", "không cần sửa",
-                    "đề xuất thôi", "explain only", "do not edit", "don't edit",
+                    "đề xuất thôi", "explain only", "do not edit", "don't edit", "code freeze",
                 ]
                 .iter()
                 .any(|kw| low_goal.contains(kw));
@@ -6332,8 +6921,20 @@ impl Broker {
                     && !meta.write_patterns.is_empty()
                     && !meta.completion_audit_nudged
                     && meta.tool_turns == 0;
-                let reserve_turns = if is_plan_dodge { 2 } else { 1 };
-                if (is_amnesia || is_truncated || is_plan_dodge)
+                let is_incomplete_plan_stub = meta.has_incomplete_plan
+                    && !asks_discussion_only
+                    && !meta.write_patterns.is_empty()
+                    && artifact_str.trim().chars().count() < 260
+                    && summary.trim().is_empty();
+                let is_degenerate_build = is_incomplete_plan_stub
+                    || ((asks_code_edit || meta.has_incomplete_plan)
+                        && !asks_discussion_only
+                        && meta.sub_applied_files.is_empty()
+                        && !meta.write_patterns.is_empty()
+                        && (meta.tool_turns > 0 || meta.has_incomplete_plan)
+                        && looks_like_degenerate_build_artifact(&artifact_str, summary));
+                let reserve_turns = if is_plan_dodge || is_degenerate_build { 2 } else { 1 };
+                if (is_amnesia || is_truncated || is_plan_dodge || is_degenerate_build)
                     && !meta.recovery_nudged
                     && meta.tool_turns < max_worker_turns.saturating_sub(reserve_turns)
                 {
@@ -6344,7 +6945,9 @@ impl Broker {
                     } else {
                         meta.reply_language.as_str()
                     };
-                    let rec_stage_msg = if is_truncated {
+                    let rec_stage_msg = if is_degenerate_build {
+                        "Detected empty/UI-chip fragment on active build — recovering from saved checkpoints..."
+                    } else if is_truncated {
                         "Detected mid-code truncation — switching to direct file write/patch..."
                     } else if is_plan_dodge {
                         "Detected text-only plan — executing real discovery & file edits..."
@@ -6357,7 +6960,17 @@ impl Broker {
                         stage: "tool_exec".into(),
                         detail: rec_stage_msg.into(),
                     });
-                    let rec_prompt = if is_truncated {
+                    let rec_prompt = if is_degenerate_build {
+                        format!(
+                            "## Recovery — Continue Implementation From Saved Checkpoints\n\
+                             Your previous turn returned only a stray UI/preview fragment (`{}`) and wrote 0 files onto disk while the task is still in progress.\n\
+                             IMPORTANT: Wrap ALL `<blindbox_ops>` / `<file_write>` blocks (especially HTML files containing `<svg>` or `<script>`) inside 4-backtick ```` ```xml ... ``` ```` code fences so the web UI renders your XML verbatim instead of turning `<svg>` into a preview card!\n\
+                             [USER GOAL]: {}\n\
+                             Proceed directly now using `<blindbox_ops job_id=\"{job_id}\" nonce=\"{next_nonce}\">` (or `<blindbox_request job_id=\"{job_id}\" nonce=\"{next_nonce}\">` if more commands/tests are needed) and finish all pending deliverables in {lang_lock}.",
+                            artifact_str.trim().chars().take(48).collect::<String>(),
+                            meta.original_request_short
+                        )
+                    } else if is_truncated {
                         format!(
                             "[OUTPUT TRUNCATED — DO NOT DUMP HUGE CODE IN CHAT]\n\
                              Your previous response was cut off mid-code because it exceeded the output token limit!\n\
@@ -6415,6 +7028,123 @@ impl Broker {
                             job.delimiter_nonce = next_nonce.clone();
                             job.updated_at = Utc::now();
                             let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                        }
+                    }
+                    // v4.0.0: For Gemini Neon degenerate-artifact recovery, rotate to a fresh healthy slot
+                    // carrying all saved tool checkpoints (prevents same-tab SVG/Canvas freeze & containsFallback)!
+                    let mut stateless_rec_payload: Option<DispatchPayload> = None;
+                    if is_degenerate_build && routed_prov_opt.as_deref().unwrap_or("gemini") == "gemini" {
+                        let base_inst = std::fs::read_to_string(&meta.base_instruction_path).unwrap_or_default();
+                        let full_rec_text = format!(
+                            "{rec_prompt}\n\n{}",
+                            build_stateless_continuation_prompt(
+                                &base_inst,
+                                meta.tool_checkpoint_count,
+                                &meta.latest_plan_steps,
+                                &meta.progress_ledger,
+                                &meta.loaded_skills,
+                                &meta.tool_checkpoints,
+                            )
+                        );
+                        let rec_path = job_dir.join(format!("instruction_recover_{next_turn}.md"));
+                        if std::fs::write(&rec_path, &full_rec_text).is_ok() {
+                            let alt_picked: Option<String> = {
+                                let mut guard = self.state.lock().await;
+                                let now = Utc::now();
+                                let role_req = guard
+                                    .jobs
+                                    .get(job_id)
+                                    .map(|j| j.role_required.clone())
+                                    .unwrap_or_else(|| "coder".to_string());
+                                let lb_mode = self.config.get().system.load_balancing_mode;
+                                let cand = select_fair_slot_for_provider(
+                                    guard.slots.values().filter(|s| {
+                                        s.slot_id != slot_id
+                                            && s.active_job_id.is_none()
+                                            && !slot_in_cooldown(s, now)
+                                            && matches!(s.state, SlotState::Idle | SlotState::Hibernated)
+                                    }),
+                                    &role_req,
+                                    lb_mode,
+                                    false,
+                                    Some("gemini"),
+                                )
+                                .map(|s| s.slot_id.clone());
+                                if let Some(ref alt_sid) = cand {
+                                    if let Some(old_s) = guard.slots.get_mut(slot_id) {
+                                        old_s.active_job_id = None;
+                                        old_s.active_role_label = None;
+                                        old_s.active_job_started_at = None;
+                                        old_s.last_completed_at = Some(now);
+                                        if old_s.state != SlotState::Quarantined && old_s.state != SlotState::Offline {
+                                            old_s.state = SlotState::Recycling;
+                                        }
+                                    }
+                                    let alt_label = guard
+                                        .slots
+                                        .get(alt_sid)
+                                        .map(|s| s.profile_directory.clone())
+                                        .unwrap_or_else(|| alt_sid.clone());
+                                    if let Some(new_s) = guard.slots.get_mut(alt_sid) {
+                                        new_s.state = SlotState::Busy;
+                                        new_s.active_job_id = Some(job_id.to_string());
+                                        new_s.active_role_label = Some(meta.role_badge.clone());
+                                        new_s.active_job_started_at = Some(now);
+                                        new_s.last_dispatched_at = Some(now);
+                                        new_s.last_heartbeat = Some(now);
+                                        new_s.jobs_dispatched = new_s.jobs_dispatched.saturating_add(1);
+                                    }
+                                    if let Some(m) = guard.job_meta.get_mut(job_id) {
+                                        m.dispatched_slot_label = Some(alt_label.clone());
+                                    }
+                                    if let Some(job) = guard.jobs.get_mut(job_id) {
+                                        job.assigned_slot_id = Some(alt_sid.clone());
+                                        job.executed_slot_label = Some(alt_label);
+                                        job.updated_at = now;
+                                        let _ = self.packager.update_manifest_in_dir(&job_dir, job);
+                                    }
+                                }
+                                cand
+                            };
+                            if let Some(alt_sid) = alt_picked {
+                                let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                    slot_id: slot_id.to_string(),
+                                    state: SlotState::Recycling,
+                                });
+                                let _ = self.events_tx.send(BrokerEvent::SlotUpdated {
+                                    slot_id: alt_sid.clone(),
+                                    state: SlotState::Busy,
+                                });
+                                let bg_broker = Arc::clone(self);
+                                let old_sid = slot_id.to_string();
+                                tokio::spawn(async move {
+                                    bg_broker.recycle_and_cooldown_slot(&old_sid, RecycleMode::Reload).await;
+                                });
+                                stateless_rec_payload = Some(DispatchPayload {
+                                    slot_id: alt_sid,
+                                    job_id: job_id.to_string(),
+                                    instruction_path: rec_path,
+                                    context_dir: meta.context_dir.clone(),
+                                    context_files: Vec::new(),
+                                    drive_refs: Vec::new(),
+                                    delimiter_nonce: next_nonce.clone(),
+                                    target_url: routed_url_opt.unwrap_or("https://gemini.google.com/app").to_string(),
+                                    selected_model: routed_model_opt.clone(),
+                                    gemini_mode: Some("chat".to_string()),
+                                    zero_dom_mode: false,
+                                    crud_enabled: !meta.write_patterns.is_empty(),
+                                    write_files: meta.write_patterns.clone(),
+                                    is_orchestrator: meta.is_orchestrator,
+                                    available_sub_workers: 0,
+                                    model_header_hint: None,
+                                    model_endpoint_hint: None,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(payload) = stateless_rec_payload {
+                        if self.transport.send_dispatch_job(payload).await.is_ok() {
+                            return Ok(());
                         }
                     }
                     if self
@@ -6783,10 +7513,12 @@ impl Broker {
                         .unwrap_or(false);
                     let default_limit = self.config.get().system.default_slot_quota_limit;
                     if let Some(slot) = guard.slots.get_mut(slot_id) {
+                        let done_now = Utc::now();
+                        record_slot_turn_latency(slot, done_now);
                         slot.active_job_id = None;
                         slot.active_role_label = None;
                         slot.active_job_started_at = None;
-                        slot.last_completed_at = Some(Utc::now());
+                        slot.last_completed_at = Some(done_now);
                         slot.consecutive_failures = 0;
                         slot.health_cooldown_until = None;
                         slot.total_successes = slot.total_successes.saturating_add(1);
@@ -6954,6 +7686,11 @@ impl Broker {
         let raw = std::fs::read_to_string(&artifact_path)
             .map_err(|e| BrokerError::InvalidRequest(format!("missing job artifact: {e}")))?;
         let ops = crud::parse_blindbox_ops(&raw).map_err(BrokerError::InvalidRequest)?;
+        if !dry_run {
+            self.acquire_crud_op_write_locks(job_id, &ws, &ops)
+                .await
+                .map_err(BrokerError::InvalidRequest)?;
+        }
         let report = crud::apply_crud_ops(&ws, job_id, &ops, &write_patterns, dry_run)
             .map_err(BrokerError::InvalidRequest)?;
 
@@ -7456,6 +8193,7 @@ impl Broker {
             // Unresponsive Offline profiles that failed Wake timeout (18s) get a 5-min backoff so
             // retries/subsequent jobs don't waste 54s waking dead profiles (cleared immediately on REGISTER_SLOT).
             let is_wake_timeout = detail.contains("Wake timeout");
+            let is_stream_stall = reason == "STREAM_STALL" && !is_wake_timeout;
             let backoff_sec: i64 = if is_upstream_err {
                 15
             } else if is_wake_timeout {
@@ -7463,6 +8201,11 @@ impl Broker {
                 if slot.consecutive_failures <= 1 { 300 } else { 600 }
             } else {
                 slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+                if is_stream_stall {
+                    // v4.0.0: Demote stalling slot into Tier 1 (`ema >= 300s`) so proven fast Classic
+                    // slots lead Turn 0; automatically self-promotes back to Tier 0 after 1 fast turn.
+                    slot.ema_turn_sec = Some(slot.ema_turn_sec.unwrap_or(180.0).max(320.0));
+                }
                 match slot.consecutive_failures {
                     1 => 45,
                     2 => 180,
@@ -7673,29 +8416,13 @@ impl Broker {
                             carried_tools = m.tool_checkpoint_count;
                             let base_inst = std::fs::read_to_string(&m.base_instruction_path)
                                 .unwrap_or_default();
-                            // Strip [LOOP GUARD] scolding & deduplicate identical tool output blocks so
-                            // a fresh failover profile receives clean facts without confusing reprimands.
-                            let mut dedup_ckpts: Vec<String> = Vec::new();
-                            let mut seen_bodies = std::collections::HashSet::new();
-                            for ckpt in &m.tool_checkpoints {
-                                let cleaned: String = ckpt
-                                    .lines()
-                                    .filter(|l| !l.trim_start().starts_with("[LOOP GUARD]"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                                    .trim()
-                                    .to_string();
-                                let body_sig = cleaned
-                                    .split_once('\n')
-                                    .map(|(_, rest)| rest.trim().to_string())
-                                    .unwrap_or_else(|| cleaned.clone());
-                                if !body_sig.is_empty() && seen_bodies.insert(body_sig) {
-                                    dedup_ckpts.push(cleaned);
-                                }
-                            }
-                            let ckpt_body = dedup_ckpts.join("\n\n");
-                            let failover_text = format!(
-                                "Continuing this local workspace task from saved tool results ({carried_tools} completed call(s)). Reuse the results below without repeating completed commands, run any remaining needed steps via `<blindbox_request>` / `<blindbox_ops>`, and return the final `<blindbox_out>` response.\n\n{base_inst}\n\n---\nCompleted tool outputs so far:\n\n{ckpt_body}\n"
+                            let failover_text = build_stateless_continuation_prompt(
+                                &base_inst,
+                                carried_tools,
+                                &m.latest_plan_steps,
+                                &m.progress_ledger,
+                                &m.loaded_skills,
+                                &m.tool_checkpoints,
                             );
                             let failover_path = m
                                 .job_dir
@@ -8676,6 +9403,83 @@ impl Broker {
             .get(job_id)
             .map(|j| j.status)
     }
+
+    /// v4.0.0 Mức 1 Lazy Per-File Write Lock:
+    /// Atomically locks every concrete file mutated by a CRUD batch right before writing to disk
+    /// (with brief 2s backoff in case a parallel sibling job is finishing a write). Prevents silent
+    /// overwrites when multiple wildcard-scoped VS Code tasks run concurrently in the same workspace.
+    async fn acquire_crud_op_write_locks(
+        &self,
+        job_id: &str,
+        workspace_root: &std::path::Path,
+        ops: &[crud::CrudOp],
+    ) -> Result<(), String> {
+        let mut raw_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for op in ops {
+            match op {
+                crud::CrudOp::Write { path, .. }
+                | crud::CrudOp::Patch { path, .. }
+                | crud::CrudOp::ReplaceLines { path, .. }
+                | crud::CrudOp::BatchReplace { path, .. }
+                | crud::CrudOp::Delete { path } => {
+                    if !path.trim().is_empty() {
+                        raw_paths.insert(path.trim().to_string());
+                    }
+                }
+                crud::CrudOp::Rename { from, to } => {
+                    if !from.trim().is_empty() {
+                        raw_paths.insert(from.trim().to_string());
+                    }
+                    if !to.trim().is_empty() {
+                        raw_paths.insert(to.trim().to_string());
+                    }
+                }
+                crud::CrudOp::AssertMtime { .. } => {}
+            }
+        }
+        if raw_paths.is_empty() {
+            return Ok(());
+        }
+        let mut lock_keys: Vec<String> = Vec::with_capacity(raw_paths.len());
+        let mut display_paths: Vec<String> = Vec::with_capacity(raw_paths.len());
+        for raw in &raw_paths {
+            let resolved = resolve_workspace_target(workspace_root, raw)
+                .map_err(|e| format!("invalid CRUD write target '{raw}': {e}"))?;
+            lock_keys.push(resolved.lock_key);
+            display_paths.push(resolved.context_rel);
+        }
+        for attempt in 0..10u8 {
+            match self.locks.try_acquire_keys(job_id, &[], &lock_keys) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    if attempt < 9 {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+                Err(e) => return Err(format!("file lock error: {e}")),
+            }
+        }
+        Err(format!(
+            "FILE_LOCK_CONFLICT: target file(s) are currently locked by another active parallel task: {}",
+            display_paths.join(", ")
+        ))
+    }
+}
+
+fn record_slot_turn_latency(slot: &mut SlotRuntime, now: chrono::DateTime<Utc>) {
+    if let Some(started) = slot.active_job_started_at {
+        let sec = (now - started).num_seconds().clamp(1, 1800) as f64;
+        slot.ema_turn_sec = Some(match slot.ema_turn_sec {
+            Some(prev) => prev * 0.6 + sec * 0.4,
+            None => sec,
+        });
+    }
+}
+
+fn is_whole_workspace_wildcard(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_start_matches('/');
+    matches!(trimmed, "*" | "**" | "**/*")
 }
 
 fn resolve_write_lock_target(
@@ -8859,9 +9663,32 @@ pub(crate) fn sanitize_gemini_model_header_for_storage(raw: &str) -> String {
     serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string())
 }
 
-/// v3.7.0 In-Job Sliding Context Compaction:
+fn compact_one_checkpoint(ckpt: &str) -> String {
+    if ckpt.starts_with("- [Compacted] ") {
+        return ckpt.to_string();
+    }
+    let mut lines = ckpt.lines().map(str::trim).filter(|l| !l.is_empty());
+    let heading = lines.next().unwrap_or("Prior turn");
+    let snippet: String = lines
+        .filter(|l| !l.starts_with("[LOOP GUARD]") && !l.starts_with("[REQUESTED CONTEXT]"))
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .take(260)
+        .collect();
+    if snippet.is_empty() {
+        format!("- [Compacted] {heading}")
+    } else {
+        format!("- [Compacted] {heading}: {snippet}")
+    }
+}
+
+/// v3.7.0 / v4.0.0 In-Job Sliding Context Compaction (Anti-Amnesia):
 /// Keeps the last `keep_recent` checkpoints in full detail and compacts older checkpoints
-/// into single-line summaries so 20-50+ step jobs remain fast and lean.
+/// into single-line summaries. When total size still exceeds `max_total_chars`, progressively
+/// compacts older un-compacted recent turns FIRST (never wiping Turns 1..N just because one turn
+/// had large output!), and only drops oldest summaries as an absolute last resort.
 pub(crate) fn compact_sliding_tool_checkpoints(
     checkpoints: &mut Vec<String>,
     keep_recent: usize,
@@ -8871,28 +9698,301 @@ pub(crate) fn compact_sliding_tool_checkpoints(
         let compact_end = checkpoints.len() - keep_recent;
         for ckpt in &mut checkpoints[..compact_end] {
             if !ckpt.starts_with("- [Compacted] ") {
-                let mut lines = ckpt.lines().map(str::trim).filter(|l| !l.is_empty());
-                let heading = lines.next().unwrap_or("Prior turn");
-                let snippet: String = lines
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-                    .chars()
-                    .take(220)
-                    .collect();
-                *ckpt = if snippet.is_empty() {
-                    format!("- [Compacted] {heading}")
-                } else {
-                    format!("- [Compacted] {heading}: {snippet}")
-                };
+                *ckpt = compact_one_checkpoint(ckpt);
             }
         }
     }
+    // Step 1b (v4.0.0): Soft-trim older kept recent turns (all kept turns except the newest)
+    // dynamically: 10KB when budget <= 48KB, or up to 24KB when budget > 48KB (e.g. 72KB window)
+    // so multi-file frontend/backend builds retain full API & DOM schemas across 4 turns!
+    if checkpoints.len() >= 2 && keep_recent >= 2 {
+        let prior_soft_cap = if max_total_chars <= 48_000 {
+            10_000
+        } else {
+            (max_total_chars / 3).min(24_000)
+        };
+        let keep_head = prior_soft_cap.saturating_sub(200);
+        let cap_kb = prior_soft_cap / 1_000;
+        let recent_start = checkpoints.len().saturating_sub(keep_recent);
+        let last_idx = checkpoints.len() - 1;
+        for ckpt in &mut checkpoints[recent_start..last_idx] {
+            if !ckpt.starts_with("- [Compacted] ") && ckpt.chars().count() > prior_soft_cap {
+                let head: String = ckpt.chars().take(keep_head).collect();
+                *ckpt = format!(
+                    "{head}\n... [prior turn trimmed to {cap_kb}KB for lean stateless context; re-read if needed]"
+                );
+            }
+        }
+    }
+    // Step 2: If still over budget, compact older un-compacted recent turns first (preserving
+    // the newest turn in full fidelity and keeping all prior 1-line summaries intact!).
+    let mut total_len: usize = checkpoints.iter().map(|s| s.len()).sum();
+    if total_len > max_total_chars && checkpoints.len() > 1 {
+        let last_idx = checkpoints.len() - 1;
+        for ckpt in &mut checkpoints[..last_idx] {
+            if !ckpt.starts_with("- [Compacted] ") {
+                let old_len = ckpt.len();
+                *ckpt = compact_one_checkpoint(ckpt);
+                total_len = total_len.saturating_sub(old_len) + ckpt.len();
+                if total_len <= max_total_chars {
+                    break;
+                }
+            }
+        }
+    }
+    // Step 3: If STILL over budget (e.g., 100+ compacted turns), drop oldest only after compaction.
     while checkpoints.len() > 1
         && checkpoints.iter().map(|s| s.len()).sum::<usize>() > max_total_chars
     {
         checkpoints.remove(0);
     }
+}
+
+/// Extracts `--- SKILL \`name\` ... ---` blocks from a turn's `context_block` so each skill
+/// is pinned once (compact <= 3,500 chars) in `QueuedJobMeta::loaded_skills` instead of
+/// bloating `tool_checkpoints` and evicting real workspace outputs.
+pub(crate) fn strip_and_extract_skill_blocks_for_checkpoint(
+    context_block: &str,
+) -> (String, Vec<(String, String)>) {
+    let mut cleaned = String::with_capacity(context_block.len());
+    let mut extracted: Vec<(String, String)> = Vec::new();
+    let mut cur_skill: Option<(String, String)> = None;
+
+    for line in context_block.lines() {
+        let trimmed = line.trim();
+        let is_section_header = trimmed.starts_with("--- ") && trimmed.ends_with(" ---");
+        if is_section_header {
+            if let Some((sname, sbody)) = cur_skill.take() {
+                let compact = compact_skill_body_for_pin(&sbody, 2_400);
+                if !compact.is_empty()
+                    && !extracted.iter().any(|(n, _)| n.eq_ignore_ascii_case(&sname))
+                {
+                    extracted.push((sname.clone(), compact));
+                }
+                cleaned.push_str(&format!(
+                    "--- SKILL `{sname}` loaded (pinned in Loaded Skills Reference above) ---\n"
+                ));
+            }
+            if let Some(after_prefix) = trimmed.strip_prefix("--- SKILL `") {
+                if let Some(end_tick) = after_prefix.find('`') {
+                    let sname = after_prefix[..end_tick].trim().to_string();
+                    if !sname.is_empty() && !trimmed.contains("ALREADY") && !trimmed.contains("ERROR") && !trimmed.contains("BLOCKED") {
+                        cur_skill = Some((sname, String::new()));
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some((_, ref mut sbody)) = cur_skill {
+            sbody.push_str(line);
+            sbody.push('\n');
+        } else {
+            cleaned.push_str(line);
+            cleaned.push('\n');
+        }
+    }
+    if let Some((sname, sbody)) = cur_skill.take() {
+        let compact = compact_skill_body_for_pin(&sbody, 2_400);
+        if !compact.is_empty()
+            && !extracted.iter().any(|(n, _)| n.eq_ignore_ascii_case(&sname))
+        {
+            extracted.push((sname.clone(), compact));
+        }
+        cleaned.push_str(&format!(
+            "--- SKILL `{sname}` loaded (pinned in Loaded Skills Reference above) ---\n"
+        ));
+    }
+    (cleaned, extracted)
+}
+
+fn compact_skill_body_for_pin(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    if let Some(nl) = prefix.rfind('\n') {
+        if nl > max_chars / 2 {
+            return format!(
+                "{}\n... [skill digest truncated at {max_chars} chars]",
+                prefix[..nl].trim_end()
+            );
+        }
+    }
+    format!("{prefix}\n... [skill digest truncated at {max_chars} chars]")
+}
+
+/// Builds deduplicated, non-evictable milestone lines for stateless fresh-chat continuity
+/// so Neon never forgets which files it wrote, URLs it fetched, searches it ran, or checks it passed.
+pub(crate) fn collect_turn_progress_ledger_entries(
+    reqs: &[crud::WorkerContextRequest],
+    combined_ops_note: &str,
+    _ws_root: &std::path::Path,
+) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    if !combined_ops_note.trim().is_empty() {
+        for line in combined_ops_note.lines() {
+            let t = line.trim();
+            if t.starts_with("Applied:") {
+                entries.push(format!("File edits {t}"));
+                break;
+            }
+        }
+    }
+    for r in reqs {
+        let item = match r {
+            crud::WorkerContextRequest::ReadSkill { name, .. } => {
+                Some(format!("Loaded skill `{}`", name.trim()))
+            }
+            crud::WorkerContextRequest::WebFetch { url } => {
+                Some(format!("Fetched URL `{}`", url.trim().chars().take(120).collect::<String>()))
+            }
+            crud::WorkerContextRequest::WebSearch { query } => {
+                Some(format!("Searched web \"{}\"", query.trim().chars().take(100).collect::<String>()))
+            }
+            crud::WorkerContextRequest::McpList { .. } => {
+                Some("Checked MCP server inventory".to_string())
+            }
+            crud::WorkerContextRequest::RunCmd { cmd, .. } => {
+                Some(format!("Ran cmd `{}`", cmd.trim().chars().take(90).collect::<String>()))
+            }
+            crud::WorkerContextRequest::RunScript { lang, .. } => {
+                Some(format!("Ran `{lang}` script"))
+            }
+            crud::WorkerContextRequest::RunTests { filter, .. } => Some(match filter {
+                Some(f) => format!("Ran tests ({f})"),
+                None => "Ran test suite".to_string(),
+            }),
+            _ => None,
+        };
+        if let Some(s) = item {
+            if !entries.contains(&s) {
+                entries.push(s);
+            }
+        }
+    }
+    entries
+}
+
+/// Splits `base_inst` on Turn 1..N stateless continuations so the Control Prompt stays ultra-clean:
+/// `[ENV]` + `[REQUEST]` stay in the Control Prompt, while `[PROJECT RULES & PERSISTENT MEMORY]` /
+/// `[AVAILABLE SKILLS]` / `[WORKSPACE]` / `[ENGINEERING WORKFLOW]` move into the Data Payload after
+/// `<!-- ORBIT_CONTEXT_FILE_SPLIT -->` (auto-attached as 1 `.txt` file when >= 14 KB).
+fn split_base_inst_for_stateless_continuation(base_inst: &str) -> (String, String) {
+    let split_idx = base_inst.find("[REQUEST]").or_else(|| {
+        // Fallback when an empty workspace / MCP caller omitted `[REQUEST]`:
+        // locate the user task body immediately after `[ENGINEERING WORKFLOW]` (or `[ENV]:`)
+        // so `[PROJECT RULES]` & `[AVAILABLE SKILLS]` still move cleanly below the context split!
+        if let Some(wf_idx) = base_inst.find("[ENGINEERING WORKFLOW]") {
+            if let Some(rel_blank) = base_inst[wf_idx..].find("\n\n") {
+                return Some(wf_idx + rel_blank + 2);
+            }
+        }
+        if let Some(env_idx) = base_inst.find("[ENV]:") {
+            if let Some(rel_blank) = base_inst[env_idx..].find("\n\n") {
+                return Some(env_idx + rel_blank + 2);
+            }
+        }
+        None
+    });
+    let Some(req_idx) = split_idx else {
+        return (base_inst.trim().to_string(), String::new());
+    };
+    let prefix = base_inst[..req_idx].trim();
+    let req_part = base_inst[req_idx..].trim();
+    let mut env_lines = Vec::new();
+    let mut ref_lines = Vec::new();
+    for line in prefix.lines() {
+        if line.trim_start().starts_with("[ENV]:") {
+            env_lines.push(line.trim());
+        } else {
+            ref_lines.push(line);
+        }
+    }
+    let mut control = String::new();
+    if !env_lines.is_empty() {
+        control.push_str(&env_lines.join("\n"));
+        control.push_str("\n\n");
+    }
+    if !req_part.starts_with("[REQUEST]") {
+        control.push_str("[REQUEST]\n");
+    }
+    control.push_str(req_part);
+    let ref_meta = ref_lines.join("\n").trim().to_string();
+    (control, ref_meta)
+}
+
+/// Builds a calm, structured stateless continuation prompt (used by both Gemini Neon fresh-chat
+/// ping-pong turns and cross-profile failovers) that places the Task Plan & Completed Progress
+/// right at the top of the Control Prompt and puts heavy skills/metadata/tool outputs after
+/// `<!-- ORBIT_CONTEXT_FILE_SPLIT -->` for clean Hybrid File-In attachment.
+pub(crate) fn build_stateless_continuation_prompt(
+    base_inst: &str,
+    total_calls: u32,
+    plan_steps: &[(String, String)],
+    ledger_items: &[String],
+    pinned_skills: &[(String, String)],
+    checkpoints: &[String],
+) -> String {
+    let mut dedup_ckpts: Vec<String> = Vec::new();
+    let mut seen_bodies = std::collections::HashSet::new();
+    let last_ckpt_idx = checkpoints.len().saturating_sub(1);
+    for (idx, ckpt) in checkpoints.iter().enumerate() {
+        let is_newest = idx == last_ckpt_idx;
+        let cleaned: String = ckpt
+            .lines()
+            .filter(|l| is_newest || !l.trim_start().starts_with("[LOOP GUARD]"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        let body_sig = cleaned
+            .split_once('\n')
+            .map(|(_, rest)| rest.trim().to_string())
+            .unwrap_or_else(|| cleaned.clone());
+        if !body_sig.is_empty() && (is_newest || seen_bodies.insert(body_sig)) {
+            dedup_ckpts.push(cleaned);
+        }
+    }
+    let ckpt_body = dedup_ckpts.join("\n\n");
+
+    let (control_base, ref_metadata) = split_base_inst_for_stateless_continuation(base_inst);
+
+    let mut top_state = String::new();
+    if !plan_steps.is_empty() {
+        top_state.push_str("### Current Task Plan\n");
+        for (title, status) in plan_steps {
+            top_state.push_str(&format!("- [{status}] {title}\n"));
+        }
+        top_state.push('\n');
+    }
+    if !ledger_items.is_empty() {
+        top_state.push_str("### Progress Already Completed (Do Not Repeat)\n");
+        for item in ledger_items {
+            top_state.push_str(&format!("- {item}\n"));
+        }
+        top_state.push('\n');
+    }
+
+    let mut data_sections = String::new();
+    if !ref_metadata.is_empty() {
+        data_sections.push_str(&ref_metadata);
+        data_sections.push_str("\n\n---\n");
+    }
+    if !pinned_skills.is_empty() {
+        data_sections.push_str("### Loaded Skills Reference (Already Loaded)\n");
+        for (sname, sbody) in pinned_skills {
+            data_sections.push_str(&format!("\n#### Skill `{sname}`\n{sbody}\n"));
+        }
+        data_sections.push_str("\n---\n");
+    }
+    data_sections.push_str("Completed tool outputs so far:\n\n");
+    data_sections.push_str(&ckpt_body);
+    data_sections.push('\n');
+
+    format!(
+        "Continuing this local workspace task from {total_calls} completed IDE bridge call(s). Advance directly to the next unfinished step in the plan below without repeating completed phases, skill loads, web fetches, or commands: output the next structured `<blindbox_request>` / `<blindbox_ops>` XML text block (or `<blindbox_out>` if every deliverable and verification is complete).\n\n{top_state}{control_base}\n\n<!-- ORBIT_CONTEXT_FILE_SPLIT -->\n{data_sections}"
+    )
 }
 
 fn normalize_model_header_key(raw: &str) -> String {
@@ -9228,11 +10328,47 @@ fn sanitize_discovered_models(models: Vec<DiscoveredModel>) -> Vec<DiscoveredMod
                     | "try now"
                     | "dùng thử"
                     | "effort"
+                    | "gem"
+                    | "gems"
+                    | "sáng"
+                    | "tối"
+                    | "hệ thống"
+                    | "trình duyệt"
+                    | "trợ giúp"
+                    | "địa điểm"
+                    | "giao diện"
+                    | "ctrl+/"
+                    | "light"
+                    | "dark"
+                    | "system"
+                    | "browser"
+                    | "help"
+                    | "location"
+                    | "settings"
+                    | "theme"
+                    | "feedback"
+                    | "activity"
+                    | "extensions"
             ) || nl.starts_with("upgrade ")
                 || nl.starts_with("nâng cấp ")
                 || nl.contains("opens in new tab")
                 || nl.contains("more models")
-                || nl.contains("for complex work");
+                || nl.contains("for complex work")
+                || nl.contains("cài đặt")
+                || nl.contains("hạn mức sử dụng")
+                || nl.contains("quản lý đăng ký")
+                || nl.contains("nhật ký sử dụng")
+                || nl.contains("nhập bộ nhớ")
+                || nl.contains("trí thông minh cá nhân")
+                || nl.contains("đường liên kết công khai")
+                || nl.contains("gửi ý kiến phản hồi")
+                || nl.contains("manage subscription")
+                || nl.contains("public links")
+                || nl.contains("usage limits")
+                || nl.contains("scheduled actions")
+                || nl.contains("keyboard shortcut")
+                || nl.contains("personal context")
+                || nl.contains("send feedback");
             !nl.is_empty() && !is_upsell_chrome
         })
         .map(|mut m| {
@@ -9904,6 +11040,10 @@ struct PersistedSlotStats {
     pub last_dispatched_at: Option<chrono::DateTime<Utc>>,
     #[serde(default)]
     pub provider_accounts: BTreeMap<String, crate::broker::models::ProviderAccountState>,
+    #[serde(default)]
+    pub ui_engine: Option<String>,
+    #[serde(default)]
+    pub ema_turn_sec: Option<f64>,
 }
 
 fn normalize_model_family(raw: &str) -> String {
@@ -10467,6 +11607,12 @@ fn looks_like_local_file_access_refusal(text: &str) -> bool {
         "không thể chạy terminal",
         "chỉ được thiết kế để xử lý và tạo ra văn bản",
         "được thiết kế để xử lý và tạo ra văn bản",
+        "công nghệ trí tuệ nhân tạo dựa trên văn bản",
+        "không được lập trình để",
+        "không thể hỗ trợ việc đó",
+        "không thể hỗ trợ bạn việc đó",
+        "không thể trợ giúp về điều đó",
+        "not programmed to",
         "designed solely to process and generate text",
         "designed only to process and generate text",
         "text-based ai and can't assist",
@@ -10910,6 +12056,68 @@ fn looks_like_truncated_code_dump(text: &str) -> bool {
     (fence_count % 2 == 1) || unclosed_write || unclosed_ops
 }
 
+/// v4.0.0 Context-Aware Degenerate Build Artifact detector:
+/// Catches tiny UI-chip/preview fragments (e.g. "SVG", "HTML", "Canvas", "Code snippet") or empty
+/// 1-3 word scraps returned with NO summary during an active multi-step build/edit task (0 files written).
+/// Caller gates this strictly to multi-step build/edit jobs so short casual Q&A ("0", "404", "Có") is never affected.
+fn looks_like_degenerate_build_artifact(text: &str, summary: &str) -> bool {
+    if !summary.trim().is_empty() {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let clean = trimmed
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '[' | ']' | '(' | ')' | '.' | '!' | '?' | ':' | ' '))
+        .to_lowercase();
+    if clean.len() <= 160
+        && (clean.contains("gemini là một ai và có thể mắc sai sót")
+            || clean.contains("gemini là ai và có thể mắc sai sót")
+            || clean.contains("gemini có thể mắc sai sót")
+            || clean.contains("gemini là một ai và có thể mắc lỗi")
+            || clean.contains("gemini là ai và có thể mắc lỗi")
+            || clean.contains("gemini is ai and can make mistakes")
+            || clean.contains("gemini can make mistakes")
+            || clean.contains("gemini may display inaccurate info")
+            || clean.contains("claude can make mistakes"))
+    {
+        return true;
+    }
+    if matches!(
+        clean.as_str(),
+        "svg"
+            | "html"
+            | "htm"
+            | "css"
+            | "xml"
+            | "json"
+            | "yaml"
+            | "toml"
+            | "csv"
+            | "sql"
+            | "canvas"
+            | "preview"
+            | "code"
+            | "code snippet"
+            | "plaintext"
+            | "plain text"
+            | "markdown"
+            | "mermaid"
+            | "diagram"
+            | "chart"
+            | "artifact"
+            | "document"
+            | "copy"
+            | "copy code"
+            | "download"
+    ) {
+        return true;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    trimmed.len() < 32 && words.len() <= 3 && !trimmed.contains('\n') && !trimmed.contains('/') && !trimmed.contains('\\')
+}
+
 #[cfg(test)]
 mod v106_guard_tests {
     use super::*;
@@ -11084,6 +12292,8 @@ mod v106_guard_tests {
             health_cooldown_until: None,
             last_completed_at: None,
             recent_turn_timestamps: Default::default(),
+            ui_engine: None,
+            ema_turn_sec: None,
             quota: Some(QuotaInfo {
                 status: QuotaStatus::Ok,
                 remaining_percent: Some(96.0),
@@ -11569,7 +12779,443 @@ mod v106_guard_tests {
         let recycles = transport.recycles.lock().unwrap().clone();
         assert!(
             recycles.iter().any(|(sid, mode)| sid == &turn0_slot && *mode == RecycleMode::Reload),
-            "Previous slot must be recycled with Reload in background during ping-pong handoff"
+            "Previous healthy slot must be recycled with Reload in background during ping-pong handoff for a fresh processSession WebChannel"
         );
+    }
+
+    #[tokio::test]
+    async fn test_v400_degenerate_build_artifact_guard_recovers_svg_and_preserves_short_qa() {
+        use crate::config::{RuntimeConfig, SlotDefinition, SlotsConfig, SystemConfig};
+        use crate::lock::FileLockManager;
+
+        assert!(looks_like_degenerate_build_artifact("SVG", ""));
+        assert!(looks_like_degenerate_build_artifact("Canvas", ""));
+        assert!(looks_like_degenerate_build_artifact("  ", ""));
+        assert!(!looks_like_degenerate_build_artifact("SVG", "- trả lời ngắn"));
+        assert!(!looks_like_degenerate_build_artifact(
+            "Đã hoàn thiện toàn bộ backend/server.py và chạy 6/6 unit tests pass.",
+            ""
+        ));
+
+        #[derive(Default)]
+        struct RecTransport {
+            dispatches: std::sync::Mutex<Vec<DispatchPayload>>,
+        }
+        impl WorkerTransport for RecTransport {
+            fn send_wake_tab<'a>(&'a self, _slot_id: &'a str, _target_url: &'a str) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn send_dispatch_job<'a>(&'a self, payload: DispatchPayload) -> BoxFuture<'a, Result<(), String>> {
+                self.dispatches.lock().unwrap().push(payload);
+                Box::pin(async { Ok(()) })
+            }
+            fn send_recycle_tab<'a>(&'a self, _slot_id: &'a str, _mode: RecycleMode) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn send_hibernate_tab<'a>(&'a self, _slot_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("README.md"), "# Demo\n").unwrap();
+
+        let mut sys = SystemConfig::default();
+        sys.cooldown_ms = 0;
+        sys.jitter_min_ms = 0;
+        sys.jitter_max_ms = 0;
+        sys.smart_effort_routing = false;
+        let slots = SlotsConfig {
+            slots: vec![
+                SlotDefinition {
+                    slot_id: "slot_r_1".into(),
+                    profile_directory: "Profile 1".into(),
+                    role: "coder".into(),
+                    provider: "gemini".into(),
+                    proxy_url: None,
+                    priority: 100,
+                    enabled: true,
+                    target_url: Some("https://gemini.google.com/app".into()),
+                },
+                SlotDefinition {
+                    slot_id: "slot_r_2".into(),
+                    profile_directory: "Default".into(),
+                    role: "coder".into(),
+                    provider: "gemini".into(),
+                    proxy_url: None,
+                    priority: 90,
+                    enabled: true,
+                    target_url: Some("https://gemini.google.com/app".into()),
+                },
+            ],
+        };
+        let cfg = ConfigManager::from_runtime(RuntimeConfig { system: sys, slots }).unwrap();
+        let locks = Arc::new(FileLockManager::in_memory());
+        let packager = Arc::new(BlindboxPackager::new(tmp.path()).unwrap());
+        let transport = Arc::new(RecTransport::default());
+        let broker = Broker::new(cfg, locks, packager, transport.clone());
+        broker.register_slot_by_profile("Profile 1", Some(201), SlotState::Idle).await.unwrap();
+        broker.register_slot_by_profile("Default", Some(202), SlotState::Idle).await.unwrap();
+
+        // 1) Short Q&A ("exit code mấy?" -> "0"): MUST complete immediately without triggering recovery!
+        let qa_resp = broker
+            .dispatch_blindbox_specs(
+                None,
+                vec![DispatchTaskSpec {
+                    base: DispatchTaskInput {
+                        role: "coder".into(),
+                        instruction: "[REQUEST]\nexit code mấy?".into(),
+                        read_files: vec![],
+                        write_files: vec!["_all".into()],
+                        priority: None,
+                    },
+                    apply_mode: Some(ApplyMode::Auto),
+                    verify_cmd: None,
+                    auto_release_lock: Some(true),
+                    model_override: Some("Neon (High)".into()),
+                    provider: Some("gemini".into()),
+                    effort: None,
+                    is_orchestrator: false,
+                    spawn_depth: 0,
+                    role_badge: None,
+                    session_key: None,
+                }],
+                None,
+                Some(tmp.path().to_path_buf()),
+            )
+            .await
+            .unwrap();
+        let qa_jid = qa_resp.jobs[0].job_id.clone();
+        let qa_slot = {
+            let g = broker.state.lock().await;
+            g.jobs.get(&qa_jid).and_then(|j| j.assigned_slot_id.clone()).unwrap()
+        };
+        use sha2::Digest;
+        let zero_sha = hex::encode(sha2::Sha256::digest(b"0"));
+        broker
+            .handle_job_result(&qa_slot, &qa_jid, b"0", "", Some(&zero_sha), None, Some("artifact"))
+            .await
+            .unwrap();
+        {
+            let g = broker.state.lock().await;
+            assert_eq!(g.jobs.get(&qa_jid).unwrap().status, JobStatus::Completed, "Short Q&A '0' must complete cleanly");
+        }
+
+        // 2) Active multi-step build task (with pending TASK PLAN + tool_turns > 0 + 0 applied files) returning bare "SVG":
+        //    MUST trigger recovery dispatch onto alternate slot carrying saved checkpoints instead of completing as "SVG"!
+        let build_resp = broker
+            .dispatch_blindbox_specs(
+                None,
+                vec![DispatchTaskSpec {
+                    base: DispatchTaskInput {
+                        role: "coder".into(),
+                        instruction: "[REQUEST]\nXây dựng ứng dụng web WIREFORGE đa mô-đun hoàn chỉnh".into(),
+                        read_files: vec![],
+                        write_files: vec!["_all".into()],
+                        priority: None,
+                    },
+                    apply_mode: Some(ApplyMode::Auto),
+                    verify_cmd: None,
+                    auto_release_lock: Some(true),
+                    model_override: Some("Neon (High)".into()),
+                    provider: Some("gemini".into()),
+                    effort: None,
+                    is_orchestrator: false,
+                    spawn_depth: 0,
+                    role_badge: None,
+                    session_key: None,
+                }],
+                None,
+                Some(tmp.path().to_path_buf()),
+            )
+            .await
+            .unwrap();
+        let b_jid = build_resp.jobs[0].job_id.clone();
+        let b_slot = {
+            let g = broker.state.lock().await;
+            g.jobs.get(&b_jid).and_then(|j| j.assigned_slot_id.clone()).unwrap()
+        };
+        // Turn 0 emits update_plan with pending steps + read_file
+        let plan_req = r#"<update_plan steps="Phase 0:done|Phase 1:in_progress|Phase 2:pending" /><read_file path="README.md" />"#;
+        let plan_sha = hex::encode(sha2::Sha256::digest(plan_req.as_bytes()));
+        broker
+            .handle_job_result(&b_slot, &b_jid, plan_req.as_bytes(), "", Some(&plan_sha), None, Some("request"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let t1_slot = {
+            let g = broker.state.lock().await;
+            let meta = g.job_meta.get(&b_jid).unwrap();
+            assert!(meta.has_incomplete_plan, "update_plan with pending steps must set has_incomplete_plan=true");
+            g.jobs.get(&b_jid).and_then(|j| j.assigned_slot_id.clone()).unwrap()
+        };
+        let dispatches_before_svg = transport.dispatches.lock().unwrap().len();
+        let svg_sha = hex::encode(sha2::Sha256::digest(b"SVG"));
+        broker
+            .handle_job_result(&t1_slot, &b_jid, b"SVG", "", Some(&svg_sha), None, Some("artifact"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let g = broker.state.lock().await;
+            let job = g.jobs.get(&b_jid).unwrap();
+            assert_ne!(job.status, JobStatus::Completed, "Degenerate 'SVG' on active build with 0 files must NOT finish as Completed");
+            assert!(g.job_meta.get(&b_jid).unwrap().recovery_nudged, "Recovery guard must have fired");
+        }
+        let dispatches_after_svg = transport.dispatches.lock().unwrap().len();
+        assert!(
+            dispatches_after_svg > dispatches_before_svg,
+            "Degenerate 'SVG' recovery on Gemini Neon must rotate to a fresh stateless slot carrying checkpoints"
+        );
+    }
+
+    #[test]
+    fn test_v400_stateless_anti_amnesia_plan_ledger_and_skill_pinning() {
+        // 1. Pushing a huge 60 KB Turn 11 onto 10 prior turns MUST compact older recent turns
+        //    instead of wiping Turns 1..10 out of memory (regression fix for 11-turn Phase 0 loop!).
+        let mut ckpts: Vec<String> = (1..=10)
+            .map(|i| format!("### Turn {i} (2 tool call(s))\nRan phase {i} inspection\n{}", "x".repeat(4_000)))
+            .collect();
+        ckpts.push(format!("### Turn 11 (5 tool call(s))\nLatest output\n{}", "y".repeat(60_000)));
+        compact_sliding_tool_checkpoints(&mut ckpts, 4, 64_000);
+        assert_eq!(ckpts.len(), 11, "All 11 turns must survive as compacted history + full latest turn");
+        assert!(ckpts[0].starts_with("- [Compacted] ### Turn 1"), "Turn 1 must remain intact: {}", ckpts[0]);
+        assert!(ckpts[9].starts_with("- [Compacted] ### Turn 10"), "Turn 10 compacted to fit budget: {}", ckpts[9]);
+        assert!(ckpts[10].starts_with("### Turn 11"), "Newest turn must stay at full fidelity");
+
+        // 2. Skill blocks are stripped out of turn_checkpoint and compacted into pinned loaded_skills
+        let huge_skill = format!(
+            "[REQUESTED CONTEXT]\n--- SKILL `re-security-specialist` (global:~/.gemini/config/skills/re-security-specialist/SKILL.md) ---\n# Security\n{}\n--- FILE: app.py (lines 1..2) ---\n1: print('ok')\n",
+            "rule line\n".repeat(600)
+        );
+        let (stripped, extracted) = strip_and_extract_skill_blocks_for_checkpoint(&huge_skill);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, "re-security-specialist");
+        assert!(extracted[0].1.chars().count() <= 2_500, "Pinned skill must be compacted <= 2,400 chars + footer");
+        assert!(stripped.contains("pinned in Loaded Skills Reference above"), "Stripped checkpoint must keep pointer");
+        assert!(stripped.contains("--- FILE: app.py"), "Real workspace outputs must remain intact");
+        assert!(stripped.len() < 500, "Stripped checkpoint must not carry 6KB of raw SKILL.md prose");
+
+        // 2b. Lean 48 KB stateless window (keep_recent=2): trims Turn N-1 > 10 KB while keeping Turn N full
+        let mut lean_ckpts: Vec<String> = vec![
+            format!("### Turn 1 (3 tool call(s))\nRead old file\n{}", "a".repeat(16_000)),
+            format!("### Turn 2 (3 tool call(s))\nRead previous file\n{}", "b".repeat(18_000)),
+            format!("### Turn 3 (3 tool call(s))\nLatest read\n{}", "c".repeat(18_000)),
+        ];
+        compact_sliding_tool_checkpoints(&mut lean_ckpts, 2, 48_000);
+        assert_eq!(lean_ckpts.len(), 3);
+        assert!(lean_ckpts[0].starts_with("- [Compacted] ### Turn 1"));
+        assert!(lean_ckpts[1].chars().count() <= 10_200, "Turn N-1 must be trimmed <= 10 KB, got {}", lean_ckpts[1].len());
+        assert!(lean_ckpts[2].len() >= 18_000, "Newest turn must remain full fidelity");
+        assert!(lean_ckpts.iter().map(|s| s.len()).sum::<usize>() <= 48_000);
+
+        // 3. Stateless continuation prompt permanently pins Task Plan, Progress Ledger, and Loaded Skills
+        let prompt = build_stateless_continuation_prompt(
+            "Build WireForge",
+            12,
+            &[
+                ("Phase 0: Env & Web".into(), "done".into()),
+                ("Phase 1.1: Native Emitter".into(), "in_progress".into()),
+            ],
+            &[
+                "Loaded skill `re-security-specialist`".into(),
+                "Fetched URL `https://cwe.mitre.org/data/definitions/22.html`".into(),
+            ],
+            &extracted,
+            &ckpts,
+        );
+        assert!(prompt.contains("### Current Task Plan"));
+        assert!(prompt.contains("- [done] Phase 0: Env & Web"));
+        assert!(prompt.contains("- [in_progress] Phase 1.1: Native Emitter"));
+        assert!(prompt.contains("### Progress Already Completed (Do Not Repeat)"));
+        assert!(prompt.contains("Fetched URL `https://cwe.mitre.org/data/definitions/22.html`"));
+        assert!(prompt.contains("### Loaded Skills Reference (Already Loaded)"));
+        assert!(prompt.contains("#### Skill `re-security-specialist`"));
+
+        // 4. Degenerate build artifact guard catches EN & VI Gemini footer disclaimers
+        assert!(looks_like_degenerate_build_artifact(
+            "Gemini là một AI và có thể mắc sai sót.",
+            ""
+        ));
+        assert!(looks_like_degenerate_build_artifact(
+            "Gemini is AI and can make mistakes.",
+            ""
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_v400_muc1_lazy_per_file_lock_and_concurrency_cap() {
+        // 1. effective_max_concurrent_tasks: 0 = auto (online - 1 reserve), explicit clamped
+        let mut sys = crate::config::SystemConfig::default();
+        assert_eq!(sys.effective_max_concurrent_tasks(5), 4);
+        assert_eq!(sys.effective_max_concurrent_tasks(2), 1);
+        assert_eq!(sys.effective_max_concurrent_tasks(1), 1);
+        sys.max_concurrent_tasks = 5;
+        assert_eq!(sys.effective_max_concurrent_tasks(5), 5);
+        sys.max_concurrent_tasks = 2;
+        assert_eq!(sys.effective_max_concurrent_tasks(5), 2);
+
+        // 2. Wildcard write_files (`["*"]`) must NOT block parallel tasks in the same workspace!
+        assert!(is_whole_workspace_wildcard("*"));
+        assert!(is_whole_workspace_wildcard("**"));
+        assert!(is_whole_workspace_wildcard("./*"));
+        assert!(!is_whole_workspace_wildcard("src/auth/**"));
+        assert!(!is_whole_workspace_wildcard("src/main.rs"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(ws.join("src/b.rs"), "fn b() {}\n").unwrap();
+
+        let mut sys_test = crate::config::SystemConfig::default();
+        sys_test.max_concurrent_tasks = 0;
+        let slots_test = crate::config::SlotsConfig { slots: vec![] };
+        let cfg_test = ConfigManager::from_runtime(crate::config::RuntimeConfig {
+            system: sys_test,
+            slots: slots_test,
+        })
+        .unwrap();
+        let locks_test = Arc::new(FileLockManager::in_memory());
+        let packager_test = Arc::new(BlindboxPackager::new(&ws).unwrap());
+        let broker = Broker::new(cfg_test, locks_test, packager_test, Arc::new(NoopTransport));
+        let disp = broker
+            .dispatch_blindbox(
+                None,
+                vec![
+                    DispatchTaskInput {
+                        role: "coder".into(),
+                        instruction: "Task A".into(),
+                        read_files: vec![],
+                        write_files: vec!["*".into()],
+                        priority: None,
+                    },
+                    DispatchTaskInput {
+                        role: "coder".into(),
+                        instruction: "Task B".into(),
+                        read_files: vec![],
+                        write_files: vec!["*".into()],
+                        priority: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(disp.jobs.len(), 2);
+        assert_eq!(disp.jobs[0].status, JobStatus::Queued);
+        assert_eq!(
+            disp.jobs[1].status,
+            JobStatus::Queued,
+            "Second wildcard task in same workspace must enter Queued concurrently, not LockWait!"
+        );
+
+        let j1 = disp.jobs[0].job_id.clone();
+        let j2 = disp.jobs[1].job_id.clone();
+
+        // 3. Lazy per-file lock allows disjoint files (`src/a.rs` vs `src/b.rs`) concurrently...
+        let op_a = vec![crud::CrudOp::Write {
+            path: "src/a.rs".into(),
+            op: "update".into(),
+            content: "fn a() { 1 }\n".into(),
+        }];
+        let op_b = vec![crud::CrudOp::Write {
+            path: "src/b.rs".into(),
+            op: "update".into(),
+            content: "fn b() { 2 }\n".into(),
+        }];
+        assert!(broker.acquire_crud_op_write_locks(&j1, &ws, &op_a).await.is_ok());
+        assert!(broker.acquire_crud_op_write_locks(&j2, &ws, &op_b).await.is_ok());
+
+        // ...but rejects colliding write to `src/a.rs` by j2 with FILE_LOCK_CONFLICT until j1 releases!
+        let conflict = broker.acquire_crud_op_write_locks(&j2, &ws, &op_a).await;
+        assert!(
+            conflict.as_ref().is_err_and(|e| e.contains("FILE_LOCK_CONFLICT")),
+            "Expected FILE_LOCK_CONFLICT when j2 writes j1's locked file, got: {conflict:?}"
+        );
+        broker.locks.release_job(&j1).unwrap();
+        assert!(broker.acquire_crud_op_write_locks(&j2, &ws, &op_a).await.is_ok());
+
+        // 4. v4.0.0 Deep System Prompt Hygiene:
+        //    - sanitize_discovered_models strips VI/EN Gemini Settings menu chrome
+        //    - stateless continuation places Task Plan & Progress BEFORE [REQUEST] and moves
+        //      [PROJECT RULES]/[AVAILABLE SKILLS] after <!-- ORBIT_CONTEXT_FILE_SPLIT -->
+        //    - looks_like_local_file_access_refusal catches both new VI refusal phrasings
+        let noisy_models = vec![
+            DiscoveredModel {
+                id: "gemini:pro".into(),
+                provider: "gemini".into(),
+                name: "Neon".into(),
+                display_name: "Neon".into(),
+                subtitle: None,
+                tier: Some("pro".into()),
+                supports_effort: true,
+                efforts: vec!["Low".into(), "Medium".into(), "High".into()],
+                aliases: vec![],
+                locked: false,
+                selected: true,
+            },
+            DiscoveredModel {
+                id: "gemini:giao-dien".into(),
+                provider: "gemini".into(),
+                name: "Giao diện".into(),
+                display_name: "Giao diện".into(),
+                subtitle: None,
+                tier: Some("custom".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec![],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "gemini:ctrl".into(),
+                provider: "gemini".into(),
+                name: "Ctrl+/".into(),
+                display_name: "Ctrl+/".into(),
+                subtitle: None,
+                tier: Some("custom".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec![],
+                locked: false,
+                selected: false,
+            },
+            DiscoveredModel {
+                id: "gemini:cai-dat".into(),
+                provider: "gemini".into(),
+                name: "Cài đặt nhiệm vụ".into(),
+                display_name: "Cài đặt nhiệm vụ".into(),
+                subtitle: None,
+                tier: Some("custom".into()),
+                supports_effort: false,
+                efforts: vec![],
+                aliases: vec![],
+                locked: false,
+                selected: false,
+            },
+        ];
+        let cleaned = sanitize_discovered_models(noisy_models);
+        assert_eq!(cleaned.len(), 1, "Expected only Neon kept after scrubbing Gemini Settings chrome: {cleaned:?}");
+        assert_eq!(cleaned[0].name, "Neon");
+
+        let base_with_meta = "[PROJECT RULES & PERSISTENT MEMORY]\n[AVAILABLE SKILLS]\n- skill-a\n\n[ENV]: cwd=\"C:\\ws\" | shell=PowerShell 5.1\n\n[WORKSPACE]\nBloxFruits.json\n\n[REQUEST]\nBuild WireForge app";
+        let cont = build_stateless_continuation_prompt(
+            base_with_meta,
+            4,
+            &[("Phase 1.2".into(), "done".into()), ("Phase 1.3".into(), "pending".into())],
+            &["Wrote backend/server.py".into()],
+            &[],
+            &["### Turn 4\nOK".into()],
+        );
+        let split_pos = cont.find("<!-- ORBIT_CONTEXT_FILE_SPLIT -->").unwrap();
+        let plan_pos = cont.find("### Current Task Plan").unwrap();
+        let req_pos = cont.find("[REQUEST]").unwrap();
+        let skills_pos = cont.find("[AVAILABLE SKILLS]").unwrap();
+        assert!(plan_pos < req_pos, "Task Plan must appear BEFORE [REQUEST]");
+        assert!(req_pos < split_pos, "[REQUEST] must stay in Control Prompt before split marker");
+        assert!(skills_pos > split_pos, "[AVAILABLE SKILLS] must move into Data Payload after split marker");
+
+        assert!(looks_like_local_file_access_refusal("Tôi không được lập trình để hỗ trợ việc đó."));
+        assert!(looks_like_local_file_access_refusal("Tôi là một công nghệ trí tuệ nhân tạo dựa trên văn bản, nên không thể hỗ trợ việc đó."));
     }
 }

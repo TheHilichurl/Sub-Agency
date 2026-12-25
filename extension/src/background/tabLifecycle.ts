@@ -768,6 +768,7 @@ export class TabLifecycleController {
     let lastStatusAt = 0;
     let lastHbAt = startedAt;
     let injectedContent = false;
+    let completeSeenAt = 0;
     let reloadedOnce = false;
 
     while (Date.now() < deadline) {
@@ -782,17 +783,23 @@ export class TabLifecycleController {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        // Once the tab finishes loading, inject content.js if it wasn't mounted yet
+        // Once the tab finishes loading, give Chrome's manifest `document_idle` content script
+        // a brief 1200ms window to mount naturally before falling back to manual executeScript
+        // (avoids racing Chrome and double-injecting content.js into the same tab!).
         if (!injectedContent && msg.includes("Receiving end does not exist")) {
           try {
             const tab = await this.tabs.get(this.workerTabId);
             const scripting = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.scripting;
             if (tab.status === "complete" && scripting?.executeScript) {
-              injectedContent = true;
-              await scripting.executeScript({
-                target: { tabId: this.workerTabId },
-                files: ["dist/content.js"],
-              });
+              if (completeSeenAt === 0) {
+                completeSeenAt = now;
+              } else if (now - completeSeenAt >= 1_200) {
+                injectedContent = true;
+                await scripting.executeScript({
+                  target: { tabId: this.workerTabId },
+                  files: ["dist/content.js"],
+                });
+              }
             }
           } catch {
             // ignore while navigating
@@ -887,6 +894,80 @@ export class TabLifecycleController {
     this.client.setState("HIBERNATED", null);
   }
 
+  /**
+   * Perform a genuine hard navigation/reload to `cleanUrl`.
+   * CRITICAL (v4.0.0): When `curTab.url` already shares the same `origin + pathname`
+   * (e.g. `https://gemini.google.com/app#orbit_worker=1`), `chrome.tabs.update({ url })`
+   * is a 100% NO-OP in Chrome — the stale/broken page stays mounted and `waitForTabComplete`
+   * resolves in 0ms! Calling `tabs.reload(tabId)` and waiting for the `loading` transition
+   * guarantees a fresh document and a clean WebChannel handshake.
+   */
+  private async hardReloadTab(
+    tabId: number,
+    cleanUrl: string,
+    expectedOrigin?: string,
+    timeoutMs = 180_000,
+    jobIdForStatus?: string | null
+  ): Promise<void> {
+    let curUrl = "";
+    try {
+      const curTab = await this.tabs.get(tabId);
+      curUrl = curTab?.url || curTab?.pendingUrl || "";
+    } catch {
+      curUrl = "";
+    }
+    const stripHash = (u: string): string => u.split("#")[0].replace(/\/+$/, "");
+    const sameDocument = Boolean(curUrl && stripHash(curUrl) === stripHash(cleanUrl));
+    const isRealChrome =
+      typeof chrome !== "undefined" && Boolean((chrome as { runtime?: { id?: string } }).runtime?.id);
+
+    if (sameDocument) {
+      let sawLoading = false;
+      const loadingListener = (updatedId: number, info: { status?: string }) => {
+        if (updatedId === tabId && info.status === "loading") {
+          sawLoading = true;
+        }
+      };
+      if (isRealChrome) {
+        this.tabs.onUpdated.addListener(loadingListener);
+      }
+      try {
+        try {
+          await this.tabs.update(tabId, { active: true });
+        } catch {
+          // ignore activation error
+        }
+        await this.tabs.reload(tabId);
+        if (isRealChrome) {
+          const loadWaitDeadline = Date.now() + 1_500;
+          while (!sawLoading && Date.now() < loadWaitDeadline) {
+            try {
+              const t = await this.tabs.get(tabId);
+              if (t.status === "loading") {
+                sawLoading = true;
+                break;
+              }
+            } catch {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 60));
+          }
+        }
+      } finally {
+        if (isRealChrome) {
+          this.tabs.onUpdated.removeListener(loadingListener);
+        }
+      }
+      await this.waitForTabComplete(tabId, expectedOrigin, timeoutMs, jobIdForStatus);
+      return;
+    }
+
+    await this.tabs.update(tabId, { url: cleanUrl, active: true }).catch(async () => {
+      await this.tabs.reload(tabId);
+    });
+    await this.waitForTabComplete(tabId, expectedOrigin, timeoutMs, jobIdForStatus);
+  }
+
   public async recycleTab(mode: RecycleMode): Promise<void> {
     this.zeroDom.abortActive();
     this.zeroDom.clearConversation();
@@ -921,10 +1002,7 @@ export class TabLifecycleController {
       const cleanUrl = withOrbitWorkerHash(this.activeTargetUrl.split("/app/")[0].includes("gemini.google.com")
         ? "https://gemini.google.com/app"
         : this.activeTargetUrl);
-      await this.tabs.update(this.workerTabId, { url: cleanUrl, active: true }).catch(async () => {
-        if (this.workerTabId !== null) await this.tabs.reload(this.workerTabId);
-      });
-      await this.waitForTabComplete(this.workerTabId);
+      await this.hardReloadTab(this.workerTabId, cleanUrl, expectedOriginOf(cleanUrl), 60_000);
     } else {
       let recycledOk = false;
       try {
@@ -939,10 +1017,7 @@ export class TabLifecycleController {
         const cleanUrl = withOrbitWorkerHash(this.activeTargetUrl.includes("gemini.google.com")
           ? "https://gemini.google.com/app"
           : this.activeTargetUrl);
-        await this.tabs.update(this.workerTabId, { url: cleanUrl, active: true }).catch(async () => {
-          if (this.workerTabId !== null) await this.tabs.reload(this.workerTabId);
-        });
-        await this.waitForTabComplete(this.workerTabId);
+        await this.hardReloadTab(this.workerTabId, cleanUrl, expectedOriginOf(cleanUrl), 60_000);
       }
     }
     this.client.setState("IDLE", null);
@@ -1188,12 +1263,12 @@ export class TabLifecycleController {
         const curTab = await this.tabs.get(this.workerTabId);
         const curUrl = curTab?.url || curTab?.pendingUrl || "";
         // If existing tab is blank, dirty after a previous error/cancel, or not yet on target provider,
-        // force a clean navigation to routedUrl so stale error bubbles (`mc=91`/`mc=69`) NEVER poison the next job!
+        // force a genuine reload/navigation to routedUrl so stale error bubbles (`mc=91`/`mc=69`) or
+        // broken WebChannel state NEVER poison the next job!
         if (this.tabDirtyAfterError || !targetOrigin || !curUrl.startsWith(targetOrigin)) {
           this.tabDirtyAfterError = false;
           this.client.sendLoadingStatus(cmd.job_id, loadingLabelForProvider(effectiveProvider, "page"));
-          await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
-          await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
+          await this.hardReloadTab(this.workerTabId, routedUrl, targetOrigin, 180_000, cmd.job_id);
         } else if (curTab.status !== "complete") {
           // Slow network: tab is STILL spinning — wait cleanly instead of failing!
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
@@ -1202,26 +1277,18 @@ export class TabLifecycleController {
           // on bare `/app#orbit_worker=1` without pushing `/app/<cid>` to the URL bar!
           const oldConvRe = /\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/;
           const isOldConvUrl = oldConvRe.test(curUrl);
-          // v3.9.0: For Gemini 4 Neon/Carbon on an existing `/app/<cid>` tab, always hard-navigate
-          // to bare `/app#orbit_worker=1` (~1.2s) instead of soft-clicking New Chat so the Angular
-          // GraphQL client session starts 100% clean without stale session nudges.
-          const forceHardCleanForNeon =
-            isOldConvUrl &&
-            isGeminiProvider &&
-            (normalizedGemKey.startsWith("4_neon_") || normalizedGemKey === "4_carbon");
-          const cleanResp = forceHardCleanForNeon
-            ? null
-            : ((await this.tabs
-                .sendMessage(this.workerTabId, { type: "ENSURE_CLEAN_NEW_CHAT" })
-                .catch(() => null)) as { ok?: boolean; clean?: boolean } | null);
-          const needsHardNav = forceHardCleanForNeon
-            ? true
-            : isOldConvUrl
-              ? !cleanResp?.clean
-              : cleanResp !== null && cleanResp.clean === false;
+          // v4.0.0: Prefer instant in-place New Chat (`ENSURE_CLEAN_NEW_CHAT`) over hard page
+          // reload on healthy tabs so Gemini's live `processSession` / `chooseServer` WebChannel
+          // stays warm (~0.3s clean reset, eliminating Classic Angular cold-tab submit stalls!).
+          // Hard navigation is only used when `tabDirtyAfterError` is set or New Chat fails.
+          const cleanResp = (await this.tabs
+            .sendMessage(this.workerTabId, { type: "ENSURE_CLEAN_NEW_CHAT" })
+            .catch(() => null)) as { ok?: boolean; clean?: boolean } | null;
+          const needsHardNav = isOldConvUrl
+            ? !cleanResp?.clean
+            : cleanResp !== null && cleanResp.clean === false;
           if (needsHardNav) {
-            await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
-            await this.waitForTabComplete(this.workerTabId, targetOrigin, 60_000, cmd.job_id);
+            await this.hardReloadTab(this.workerTabId, routedUrl, targetOrigin, 60_000, cmd.job_id);
           }
         }
         void this.tabs.sendMessage(this.workerTabId, { type: "MARK_WORKER_WINDOW" }).catch(() => {});

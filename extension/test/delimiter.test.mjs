@@ -570,7 +570,7 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   const { readFileSync } = await import("node:fs");
   const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "3.9.0");
+  assert.equal(manifest.version, "4.0.0");
   const protocolSrc = readFileSync(new URL("../src/shared/protocol.ts", import.meta.url), "utf8");
   assert.ok(
     protocolSrc.includes(`EXTENSION_VERSION = "${manifest.version}"`),
@@ -628,6 +628,17 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   assert.ok(!scopedPrompt.includes("<process_kill"), "AGENTS.md/skills must NOT falsely inject <process_kill>");
   assert.ok(!scopedPrompt.includes("<gui_action"), "AGENTS.md/skills must NOT falsely inject <gui_action>");
   assert.ok(!scopedPrompt.includes("<debug_start"), "AGENTS.md/skills must NOT falsely inject <debug_start>");
+
+  // v4.0.0 System Prompt framing: text-only XML emitter clarity & no <process_kill> on background-server cleanup
+  const bgServerPrompt = buildWorkerPrompt(
+    "job_bg",
+    "bbx_bg1",
+    "[REQUEST]\nChạy thử server rồi tắt tiến trình nền sau khi smoke test xong",
+    { crudEnabled: true, writeFiles: ["*"] }
+  );
+  assert.ok(bgServerPrompt.includes("You ONLY generate plain text"), "Expected text-only XML execution framing");
+  assert.ok(bgServerPrompt.includes("<bg_stop"), "Expected <bg_stop> for background server");
+  assert.ok(!bgServerPrompt.includes("<process_kill"), "Background server cleanup must NOT inject <process_kill>");
 });
 
 test("parseWorkerResponse relaxed mode rejects stale previous-turn real job_id/nonce and never rescues bare ops from it", () => {

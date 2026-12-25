@@ -25,15 +25,41 @@ import {
   waitForUploadReady,
 } from "./injector";
 
-// Modern Gemini Quill & React/StyleX composers accept up to ~96KB of direct pasted text cleanly
-// via ClipboardEvent("paste") / <p> injection with zero push.clients6.google.com/upload/ or
-// BardFrontendService/ProcessFile latency/stalls. Only fall back to .txt upload above 96KB!
+// v4.0.0 Prompt Delivery Thresholds:
+// - Modern Gemini Quill & React/StyleX composers accept up to ~96 KB of direct pasted text cleanly via
+//   ClipboardEvent("paste") with ZERO `push.clients6.google.com/upload/` or `ProcessFile` 267B hangs.
+// - Keep `<!-- ORBIT_CONTEXT_FILE_SPLIT -->` stripped cleanly into a neat `---` separator for <96 KB,
+//   and ONLY split out the heavy Data Payload as a `.txt` attachment when the prompt genuinely exceeds 96 KB.
+const ORBIT_CONTEXT_FILE_SPLIT = "<!-- ORBIT_CONTEXT_FILE_SPLIT -->";
+const HYBRID_DATA_ATTACH_THRESHOLD = 96_000;
 const LARGE_DOM_PROMPT_THRESHOLD = 96_000;
 
+function hasMountedTextAttachmentChip(
+  adapter: WorkerDomAdapter,
+  attachName: string
+): boolean {
+  try {
+    const doc =
+      adapter.getInputElement()?.ownerDocument ??
+      adapter.getResponseContainer()?.ownerDocument;
+    if (!doc) return false;
+    const composerRoot =
+      doc.querySelector("input-area-v2, .input-area-container, form") ?? doc;
+    const chip = composerRoot.querySelector(
+      'uploader-file-preview, [class*="file-preview" i], [class*="attachment" i], [data-test-id*="file" i], button[aria-label*="Remove" i], button[aria-label*="Xóa" i], [aria-label*=".txt" i]'
+    );
+    if (chip) return true;
+    const txt = (composerRoot.textContent || "").toLowerCase();
+    return txt.includes(attachName.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 /**
- * v1.1.3 Large-Payload Auto-Attachment:
- * When a DOM prompt or Turn-2+ tool output exceeds 28KB, attaches the body as a clean `.txt` file
- * via DataTransfer so Gemini's Quill `.ql-editor` never silently drops huge payloads on Send.
+ * v4.0.0 Hybrid File-In + Large-Payload Auto-Attachment:
+ * Splits Control Prompt vs Heavy Data Payload when `ORBIT_CONTEXT_FILE_SPLIT` is present and data >= 14KB,
+ * attaching ONLY the data payload as 1 `.txt` file with 15s timeout + DOM chip verification + safe paste fallback.
  */
 async function submitPromptWithAutoAttach(
   adapter: WorkerDomAdapter,
@@ -42,14 +68,43 @@ async function submitPromptWithAutoAttach(
   shortDirective: string,
   win: Window & typeof globalThis
 ): Promise<void> {
+  const splitIdx = fullText.indexOf(ORBIT_CONTEXT_FILE_SPLIT);
+  if (splitIdx >= 0) {
+    const controlPart = fullText.slice(0, splitIdx).trim();
+    const dataPart = fullText.slice(splitIdx + ORBIT_CONTEXT_FILE_SPLIT.length).trim();
+    const mergedClean = `${controlPart}\n\n---\n${dataPart}`;
+    if (dataPart.length >= HYBRID_DATA_ATTACH_THRESHOLD && controlPart.length >= 120) {
+      const dataFileName = attachName.replace(/_prompt\.txt$/i, "_context.txt");
+      const res = attachTextAsFile(adapter, dataFileName, dataPart, win);
+      if (res.attached) {
+        const ready = await waitForUploadReady(adapter, 1, 15_000);
+        if (ready) {
+          await new Promise((r) => setTimeout(r, 350));
+          if (hasMountedTextAttachmentChip(adapter, dataFileName)) {
+            const hybridPrompt =
+              `${controlPart}\n\n` +
+              `[ATTACHED CONTEXT FILE]: Complete tool outputs, workspace snapshots, and loaded skill references for this turn are attached in \`${dataFileName}\` (${Math.round(dataPart.length / 1024)} KB). Read the attached file carefully and execute the next step now using the exact <blindbox_*> XML protocol tags.`;
+            await injectAndSubmitPrompt(adapter, hybridPrompt, win);
+            return;
+          }
+        }
+      }
+    }
+    await injectAndSubmitPrompt(adapter, mergedClean, win);
+    return;
+  }
+
   if (fullText.length > LARGE_DOM_PROMPT_THRESHOLD) {
     const res = attachTextAsFile(adapter, attachName, fullText, win);
     if (res.attached) {
-      await waitForUploadReady(adapter, 1, 25_000);
-      // Let Angular finish binding the uploaded .txt preview chip before Send click
-      await new Promise((r) => setTimeout(r, 350));
-      await injectAndSubmitPrompt(adapter, shortDirective, win);
-      return;
+      const ready = await waitForUploadReady(adapter, 1, 15_000);
+      if (ready) {
+        await new Promise((r) => setTimeout(r, 350));
+        if (hasMountedTextAttachmentChip(adapter, attachName)) {
+          await injectAndSubmitPrompt(adapter, shortDirective, win);
+          return;
+        }
+      }
     }
   }
   await injectAndSubmitPrompt(adapter, fullText, win);
@@ -104,6 +159,7 @@ export interface ExecuteJobOptions {
 let activeSelectorConfig: ExternalSelectorConfig = DEFAULT_EXTERNAL_SELECTORS;
 let lastVerifiedEffort: { baseKind: string; effort: string } | null = null;
 let activeJobAbort: { aborted: boolean } | null = null;
+let activeExecutionSeq = 0;
 let jobExecutionActive = false;
 let isDedicatedWorkerMarked = false;
 const lastSentLearnedHeaders = new Map<string, string>();
@@ -311,17 +367,21 @@ export async function executeWorkerJob(
   cmd: DispatchJobCommand,
   opts: ExecuteJobOptions = {}
 ): Promise<ContentJobResponse> {
+  const mySeq = ++activeExecutionSeq;
   jobExecutionActive = true;
   try {
-    return await executeWorkerJobInner(cmd, opts);
+    return await executeWorkerJobInner(cmd, opts, mySeq);
   } finally {
-    jobExecutionActive = false;
+    if (activeExecutionSeq === mySeq) {
+      jobExecutionActive = false;
+    }
   }
 }
 
 async function executeWorkerJobInner(
   cmd: DispatchJobCommand,
-  opts: ExecuteJobOptions = {}
+  opts: ExecuteJobOptions = {},
+  mySeq = ++activeExecutionSeq
 ): Promise<ContentJobResponse> {
   enableDedicatedWorkerTitleTag();
   // Abort any prior orphaned job wait loop in this tab immediately at entry so timers never collide
@@ -365,34 +425,35 @@ async function executeWorkerJobInner(
       (win.location?.href ?? "").includes("gemini.google.com") &&
       typeof chrome !== "undefined" &&
       Boolean(chrome.runtime?.id);
-    // v3.9.0 Cold-Tab Boot Settle Gate:
-    // On freshly awakened Gemini tabs, Angular mounts <rich-textarea> at ~1s BEFORE
-    // `signaler-pa/punctual/v1/chooseServer`, `processSession`, and `batchexecute:VxUbXb/ESY5D`
-    // finish hydrating the session. Submitting while boot RPCs are still in flight causes
-    // Classic Angular to render <user-query> + Stop button without ever firing generation!
-    if (isRealGeminiTab && typeof win.performance?.now === "function" && win.performance.now() < 5_500) {
-      const bootDeadline = Date.now() + 3_500;
-      const hasBootSettled = (): boolean => {
+    // v4.0.0 Cold-Tab WebChannel Readiness Gate:
+    // On freshly awakened Gemini tabs (from park.html or hard reload), Angular mounts <rich-textarea>
+    // at ~1s and early batchexecute RPCs (`VxUbXb`/`MyzX6c`/`ESY5D`) complete by ~2.5s — WELL BEFORE
+    // Google's real-time WebChannel (`processSession` / `chooseServer` / `multi-watch` / GraphQL)
+    // finishes connecting (~4-8s). Submitting before WebChannel handshake completes causes Classic
+    // Angular to render <user-query> + Stop button into a dead channel (`mr=0` forever!).
+    if (isRealGeminiTab && typeof win.performance?.now === "function" && win.performance.now() < 12_000) {
+      const bootDeadline = Date.now() + 7_500;
+      const hasRealtimeChannelReady = (): boolean => {
         try {
-          if (win.performance.now() < 2_600) return false;
+          if (win.performance.now() < 3_800) return false;
           const entries = win.performance.getEntriesByType?.("resource") ?? [];
-          let hasChannelOrRpc = false;
+          let hasRealtime = false;
           for (let i = entries.length - 1; i >= 0; i--) {
             const n = entries[i]?.name ?? "";
-            if (/processSession|chooseServer|VxUbXb|ESY5D|MyzX6c/i.test(n)) {
-              hasChannelOrRpc = true;
+            if (/processSession|multi-watch\/channel|executeGraphqlStream|GEMINI_WEB_GRAPHQL\/executeQuery|punctual\/v1\/chooseServer/i.test(n)) {
+              hasRealtime = true;
               break;
             }
           }
-          return hasChannelOrRpc;
+          return hasRealtime;
         } catch {
           return true;
         }
       };
-      while (!hasBootSettled() && Date.now() < bootDeadline) {
-        await new Promise((r) => setTimeout(r, 180));
+      while (!hasRealtimeChannelReady() && Date.now() < bootDeadline) {
+        await new Promise((r) => setTimeout(r, 200));
       }
-      await new Promise((r) => setTimeout(r, 450));
+      await new Promise((r) => setTimeout(r, 650));
     }
     if (cmd.gemini_mode === "chat" || cmd.gemini_mode === "task") {
       await adapter.selectSessionMode?.(cmd.gemini_mode);
@@ -422,7 +483,7 @@ async function executeWorkerJobInner(
             !mRes.diag.includes("fast_skip") &&
             (mRes.diag.includes("baseClick=") || mRes.diag.includes("effort=true/"));
           if (didClickSwitch) {
-            await new Promise((r) => setTimeout(r, isRealGeminiTab ? 450 : 250));
+            await new Promise((r) => setTimeout(r, isRealGeminiTab ? 700 : 250));
           }
         }
         if (mRes.active_model) {
@@ -544,11 +605,20 @@ async function executeWorkerJobInner(
         }
       }
     });
+    if (mySeq !== activeExecutionSeq) {
+      netTap.dispose();
+      return {
+        ok: false,
+        error_code: "JOB_CANCELLED",
+        detail: "Superseded by newer EXECUTE_JOB before prompt submit",
+      };
+    }
     const jobAttachDirective = `Read the full task prompt & context attached in \`job_${cmd.job_id.slice(-6)}_prompt.txt\` and execute it immediately following the exact <blindbox_*> protocol tags (job_id="${cmd.job_id}", nonce="${cmd.delimiter_nonce}").`;
     adapter.setLastSentPrompt?.(wrappedPrompt);
     // Reset NetTap right before submit so recentEvents contains ONLY this turn's network stream
     // (never stale model-switch RPCs or prior-turn frames).
     netTap.reset?.();
+    const submitStartAt = Date.now();
     await submitPromptWithAutoAttach(
       adapter,
       wrappedPrompt,
@@ -556,6 +626,21 @@ async function executeWorkerJobInner(
       jobAttachDirective,
       win
     );
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+        const inpAfter = adapter.getInputElement();
+        const inLenAfter = inpAfter
+          ? ((inpAfter as HTMLTextAreaElement).value ?? inpAfter.textContent ?? "").trim().length
+          : -1;
+        void chrome.runtime.sendMessage({
+          type: "CONTENT_KEEPALIVE",
+          job_id: cmd.job_id,
+          diag: `[SUBMIT] ms=${Date.now() - submitStartAt} len=${wrappedPrompt.length} inAfter=${inLenAfter} stream=${adapter.isStreaming()} ${describeSubmitBtn(adapter)}`,
+        });
+      }
+    } catch {
+      // ignore diag error
+    }
     setTimeout(() => learnedHeaderUnsub(), 15_000);
   } catch (err) {
     netTap.dispose();
@@ -578,7 +663,16 @@ async function executeWorkerJobInner(
   const activeTabProvider = detectProviderFromUrl(win.location?.href);
   const isInPlaceSelfHealable = (o: CompletionOutcome): boolean => {
     if (o.kind === "alert") {
-      return /transient server error|having a hard time fulfilling|something went wrong|an error occurred|gặp lỗi khi thực hiện|couldn't (?:process|generate|complete)/i.test(
+      // NEVER click Regenerate inside a poisoned chat after a capability/safety refusal —
+      // break immediately (2s) so the broker rotates cleanly to a fresh profile instead of burning 110s!
+      if (
+        /mô hình ngôn ngữ|trí tuệ nhân tạo dựa trên văn bản|không được lập trình|nằm ngoài khả năng|language model|text-based ai|outside the purpose|having a hard time fulfilling|can i help you with something else/i.test(
+          o.alert.detail
+        )
+      ) {
+        return false;
+      }
+      return /transient server error|something went wrong|an error occurred|gặp lỗi khi thực hiện|couldn't (?:process|generate|complete)/i.test(
         o.alert.detail
       );
     }
@@ -591,11 +685,14 @@ async function executeWorkerJobInner(
   };
   let curIgnoreText = previousText.trim().length > 0 ? previousText : undefined;
   const reqModelForDepth = (cmd.selected_model ?? "").trim();
+  const isExplicitLowEffort = /\(\s*low\s*\)|\blow\b|\bthấp\b/i.test(reqModelForDepth);
   const isDeepThinkingJob =
+    !isExplicitLowEffort &&
     /\b(neon|pro|high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelForDepth);
   const isUltraDeepJob =
-    /\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelForDepth) ||
-    (/\b(neon|pro)\b/i.test(reqModelForDepth) && !/\b(low|medium)\b/i.test(reqModelForDepth));
+    !isExplicitLowEffort &&
+    (/\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelForDepth) ||
+      (/\b(neon|pro)\b/i.test(reqModelForDepth) && !/\b(low|medium)\b/i.test(reqModelForDepth)));
   try {
     // At most 1 in-place self-heal retry per profile, and ONLY for fast (<45s) transient glitches —
     // NEVER burn another 3-4 minutes regenerating a slow deep-thinking safety/fulfillment refusal
@@ -630,11 +727,18 @@ async function executeWorkerJobInner(
         MutationObserverCtor: win.MutationObserver,
       });
       const attemptElapsedMs = Date.now() - attemptStartedAt;
+      const isPureServerGlitch =
+        outcome.kind === "alert" &&
+        /seem to be encountering an error|something went wrong|an error occurred|encountered an error doing what you asked|gặp lỗi khi thực hiện|đã xảy ra lỗi/i.test(
+          outcome.alert.detail
+        ) &&
+        !/having a hard time fulfilling/i.test(outcome.alert.detail);
+      const maxHealWindowMs = isPureServerGlitch ? 150_000 : 45_000;
       if (
         healAttempt >= 1 ||
         abortSignal.aborted ||
         !isInPlaceSelfHealable(outcome) ||
-        attemptElapsedMs >= 45_000
+        attemptElapsedMs >= maxHealWindowMs
       ) {
         break;
       }
@@ -664,6 +768,38 @@ async function executeWorkerJobInner(
         while (adapter.isStreaming() && Date.now() < stopWait) {
           await new Promise((r) => setTimeout(r, 120));
         }
+      }
+      // v4.0.0 Clean New-Chat In-Place Retry on Gemini 4 Server Glitches (`containsFallback`):
+      // Sending a Turn-2 `[SELF-HEAL RETRY]` inside an already-rejected Gemini 4 Neon chat almost
+      // always triggers `containsFallback` a second time. When `Regenerate` isn't mounted (React UI)
+      // and no binary attachments need re-uploading, click `New Chat` to open a clean un-poisoned
+      // chat on the SAME profile and cleanly re-submit `wrappedPrompt` (zero profile switch!).
+      if (
+        activeTabProvider === "gemini" &&
+        isPureServerGlitch &&
+        cmd.context_files.length === 0 &&
+        adapter.clickNewChat?.()
+      ) {
+        await new Promise((r) => setTimeout(r, 900));
+        if (abortSignal.aborted) break;
+        curIgnoreText = undefined;
+        if (cmd.selected_model && cmd.selected_model.trim().length > 0 && adapter.selectModelDetailed) {
+          try {
+            await adapter.selectModelDetailed(cmd.selected_model.trim());
+          } catch {
+            // best-effort model sync after New Chat
+          }
+        }
+        netTap.reset?.();
+        const retryAttachDirective = `Read the full task prompt & context attached in \`job_${cmd.job_id.slice(-6)}_prompt.txt\` and execute it immediately following the exact <blindbox_*> protocol tags (job_id="${cmd.job_id}", nonce="${cmd.delimiter_nonce}").`;
+        await submitPromptWithAutoAttach(
+          adapter,
+          wrappedPrompt,
+          `job_${cmd.job_id.slice(-6)}_prompt.txt`,
+          retryAttachDirective,
+          win
+        );
+        continue;
       }
       const healNudge = `[SELF-HEAL RETRY]\nPlease complete the task requested above directly and wrap your response inside <blindbox_out job_id="${cmd.job_id}" nonce="${cmd.delimiter_nonce}">...</blindbox_out> (or use <blindbox_request> if you need local tool output).`;
       await injectAndSubmitPrompt(adapter, healNudge, win);
@@ -1003,11 +1139,18 @@ export async function executeFollowupTurn(
         MutationObserverCtor: win.MutationObserver,
       });
       const attemptElapsedMs = Date.now() - attemptStartedAt;
+      const isPureServerGlitch =
+        outcome.kind === "alert" &&
+        /seem to be encountering an error|something went wrong|an error occurred|encountered an error doing what you asked|gặp lỗi khi thực hiện|đã xảy ra lỗi/i.test(
+          outcome.alert.detail
+        ) &&
+        !/having a hard time fulfilling/i.test(outcome.alert.detail);
+      const maxHealWindowMs = isPureServerGlitch ? 150_000 : 45_000;
       if (
         healAttempt >= 1 ||
         abortSignal.aborted ||
         !isFollowupSelfHealable(outcome) ||
-        attemptElapsedMs >= 45_000
+        attemptElapsedMs >= maxHealWindowMs
       ) {
         break;
       }
@@ -1113,7 +1256,16 @@ export async function executeFollowupTurn(
   };
 }
 
-if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+const orbitContentGlobal = globalThis as unknown as {
+  __orbitContentListenerRegistered?: boolean;
+};
+
+if (
+  typeof chrome !== "undefined" &&
+  chrome.runtime?.onMessage &&
+  !orbitContentGlobal.__orbitContentListenerRegistered
+) {
+  orbitContentGlobal.__orbitContentListenerRegistered = true;
   void loadPackagedSelectorsIfAvailable();
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -1183,6 +1335,9 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         document,
         compileSelectorProfile(activeSelectorConfig)
       );
+      if (adapter.isStreaming()) {
+        adapter.clickStopButton();
+      }
       const clicked = adapter.clickNewChat();
       if (!clicked) {
         sendResponse({ ok: false });
@@ -1190,7 +1345,8 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       }
       setTimeout(() => {
         const stillHasResp =
-          document.querySelectorAll("model-response, message-content").length > 0 ||
+          document.querySelectorAll("model-response, message-content, user-query, div.query-text").length > 0 ||
+          adapter.isStreaming() ||
           adapter.getLatestResponseText().trim().length > 0;
         sendResponse({ ok: !stillHasResp });
       }, 280);
@@ -1203,7 +1359,8 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         compileSelectorProfile(activeSelectorConfig)
       );
       const hasExistingDom =
-        document.querySelectorAll("model-response, message-content").length > 0 ||
+        document.querySelectorAll("model-response, message-content, user-query, div.query-text").length > 0 ||
+        adapter.isStreaming() ||
         adapter.getLatestResponseText().trim().length > 0;
       const isConvUrl = /\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/.test(
         window.location?.href || ""
@@ -1212,6 +1369,9 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         sendResponse({ ok: true, clean: true });
         return false;
       }
+      if (adapter.isStreaming()) {
+        adapter.clickStopButton();
+      }
       const clicked = adapter.clickNewChat();
       if (!clicked) {
         sendResponse({ ok: false, clean: false });
@@ -1219,7 +1379,8 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       }
       setTimeout(() => {
         const stillDirty =
-          document.querySelectorAll("model-response, message-content").length > 0 ||
+          document.querySelectorAll("model-response, message-content, user-query, div.query-text").length > 0 ||
+          adapter.isStreaming() ||
           adapter.getLatestResponseText().trim().length > 0 ||
           /\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/.test(
             window.location?.href || ""
@@ -1233,6 +1394,17 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       if (activeJobAbort) {
         activeJobAbort.aborted = true;
         activeJobAbort = null;
+      }
+      try {
+        const adapter = new DefaultDomAdapter(
+          document,
+          compileSelectorProfile(activeSelectorConfig)
+        );
+        if (adapter.isStreaming()) {
+          adapter.clickStopButton();
+        }
+      } catch {
+        // ignore stop error on cancel
       }
       sendResponse({ ok: true });
       return false;

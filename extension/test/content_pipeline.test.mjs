@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createNetTapHandle, executeFollowupTurn, executeWorkerJob, waitForCompletion } from "../dist/lib/contentPipeline.mjs";
 import { computeSha256Hex } from "../dist/lib/delimiter.mjs";
-import { DefaultDomAdapter } from "../dist/lib/domAdapter.mjs";
+import { DefaultDomAdapter, isGeminiUiChipText } from "../dist/lib/domAdapter.mjs";
+import { createWrbParseState, feedProcessSessionChunk } from "../dist/lib/netTap.mjs";
 
 function createGeminiStyleDom(lang = "vi") {
   const sendLabel = lang === "vi" ? "Gửi tin nhắn" : "Send message";
@@ -1667,4 +1668,726 @@ test("v3.9.0 selectModelDetailed skips re-clicking already-selected effort optio
     null,
     "selectModelDetailed must wait for CDK overlay backdrop to close before returning"
   );
+});
+
+test("v4.0.0 4-layer UI chip filter blocks bare SVG/Canvas chips while preserving short plain Q&A answers ('0', '404', 'Có') and tagged <blindbox_out>SVG</blindbox_out>", async () => {
+  // 1. Exact UI-chip classifier: rejects UI/code badges, preserves short real answers
+  assert.equal(isGeminiUiChipText("SVG"), true);
+  assert.equal(isGeminiUiChipText("HTML"), true);
+  assert.equal(isGeminiUiChipText("Canvas"), true);
+  assert.equal(isGeminiUiChipText("Code snippet"), true);
+  assert.equal(isGeminiUiChipText("0"), false);
+  assert.equal(isGeminiUiChipText("404"), false);
+  assert.equal(isGeminiUiChipText("Có"), false);
+  assert.equal(isGeminiUiChipText("OK"), false);
+  assert.equal(isGeminiUiChipText("Yes"), false);
+  assert.equal(isGeminiUiChipText("true"), false);
+
+  // 2. DOM extractor: SVG preview card with <svg>+<button> inside <message-content> MUST NOT leak "SVG"
+  const domSvg = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <user-query><div class="query-text">Build WIREFORGE workbench</div></user-query>
+      <model-response>
+        <message-content>
+          <div class="code-block"><span>SVG</span><button>Copy</button><svg><rect width="10" height="10"></rect></svg></div>
+        </message-content>
+      </model-response>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app/conv_svg" }
+  );
+  const svgAdapter = new DefaultDomAdapter(domSvg.window.document);
+  assert.equal(
+    svgAdapter.getLatestResponseText("bbx_svg1"),
+    "",
+    "DOM items extractor must reject bare 'SVG' preview chip inside <message-content>"
+  );
+
+  // 3. DOM extractor: plain short Q&A answer ("0" and "Có") MUST still extract cleanly!
+  const domShort = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <user-query><div class="query-text">exit code mấy?</div></user-query>
+      <model-response><message-content><p>0</p></message-content></model-response>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app/conv_zero" }
+  );
+  const shortAdapter = new DefaultDomAdapter(domShort.window.document);
+  assert.equal(shortAdapter.getLatestResponseText("bbx_zero"), "0");
+
+  // 4. NetTap processSession: rejects ALL-CAPS enum/UI-badge "SVG" & "COMPLETED", keeps "0" and "Có"
+  const psBad = createWrbParseState();
+  feedProcessSessionChunk(psBad, JSON.stringify({ content: "SVG", status: "COMPLETED" }) + "\n");
+  assert.equal(psBad.bestText, "", "processSession must reject ALL-CAPS enum/UI token 'SVG'");
+
+  const psZero = createWrbParseState();
+  feedProcessSessionChunk(psZero, JSON.stringify({ responseText: "0", status: "COMPLETED" }) + "\n");
+  assert.equal(psZero.bestText, "0", "processSession must keep legitimate short numeric answer '0'");
+
+  // 5. waitForCompletion: NetTap done with bare "SVG" is NOT accepted as success, while plain "0" and <blindbox_out>SVG</blindbox_out> BOTH resolve cleanly!
+  const runNetOnly = async (textPayload) => {
+    const domW = new JSDOM(`<!DOCTYPE html><html><body><main></main></body></html>`, {
+      url: "https://gemini.google.com/app/conv_net",
+    });
+    const listeners = new Set();
+    const mockNetTap = {
+      getLatest: () => null,
+      getRecent: () => [],
+      subscribe: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      dispose: () => listeners.clear(),
+    };
+    const p = waitForCompletion(new DefaultDomAdapter(domW.window.document), {
+      jobId: "job_qa",
+      delimiterNonce: "bbx_qa01",
+      debounceMs: 30,
+      pollIntervalMs: 25,
+      timeoutMs: 350,
+      win: domW.window,
+      netTap: mockNetTap,
+      MutationObserverCtor: domW.window.MutationObserver,
+    });
+    setTimeout(() => {
+      for (const fn of listeners) {
+        fn({
+          __orbitNetTap: true,
+          kind: "done",
+          reqId: 1,
+          startedAt: Date.now(),
+          text: textPayload,
+          thinkingChars: 0,
+          bytes: textPayload.length,
+          endpoint: "StreamGenerate",
+        });
+      }
+    }, 20);
+    return await p;
+  };
+
+  const resZero = await runNetOnly("0");
+  assert.equal(resZero.kind, "parsed");
+  assert.equal(resZero.result.artifact, "0", "Plain Q&A answer '0' must resolve immediately without retry loop");
+
+  const resTaggedSvg = await runNetOnly('<blindbox_out job_id="job_qa" nonce="bbx_qa01">SVG</blindbox_out><blindbox_summary nonce="bbx_qa01">- 1 word</blindbox_summary>');
+  assert.equal(resTaggedSvg.kind, "parsed");
+  assert.equal(resTaggedSvg.result.artifact, "SVG", "Explicit <blindbox_out>SVG</blindbox_out> must still pass");
+
+  const resBareSvg = await runNetOnly("SVG");
+  assert.notEqual(resBareSvg.kind, "parsed", "Bare untagged UI chip 'SVG' must NEVER resolve as parsed success");
+});
+
+test("v4.0.0 feedProcessSessionChunk balanced-bracket scanner extracts base64 protobuf c_<hex> CID across concatenated WebChannel frames", () => {
+  const st = createWrbParseState();
+  // Real Google WebChannel multi-frame chunk where `]]]14` & `]]]114` have NO newline separator
+  const wire =
+    '14\n[[1,["noop"]]]14\n[[2,["CgA="]]]114\n[[3,["EkwIATpICkYIABImCiQ5MzY5YjBlNS00MGE5LTQ2NzgtOWZiMC1mOTM3ZjcwMWNlNDgiGiIYEhYKEmNfNjQwYjM2MzNiN2Q5ZTZjNRIA"]]]';
+  const changed = feedProcessSessionChunk(st, wire);
+  assert.equal(changed, true, "Extracting conversationCtx from base64 protobuf must mark state changed");
+  assert.ok(st.conversationCtx, "conversationCtx must be populated from base64 protobuf");
+  assert.equal(st.conversationCtx[0], "c_640b3633b7d9e6c5");
+
+  // v4.0.0 UTF-8 & prompt-echo guard: base64 protobuf frames containing Vietnamese UTF-8 or echoed
+  // `<blindbox_request>` tags must ONLY populate `conversationCtx`, NEVER overwrite `bestText`
+  // (prevents Latin-1 mojibake like `Giai Äoáº¡n` AND prevents +16 prompt-echo tool loops!).
+  const stProto = createWrbParseState();
+  const vietEcho =
+    'c_deadbeef12345678 Continuing this local workspace task from saved tool results: <blindbox_request job_id="job_x" nonce="bbx_1"><update_plan steps="Giai đoạn 0: Kiểm kê môi trường:in_progress" /></blindbox_request>';
+  const b64Viet = Buffer.from(vietEcho, "utf8").toString("base64");
+  feedProcessSessionChunk(stProto, `${b64Viet.length + 12}\n[[4,["${b64Viet}"]]]`);
+  assert.equal(stProto.conversationCtx?.[0], "c_deadbeef12345678");
+  assert.equal(stProto.bestText, "", "Raw protobuf base64 must NEVER populate bestText");
+});
+
+test("v4.0.0 waitForCompletion tracks multi-reqId executeGraphqlStream bytes independently and ignores batchexecute clobbering", async () => {
+  const domW = new JSDOM(
+    `<!DOCTYPE html><html><body><main><button aria-label="Stop response">Stop</button></main></body></html>`,
+    { url: "https://gemini.google.com/app/conv_multi_gql" }
+  );
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  const p = waitForCompletion(new DefaultDomAdapter(domW.window.document), {
+    jobId: "job_gql_multi",
+    delimiterNonce: "bbx_gql1",
+    debounceMs: 30,
+    pollIntervalMs: 25,
+    timeoutMs: 1200,
+    win: domW.window,
+    netTap: mockNetTap,
+    MutationObserverCtor: domW.window.MutationObserver,
+  });
+  // Req 1 sends 58KB ROUTED metadata; Req 2 starts at 0B and later delivers final tagged output
+  setTimeout(() => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 58876,
+        endpoint: "executeGraphqlStream",
+      });
+      fn({
+        __orbitNetTap: true,
+        kind: "start",
+        reqId: 2,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 0,
+        endpoint: "executeGraphqlStream",
+      });
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 2,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 512,
+        endpoint: "executeGraphqlStream",
+      });
+      // Interleaved batchexecute done must NOT break live stream
+      fn({
+        __orbitNetTap: true,
+        kind: "done",
+        reqId: 3,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 143,
+        endpoint: "batchexecute:PCck7e",
+      });
+    }
+  }, 20);
+  setTimeout(() => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "done",
+        reqId: 2,
+        startedAt: Date.now(),
+        text: '<blindbox_out job_id="job_gql_multi" nonce="bbx_gql1">MULTI_GQL_OK</blindbox_out><blindbox_summary nonce="bbx_gql1">- ok</blindbox_summary>',
+        thinkingChars: 0,
+        bytes: 1024,
+        endpoint: "executeGraphqlStream",
+      });
+    }
+  }, 70);
+  const res = await p;
+  assert.equal(res.kind, "parsed");
+  assert.equal(res.result.artifact, "MULTI_GQL_OK");
+});
+
+test("v4.0.0 parseWorkerResponse matches each <blindbox_request> pair cleanly: collapses 2x identical blocks and preserves distinct blocks", async () => {
+  const { parseWorkerResponse } = await import("../dist/lib/delimiter.mjs");
+  // 1. Exact duplicate <blindbox_request> blocks (e.g. echoed stream) collapse to 1x instead of running 2x tools
+  const dupEcho = [
+    '<blindbox_request job_id="job_dup1" nonce="bbx_dup1">',
+    '<read_skill name="windows-ops" />',
+    '<web_fetch url="https://docs.python.org/3/library/zlib.html" />',
+    "</blindbox_request>",
+    "echoed noise in between",
+    '<blindbox_request job_id="job_dup1" nonce="bbx_dup1">',
+    '<read_skill name="windows-ops" />',
+    '<web_fetch url="https://docs.python.org/3/library/zlib.html" />',
+    "</blindbox_request>",
+  ].join("\n");
+  const rDup = parseWorkerResponse(dupEcho, "job_dup1", "bbx_dup1", false);
+  assert.equal(rDup.kind, "request");
+  assert.equal(
+    (rDup.requestXml.match(/<read_skill/g) || []).length,
+    1,
+    `Duplicate <blindbox_request> must collapse to 1x, got: ${rDup.requestXml}`
+  );
+  assert.ok(!rDup.requestXml.includes("echoed noise"), "Must not scoop prose between blocks");
+
+  // 2. Two genuinely distinct <blindbox_request> blocks in one turn are BOTH kept cleanly
+  const multiDistinct = [
+    '<blindbox_request job_id="job_dup2" nonce="bbx_dup2"><update_plan steps="Step 1:done|Step 2:in_progress" /></blindbox_request>',
+    "Now reading file:",
+    '<blindbox_request job_id="job_dup2" nonce="bbx_dup2"><read_file path="app.py" /></blindbox_request>',
+  ].join("\n");
+  const rMulti = parseWorkerResponse(multiDistinct, "job_dup2", "bbx_dup2", false);
+  assert.equal(rMulti.kind, "request");
+  assert.ok(rMulti.requestXml.includes("<update_plan"), "First block preserved");
+  assert.ok(rMulti.requestXml.includes("<read_file"), "Second block preserved");
+  assert.ok(!rMulti.requestXml.includes("Now reading file:"), "Intervening prose stripped");
+});
+
+test("v4.0.0 waitForCompletion locks active-turn netCid against background executeQuery/multi-watch old conversation IDs", async () => {
+  const dom = new JSDOM(
+    `<!doctype html><html><body><main><div class="chat-history"></div><div class="input-area-container"><button aria-label="Stop response">Stop</button><div class="ql-editor" contenteditable="true" role="textbox"></div></div></main></body></html>`,
+    { url: "https://gemini.google.com/app" }
+  );
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  const keepaliveLogs = [];
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = {
+    runtime: {
+      sendMessage: (msg) => {
+        if (msg?.type === "CONTENT_KEEPALIVE" && typeof msg.diag === "string") {
+          keepaliveLogs.push(msg.diag);
+        }
+        return Promise.resolve();
+      },
+    },
+  };
+  try {
+    const p = waitForCompletion(adapter, {
+      jobId: "job_cid_lock",
+      delimiterNonce: "bbx_cid1",
+      debounceMs: 60,
+      pollIntervalMs: 30,
+      timeoutMs: 5_000,
+      win: dom.window,
+      netTap: mockNetTap,
+      MutationObserverCtor: dom.window.MutationObserver,
+    });
+    setTimeout(() => {
+      for (const fn of listeners) {
+        // Active turn's executeGraphqlStream issues fresh cid `c_fresh_turn_11`
+        fn({
+          __orbitNetTap: true,
+          kind: "chunk",
+          reqId: 10,
+          startedAt: Date.now(),
+          text: "",
+          thinkingChars: 0,
+          bytes: 256,
+          endpoint: "executeGraphqlStream",
+          conversationCtx: ["c_fresh_turn_11", "", ""],
+        });
+        // Background sidebar multi-watch & executeQuery emit stale old cid `c_old_sidebar_05`
+        fn({
+          __orbitNetTap: true,
+          kind: "chunk",
+          reqId: 11,
+          startedAt: Date.now(),
+          text: "",
+          thinkingChars: 0,
+          bytes: 1200,
+          endpoint: "multi-watch",
+          conversationCtx: ["c_old_sidebar_05", "", ""],
+        });
+        fn({
+          __orbitNetTap: true,
+          kind: "chunk",
+          reqId: 12,
+          startedAt: Date.now(),
+          text: "",
+          thinkingChars: 0,
+          bytes: 1200,
+          endpoint: "batchexecute:executeQuery",
+          conversationCtx: ["c_old_sidebar_05", "", ""],
+        });
+      }
+    }, 20);
+    setTimeout(() => {
+      for (const fn of listeners) {
+        fn({
+          __orbitNetTap: true,
+          kind: "done",
+          reqId: 10,
+          startedAt: Date.now(),
+          text: '<blindbox_out job_id="job_cid_lock" nonce="bbx_cid1">CID_LOCK_OK</blindbox_out><blindbox_summary nonce="bbx_cid1">- ok</blindbox_summary>',
+          thinkingChars: 0,
+          bytes: 512,
+          endpoint: "executeGraphqlStream",
+        });
+      }
+    }, 60);
+    const res = await p;
+    assert.equal(res.kind, "parsed");
+    assert.equal(res.result.artifact, "CID_LOCK_OK");
+    const doneDiag = keepaliveLogs.find((l) => l.includes("job_wait(DONE:"));
+    assert.ok(doneDiag && doneDiag.includes("cid=c_fresh_turn_11"), `Expected locked cid=c_fresh_turn_11, got: ${doneDiag}`);
+  } finally {
+    globalThis.chrome = prevChrome;
+  }
+});
+
+test("v4.0.0 rejects Vietnamese 'Gemini là một AI và có thể mắc sai sót.' disclaimer, reads Canvas immersive-editor, and rescues Canvas-hijacked <blindbox_ops> via post-stream 0-quota hNvQHb without double-unescaping", async () => {
+  const { isUiStatusChromeText } = await import("../dist/lib/domAdapter.mjs");
+  assert.equal(
+    isUiStatusChromeText("Gemini là một AI và có thể mắc sai sót."),
+    true,
+    "Vietnamese Gemini footer disclaimer must be filtered as UI chrome"
+  );
+  assert.equal(
+    isUiStatusChromeText("Gemini is AI and can make mistakes."),
+    true,
+    "English Gemini footer disclaimer must be filtered as UI chrome"
+  );
+
+  // 1. Pass 1b extracts `<blindbox_ops>` from Gemini Canvas `immersive-editor .cm-content` when `<message-content>` collapses to "SVG"
+  const domCanvas = new JSDOM(
+    `<!doctype html><html><body><main>
+      <div class="chat-history">
+        <user-query><div class="query-text">Build WireForge</div></user-query>
+        <model-response><message-content><p>SVG</p></message-content></model-response>
+      </div>
+      <immersive-editor><div class="cm-content">&lt;blindbox_ops job_id="job_cv1" nonce="bbx_cv1"&gt;&lt;file_write path="app.py" op="create"&gt;print("ok")&lt;/file_write&gt;&lt;/blindbox_ops&gt;&lt;blindbox_summary nonce="bbx_cv1"&gt;- ok&lt;/blindbox_summary&gt;</div></immersive-editor>
+      <hallucination-disclaimer><p>Gemini là một AI và có thể mắc sai sót.</p></hallucination-disclaimer>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app/cv123456" }
+  );
+  const canvasAdapter = new DefaultDomAdapter(domCanvas.window.document);
+  const extractedCanvas = canvasAdapter.getLatestResponseText("bbx_cv1");
+  assert.ok(extractedCanvas.includes("<blindbox_ops") && extractedCanvas.includes('path="app.py"'), `Expected Canvas immersive-editor extraction, got: ${extractedCanvas}`);
+
+  // 2. Post-stream 0-quota `hNvQHb` rescues full response when Canvas hides `<message-content>` ("SVG") with no DOM editor mounted,
+  //    preserving Python `\\n` literal escapes verbatim (no double-unescaping!) and never falling back to the Vietnamese disclaimer.
+  const dom = new JSDOM(
+    `<!doctype html><html><head><script>window.WIZ_global_data={"SNlM0e":"tok_abc","cfb2h":"bl_1","FdrFJe":"fsid_1"};</script></head><body><main>
+      <div class="chat-history">
+        <user-query><div class="query-text">Build WireForge</div></user-query>
+        <model-response><message-content><p>&lt;blindbox_ops job_id="job_cv2" nonce="bbx_cv2"&gt;&lt;file_write path="backend/protocol.py" op="create"&gt;${"# comment line\n".repeat(40)}</p></message-content></model-response>
+      </div>
+      <div class="input-area-container"><button aria-label="Ngừng tạo câu trả lời">Stop</button><div class="ql-editor" contenteditable="true" role="textbox"></div></div>
+      <p>Gemini là một AI và có thể mắc sai sót.</p>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app#orbit_worker=1" }
+  );
+  const fullServerReply =
+    '````xml\n<blindbox_ops job_id="job_cv2" nonce="bbx_cv2">\n<file_write path="backend/protocol.py" op="create">\ndef fmt(lines):\n    return "\\n".join(lines)\n</file_write>\n</blindbox_ops>\n<blindbox_summary nonce="bbx_cv2">- Created backend/protocol.py</blindbox_summary>\n````';
+  const wrbInner = JSON.stringify([
+    null,
+    ["c_97459f0c81355b3f", "r_abc"],
+    null,
+    null,
+    [["rc_abc", [fullServerReply]]],
+  ]);
+  const wrbOuter = JSON.stringify([["wrb.fr", "hNvQHb", wrbInner, null, null, null, "generic"]]);
+  const fakeRpcBody = `)]}'\n\n${wrbOuter.length}\n${wrbOuter}\n`;
+  let rpcCalls = 0;
+  dom.window.fetch = async (url) => {
+    if (String(url).includes("rpcids=hNvQHb")) {
+      rpcCalls++;
+      return { ok: true, status: 200, text: async () => fakeRpcBody };
+    }
+    return { ok: false, status: 404, text: async () => "" };
+  };
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  const p = waitForCompletion(adapter, {
+    jobId: "job_cv2",
+    delimiterNonce: "bbx_cv2",
+    debounceMs: 120,
+    pollIntervalMs: 40,
+    timeoutMs: 6_000,
+    win: dom.window,
+    netTap: mockNetTap,
+    MutationObserverCtor: dom.window.MutationObserver,
+  });
+  // Emit processSession cid, then simulate Canvas collapsing <message-content> to "SVG" & stream ending
+  setTimeout(() => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 1_670_612,
+        endpoint: "processSession",
+        conversationCtx: ["c_97459f0c81355b3f", "r_abc", ""],
+      });
+    }
+    const mc = dom.window.document.querySelector("message-content");
+    if (mc) mc.innerHTML = "<p>SVG</p>";
+    const stopBtn = dom.window.document.querySelector('button[aria-label="Ngừng tạo câu trả lời"]');
+    stopBtn?.remove();
+  }, 80);
+  const outcome = await p;
+  assert.ok(rpcCalls >= 1, "Post-stream 0-quota hNvQHb recovery must fire on Canvas-hijacked incomplete stream");
+  assert.equal(outcome.kind, "parsed", `Expected parsed ops from hNvQHb, got: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.result.kind, "ops");
+  assert.ok(
+    outcome.result.opsXml.includes('return "\\n".join(lines)'),
+    `Python \\n escape must NOT be double-unescaped, got: ${outcome.result.opsXml}`
+  );
+});
+
+test("v4.0.0 post-stream hNvQHb rescue waits across Attempt 1 (1167) -> Attempt 2 (200 OK) without premature FORMAT_ERROR even after stale lastMutationAt", async () => {
+  const dom = new JSDOM(
+    `<!doctype html><html><head><script>window.WIZ_global_data={"SNlM0e":"tok_retry","cfb2h":"bl_2","FdrFJe":"fsid_2"};</script></head><body><main>
+      <div class="chat-history">
+        <user-query><div class="query-text">Write index.html</div></user-query>
+        <model-response><message-content><p>&lt;blindbox_ops job_id="job_cv3" nonce="bbx_cv3"&gt;&lt;file_write path="static/index.html" op="create"&gt;${"<!-- line -->\n".repeat(40)}</p></message-content></model-response>
+      </div>
+      <div class="input-area-container"><button aria-label="Ngừng tạo câu trả lời">Stop</button><div class="ql-editor" contenteditable="true" role="textbox"></div></div>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app#orbit_worker=1" }
+  );
+  const fullReply =
+    '````xml\n<blindbox_ops job_id="job_cv3" nonce="bbx_cv3">\n<file_write path="static/index.html" op="create"><html><body>OK</body></html></file_write>\n</blindbox_ops>\n<blindbox_summary nonce="bbx_cv3">- Created static/index.html</blindbox_summary>\n````';
+  const wrbInner = JSON.stringify([
+    null,
+    ["c_90b5c652fa986d1e", "r_r2"],
+    null,
+    null,
+    [["rc_r2", [fullReply]]],
+  ]);
+  const wrbOuter = JSON.stringify([["wrb.fr", "hNvQHb", wrbInner, null, null, null, "generic"]]);
+  const fakeRpcOk = `)]}'\n\n${wrbOuter.length}\n${wrbOuter}\n`;
+  let rpcCalls = 0;
+  dom.window.fetch = async (url) => {
+    if (String(url).includes("rpcids=hNvQHb")) {
+      rpcCalls++;
+      if (rpcCalls === 1) {
+        // Attempt 1 arrives while Google is still committing a 12.85 MB turn -> BardErrorInfo 1167
+        return { ok: true, status: 200, text: async () => `)]}'\n\n30\n[["wrb.fr","hNvQHb",null,null,null,[1167]]]\n` };
+      }
+      return { ok: true, status: 200, text: async () => fakeRpcOk };
+    }
+    return { ok: false, status: 404, text: async () => "" };
+  };
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  // Even with a tight malformedGraceMs (400ms), post-stream hNvQHb retry schedule MUST hold off
+  // FORMAT_ERROR until Attempt 2 (~2.5s) succeeds instead of aborting after Attempt 1 (1167)!
+  const p = waitForCompletion(adapter, {
+    jobId: "job_cv3",
+    delimiterNonce: "bbx_cv3",
+    debounceMs: 100,
+    malformedGraceMs: 400,
+    pollIntervalMs: 50,
+    timeoutMs: 8_000,
+    win: dom.window,
+    netTap: mockNetTap,
+    MutationObserverCtor: dom.window.MutationObserver,
+  });
+  setTimeout(() => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 12_854_014,
+        endpoint: "processSession",
+        conversationCtx: ["c_90b5c652fa986d1e", "r_r2", ""],
+      });
+    }
+    const mc = dom.window.document.querySelector("message-content");
+    if (mc) mc.innerHTML = "<p>SVG</p>";
+    const stopBtn = dom.window.document.querySelector('button[aria-label="Ngừng tạo câu trả lời"]');
+    stopBtn?.remove();
+  }, 150);
+  const outcome = await p;
+  assert.equal(rpcCalls, 2, `Expected hNvQHb Attempt 1 (1167) -> Attempt 2 (200 OK), got ${rpcCalls} call(s)`);
+  assert.equal(outcome.kind, "parsed", `Expected parsed ops on Attempt 2, got: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.result.kind, "ops");
+  assert.ok(outcome.result.opsXml.includes("static/index.html"));
+});
+
+test("v4.0.0 DOM-blanked processSession stream keeps streaming alive during wire bursts and rescues via hNvQHb after wire ends", async () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><head><script>window.WIZ_global_data={"SNlM0e":"tok_blank:1","cfb2h":"boq_x","FdrFJe":"999"};</script></head><body><main>
+      <button aria-label="Ngừng tạo câu trả lời">Stop</button>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app#orbit_worker=1" }
+  );
+  const fullReply =
+    '````xml\n<blindbox_ops job_id="job_blk1" nonce="bbx_blk1">\n<file_write path="backend/server.py" op="create">def do_POST(self): pass</file_write>\n</blindbox_ops>\n<blindbox_summary nonce="bbx_blk1">- Created backend/server.py</blindbox_summary>\n````';
+  const wrbInner = JSON.stringify([
+    null,
+    ["c_00b11bf7c64e019d", "r_b1"],
+    null,
+    null,
+    [["rc_b1", [fullReply]]],
+  ]);
+  const wrbOuter = JSON.stringify([["wrb.fr", "hNvQHb", wrbInner, null, null, null, "generic"]]);
+  const fakeRpcOk = `)]}'\n\n${wrbOuter.length}\n${wrbOuter}\n`;
+  let wireFinished = false;
+  let rpcCallsAfterWire = 0;
+  dom.window.fetch = async (url) => {
+    if (String(url).includes("rpcids=hNvQHb")) {
+      if (!wireFinished) {
+        return { ok: true, status: 200, text: async () => `)]}'\n\n30\n[["wrb.fr","hNvQHb",null,null,null,[1167]]]\n` };
+      }
+      rpcCallsAfterWire++;
+      return { ok: true, status: 200, text: async () => fakeRpcOk };
+    }
+    return { ok: false, status: 404, text: async () => "" };
+  };
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  const emitChunk = (bytes) => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes,
+        endpoint: "processSession",
+        conversationCtx: ["c_00b11bf7c64e019d", "r_b1", ""],
+      });
+    }
+  };
+  const p = waitForCompletion(adapter, {
+    jobId: "job_blk1",
+    delimiterNonce: "bbx_blk1",
+    debounceMs: 80,
+    malformedGraceMs: 400,
+    pollIntervalMs: 50,
+    timeoutMs: 12_000,
+    win: dom.window,
+    netTap: mockNetTap,
+    MutationObserverCtor: dom.window.MutationObserver,
+  });
+  // Simulate Angular blanking the DOM at 120ms while processSession keeps pouring chunks until 1.2s
+  setTimeout(() => {
+    dom.window.document.querySelector('button[aria-label="Ngừng tạo câu trả lời"]')?.remove();
+    emitChunk(45_000);
+  }, 120);
+  setTimeout(() => emitChunk(120_000), 400);
+  setTimeout(() => emitChunk(250_000), 800);
+  setTimeout(() => {
+    emitChunk(300_000);
+    wireFinished = true;
+  }, 1_150);
+  const outcome = await p;
+  assert.ok(rpcCallsAfterWire >= 1, `Expected post-wire hNvQHb call after wire finished, got ${rpcCallsAfterWire}`);
+  assert.equal(outcome.kind, "parsed", `Expected parsed ops after DOM-blanked wire completion, got: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.result.kind, "ops");
+  assert.ok(outcome.result.opsXml.includes("backend/server.py"));
+});
+
+test("v4.0.0 deadProcessSessionSocket fast-fails 267B zombie stream with mr=0 even when spinner mutates DOM", async () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <div class="query-text">Huge prompt</div>
+      <div class="spinner-tick">tick0</div>
+      <button aria-label="Ngừng tạo câu trả lời">Stop</button>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app#orbit_worker=1" }
+  );
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  let tick = 0;
+  const spinnerInterval = setInterval(() => {
+    const sp = dom.window.document.querySelector(".spinner-tick");
+    if (sp) sp.textContent = `tick${++tick}`;
+  }, 80);
+  const p = waitForCompletion(adapter, {
+    jobId: "job_zmb1",
+    delimiterNonce: "bbx_zmb1",
+    debounceMs: 60,
+    pollIntervalMs: 40,
+    timeoutMs: 10_000,
+    isUltraDeepThinking: true,
+    deadProcessSessionLimitMs: 320,
+    win: dom.window,
+    netTap: mockNetTap,
+    MutationObserverCtor: dom.window.MutationObserver,
+  });
+  // Emit processSession start + 267B conversation ACK + periodic 89B keepalives (exact Profile 3 zombie trace)
+  setTimeout(() => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "start",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 0,
+        endpoint: "processSession",
+      });
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 267,
+        endpoint: "processSession",
+        conversationCtx: ["c_45967bd29bd0df4d", "", ""],
+      });
+    }
+  }, 40);
+  const keepaliveInterval = setInterval(() => {
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 89,
+        endpoint: "processSession",
+      });
+    }
+  }, 110);
+  const outcome = await p;
+  clearInterval(spinnerInterval);
+  clearInterval(keepaliveInterval);
+  assert.equal(outcome.kind, "alert", `Expected STREAM_STALL alert, got: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.alert.reason, "STREAM_STALL");
+  assert.ok(outcome.alert.detail.includes("netEp=processSession"), `Expected processSession in detail, got: ${outcome.alert.detail}`);
 });

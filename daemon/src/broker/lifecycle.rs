@@ -75,10 +75,29 @@ fn state_rank(state: SlotState) -> u8 {
     }
 }
 
+/// v4.0.0 Classic-First / React-Fallback & Performance-Aware Speed Tier:
+/// - Tier `0` (Primary): Classic Angular (`processSession`) or newly registered slot with fast EMA (< 300s/turn).
+/// - Tier `1` (Secondary): Slow Classic slot (`ema_turn_sec >= 300s`).
+/// - Tier `2` (Fallback): Experimental React/StyleX (`executeGraphqlStream`), reserved for failover or 5th parallel worker.
+pub fn slot_engine_speed_tier(s: &SlotRuntime) -> u8 {
+    if s.ui_engine
+        .as_deref()
+        .map(|e| e.eq_ignore_ascii_case("react"))
+        .unwrap_or(false)
+    {
+        return 2;
+    }
+    if s.ema_turn_sec.map(|sec| sec >= 300.0).unwrap_or(false) {
+        return 1;
+    }
+    0
+}
+
 fn sort_slot_priority_first(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     is_exhausted(a)
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
+        .then_with(|| slot_engine_speed_tier(a).cmp(&slot_engine_speed_tier(b)))
         .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| b.priority.cmp(&a.priority))
         .then_with(|| {
@@ -147,6 +166,7 @@ fn sort_slot_drain_one_by_one(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
+        .then_with(|| slot_engine_speed_tier(a).cmp(&slot_engine_speed_tier(b)))
         .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
         .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| b.last_dispatched_at.cmp(&a.last_dispatched_at))
@@ -171,6 +191,9 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         // v1.1.3 Slot Health Scoring: strongly prefer healthy profiles over recently-failing/cooling-down ones!
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
         .then_with(|| a.consecutive_failures.cmp(&b.consecutive_failures))
+        // v4.0.0 Classic-First / React-Fallback & Speed Tiering: always route main tasks to fast Classic Angular
+        // profiles before falling back to slower React/StyleX (`executeGraphqlStream`) slots.
+        .then_with(|| slot_engine_speed_tier(a).cmp(&slot_engine_speed_tier(b)))
         // v3.8.0 Soft Cushion Priority (`5h > 15%` AND `weekly > 30%`): prefer cushioned accounts first,
         // seamlessly falling back to cushion reserves when no Tier 0 account remains.
         .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
@@ -348,6 +371,8 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
         health_cooldown_until: None,
         last_completed_at: None,
         recent_turn_timestamps: Default::default(),
+        ui_engine: None,
+        ema_turn_sec: None,
         quota: None,
         provider_accounts: Default::default(),
     }
@@ -396,6 +421,8 @@ mod tests {
             health_cooldown_until: None,
             last_completed_at: None,
             recent_turn_timestamps: Default::default(),
+            ui_engine: None,
+            ema_turn_sec: None,
             quota: Some(QuotaInfo {
                 status: QuotaStatus::Ok,
                 remaining_percent: Some(pct),
@@ -524,6 +551,31 @@ mod tests {
 
         let drain = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::DrainOneByOne, true).unwrap();
         assert_eq!(drain.slot_id, "profile_safe", "DrainOneByOne must leave low-weekly/low-5h cushion when a Tier 0 account exists");
+    }
+
+    #[test]
+    fn v400_classic_first_prefers_classic_over_react_and_keeps_react_as_fallback() {
+        let mut s_react = make_slot("profile_2_react", 99.0, 0);
+        s_react.ui_engine = Some("react".into());
+        s_react.state = SlotState::Idle;
+
+        let mut s_slow = make_slot("profile_slow", 98.0, 0);
+        s_slow.ui_engine = Some("classic".into());
+        s_slow.ema_turn_sec = Some(420.0);
+
+        let mut s_classic = make_slot("profile_3_classic", 90.0, 3);
+        s_classic.ui_engine = Some("classic".into());
+        s_classic.ema_turn_sec = Some(45.0);
+        s_classic.state = SlotState::Hibernated;
+
+        let all = [s_react.clone(), s_slow.clone(), s_classic.clone()];
+        let picked = select_fair_slot(all.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(picked.slot_id, "profile_3_classic", "Fast Classic slot must beat higher-quota React/slow slots");
+
+        // When only React slot is free, it still seamlessly serves as fallback!
+        let only_react = [s_react];
+        let fb = select_fair_slot(only_react.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(fb.slot_id, "profile_2_react", "React slot must remain selectable as automatic fallback");
     }
 
     #[test]

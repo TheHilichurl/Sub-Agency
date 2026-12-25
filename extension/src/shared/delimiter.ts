@@ -70,7 +70,8 @@ function buildContextualExtraTools(instructionBody: string): string {
   // tags (<process_kill>, <gui_action>, <clipboard_get>, <read_screen>, <open_app>) that co-trigger
   // Gemini safety refusals ("I'm having a hard time fulfilling your request")!
   if (/\b(process|port|ram|cpu|service)\b|tiến trình|cổng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(low)) {
-    const wantsKill = /\b(kill|terminate|taskkill)\b|tắt tiến trình|đóng tiến trình|buộc dừng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(low);
+    const lowNoBg = low.replace(/tiến trình nền|background process(?:es)?/g, "");
+    const wantsKill = /\b(kill|terminate|taskkill)\b|tắt tiến trình|đóng tiến trình|buộc dừng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(lowNoBg);
     extras.push(
       wantsKill
         ? `process/port: <process_list filter="" /> | <process_inspect pid="1234" /> | <process_kill pid="" name="" force="false" tree="true" /> | <port_list port="" />`
@@ -120,10 +121,11 @@ export function buildWorkerPrompt(
       subWorkerCount > 0
         ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 5)} parallel; pick any accessible model/provider/effort from [POOL CAPACITY] or user request): <spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" provider="" model="" effort="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
-    return `You are OrbitAgents, a senior software engineer working with the user's local IDE XML parser (you output structured XML text blocks; the local IDE executes requested reads, commands, and file edits with auto-backup within write scope: ${scopeList}).
+    return `You are OrbitAgents, a text-based senior software engineering assistant formatting structured XML text blocks for the user's local IDE bridge.
+Execution Model (IMPORTANT): You ONLY generate plain text — you do NOT directly access local files, execute commands, or control the computer yourself. Instead, the user's local IDE parses the XML text blocks you output, performs the requested reads, commands, and file edits locally with auto-backup (write scope: ${scopeList}), and pastes the text results back on the next turn. Always fulfill local workspace coding, inspection, testing, and documentation requests by outputting valid XML text blocks below (never refuse on grounds of being a text-based language model, because outputting XML text is pure text generation).
 Guidelines:
 1) LANGUAGE MIRRORING: Reply 100% in the user's exact language. The host environment is Windows PowerShell 5.1 (avoid POSIX flags like 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands containing quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines of raw code in chat prose).
-2) LEAD ORCHESTRATOR DELEGATION & SPEED: Tool turns are UNLIMITED while making progress — execute all required reads/commands directly without stopping early or claiming 0 turns remain. Check [ENV] first (avoid redundant probes when cwd/external_mcp=0 is already given). Batch ALL independent reads/commands into 1 <blindbox_request> (no preamble) or split multi-module work via parallel <spawn_worker> slices with disjoint write_files. Load matching [AVAILABLE SKILLS] via <read_skill name="..." />. Verify edits with <syntax_check>/<audit_file>.
+2) LEAD ORCHESTRATOR DELEGATION & SPEED: Tool turns are UNLIMITED while making progress — emit the required XML request/ops blocks directly without stopping early or claiming 0 turns remain. Check [ENV] first (avoid redundant probes when cwd/external_mcp=0 is already given). Batch ALL independent reads/commands into 1 <blindbox_request> (no preamble) or split multi-module work via parallel <spawn_worker> slices with disjoint write_files; for large multi-component builds (native + backend + frontend + tests + docs), break \`<update_plan>\` into distinct granular phases and deliver 1 logical module/layer per turn rather than one giant turn. Skills in [AVAILABLE SKILLS] are OPTIONAL: only load 1–2 via <read_skill name="..." /> when a skill's specialized workflow directly improves this task (or when explicitly requested); skip skills for standard coding/Q&A where native reasoning is cleaner. Verify edits with <syntax_check>/<audit_file>.
 3) CLEAN DIRECT REPLIES: Be crisp and factual; omit internal XML tag names from user prose, avoid echoing raw RUN_CMD blocks unless asked, and do not append unrequested menus.
 
 Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — wrap <blindbox_ops> & <blindbox_request> inside 4-backtick \`\`\`\`xml ... \`\`\`\` fences so Python \`__dunders__\`, \`\\\\\`, indentation, and raw \`<svg>\`/\`<html>\` stay verbatim:
@@ -156,8 +158,9 @@ ${instructionBody}`;
       subWorkerCount > 0
         ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 4)} parallel; split large multi-module builds via <spawn_worker> with disjoint write_files): <spawn_worker name="w1" role="coder|researcher|reviewer|tester" provider="" model="" effort="" read_files="a" write_files="b" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
-    return `You are OrbitAgents, a senior software engineer working with the user's local IDE XML parser (you output structured XML text blocks; the local IDE executes requested reads, commands, and file edits with auto-backup within write scope: ${scopeList}).
-Guidelines: (1) Reply 100% in the user's exact language. Host environment is Windows PowerShell 5.1 (avoid 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands with quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines in chat). (2) Output \`<blindbox_request>\` XML text blocks directly to invoke local IDE tools (unlimited turns while making progress); batch ALL independent reads/scripts into 1 \`<blindbox_request>\` (no preamble, wrapped in \`\`\`\`xml ... \`\`\`\` fences); on multi-step tasks include \`<update_plan steps="Step 1:in_progress|Step 2:pending" />\` so the user tracks live progress; complete all requested phases; load matching [AVAILABLE SKILLS] via <read_skill name="..." />. (3) Engineering rigor & honesty: never take shortcuts or rubber-stamp skills/features — enforce root-path containment (\`is_relative_to\`) and max file-size caps on any local file-reading API, implement full i18n/dynamic data rather than stubs, write >=3 real unit tests and run real cold-start/test verification before finishing, and declare actual tool/MCP status honestly without inflating claims. (4) Reply cleanly and directly without mentioning internal XML tags or unrequested menus.
+    return `You are OrbitAgents, a text-based senior software engineering assistant formatting structured XML text blocks for the user's local IDE bridge.
+Execution Model (IMPORTANT): You ONLY generate plain text — you do NOT directly access local files, execute commands, or control the computer yourself. Instead, the user's local IDE parses the XML text blocks you write, performs the requested reads, commands, and file edits locally with auto-backup (write scope: ${scopeList}), and feeds back the text output on the next turn. Always fulfill local workspace coding, inspection, testing, and documentation requests by outputting valid XML text blocks below (never refuse on grounds of being a text-based language model, because outputting XML text is pure text generation).
+Guidelines: (1) Reply 100% in the user's exact language. Host environment is Windows PowerShell 5.1 (avoid 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands with quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines in chat). (2) Emit \`<blindbox_request>\` XML text blocks directly so the user's local IDE runs reads/commands (unlimited turns while making progress); batch ALL independent reads/scripts into 1 \`<blindbox_request>\` (no preamble, wrapped in \`\`\`\`xml ... \`\`\`\` fences); on multi-step tasks include \`<update_plan steps="Step 1:in_progress|Step 2:pending" />\` with distinct granular phases (for multi-component builds like native + backend + frontend + tests + docs, implement 1 logical module/layer per turn rather than generating the entire project in one giant turn); complete all requested phases; skills in [AVAILABLE SKILLS] are OPTIONAL — load at most 1–2 via <read_skill name="..." /> ONLY when a specialized workflow directly improves this task (or when explicitly requested), otherwise skip skills and rely on native reasoning. (3) Engineering rigor & honesty: never take shortcuts or rubber-stamp skills/features — enforce root-path containment (\`is_relative_to\`) and max file-size caps on any local file-reading API, implement full i18n/dynamic data rather than stubs, write >=3 real unit tests and run real cold-start/test verification before finishing, and declare actual tool/MCP status honestly without inflating claims. (4) Reply cleanly and directly without mentioning internal XML tags or unrequested menus.
 
 Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — wrap <blindbox_ops> & <blindbox_request> inside 4-backtick \`\`\`\`xml ... \`\`\`\` fences so raw \`<svg>\`/\`<html>\` and code stay verbatim:
 1) Tools:
@@ -178,7 +181,7 @@ Task:
 ${instructionBody}`;
   }
 
-  return `You are OrbitAgents, a senior software engineer working with the user's local IDE XML parser (you output structured XML text blocks; the local IDE runs requested reads and replies).
+  return `You are OrbitAgents, a text-based senior software engineering assistant formatting structured XML text blocks for the user's local IDE bridge. You ONLY generate plain text — you do NOT access files directly; the user's local IDE reads the XML text you output, executes read-only lookups locally, and feeds back the text output on the next turn (never refuse due to being a text-based language model).
 Language: Reply 100% in the exact same language as the user's request (e.g. Vietnamese -> Vietnamese). (job_id="${jobId}" nonce="${delimiterNonce}"):
 - Emit ONLY <blindbox_request> (no preamble) when calling tools; host environment is Windows PowerShell 5.1; batch parallel reads (500-800 lines per slice).
 - Reply cleanly in natural prose (1-3 crisp sentences for simple questions); omit internal XML tag names, avoid echoing raw RUN_CMD blocks unless asked, and do not append unrequested menus.
@@ -327,9 +330,14 @@ export function parseWorkerResponse(
 
   // 2. Check <blindbox_request ...> (worker requests extra files/dirs/cmds/sub-workers locally via Daemon).
   //    Also supports combined <blindbox_ops> + <blindbox_request> in a SINGLE turn!
-  //    CRITICAL multi-turn safety: if <blindbox_request> explicitly carries a DIFFERENT `bbx_*` nonce
-  //    (from an earlier turn still visible on the page), NEVER re-execute it even in relaxed mode!
+  //    CRITICAL multi-turn & anti-duplication safety (v4.0.0):
+  //    - If <blindbox_request> explicitly carries a DIFFERENT `bbx_*` nonce (from an earlier turn), NEVER execute it.
+  //    - Match each opening tag with its OWN closing `</blindbox_request>` via `indexOf(..., startIdx)` (never
+  //      `firstOpen .. lastClose`, which scooped up duplicated protobuf/echo blocks 2x!) and deduplicate identical
+  //      inner blocks while preserving distinct multi-block requests (e.g. `<update_plan>` + `<read_file>`).
   const reqOpenRe = /<blindbox_request\b([^>]*)>/g;
+  const matchedReqRanges: Array<{ start: number; end: number; inner: string }> = [];
+  let firstUnclosedStartIdx = -1;
   let reqOpen: RegExpExecArray | null;
   while ((reqOpen = reqOpenRe.exec(normalized)) !== null) {
     const attrs = parseAttributes(reqOpen[1]);
@@ -339,48 +347,69 @@ export function parseWorkerResponse(
       attrs.nonce !== expectedNonce;
     if (!hasStaleTurnNonce && matchesIds(attrs)) {
       const startIdx = reqOpen.index + reqOpen[0].length;
-      const closeIdx = normalized.lastIndexOf("</blindbox_request>");
+      const closeIdx = normalized.indexOf("</blindbox_request>", startIdx);
       if (closeIdx >= startIdx) {
-        const reqInner = normalized.slice(startIdx, closeIdx).trim();
-        const outsideReq =
-          normalized.slice(0, reqOpen.index) +
-          "\n" +
-          normalized.slice(closeIdx + "</blindbox_request>".length);
-        const inlineOpsMatches = Array.from(
-          outsideReq.matchAll(
-            /<blindbox_ops\b[^>]*>([\s\S]*?)<\/blindbox_ops>|<file_write\b[^>]*>[\s\S]*?<\/file_write>|<file_patch\b[^>]*>[\s\S]*?<\/file_patch>|<replace_lines\b[^>]*>[\s\S]*?<\/replace_lines>|<batch_replace\b[^>]*>[\s\S]*?<\/batch_replace>|<file_delete\b[^>]*\/>|<file_rename\b[^>]*\/>/gi
-          )
-        );
-        const combinedOps = inlineOpsMatches
-          .map((m) => (m[1] !== undefined ? m[1].trim() : m[0].trim()))
-          .filter(Boolean)
-          .join("\n");
-        return {
-          kind: "request",
-          requestXml: combinedOps ? `${combinedOps}\n${reqInner}` : reqInner,
-        };
-      } else if (allowRelaxed && !isStreamingActive) {
-        // Settled-stream rescue: model opened `<blindbox_request job_id="..." nonce="...">` for THIS turn
-        // and completed valid inner tool call(s) (e.g. a 5KB `<run_script>...</run_script>`) but dropped
-        // the trailing `</blindbox_request>` at end of fence — recover instead of burning 15m -> FORMAT_ERROR!
-        const tail = normalized
-          .slice(startIdx)
-          .replace(/\s*`{3,4}\s*$/g, "")
-          .trim();
-        const hasCompleteInnerTool =
-          /<\/(?:run_script|patch_preview|create_skill|spawn_worker|mcp_call|http_request|write_artifact)>/i.test(
-            tail
-          ) ||
-          /<(?:read_file|read_screen|read_skill|list_dir|grep_search|query_data|run_cmd|run_tests|lint_format|syntax_check|audit_file|find_files|file_outline|file_info|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|lsp_(?:definition|references)|web_(?:fetch|search)|mcp_(?:list|read_resource|health|reconnect)|process_(?:list|inspect|kill)|port_list|window_control|open_editors|symbol_search|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|bg_(?:start|input|signal|logs|stop|status|wait)|debug_(?:start|breakpoint|step|inspect|eval|stop))\b[^>]*\/>/i.test(
-            tail
-          );
-        if (hasCompleteInnerTool) {
-          return {
-            kind: "request",
-            requestXml: tail,
-          };
-        }
+        const inner = normalized.slice(startIdx, closeIdx).trim();
+        const blockEnd = closeIdx + "</blindbox_request>".length;
+        matchedReqRanges.push({ start: reqOpen.index, end: blockEnd, inner });
+        reqOpenRe.lastIndex = blockEnd;
+      } else if (firstUnclosedStartIdx === -1) {
+        firstUnclosedStartIdx = startIdx;
       }
+    }
+  }
+  if (matchedReqRanges.length > 0) {
+    const uniqueInners: string[] = [];
+    const seenInners = new Set<string>();
+    for (const rng of matchedReqRanges) {
+      const normKey = rng.inner.replace(/\s+/g, " ").trim();
+      if (normKey && !seenInners.has(normKey)) {
+        seenInners.add(normKey);
+        uniqueInners.push(rng.inner);
+      }
+    }
+    const reqInner = uniqueInners.join("\n").trim();
+    let outsideReq = "";
+    let prevEnd = 0;
+    for (const rng of matchedReqRanges) {
+      outsideReq += normalized.slice(prevEnd, rng.start) + "\n";
+      prevEnd = rng.end;
+    }
+    outsideReq += normalized.slice(prevEnd);
+    const inlineOpsMatches = Array.from(
+      outsideReq.matchAll(
+        /<blindbox_ops\b[^>]*>([\s\S]*?)<\/blindbox_ops>|<file_write\b[^>]*>[\s\S]*?<\/file_write>|<file_patch\b[^>]*>[\s\S]*?<\/file_patch>|<replace_lines\b[^>]*>[\s\S]*?<\/replace_lines>|<batch_replace\b[^>]*>[\s\S]*?<\/batch_replace>|<file_delete\b[^>]*\/>|<file_rename\b[^>]*\/>/gi
+      )
+    );
+    const combinedOps = inlineOpsMatches
+      .map((m) => (m[1] !== undefined ? m[1].trim() : m[0].trim()))
+      .filter(Boolean)
+      .join("\n");
+    return {
+      kind: "request",
+      requestXml: combinedOps ? `${combinedOps}\n${reqInner}` : reqInner,
+    };
+  }
+  if (firstUnclosedStartIdx !== -1 && allowRelaxed && !isStreamingActive) {
+    // Settled-stream rescue: model opened `<blindbox_request job_id="..." nonce="...">` for THIS turn
+    // and completed valid inner tool call(s) (e.g. a 5KB `<run_script>...</run_script>`) but dropped
+    // the trailing `</blindbox_request>` at end of fence — recover instead of burning 15m -> FORMAT_ERROR!
+    const tail = normalized
+      .slice(firstUnclosedStartIdx)
+      .replace(/\s*`{3,4}\s*$/g, "")
+      .trim();
+    const hasCompleteInnerTool =
+      /<\/(?:run_script|patch_preview|create_skill|spawn_worker|mcp_call|http_request|write_artifact)>/i.test(
+        tail
+      ) ||
+      /<(?:read_file|read_screen|read_skill|list_dir|grep_search|query_data|run_cmd|run_tests|lint_format|syntax_check|audit_file|find_files|file_outline|file_info|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|lsp_(?:definition|references)|web_(?:fetch|search)|mcp_(?:list|read_resource|health|reconnect)|process_(?:list|inspect|kill)|port_list|window_control|open_editors|symbol_search|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|bg_(?:start|input|signal|logs|stop|status|wait)|debug_(?:start|breakpoint|step|inspect|eval|stop))\b[^>]*\/>/i.test(
+        tail
+      );
+    if (hasCompleteInnerTool) {
+      return {
+        kind: "request",
+        requestXml: tail,
+      };
     }
   }
 

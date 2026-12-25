@@ -584,3 +584,52 @@ test("v3.8.0 narrow-window responsive header picker ('Gemini Heli') skips hidden
   assert.equal(res.base_matched, true);
   assert.equal(res.active_model, "Gemini Neon High");
 });
+
+test("v4.0.0 selectModelDetailed switching FROM Tự động (Auto) TO Neon (High) waits for Angular repaint instead of false-downgrading at 80ms", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html><html><body>
+    <div class="input-area-container">
+      <bard-mode-switcher><button id="picker" data-test-id="bard-mode-menu-button">Tự động</button></bard-mode-switcher>
+    </div>
+    <div class="cdk-overlay-container" id="overlay"></div>
+  </body></html>`, { url: "https://gemini.google.com/app" });
+  const doc = dom.window.document;
+  const picker = doc.getElementById("picker");
+  const overlay = doc.getElementById("overlay");
+
+  picker.addEventListener("click", () => {
+    overlay.innerHTML = `
+      <div role="menu" class="mat-mdc-menu-panel">
+        <button role="menuitem" id="opt-auto">Tự động Thích ứng với nhu cầu của bạn</button>
+        <button role="menuitem" id="opt-neon">Phân tích sâu Neon</button>
+        <button role="menuitem" id="opt-think">Cấp độ tư duy</button>
+      </div>`;
+    doc.getElementById("opt-neon").addEventListener("click", () => {
+      // Simulate real Angular ~200ms repaint lag (picker still reads "Tự động" at 80ms!)
+      setTimeout(() => {
+        picker.textContent = "Neon";
+        overlay.innerHTML = "";
+      }, 200);
+    });
+    doc.getElementById("opt-think").addEventListener("click", () => {
+      const sub = doc.createElement("div");
+      sub.setAttribute("role", "menu");
+      sub.innerHTML = `<button role="menuitemradio" id="eff-high">Cao Cực kỳ kỹ lưỡng</button>`;
+      overlay.appendChild(sub);
+      doc.getElementById("eff-high").addEventListener("click", () => {
+        picker.textContent = "Neon Cao";
+        overlay.innerHTML = "";
+      });
+    });
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  const res = await adapter.selectModelDetailed("Neon (High)");
+  assert.equal(res.downgraded_to_auto, undefined, `Must NOT false-downgrade when starting on Tự động, diag=${res.diag}`);
+  assert.equal(res.ok, true, `Expected Auto -> Neon (High) ok, diag=${res.diag}`);
+  assert.equal(res.base_matched, true);
+  assert.equal(res.effort_matched, true);
+  assert.equal(res.active_model, "Neon Cao");
+});

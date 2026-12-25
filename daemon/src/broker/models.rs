@@ -326,6 +326,12 @@ pub struct SlotRuntime {
     pub last_completed_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     pub recent_turn_timestamps: std::collections::VecDeque<DateTime<Utc>>,
+    /// v4.0.0 Classic-First / React-Fallback & Performance-Aware Routing:
+    /// Auto-detected frontend engine (`"classic"` vs `"react"`) and rolling EMA turn duration (sec).
+    #[serde(default)]
+    pub ui_engine: Option<String>,
+    #[serde(default)]
+    pub ema_turn_sec: Option<f64>,
     #[serde(default)]
     pub quota: Option<QuotaInfo>,
     #[serde(default)]
@@ -384,6 +390,10 @@ pub struct SlotModelSummary {
     pub active_model: Option<String>,
     #[serde(default)]
     pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub ui_engine: Option<String>,
+    #[serde(default)]
+    pub ema_turn_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +414,10 @@ pub struct CapabilitiesReport {
     pub quota_auto_reset_tracker: bool,
     #[serde(default)]
     pub max_worker_tool_turns: u32,
+    #[serde(default)]
+    pub max_concurrent_tasks: usize,
+    #[serde(default)]
+    pub effective_max_concurrent_tasks: usize,
     #[serde(default)]
     pub auto_verify_edits: bool,
     #[serde(default)]

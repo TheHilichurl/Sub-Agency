@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v3.9.0"), "Expected v3.9.0 badge in rendered Webview HTML");
+assert.ok(html.includes("v4.0.0"), "Expected v4.0.0 badge in rendered Webview HTML");
 assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -155,6 +155,16 @@ sendMsg({
 const accHdr = window.document.querySelector(".live-acc-hdr");
 assert.ok(accHdr, "Expected compact .live-acc-hdr during live execution");
 assert.ok(accHdr.textContent.includes("Ran cargo check"), `Unexpected live header: ${accHdr.textContent}`);
+
+// Advance TASK PLAN so final step is actively in_progress (no untouched pending steps left)
+sendMsg({
+  type: "busyProgress",
+  stage: "plan_update",
+  detail: JSON.stringify([
+    { title: "Analyze modskin.lua", status: "done" },
+    { title: "Write report", status: "in_progress" },
+  ]),
+});
 
 // Test E: Final Assistant Turn renders Antigravity nested `Worked for ...` + Thought + Clickable File + Completed TASK PLAN
 sendMsg({
@@ -669,6 +679,94 @@ assert.ok(window.document.querySelector(".turn-hdr.done .turn-check")?.textConte
 assert.ok(window.document.querySelector(".turn-hdr.done .turn-meta")?.textContent === "1.4s", "Expected Turn 1 elapsed duration");
 assert.ok(window.document.querySelector(".live-acc-hdr")?.textContent.includes("Neon (High)"), "Expected live header transitioning to Neon (High)");
 
+// Test P (v4.0.0): Honest Task Plan Finalization — NEVER falsely tick untouched pending steps green ✓ on early exit!
+sendMsg({
+  type: "busyProgress",
+  stage: "plan_update",
+  detail: JSON.stringify([
+    { status: "done", title: "Phase 0: Audit" },
+    { status: "in_progress", title: "Phase 1: Build" },
+    { status: "pending", title: "Phase 2: Report" },
+  ]),
+});
+sendMsg({
+  type: "assistantResult",
+  elapsedSec: 12,
+  markdown: "Partial stop",
+  completed: [{ job_id: "j_partial", status: "COMPLETED" }],
+  failed: [],
+});
+const lastPlanBox = Array.from(window.document.querySelectorAll(".plan-card")).pop();
+assert.ok(lastPlanBox, "Expected finalized Task Plan box visible");
+assert.equal(
+  lastPlanBox.querySelectorAll(".plan-step.done").length,
+  1,
+  "Only genuinely completed steps (1/3) must be marked done; untouched pending steps must NOT be falsely checked ✓"
+);
+assert.equal(
+  lastPlanBox.querySelectorAll(".plan-step.pending").length,
+  2,
+  "Incomplete/pending steps must remain pending ○ instead of spinning or falsely turning green ✓"
+);
+
+// When 0 pending steps remain and final step is in_progress, finalizing cleanly checks off that final step ✓
+sendMsg({ type: "busyStart", label: "Working…" });
+sendMsg({
+  type: "busyProgress",
+  stage: "plan_update",
+  detail: JSON.stringify([
+    { status: "done", title: "Step 1" },
+    { status: "in_progress", title: "Step 2" },
+  ]),
+});
+sendMsg({
+  type: "assistantResult",
+  elapsedSec: 5,
+  markdown: "All done",
+  completed: [{ job_id: "j_all", status: "COMPLETED" }],
+  failed: [],
+});
+const fullPlanBox = Array.from(window.document.querySelectorAll(".plan-card")).pop();
+assert.equal(
+  fullPlanBox.querySelectorAll(".plan-step.done").length,
+  2,
+  "When 0 pending steps remain, final active step should cleanly transition to ✓ done"
+);
+
+// Test U (v4.0.0 Mức 1 Multi-Task Parallel Threads Bar + ⚡ Parallel Send + Max Concurrent setting)
+postedMessages.length = 0;
+sendMsg({
+  type: "sidebarThreads",
+  activeId: "th_1",
+  runningCount: 2,
+  maxConcurrent: 4,
+  threads: [
+    { id: "th_1", title: "WireForge Build", status: "running", msgCount: 2 },
+    { id: "th_2", title: "Docs Refactor", status: "running", msgCount: 1 },
+  ],
+});
+const taskTabsBar = window.document.getElementById("taskTabsBar");
+assert.ok(taskTabsBar && taskTabsBar.classList.contains("show"), "Expected #taskTabsBar visible with 2 running threads");
+assert.equal(taskTabsBar.querySelectorAll(".task-tab").length, 2, "Expected 2 parallel thread tabs rendered");
+assert.ok(taskTabsBar.textContent.includes("2/4 running"), `Expected running/cap badge in taskTabsBar, got: ${taskTabsBar.textContent}`);
+taskTabsBar.querySelectorAll(".task-tab")[1].click();
+assert.ok(
+  postedMessages.some((m) => m.type === "switchThread" && m.threadId === "th_2"),
+  "Clicking inactive task tab must post switchThread"
+);
+sendMsg({ type: "busyStart", label: "Working on Thread 1…" });
+promptEl.value = "Launch parallel audit";
+promptEl.dispatchEvent(new window.Event("input"));
+const parallelSendBtn = window.document.getElementById("parallelSendBtn");
+assert.ok(parallelSendBtn && parallelSendBtn.classList.contains("show"), "Expected ⚡ Parallel button visible while busy with draft");
+parallelSendBtn.click();
+assert.ok(
+  postedMessages.some((m) => m.type === "sendParallelPrompt" && m.text === "Launch parallel audit"),
+  "Clicking ⚡ Parallel must post sendParallelPrompt"
+);
+const cfgMaxConc = window.document.getElementById("cfgMaxConcurrent");
+assert.ok(cfgMaxConc, "Expected #cfgMaxConcurrent selector in Settings modal");
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM + Node Host Suite (inline script ${inlineScript.length} bytes, 19/19 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM + Node Host Suite (inline script ${inlineScript.length} bytes, 21/21 assertions OK, 0 runtime errors)`);
 process.exit(0);

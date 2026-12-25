@@ -813,3 +813,71 @@ test("v3.9.0 isOrbitWorkerTab recognizes chrome-extension park.html without matc
     false
   );
 });
+
+test("v4.0.0 hardReloadTab calls tabs.reload instead of no-op tabs.update when tabDirtyAfterError on same-URL /app#orbit_worker=1", async () => {
+  const sent = [];
+  let msgCb = null;
+  const client = new NativeClient({
+    profileDir: "Profile Dirty",
+    connectNative: () => ({
+      postMessage(m) {
+        sent.push(m);
+      },
+      disconnect() {},
+      onMessage: { addListener(cb) { msgCb = cb; } },
+      onDisconnect: { addListener() {} },
+    }),
+    onCommand: async () => {},
+  });
+  client.start();
+  try {
+    msgCb({
+      type: "REGISTER_ACK",
+      slot_id: "slot_dirty_01",
+      role: "coder",
+      proxy_url: null,
+      target_url: "https://gemini.google.com/app",
+      heartbeat_interval_sec: 60,
+    });
+    const fakeTabs = createFakeTabs();
+    const origSend = fakeTabs.api.sendMessage;
+    fakeTabs.api.sendMessage = async (tabId, msg) => {
+      if (msg.type === "EXECUTE_JOB") {
+        return {
+          ok: true,
+          artifact: "Recovered OK",
+          summary: "- ok",
+          checksum_sha256: "abc",
+          executed_lane: "chrome_tab",
+        };
+      }
+      return origSend(tabId, msg);
+    };
+    const controller = new TabLifecycleController(client, fakeTabs.api);
+    await controller.wakeTab("https://gemini.google.com/app");
+    // Simulate a cancel leaving tabDirtyAfterError=true while tab is ALREADY on https://gemini.google.com/app#orbit_worker=1
+    client.setState("BUSY", "job_cancelled_dirty");
+    await controller.cancelJob("job_cancelled_dirty");
+    fakeTabs.calls.length = 0;
+
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_dirty_01",
+      job_id: "job_after_cancel",
+      instruction_path: "i.md",
+      instruction_text: "Fresh prompt",
+      context_files: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_dirty",
+      target_url: "https://gemini.google.com/app",
+      selected_model: "Neon (High)",
+      zero_dom_mode: true,
+    });
+    assert.ok(
+      fakeTabs.calls.some((c) => c.op === "reload"),
+      `Same-URL dirty tab must call tabs.reload() instead of no-op tabs.update({url}); calls=${JSON.stringify(fakeTabs.calls)}`
+    );
+  } finally {
+    client.stop();
+  }
+});

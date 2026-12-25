@@ -822,6 +822,14 @@ class OrbitChatSession {
     this._context = manager.context;
     this._isWindow = Boolean(opts.isWindow);
     this._windowNumber = opts.windowNumber || 1;
+    this._threadId = opts.threadId || makeSessionKey();
+    this._isSidebarThread = !this._isWindow;
+    this._threadStatus = "idle"; // "idle" | "running" | "done" | "error"
+    this._liveBusyStart = null;
+    this._liveEvents = [];
+    this._livePlanEvent = null;
+    this._liveStreamDelta = null;
+    this._threadSettings = null;
     this._webview = null;
     this._panel = null;
     this._sessionKey = makeSessionKey();
@@ -948,9 +956,72 @@ class OrbitChatSession {
   }
 
   _post(payload) {
-    if (!this._webview || this._disposed) return;
+    if (this._disposed) return;
+    if (payload && typeof payload === "object") {
+      let notifyTabs = false;
+      if (payload.type === "busyStart") {
+        this._threadStatus = "running";
+        this._liveBusyStart = payload;
+        this._liveEvents = [];
+        this._livePlanEvent = null;
+        this._liveStreamDelta = null;
+        notifyTabs = true;
+      } else if (payload.type === "busyProgress") {
+        if (payload.stage === "stream_delta") {
+          this._liveStreamDelta = payload;
+        } else if (payload.stage === "plan_update") {
+          this._livePlanEvent = payload;
+        } else {
+          this._liveEvents.push(payload);
+          if (this._liveEvents.length > 80) this._liveEvents.shift();
+        }
+      } else if (payload.type === "assistantResult") {
+        const hasFailed = Array.isArray(payload.failed) && payload.failed.length > 0 && (!Array.isArray(payload.completed) || payload.completed.length === 0);
+        this._threadStatus = hasFailed ? "error" : "done";
+        this._liveBusyStart = null;
+        this._liveEvents = [];
+        this._livePlanEvent = null;
+        this._liveStreamDelta = null;
+        notifyTabs = true;
+      } else if (payload.type === "assistantError") {
+        this._threadStatus = payload.error === "Stopped by user." ? "idle" : "error";
+        this._liveBusyStart = null;
+        this._liveEvents = [];
+        this._livePlanEvent = null;
+        this._liveStreamDelta = null;
+        notifyTabs = true;
+      } else if (payload.type === "resetChat") {
+        this._threadStatus = "idle";
+        this._liveBusyStart = null;
+        this._liveEvents = [];
+        this._livePlanEvent = null;
+        this._liveStreamDelta = null;
+        notifyTabs = true;
+      } else if (payload.type === "setTitle") {
+        notifyTabs = true;
+      }
+      if (notifyTabs && this._isSidebarThread && this._manager && typeof this._manager.pushSidebarThreads === "function") {
+        this._manager.pushSidebarThreads();
+      }
+    }
+    if (!this._webview) return;
+    if (this._isSidebarThread && this._manager && this._manager.activeSidebarThreadId !== this._threadId) {
+      return;
+    }
     try {
       this._webview.postMessage(payload);
+    } catch {}
+  }
+
+  _replayLiveTo(webview) {
+    if (!webview || !this._liveBusyStart) return;
+    try {
+      webview.postMessage(this._liveBusyStart);
+      if (this._livePlanEvent) webview.postMessage(this._livePlanEvent);
+      for (const ev of this._liveEvents) {
+        webview.postMessage(ev);
+      }
+      if (this._liveStreamDelta) webview.postMessage(this._liveStreamDelta);
     } catch {}
   }
 
@@ -1886,11 +1957,11 @@ class OrbitChatSession {
           );
           if (scan && scan.tree_text) {
             fullTask = `${activeHeader}[WORKSPACE]\n${scan.tree_text}\n\n${historyPrefix ? promptBody : `[REQUEST]\n${prompt}`}`;
-          } else if (activeHeader || historyPrefix) {
-            fullTask = `${activeHeader}${historyPrefix ? promptBody : `\n[REQUEST]\n${prompt}`}`;
+          } else {
+            fullTask = `${activeHeader}${historyPrefix ? promptBody : `[REQUEST]\n${prompt}`}`;
           }
         } catch {
-          if (historyPrefix) fullTask = `${activeHeader}${promptBody}`;
+          fullTask = `${activeHeader}${historyPrefix ? promptBody : `[REQUEST]\n${prompt}`}`;
         }
       } else if (historyPrefix) {
         fullTask = `${shouldScanWorkspace ? activeHeader : ""}${promptBody}`;
@@ -2312,7 +2383,13 @@ class OrbitChatSession {
       // Antigravity-Style Task Completion Notification (VS Code Toast + optional crisp Web Audio chime + Native Win32 Tray)
       try {
         const uiPrefs = this._manager.loadUiPrefs();
+        const failedJobs = Array.isArray(runRes.failed) ? runRes.failed : [];
+        const allCancelled =
+          enrichedCompleted.length === 0 &&
+          failedJobs.length > 0 &&
+          failedJobs.every((j) => String(j?.status || "").toUpperCase() === "CANCELLED");
         const shouldNotify =
+          !allCancelled &&
           uiPrefs.notifyOnComplete !== false &&
           (elapsedSec >= 2 || !vscode.window.state.focused);
         if (shouldNotify) {
@@ -2322,19 +2399,31 @@ class OrbitChatSession {
             changedCount > 0
               ? `${shortTitle} (${elapsedSec}s · ${changedCount} file${changedCount > 1 ? "s" : ""} modified)`
               : `${shortTitle} (${elapsedSec}s)`;
-          const toastBtns = changedCount > 0 ? ["Open Chat", "Review Diff"] : ["Open Chat"];
-          void vscode.window
-            .showInformationMessage(`✨ OrbitAgents hoàn thành: ${detailStr}`, ...toastBtns)
-            .then((choice) => {
-              if (choice === "Review Diff" && fileDiffs.length > 0) {
-                void this.handleOpenDiff(fileDiffs[0]);
-              } else if (choice === "Open Chat") {
-                if (this._panel) this._panel.reveal();
-                else void vscode.commands.executeCommand("orbitagents.chatView.focus");
-              }
-            });
-          if (uiPrefs.notifySound !== false) {
-            this._post({ type: "playCompletionChime" });
+          if (enrichedCompleted.length === 0 && failedJobs.length > 0) {
+            const errCode = String(failedJobs[0]?.error_code || failedJobs[0]?.status || "FAILED");
+            void vscode.window
+              .showWarningMessage(`⚠️ OrbitAgents chưa hoàn thành (${errCode}): ${detailStr}`, "Open Chat")
+              .then((choice) => {
+                if (choice === "Open Chat") {
+                  if (this._panel) this._panel.reveal();
+                  else void vscode.commands.executeCommand("orbitagents.chatView.focus");
+                }
+              });
+          } else {
+            const toastBtns = changedCount > 0 ? ["Open Chat", "Review Diff"] : ["Open Chat"];
+            void vscode.window
+              .showInformationMessage(`✨ OrbitAgents hoàn thành: ${detailStr}`, ...toastBtns)
+              .then((choice) => {
+                if (choice === "Review Diff" && fileDiffs.length > 0) {
+                  void this.handleOpenDiff(fileDiffs[0]);
+                } else if (choice === "Open Chat") {
+                  if (this._panel) this._panel.reveal();
+                  else void vscode.commands.executeCommand("orbitagents.chatView.focus");
+                }
+              });
+            if (uiPrefs.notifySound !== false) {
+              this._post({ type: "playCompletionChime" });
+            }
           }
         }
       } catch {}
@@ -2347,6 +2436,11 @@ class OrbitChatSession {
 
   _wireWebview(webview) {
     webview.onDidReceiveMessage(async (msg) => {
+      await this.handleMessage(msg);
+    });
+  }
+
+  async handleMessage(msg) {
       this._manager.markActiveSession(this);
       if (msg.type === "refreshStatus") {
         await ensureOrbitBackgroundRunning();
@@ -2489,28 +2583,38 @@ class OrbitChatSession {
         await vscode.env.clipboard.writeText(String(msg.code || ""));
         vscode.window.setStatusBarMessage("Copied code", 1800);
       }
-    });
   }
 }
 
 /**
- * Coordinates all concurrent OrbitChatSession instances (Sidebar + unlimited spawned Chat Windows),
+ * Coordinates all concurrent OrbitChatSession instances (Multi-Task Sidebar Threads + unlimited spawned Chat Windows),
  * sharing a single low-overhead status poll and persistent history store.
  */
 class OrbitChatManager {
   constructor(context) {
     this.context = context;
-    this.sidebarSession = null;
+    this.sidebarThreads = new Map();
+    this.activeSidebarThreadId = null;
+    this.sidebarWebview = null;
+    this._sidebarWiredWebview = null;
     this.windowSessions = new Set();
     this.activeSession = null;
     this.lastStatusPayload = null;
     this._pendingConfigPromise = null;
     this._windowCounter = 0;
     this._pollTimer = setInterval(() => {
-      if (this.sidebarSession || this.windowSessions.size > 0) {
+      if (this.sidebarThreads.size > 0 || this.windowSessions.size > 0) {
         void this.pushStatusAll();
       }
     }, 6000);
+  }
+
+  get sidebarSession() {
+    if (this.activeSidebarThreadId && this.sidebarThreads.has(this.activeSidebarThreadId)) {
+      return this.sidebarThreads.get(this.activeSidebarThreadId);
+    }
+    const first = this.sidebarThreads.values().next().value || null;
+    return first;
   }
 
   dispose() {
@@ -2519,12 +2623,15 @@ class OrbitChatManager {
       s.disposeSession();
     }
     this.windowSessions.clear();
-    this.sidebarSession = null;
+    this.sidebarThreads.clear();
+    this.activeSidebarThreadId = null;
+    this.sidebarWebview = null;
+    this._sidebarWiredWebview = null;
   }
 
   allSessions() {
     const out = [];
-    if (this.sidebarSession) out.push(this.sidebarSession);
+    for (const s of this.sidebarThreads.values()) out.push(s);
     for (const w of this.windowSessions) out.push(w);
     return out;
   }
@@ -2772,12 +2879,179 @@ class OrbitChatManager {
     vscode.window.setStatusBarMessage("Cleared chat history", 1800);
   }
 
-  attachSidebar(webviewView) {
-    if (!this.sidebarSession || this.sidebarSession._disposed) {
-      this.sidebarSession = new OrbitChatSession(this, { isWindow: false, windowNumber: 0 });
+  _ensureSidebarPrimaryThread() {
+    if (this.sidebarThreads.size === 0) {
+      const s = new OrbitChatSession(this, { isWindow: false, windowNumber: 0 });
+      this.sidebarThreads.set(s._threadId, s);
+      this.activeSidebarThreadId = s._threadId;
+    } else if (!this.activeSidebarThreadId || !this.sidebarThreads.has(this.activeSidebarThreadId)) {
+      this.activeSidebarThreadId = this.sidebarThreads.keys().next().value;
     }
-    this.sidebarSession.bindWebview(webviewView.webview, null);
-    this.markActiveSession(this.sidebarSession);
+    const cur = this.sidebarThreads.get(this.activeSidebarThreadId);
+    if (cur && this.sidebarWebview) {
+      cur._webview = this.sidebarWebview;
+    }
+    return cur;
+  }
+
+  pushSidebarThreads() {
+    if (!this.sidebarWebview) return;
+    const threads = [];
+    let runningCount = 0;
+    let idx = 1;
+    for (const s of this.sidebarThreads.values()) {
+      if (s._disposed) continue;
+      if (s._threadStatus === "running") runningCount += 1;
+      threads.push({
+        id: s._threadId,
+        title: s._conversationTitle || `Task ${idx}`,
+        status: s._threadStatus || "idle",
+        msgCount: Array.isArray(s._messages) ? s._messages.length : 0,
+      });
+      idx += 1;
+    }
+    const maxConcurrent = Number(
+      this.lastStatusPayload?.caps?.effective_max_concurrent_tasks ||
+      this.lastStatusPayload?.caps?.total_slots ||
+      4
+    );
+    try {
+      this.sidebarWebview.postMessage({
+        type: "sidebarThreads",
+        activeId: this.activeSidebarThreadId,
+        runningCount,
+        maxConcurrent,
+        threads,
+      });
+    } catch {}
+  }
+
+  _syncSidebarActiveView(session) {
+    if (!this.sidebarWebview || !session || session._disposed) return;
+    session._webview = this.sidebarWebview;
+    this.markActiveSession(session);
+    try {
+      this.sidebarWebview.postMessage({ type: "resetChat" });
+      if (session._threadSettings) {
+        this.sidebarWebview.postMessage({
+          type: "applyThreadSettings",
+          settings: session._threadSettings,
+        });
+      }
+      session._syncFullStateTo(this.sidebarWebview);
+      if (session._liveBusyStart) {
+        session._replayLiveTo(this.sidebarWebview);
+      }
+      if (this.lastStatusPayload) {
+        this.sidebarWebview.postMessage({
+          ...this.lastStatusPayload,
+          title: session._conversationTitle,
+        });
+      }
+    } catch {}
+    this.pushSidebarThreads();
+  }
+
+  createSidebarThread(prevUiSettings = null) {
+    const prev = this.sidebarSession;
+    if (prev && prevUiSettings) prev._threadSettings = prevUiSettings;
+    const s = new OrbitChatSession(this, { isWindow: false, windowNumber: 0 });
+    s._webview = this.sidebarWebview;
+    this.sidebarThreads.set(s._threadId, s);
+    this.activeSidebarThreadId = s._threadId;
+    this._syncSidebarActiveView(s);
+    return s;
+  }
+
+  switchSidebarThread(threadId, prevUiSettings = null) {
+    if (!threadId || !this.sidebarThreads.has(threadId)) return;
+    if (threadId === this.activeSidebarThreadId) return;
+    const prev = this.sidebarSession;
+    if (prev && prevUiSettings) prev._threadSettings = prevUiSettings;
+    this.activeSidebarThreadId = threadId;
+    const target = this.sidebarThreads.get(threadId);
+    this._syncSidebarActiveView(target);
+  }
+
+  async closeSidebarThread(threadId) {
+    if (!threadId || !this.sidebarThreads.has(threadId)) return;
+    const target = this.sidebarThreads.get(threadId);
+    if (this.sidebarThreads.size <= 1) {
+      if (target) await target.resetConversation();
+      this.pushSidebarThreads();
+      return;
+    }
+    const ids = Array.from(this.sidebarThreads.keys());
+    const pos = ids.indexOf(threadId);
+    this.sidebarThreads.delete(threadId);
+    if (target) {
+      await target.cancelActiveRun({ silent: true }).catch(() => {});
+      target.disposeSession();
+    }
+    if (this.activeSidebarThreadId === threadId) {
+      const remaining = Array.from(this.sidebarThreads.keys());
+      const nextId = remaining[Math.min(pos, remaining.length - 1)] || remaining[0];
+      this.activeSidebarThreadId = nextId;
+      this._syncSidebarActiveView(this.sidebarThreads.get(nextId));
+    } else {
+      this.pushSidebarThreads();
+    }
+  }
+
+  attachSidebar(webviewView) {
+    this.sidebarWebview = webviewView.webview;
+    const active = this._ensureSidebarPrimaryThread();
+    for (const s of this.sidebarThreads.values()) {
+      s._webview = webviewView.webview;
+    }
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.html = buildChatWebviewHtml(false, 0);
+    if (this._sidebarWiredWebview !== webviewView.webview) {
+      this._sidebarWiredWebview = webviewView.webview;
+      webviewView.webview.onDidReceiveMessage(async (msg) => {
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "newParallelThread") {
+          this.createSidebarThread(msg.uiSettings || null);
+          return;
+        }
+        if (msg.type === "switchThread") {
+          this.switchSidebarThread(msg.threadId, msg.uiSettings || null);
+          return;
+        }
+        if (msg.type === "closeThread") {
+          await this.closeSidebarThread(msg.threadId);
+          return;
+        }
+        if (msg.type === "sendParallelPrompt") {
+          const newThread = this.createSidebarThread(msg.prevUiSettings || null);
+          newThread._threadSettings = {
+            agentMode: msg.mode || "orchestrator",
+            selectedModel: msg.baseModel || "",
+            selectedEffort: msg.effort || "",
+            verifyCmd: msg.verifyCmd || "",
+            safetyMode: msg.safetyMode || "turbo",
+          };
+          void newThread.handleUserPrompt(
+            msg.text || "",
+            msg.mode || "orchestrator",
+            msg.verifyCmd || "",
+            msg.safetyMode === "safe" ? "staged" : "auto",
+            msg.model || "",
+            msg.provider || ""
+          );
+          return;
+        }
+        const target = this._ensureSidebarPrimaryThread();
+        if (target) {
+          if (msg.type === "newChat" && target._threadStatus === "running") {
+            this.createSidebarThread(msg.uiSettings || null);
+            return;
+          }
+          await target.handleMessage(msg);
+        }
+      });
+    }
+    this._syncSidebarActiveView(active);
     void this.pushStatusAll();
   }
 
@@ -2942,6 +3216,12 @@ class OrbitChatManager {
           context_compact_claude_tokens:
             Number.isFinite(Number(payload.context_compact_claude_tokens)) && Number(payload.context_compact_claude_tokens) >= 16000
               ? Math.floor(Number(payload.context_compact_claude_tokens))
+              : undefined,
+          max_concurrent_tasks:
+            payload.max_concurrent_tasks !== undefined &&
+            Number.isFinite(Number(payload.max_concurrent_tasks)) &&
+            Number(payload.max_concurrent_tasks) >= 0
+              ? Math.floor(Number(payload.max_concurrent_tasks))
               : undefined,
           stop_bg_process: payload.stop_bg_process || undefined,
         },
@@ -5097,6 +5377,119 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   .cmd-item-main { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cmd-item-sub { font-size: 10.6px; color: var(--muted); flex-shrink: 0; max-width: 52%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+  /* v4.0.0 Mức 1 Multi-Task Parallel Threads Bar (Sidebar) */
+  .task-tabs-bar {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-shrink: 0;
+  }
+  .task-tabs-bar.show { display: flex; }
+  .task-tabs-bar::-webkit-scrollbar { display: none; }
+  .task-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    max-width: 145px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background .12s, color .12s, border-color .12s;
+  }
+  .task-tab:hover { background: var(--surface-2); color: var(--fg); }
+  .task-tab.active {
+    background: rgba(var(--accent-rgb), 0.16);
+    border-color: rgba(var(--accent-rgb), 0.42);
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .task-tab-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--muted);
+    opacity: 0.65;
+  }
+  .task-tab-dot.running {
+    background: var(--accent-soft);
+    opacity: 1;
+    box-shadow: 0 0 6px rgba(var(--accent-rgb), 0.75);
+    animation: pulseDot 1.3s ease-in-out infinite;
+  }
+  .task-tab-dot.done { background: #34d399; opacity: 1; }
+  .task-tab-dot.error { background: #f87171; opacity: 1; }
+  @keyframes pulseDot { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(0.72); opacity: 0.45; } }
+  .task-tab-lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-tab-x {
+    border: none;
+    background: transparent;
+    color: inherit;
+    opacity: 0.55;
+    font-size: 12px;
+    line-height: 1;
+    padding: 0 1px;
+    cursor: pointer;
+  }
+  .task-tab-x:hover { opacity: 1; color: #f87171; }
+  .task-tab-add {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px dashed var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .task-tab-add:hover { border-color: var(--accent-soft); color: var(--fg); background: var(--surface-2); }
+  .task-tabs-cap {
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    padding-left: 4px;
+  }
+  .composer-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .parallel-send-btn {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    background: rgba(var(--accent-rgb), 0.16);
+    color: var(--accent-soft);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .parallel-send-btn.show { display: inline-flex; }
+  .parallel-send-btn:hover { background: rgba(var(--accent-rgb), 0.3); color: #fff; }
+
   /* Responsive Narrow-Sidebar Safeguards (zero overlap/clipping down to 165px!) */
   @media (max-width: 315px) {
     .topbar { padding: 6px 6px; gap: 4px; }
@@ -5146,7 +5539,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v3.9.0${winBadge}</span>
+      <span id="verTag" class="ver-tag">v4.0.0${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -5168,6 +5561,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       </button>
     </div>
   </div>
+  <div id="taskTabsBar" class="task-tabs-bar"></div>
 
   <div id="moreMenu" class="more-menu">
     <button id="menuOrchCfg"><span>Orchestrator &amp; Models</span><span id="menuPolicyBadge" class="menu-pill">Auto</span></button>
@@ -5183,7 +5577,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v3.9.0</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v4.0.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -5315,6 +5709,19 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             <option value="sticky_session">Sticky Session (Hybrid)</option>
             <option value="drain_one_by_one">Drain One-by-One</option>
             <option value="round_robin">Round-Robin</option>
+          </select>
+        </div>
+        <div class="cfg-row">
+          <span>Max Parallel Tasks (Multi-Task)</span>
+          <select id="cfgMaxConcurrent" class="cfg-sel">
+            <option value="0">Auto (Reserve 1 for Failover)</option>
+            <option value="1">1 (Sequential)</option>
+            <option value="2">2 Parallel</option>
+            <option value="3">3 Parallel</option>
+            <option value="4">4 Parallel</option>
+            <option value="5">5 Parallel (Full Pool)</option>
+            <option value="6">6 Parallel</option>
+            <option value="8">8 Parallel</option>
           </select>
         </div>
         <div class="cfg-row">
@@ -5537,9 +5944,12 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           </button>
         </div>
 
-        <button id="actionBtn" class="action-btn" title="Send (Enter)">
-          <svg id="actionIcon" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-        </button>
+        <div class="composer-right">
+          <button id="parallelSendBtn" class="parallel-send-btn" title="Run this prompt right now in a new parallel task thread">⚡ Parallel</button>
+          <button id="actionBtn" class="action-btn" title="Send (Enter)">
+            <svg id="actionIcon" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -6103,6 +6513,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const cfgZeroDomBtn = document.getElementById("cfgZeroDomBtn");
   const cfgStatelessBtn = document.getElementById("cfgStatelessBtn");
   const cfgRoutingMode = document.getElementById("cfgRoutingMode");
+  const cfgMaxConcurrent = document.getElementById("cfgMaxConcurrent");
+  const taskTabsBar = document.getElementById("taskTabsBar");
+  const parallelSendBtn = document.getElementById("parallelSendBtn");
   const cfgCompactGemini = document.getElementById("cfgCompactGemini");
   const cfgCompactDeepseek = document.getElementById("cfgCompactDeepseek");
   const cfgCompactClaude = document.getElementById("cfgCompactClaude");
@@ -6132,6 +6545,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let statelessTurnEnabled = true;
   let draftStatelessTurn = true;
   let routingMode = "sticky_session";
+  let maxConcurrentTasks = 0;
   let compactThresholds = { gemini: 512000, deepseek: 256000, claude: 128000 };
   let smartEffortEnabled = false;
   let draftSmartEffort = false;
@@ -6623,6 +7037,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         renderQueueTray();
         dispatchDirectNow(item);
       };
+      const parBtn = document.createElement("button");
+      parBtn.className = "q-btn";
+      parBtn.textContent = "⚡ Parallel";
+      parBtn.title = "Run this prompt concurrently in a new parallel task thread";
+      parBtn.onclick = () => {
+        promptQueue.splice(idx, 1);
+        renderQueueTray();
+        dispatchParallelItem(item);
+      };
       const delBtn = document.createElement("button");
       delBtn.className = "q-btn del";
       delBtn.textContent = "×";
@@ -6632,6 +7055,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         renderQueueTray();
       };
       acts.appendChild(nowBtn);
+      acts.appendChild(parBtn);
       acts.appendChild(delBtn);
       row.appendChild(txt);
       row.appendChild(acts);
@@ -6668,6 +7092,112 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       safetyMode: item.safetyMode || safetyMode,
       interrupt: Boolean(opts && opts.interrupt),
     });
+  }
+
+  function snapshotCurrentUiSettings() {
+    return {
+      agentMode,
+      selectedModel,
+      selectedEffort,
+      verifyCmd: verifyEl ? verifyEl.value : "",
+      safetyMode,
+    };
+  }
+
+  function dispatchParallelItem(item) {
+    const effMode = item.mode || agentMode;
+    const rawTarget = effMode === "orchestrator" ? orchModel : (item.model || selectedModel);
+    const catHit = resolveCatalogModel(rawTarget);
+    const baseName = (catHit && catHit.name) || stripEffortTagJs(rawTarget);
+    const prov = (catHit && catHit.provider) || inferProviderFromModelJs(baseName);
+    let turnModel = baseName;
+    if (prov === "deepseek") {
+      if (/\\(Search\\)/i.test(String(rawTarget || "")) && !/\\(Search\\)/i.test(turnModel)) {
+        turnModel += " (Search)";
+      }
+    } else if (modelSupportsEffort(baseName) && !(effMode !== "orchestrator" && sessionMode === "task" && prov === "gemini")) {
+      const effVal = effMode === "orchestrator"
+        ? orchEffort
+        : (item.effort || selectedEffort || resolveStickyEffortForModel(baseName));
+      if (effVal) {
+        turnModel = baseName + " (" + effVal + ")";
+      }
+    }
+    vscode.postMessage({
+      type: "sendParallelPrompt",
+      text: item.text,
+      mode: effMode,
+      model: turnModel,
+      baseModel: baseName,
+      effort: item.effort || selectedEffort,
+      provider: prov,
+      verifyCmd: item.verifyCmd ?? verifyEl.value,
+      safetyMode: item.safetyMode || safetyMode,
+      prevUiSettings: snapshotCurrentUiSettings(),
+    });
+  }
+
+  function renderTaskTabs(data) {
+    if (!taskTabsBar) return;
+    const threads = Array.isArray(data && data.threads) ? data.threads : [];
+    const runningCount = Number((data && data.runningCount) || 0);
+    const maxConc = Number((data && data.maxConcurrent) || 4);
+    const showBar = threads.length > 1 || runningCount > 0;
+    taskTabsBar.classList.toggle("show", showBar);
+    taskTabsBar.innerHTML = "";
+    if (!showBar) return;
+    threads.forEach((t, idx) => {
+      const btn = document.createElement("div");
+      btn.className = "task-tab" + (t.id === data.activeId ? " active" : "");
+      btn.title = (t.title || ("Task " + (idx + 1))) + " (" + (t.status || "idle") + ")";
+      btn.onclick = () => {
+        if (t.id !== data.activeId) {
+          vscode.postMessage({
+            type: "switchThread",
+            threadId: t.id,
+            uiSettings: snapshotCurrentUiSettings(),
+          });
+        }
+      };
+      const dot = document.createElement("span");
+      dot.className = "task-tab-dot " + (t.status || "idle");
+      const lbl = document.createElement("span");
+      lbl.className = "task-tab-lbl";
+      lbl.textContent = t.title || ("Task " + (idx + 1));
+      btn.appendChild(dot);
+      btn.appendChild(lbl);
+      if (threads.length > 1) {
+        const x = document.createElement("button");
+        x.type = "button";
+        x.className = "task-tab-x";
+        x.textContent = "×";
+        x.title = "Close task thread";
+        x.onclick = (e) => {
+          e.stopPropagation();
+          vscode.postMessage({ type: "closeThread", threadId: t.id });
+        };
+        btn.appendChild(x);
+      }
+      taskTabsBar.appendChild(btn);
+    });
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "task-tab-add";
+    addBtn.textContent = "+ Task";
+    addBtn.title = "Open new parallel task thread in Sidebar";
+    addBtn.onclick = () => {
+      vscode.postMessage({
+        type: "newParallelThread",
+        uiSettings: snapshotCurrentUiSettings(),
+      });
+    };
+    taskTabsBar.appendChild(addBtn);
+    if (runningCount > 0) {
+      const cap = document.createElement("span");
+      cap.className = "task-tabs-cap";
+      cap.textContent = runningCount + "/" + maxConc + " running";
+      taskTabsBar.appendChild(cap);
+    }
   }
 
   function dispatchDirectNow(item) {
@@ -6732,6 +7262,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
     if (cfgRoutingMode) {
       cfgRoutingMode.value = routingMode || "sticky_session";
+    }
+    if (cfgMaxConcurrent) {
+      cfgMaxConcurrent.value = String(maxConcurrentTasks || 0);
     }
     if (cfgSmartEffortBtn) {
       cfgSmartEffortBtn.textContent = draftSmartEffort ? "ON" : "OFF";
@@ -7007,6 +7540,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       safe_cmd_gate: safeCmdGateEnabled,
       stateless_turn_mode: draftStatelessTurn,
       load_balancing_mode: cfgRoutingMode ? cfgRoutingMode.value : routingMode,
+      max_concurrent_tasks: cfgMaxConcurrent ? Number(cfgMaxConcurrent.value) : maxConcurrentTasks,
       context_compact_gemini_tokens: cfgCompactGemini ? Number(cfgCompactGemini.value) : 512000,
       context_compact_deepseek_tokens: cfgCompactDeepseek ? Number(cfgCompactDeepseek.value) : 256000,
       context_compact_claude_tokens: cfgCompactClaude ? Number(cfgCompactClaude.value) : 128000,
@@ -7882,13 +8416,27 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; liveStreamDoneEl = null; liveStreamTailEl = null; }
     if (livePlanEl) {
       if (finalizePlan) {
-        // Keep the completed Task Plan checklist visible above the final answer (like Antigravity!)
-        livePlanEl.querySelectorAll(".plan-step.in_progress, .plan-step.pending").forEach((row) => {
-          row.classList.remove("in_progress", "pending");
-          row.classList.add("done");
-          const firstIcon = row.firstElementChild;
-          if (firstIcon) firstIcon.outerHTML = "<span>✓</span>";
-        });
+        // v4.0.0 Honest Task Plan Finalization:
+        // Only mark an active in_progress step done when ZERO pending steps remain (final step completed).
+        // NEVER falsely tick untouched pending steps green if the job exited early!
+        const pendingRows = livePlanEl.querySelectorAll(".plan-step.pending");
+        const activeRows = livePlanEl.querySelectorAll(".plan-step.in_progress");
+        if (pendingRows.length === 0) {
+          activeRows.forEach((row) => {
+            row.classList.remove("in_progress");
+            row.classList.add("done");
+            const firstIcon = row.firstElementChild;
+            if (firstIcon) firstIcon.outerHTML = "<span>✓</span>";
+          });
+        } else {
+          // Stop any infinite spinner on incomplete steps without lying that pending steps finished
+          activeRows.forEach((row) => {
+            row.classList.remove("in_progress");
+            row.classList.add("pending");
+            const firstIcon = row.firstElementChild;
+            if (firstIcon) firstIcon.outerHTML = "<span>○</span>";
+          });
+        }
       } else {
         livePlanEl.remove();
       }
@@ -8244,6 +8792,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   function updateActionBtnState() {
     const hasDraft = promptEl.value.trim().length > 0;
+    if (parallelSendBtn) {
+      parallelSendBtn.classList.toggle("show", Boolean(isBusy && hasDraft));
+    }
     if (isBusy && !hasDraft) {
       actionBtn.classList.add("stop");
       actionIcon.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/>';
@@ -8938,6 +9489,25 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   }
 
   actionBtn.onclick = sendCurrent;
+  if (parallelSendBtn) {
+    parallelSendBtn.onclick = () => {
+      hideCmdPop();
+      const rawText = promptEl.value.trim();
+      const text = expandSlashCommand(rawText);
+      if (!text) return;
+      promptEl.value = "";
+      promptEl.style.height = "auto";
+      dispatchParallelItem({
+        text,
+        mode: agentMode,
+        model: agentMode === "orchestrator" ? orchModel : selectedModel,
+        effort: agentMode === "orchestrator" ? orchEffort : selectedEffort,
+        verifyCmd: verifyEl.value,
+        safetyMode,
+      });
+      updateActionBtnState();
+    };
+  }
   promptEl.addEventListener("keydown", (e) => {
     if (cmdPop.classList.contains("show") && cmdItems.length > 0) {
       if (e.key === "ArrowDown") {
@@ -9066,6 +9636,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             if (typeof msg.caps.load_balancing_mode === "string" && msg.caps.load_balancing_mode.trim()) {
               const rawRm = msg.caps.load_balancing_mode.trim().toLowerCase();
               routingMode = rawRm === "priority_first" ? "drain_one_by_one" : rawRm;
+            }
+            if (typeof msg.caps.max_concurrent_tasks === "number") {
+              maxConcurrentTasks = msg.caps.max_concurrent_tasks;
             }
             if (msg.caps.context_compact_thresholds) {
               compactThresholds = {
@@ -9383,6 +9956,19 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           attachedRow.appendChild(chip);
         }
       });
+    } else if (msg.type === "sidebarThreads") {
+      renderTaskTabs(msg);
+    } else if (msg.type === "applyThreadSettings" && msg.settings) {
+      const st = msg.settings;
+      if (st.agentMode === "single" || st.agentMode === "orchestrator") agentMode = st.agentMode;
+      if (st.selectedModel) selectedModel = st.selectedModel;
+      if (st.selectedEffort) selectedEffort = st.selectedEffort;
+      if (typeof st.verifyCmd === "string" && verifyEl) verifyEl.value = st.verifyCmd;
+      if (st.safetyMode === "safe" || st.safetyMode === "turbo") {
+        safetyMode = st.safetyMode;
+        syncSafetyUi();
+      }
+      syncControlLabels();
     } else if (msg.type === "setTitle") {
       convTitleEl.textContent = msg.title || "";
     } else if (msg.type === "resetChat") {

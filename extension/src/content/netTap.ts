@@ -430,8 +430,12 @@ function isPromptEchoPayload(txt: string): boolean {
     s.startsWith("[TOOL RESULTS") ||
     s.startsWith("[WORKSPACE]") ||
     s.startsWith("[REQUEST]") ||
+    s.startsWith("Continuing this local workspace task from saved tool results") ||
     s.includes("Protocol (job_id=") ||
-    s.includes("file_write path=\"rel/f\"") ||
+    s.includes('Core: <read_file path="f"') ||
+    s.includes("Extra groups via <tool_help") ||
+    s.includes('file_write path="rel/f"') ||
+    s.includes("Continuing this local workspace task from saved tool results") ||
     s.includes("[REQUESTED CONTEXT]") ||
     s.includes("## Workspace Tool Results (Turn ") ||
     s.includes("[LOCAL TOOL RESULTS") ||
@@ -442,6 +446,31 @@ function isPromptEchoPayload(txt: string): boolean {
     return true;
   }
   return false;
+}
+
+function decodeBase64Utf8(b64: string): string {
+  try {
+    const clean = b64.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+    const pad = clean.length % 4 === 0 ? clean : clean + "=".repeat(4 - (clean.length % 4));
+    if (typeof atob === "function") {
+      const bin = atob(pad);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      if (typeof TextDecoder === "function") {
+        return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      }
+      return bin;
+    }
+    const bufCtor = (globalThis as unknown as { Buffer?: { from: (s: string, enc: string) => { toString: (enc: string) => string } } }).Buffer;
+    if (bufCtor) {
+      return bufCtor.from(pad, "base64").toString("utf8");
+    }
+  } catch {
+    // not valid base64
+  }
+  return "";
 }
 
 /**
@@ -495,6 +524,27 @@ function extractFromProcessSessionObject(root: unknown): {
       ) {
         bestText = s;
         isDelta = false;
+      } else if (
+        s.length >= 24 &&
+        s.length <= 262_144 &&
+        /^[A-Za-z0-9+/_-]+={0,2}$/.test(s)
+      ) {
+        // v4.0.0: Classic Angular Gemini 4 `processSession` wraps protobuf envelopes in base64 strings
+        // containing `c_<hex>` conversation IDs & `r_<hex>` response IDs within the first 2-5 seconds.
+        // STRICTLY extract `conversationCtx` ONLY — NEVER extract `bestText` from raw unparsed
+        // protobuf wire bytes (which contain binary varint framing tags AND can echo user prompts
+        // or split multi-byte UTF-8 sequences; DOM `<model-response>` delivers clean UTF-8!).
+        if (!conversationCtx) {
+          const decoded = decodeBase64Utf8(s);
+          if (decoded) {
+            const cidM = decoded.match(/c_[0-9a-f]{8,32}/i);
+            if (cidM) {
+              const ridM = decoded.match(/r_[0-9a-f]{8,32}/i);
+              const rcidM = decoded.match(/rc_[0-9a-f]{8,32}/i);
+              conversationCtx = [cidM[0], ridM ? ridM[0] : "", rcidM ? rcidM[0] : ""];
+            }
+          }
+        }
       }
       continue;
     }
@@ -539,6 +589,17 @@ function extractFromProcessSessionObject(root: unknown): {
 
     if (typeof node === "object") {
       const rec = node as Record<string, unknown>;
+      const isPsJunkValue = (v: string): boolean => {
+        const t = v.trim();
+        if (!t) return true;
+        if (/^https?:\/\//i.test(t)) return true;
+        // Reject ALL-CAPS protocol/enum/UI-badge tokens (e.g. "SVG", "HTML", "COMPLETED", "TEXT_PLAIN")
+        // while strictly preserving numbers ("0", "404") and natural short replies ("Có", "ok", "Yes")!
+        if (/^[A-Z][A-Z0-9_]{1,31}$/.test(t)) return true;
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) return true;
+        if (/^(?:c|r|rc)_[a-zA-Z0-9_-]{6,}$/.test(t)) return true;
+        return false;
+      };
       if (
         rec.isFinal === true ||
         rec.turnComplete === true ||
@@ -567,13 +628,13 @@ function extractFromProcessSessionObject(root: unknown): {
       }
       for (const thKey of ["thoughtText", "thinkingText", "thoughtSummary", "thought"]) {
         const tv = rec[thKey];
-        if (typeof tv === "string" && tv.trim().length > thinkingText.length && !isPromptEchoPayload(tv)) {
+        if (typeof tv === "string" && tv.trim().length > thinkingText.length && !isPsJunkValue(tv) && !isPromptEchoPayload(tv)) {
           thinkingText = tv.trim();
         }
       }
       for (const txtKey of ["responseText", "markdown", "fullText", "text", "content"]) {
         const v = rec[txtKey];
-        if (typeof v === "string" && v.length > 0 && !/^https?:\/\//i.test(v)) {
+        if (typeof v === "string" && v.length > 0 && !isPsJunkValue(v)) {
           if (rec.thought === true) {
             if (v.trim().length > thinkingText.length) thinkingText = v.trim();
           } else if (!isPromptEchoPayload(v) && v.length > bestText.length) {
@@ -582,7 +643,7 @@ function extractFromProcessSessionObject(root: unknown): {
           }
         }
       }
-      if (typeof rec.delta === "string" && rec.delta.length > 0 && !isPromptEchoPayload(rec.delta)) {
+      if (typeof rec.delta === "string" && rec.delta.length > 0 && !isPsJunkValue(rec.delta) && !isPromptEchoPayload(rec.delta)) {
         if (rec.thought === true) {
           thinkingText = thinkingText ? thinkingText + rec.delta : rec.delta;
         } else if (bestText.length === 0) {
@@ -592,7 +653,7 @@ function extractFromProcessSessionObject(root: unknown): {
       }
       for (const [k, v] of Object.entries(rec)) {
         if (k === "payloadJson") continue;
-        if (/^(?:userPrompt|prompt|userMessage|userTurn|request|input|query|attachments|files|context|promptText)$/i.test(k)) {
+        if (/^(?:userPrompt|prompt|userMessage|userTurn|request|input|query|attachments|files|context|promptText|mimeType|contentType|artifactType|renderType|format|language|codeLanguage|chip|badge|icon)$/i.test(k)) {
           continue;
         }
         if (v != null && (typeof v === "object" || typeof v === "string")) {
@@ -623,45 +684,77 @@ export function feedProcessSessionChunk(state: WrbParseState, chunkText: string)
       state.buffer = state.buffer.slice(-128_000);
     }
 
-    const lines = state.buffer.split("\n");
-    state.buffer = lines.pop() ?? "";
-
+    // Balanced-bracket/brace scanner: Google WebChannel `processSession` concatenates frames
+    // directly as `14\n[[1,["noop"]]]14\n[[2,["CgA="]]]114\n[[3,["..."]]]` with NO newline
+    // between `]]]` and the next frame's byte length! Splitting on `\n` fails JSON.parse on
+    // every multi-frame chunk; balanced scanning extracts 100% of frames cleanly.
+    const buf = state.buffer;
+    const len = buf.length;
+    let idx = 0;
+    let consumed = 0;
     const parsedFrames: unknown[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      let line = lines[i].trim();
-      if (!line || /^\d+$/.test(line)) continue;
-      if (line.startsWith("data:")) {
-        line = line.slice(5).trim();
-        if (!line || line === "[DONE]") continue;
+
+    while (idx < len) {
+      const ch0 = buf[idx];
+      if (ch0 !== "[" && ch0 !== "{") {
+        idx++;
+        continue;
       }
-      if (!line.startsWith("[") && !line.startsWith("{")) continue;
-      try {
-        parsedFrames.push(JSON.parse(line));
-      } catch {
-        // Multi-line or incomplete JSON frame: if this is the last line, put back into buffer
-        if (i === lines.length - 1) {
-          state.buffer = lines[i] + "\n" + state.buffer;
+      const openCh = ch0;
+      const closeCh = ch0 === "[" ? "]" : "}";
+      const start = idx;
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let foundEnd = -1;
+      for (let j = start; j < len; j++) {
+        const c = buf[j];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (c === "\\") {
+            escaped = true;
+          } else if (c === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (c === '"') {
+          inStr = true;
+        } else if (c === openCh) {
+          depth++;
+        } else if (c === closeCh) {
+          depth--;
+          if (depth === 0) {
+            foundEnd = j;
+            break;
+          }
         }
       }
-    }
-
-    // Also try parsing the residual buffer directly if it's already a complete JSON frame without trailing newline
-    const tailTrim = state.buffer.trim();
-    if (
-      tailTrim.length >= 2 &&
-      ((tailTrim.startsWith("[") && tailTrim.endsWith("]")) ||
-        (tailTrim.startsWith("{") && tailTrim.endsWith("}")))
-    ) {
+      if (foundEnd === -1) {
+        consumed = start;
+        break;
+      }
+      const rawFrame = buf.slice(start, foundEnd + 1);
+      idx = foundEnd + 1;
+      consumed = idx;
       try {
-        parsedFrames.push(JSON.parse(tailTrim));
-        state.buffer = "";
+        parsedFrames.push(JSON.parse(rawFrame));
       } catch {
-        // Incomplete — wait for next chunk
+        // stray bracket outside JSON — keep scanning
       }
     }
 
+    if (idx >= len && consumed === 0) {
+      state.buffer = "";
+    } else if (consumed > 0) {
+      state.buffer = buf.slice(consumed);
+    }
+
+    // Process ALL frames in chunk (typically 1-4 tiny WebChannel envelopes) so an early
+    // `[2,["...c_<hex>..."]]` frame is NEVER skipped by `slice(-2)`!
     const psFramesToProcess =
-      parsedFrames.length <= 3 ? parsedFrames : parsedFrames.slice(-2);
+      parsedFrames.length <= 8 ? parsedFrames : parsedFrames.slice(-6);
     for (const frame of psFramesToProcess) {
       // Skip pure noop envelopes `[[N,["noop"]]]`
       if (
@@ -699,8 +792,9 @@ export function feedProcessSessionChunk(state: WrbParseState, chunkText: string)
 
       // 2) Modern Gemini 4 WebChannel object/nested-array extraction (text, delta, thought, finishReason)
       const modern = extractFromProcessSessionObject(frame);
-      if (modern.conversationCtx && !state.conversationCtx) {
+      if (modern.conversationCtx && (!state.conversationCtx || state.conversationCtx[0] !== modern.conversationCtx[0])) {
         state.conversationCtx = modern.conversationCtx;
+        changed = true;
       }
       if (modern.thinkingText.length > state.thinkingText.length) {
         state.thinkingText = modern.thinkingText;
@@ -832,9 +926,10 @@ export function feedGraphqlStreamChunk(state: WrbParseState, chunkText: string):
 
       const isJunkValue = (v: string): boolean => {
         const t = v.trim();
-        if (!t || t.length <= 1) return true;
+        if (!t) return true;
+        if (t.length === 1 && !/^\d$/.test(t)) return true;
         if (/^https?:\/\//i.test(t)) return true;
-        if (/^[A-Z0-9_]{2,32}$/.test(t)) return true;
+        if (/^[A-Z][A-Z0-9_]{1,31}$/.test(t)) return true;
         if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) return true;
         if (/^(?:c|r|rc)_[a-zA-Z0-9_-]{6,}$/.test(t)) return true;
         return false;
@@ -1117,7 +1212,7 @@ export function feedGraphqlStreamChunk(state: WrbParseState, chunkText: string):
   return changed;
 }
 
-const NET_TAP_VERSION = "1.9.1";
+const NET_TAP_VERSION = "2.0.5";
 
 function shortEndpointTag(url: string): string {
   try {
@@ -1302,6 +1397,27 @@ function installMainWorldNetTap(): void {
           bytes: 0,
           endpoint,
         });
+        promise
+          .then(async (resp) => {
+            try {
+              const cloned = resp.clone();
+              const txt = (await cloned.text()).replace(/\s+/g, " ").slice(0, 140);
+              post({
+                __orbitNetTap: true,
+                kind: "diag",
+                reqId,
+                startedAt,
+                text: "",
+                thinkingChars: 0,
+                bytes: txt.length,
+                endpoint,
+                detail: `psFetchPost(${resp.status},${txt.length}B): ${txt}`,
+              });
+            } catch {
+              // ignore
+            }
+          })
+          .catch(() => {});
         return promise;
       }
       post({
@@ -1380,9 +1496,9 @@ function installMainWorldNetTap(): void {
                 const decoded = decoder.decode(value, { stream: true });
                 const now = Date.now();
                 const deltaBytes = totalBytes - lastEmitBytes;
-                // For persistent Gemini 4 `processSession` GET streams: skip periodic 17B-48B
-                // `[[N,["noop"]]]` keepalives and stamp `startedAt: now` so live chunks are never dropped!
-                if (isProcessSession && !st.buffer && isProcessSessionNoopChunk(decoded)) {
+                // For persistent Gemini 4 `processSession` & `executeGraphqlStream` streams: skip periodic
+                // 17B-48B `[[N,["noop"]]]` keepalives so WebChannel pings never falsely reset `sq` / stall detection!
+                if ((isProcessSession || isGraphqlStream) && !st.buffer && isProcessSessionNoopChunk(decoded)) {
                   lastEmitBytes = totalBytes;
                   continue;
                 }
@@ -1391,9 +1507,10 @@ function installMainWorldNetTap(): void {
                   : isGraphqlStream
                     ? feedGraphqlStreamChunk(st, decoded)
                     : feedWrbStreamChunk(st, decoded);
-                if (isGraphqlStream && !gqlDiagSent && totalBytes >= 200) {
+                if (isGraphqlStream && (!gqlDiagSent || (decoded.length >= 400 && st.bestText.length === 0 && st.thinkingChars === 0)) && totalBytes >= 200) {
                   gqlDiagSent = true;
-                  const sample = decoded.replace(/\s+/g, " ").slice(0, 180);
+                  const normD = decoded.replace(/\s+/g, " ");
+                  const sample = normD.length > 360 ? `${normD.slice(0, 170)} ... ${normD.slice(-170)}` : normD;
                   post({
                     __orbitNetTap: true,
                     kind: "diag",
@@ -1403,7 +1520,7 @@ function installMainWorldNetTap(): void {
                     thinkingChars: st.thinkingChars,
                     bytes: totalBytes,
                     endpoint,
-                    detail: `gql_wire(${totalBytes}B,txt=${st.bestText.length},th=${st.thinkingChars}): ${sample}`,
+                    detail: `gql_wire(${totalBytes}B,+${decoded.length}B,txt=${st.bestText.length},th=${st.thinkingChars}): ${sample}`,
                   });
                 }
                 if ((isProcessSession || isGraphqlStream) && st.turnFinished && st.bestText.length > 0 && !turnDoneEmitted) {
@@ -1429,7 +1546,8 @@ function installMainWorldNetTap(): void {
                 const shouldEmit = isProcessSession
                   ? changed || (deltaBytes > 64 && (lastEmitAt === 0 || now - lastEmitAt >= 400))
                   : isGraphqlStream
-                    ? (changed && (lastEmitAt === 0 || now - lastEmitAt >= 250)) || now - lastEmitAt >= 600
+                    ? (changed && (lastEmitAt === 0 || now - lastEmitAt >= 250)) ||
+                      (deltaBytes > 64 && (lastEmitAt === 0 || now - lastEmitAt >= 600))
                     : changed || now - lastEmitAt >= 600;
                 if (shouldEmit) {
                   lastEmitAt = now;
@@ -1612,15 +1730,27 @@ function installMainWorldNetTap(): void {
                 });
               } else if (delta > 0) {
                 const deltaChunk = fullResp.slice(lastReportedLen);
+                lastReportedLen = curLen;
                 if (!psState.buffer && isProcessSessionNoopChunk(deltaChunk)) {
                   // Advance watermark without posting so periodic 36B keepalives never accumulate or reset stall timers!
-                  lastReportedLen = curLen;
                   return;
                 }
                 const changed = feedProcessSessionChunk(psState, deltaChunk);
+                if (delta >= 120 && psState.bestText.length === 0 && psState.thinkingChars === 0) {
+                  post({
+                    __orbitNetTap: true,
+                    kind: "diag",
+                    reqId,
+                    startedAt: now,
+                    text: "",
+                    thinkingChars: 0,
+                    bytes: delta,
+                    endpoint: psEp,
+                    detail: `ps_get(${delta}B,cid=${psState.conversationCtx?.[0] ?? ""}): ${deltaChunk.replace(/\s+/g, " ").slice(0, 200)}`,
+                  });
+                }
                 if (psState.turnFinished && psState.bestText.length > 0) {
                   psState.turnFinished = false;
-                  lastReportedLen = curLen;
                   lastEmitAt = now;
                   post({
                     __orbitNetTap: true,
@@ -1635,7 +1765,6 @@ function installMainWorldNetTap(): void {
                     conversationCtx: psState.conversationCtx ?? undefined,
                   });
                 } else if (changed || (delta > 64 && (lastEmitAt === 0 || now - lastEmitAt >= 400))) {
-                  lastReportedLen = curLen;
                   lastEmitAt = now;
                   post({
                     __orbitNetTap: true,
@@ -1706,10 +1835,18 @@ function installMainWorldNetTap(): void {
               const delta = full.slice(consumed);
               consumed = full.length;
               if (isXhrGraphqlStream) {
-                feedGraphqlStreamChunk(st, delta);
-                if (!xhrGqlDiagSent && consumed >= 200) {
+                // v4.0.0: Ignore 17B-48B `[[N,["noop"]]]` keepalive pings on Gemini 4 executeGraphqlStream XHR
+                // so periodic 30s pings never falsely reset `sq` (`lastSubstantiveSignalAt`) and blind stall detection!
+                if (!st.buffer && isProcessSessionNoopChunk(delta)) {
+                  lastEmittedBytes = consumed;
+                  if (!isFinal) return;
+                } else {
+                  feedGraphqlStreamChunk(st, delta);
+                }
+                if ((!xhrGqlDiagSent || (delta.length >= 400 && st.bestText.length === 0 && st.thinkingChars === 0)) && consumed >= 200) {
                   xhrGqlDiagSent = true;
-                  const sample = delta.replace(/\s+/g, " ").slice(0, 180);
+                  const normD = delta.replace(/\s+/g, " ");
+                  const sample = normD.length > 360 ? `${normD.slice(0, 170)} ... ${normD.slice(-170)}` : normD;
                   post({
                     __orbitNetTap: true,
                     kind: "diag",
@@ -1719,7 +1856,7 @@ function installMainWorldNetTap(): void {
                     thinkingChars: st.thinkingChars,
                     bytes: consumed,
                     endpoint,
-                    detail: `gql_wire(${consumed}B,txt=${st.bestText.length},th=${st.thinkingChars}): ${sample}`,
+                    detail: `gql_wire(${consumed}B,+${delta.length}B,txt=${st.bestText.length},th=${st.thinkingChars}): ${sample}`,
                   });
                 }
               } else {
@@ -1765,7 +1902,7 @@ function installMainWorldNetTap(): void {
               const hasParsedContent = st.bestText.length > 0 || st.thinkingChars > 0;
               const hasRawGenBytes =
                 isXhrGenEndpoint &&
-                consumed > lastEmittedBytes &&
+                (isXhrGraphqlStream ? consumed - lastEmittedBytes > 64 : consumed > lastEmittedBytes) &&
                 (lastEmitAt === 0 || now - lastEmitAt >= 600);
               if ((hasParsedContent && (lastEmitAt === 0 || now - lastEmitAt >= 60)) || hasRawGenBytes) {
                 lastEmitAt = now;

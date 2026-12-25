@@ -611,13 +611,53 @@ export async function injectAndSubmitPrompt(
   // attachment already enabled the Send button, clicking at 0ms submits { file, text: "" }!
   await new Promise((r) => setTimeout(r, 120));
 
-  // Wait up to 8000ms for Angular/React change detection to mount & enable the Send button (weak-network safe)
-  const deadline = Date.now() + 8000;
+  // Wait up to 8000ms for Angular/React change detection to mount & enable the Send button (weak-network safe).
+  // Actively re-nudge Quill/Angular once at ~600ms and ~1800ms if Send is still missing/disabled while text is
+  // in the editor (prevents 8-second silent waits + raw Enter fallback on Classic Angular hidden tabs!).
+  const waitBtnStart = Date.now();
+  const deadline = waitBtnStart + 8000;
   let submitBtn = adapter.getSubmitButton();
   let waitTicks = 0;
+  let nudgeCount = 0;
   while ((!submitBtn || isButtonDisabled(submitBtn)) && Date.now() < deadline) {
+    if (adapter.isStreaming()) {
+      return;
+    }
     if (waitTicks % 6 === 0) {
       adapter.tryDismissOnboardingOrConsentDialog?.();
+    }
+    const elapsedWait = Date.now() - waitBtnStart;
+    if (
+      (nudgeCount === 0 && elapsedWait >= 600) ||
+      (nudgeCount === 1 && elapsedWait >= 1800)
+    ) {
+      nudgeCount++;
+      try {
+        const curVal =
+          input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement
+            ? input.value
+            : input.textContent ?? "";
+        if (curVal.trim().length > 0) {
+          input.focus();
+          if (
+            !(input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) &&
+            typeof win.InputEvent === "function"
+          ) {
+            input.dispatchEvent(
+              new win.InputEvent("input", {
+                bubbles: true,
+                inputType: "insertText",
+                data: " ",
+              })
+            );
+          } else {
+            input.dispatchEvent(new win.Event("input", { bubbles: true }));
+          }
+          input.dispatchEvent(new win.Event("change", { bubbles: true }));
+        }
+      } catch {
+        // ignore nudge error
+      }
     }
     waitTicks++;
     await new Promise((r) => setTimeout(r, 35));

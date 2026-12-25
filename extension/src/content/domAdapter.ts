@@ -445,10 +445,10 @@ export function extractCatalogFromMenuItems(
       continue;
     }
     if (
-      /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos|thinking level|mức độ|modify response|sửa đổi câu trả lời|without personalization|không cá nhân ho[áa])/i.test(
+      /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos|thinking level|mức độ|modify response|sửa đổi câu trả lời|without personalization|không cá nhân ho[áa]|cài đặt|giao diện|hạn mức sử dụng|quản lý đăng ký|nhật ký sử dụng|nhập bộ nhớ|trí thông minh cá nhân|đường liên kết công khai|gửi ý kiến phản hồi|ctrl\+\/|keyboard shortcut|manage subscription|public links|usage limits|scheduled actions|saved info|personal context|send feedback|activity|extensions|help & faq)/i.test(
         low
       ) ||
-      /^(?:nâng cấp|để sau|hủy|đóng|tìm hiểu thêm|upgrade|not now|maybe later|dismiss|cancel|close|learn more|no thanks|got it|thử lại|ngắn hơn|dài hơn|đơn giản hơn|bình thường hơn|chuyên nghiệp hơn|try again|redo|regenerate|shorter|longer|simpler|more casual|more professional|report legal issue|báo cáo vấn đề pháp lý)$/i.test(
+      /^(?:nâng cấp|để sau|hủy|đóng|tìm hiểu thêm|upgrade|not now|maybe later|dismiss|cancel|close|learn more|no thanks|got it|thử lại|ngắn hơn|dài hơn|đơn giản hơn|bình thường hơn|chuyên nghiệp hơn|try again|redo|regenerate|shorter|longer|simpler|more casual|more professional|report legal issue|báo cáo vấn đề pháp lý|gem|gems|sáng|tối|hệ thống|trình duyệt|trợ giúp|địa điểm|light|dark|system|browser|help|location|settings|theme|feedback)$/i.test(
         low
       )
     ) {
@@ -803,10 +803,20 @@ export function isUiStatusChromeText(raw: string): boolean {
   if (
     clean.includes("gemini is ai and can make mistakes") ||
     clean.includes("gemini can make mistakes") ||
+    clean.includes("gemini may display inaccurate info") ||
+    clean.includes("gemini là một ai và có thể mắc sai sót") ||
+    clean.includes("gemini là ai và có thể mắc sai sót") ||
+    clean.includes("gemini có thể mắc sai sót") ||
+    clean.includes("gemini là một ai và có thể mắc lỗi") ||
     clean.includes("gemini là ai và có thể mắc lỗi") ||
     clean.includes("gemini có thể mắc lỗi") ||
+    clean.includes("gemini có thể hiển thị thông tin không chính xác") ||
     clean.includes("double-check responses") ||
     clean.includes("kiểm tra lại câu trả lời") ||
+    clean.includes("your privacy and gemini") ||
+    clean.includes("về quyền riêng tư của bạn") ||
+    clean.includes("claude can make mistakes") ||
+    clean.includes("ai-generated, for reference only") ||
     /^(?:(?:gemini\s+)?(?:neon|helium|heli|hydrogen|carbon|auto|tự động|pro|fast)(?:\s+(?:low|medium|high|thấp|trung bình|cao))?\s+(?:selected|đã chọn))(?:\s+gemini\b.*)?$/i.test(
       clean
     )
@@ -846,6 +856,29 @@ export function isUiStatusChromeText(raw: string): boolean {
     return true;
   }
   return /^(?:đã suy nghĩ(?: trong)?|thought for)\s+\d+/i.test(clean);
+}
+
+/**
+ * v4.0.0 Zero-False-Positive Gemini UI / Code-Badge / Preview Chip detector:
+ * Matches ONLY standalone Gemini UI artifact/code-block labels ("SVG", "HTML", "Canvas",
+ * "Code snippet", "Preview", etc.) left behind when <svg>/<button> are stripped by SKIP_TAGS
+ * or when Gemini mounts a preview card inside <message-content>.
+ * Strictly preserves short real Q&A answers ("0", "4", "404", "Có", "Không", "Yes", "No", "OK", "true").
+ */
+export function isGeminiUiChipText(raw: string): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed.length > 40) return false;
+  // Never match bare numbers ("0", "404") or XML protocol replies
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed) || /<blindbox_/i.test(trimmed)) return false;
+  const clean = trimmed
+    .replace(/^[`"'[\]()•·\-–—\s]+|[`"'[\]()•·\-–—.!?:…\s]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (!clean) return false;
+  return /^(?:svg|html|htm|css|scss|xml|json|jsonc|yaml|yml|toml|csv|tsv|sql|canvas|preview|code|code snippet|plaintext|plain text|markdown|mermaid|diagram|chart|artifact|document|copy|copy code|copied|download|export|open|run|share|view|xem trước|sao chép|sao chép mã|đã sao chép|đoạn mã|tải xuống|xuất|mở)$/i.test(
+    clean
+  );
 }
 
 export class DefaultDomAdapter implements WorkerDomAdapter {
@@ -1712,8 +1745,9 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
-    // Un-nonced response items after lastUserTurn: skip standalone UI status chips ("Hoàn thành", "Completed", etc.)
-    // and prefer explicit <blindbox_*> items or the longest substantive response body.
+    // Un-nonced response items after lastUserTurn: skip standalone UI status chips ("Hoàn thành", "Completed")
+    // AND Gemini code/preview artifact badges ("SVG", "HTML", "Canvas", "Code snippet") while strictly
+    // preserving legitimate short Q&A answers ("0", "4", "Có", "OK", "Yes").
     if (items.length > 0) {
       let bestTagged = "";
       let bestPlain = "";
@@ -1721,7 +1755,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         if (isBeforeLastUserTurn(items[i])) break;
         const text = extractResponsePreservingCode(items[i]);
         const trimmed = text.trim();
-        if (!trimmed || isUiStatusChromeText(trimmed)) continue;
+        if (!trimmed || isUiStatusChromeText(trimmed) || isGeminiUiChipText(trimmed)) continue;
         if (!bestTagged && /<blindbox_/i.test(trimmed)) {
           bestTagged = text;
         }
@@ -1731,6 +1765,32 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
       if (bestTagged) return bestTagged;
       if (bestPlain) return bestPlain;
+    }
+
+    // Pass 1b (v4.0.0 Gemini Canvas / Immersive Editor DOM Extraction):
+    // When Gemini Classic Angular opens a Canvas / Immersive artifact card for large HTML/SVG/XML
+    // responses, `<message-content>` collapses to a 3-char "SVG" chip while the full code moves
+    // into an `immersive-editor` / `code-immersive-panel` side panel. Extract it cleanly!
+    {
+      const immersiveEls = Array.from(
+        this.doc.querySelectorAll<HTMLElement>(
+          'immersive-editor .cm-content, code-immersive-panel .cm-content, immersive-editor pre, code-immersive-panel pre, [data-test-id*="immersive" i] .cm-content, [data-test-id*="immersive" i] pre, [class*="immersive-editor" i] .cm-content'
+        )
+      );
+      let bestImmersive = "";
+      for (const iel of immersiveEls) {
+        const txt = extractResponsePreservingCode(iel).trim();
+        if (!txt || txt.length < 40 || isUiStatusChromeText(txt) || isGeminiUiChipText(txt)) continue;
+        if (expectedNonce && expectedNonce.trim().length > 0 && txt.includes(expectedNonce.trim())) {
+          return txt;
+        }
+        if (txt.length > bestImmersive.length) {
+          bestImmersive = txt;
+        }
+      }
+      if (bestImmersive && (/<blindbox_/i.test(bestImmersive) || !expectedNonce)) {
+        return bestImmersive;
+      }
     }
 
     // Pass 2 (Generic / Turn 1 / Turn 2+ nonce-drift rescue strictly after lastUserTurn):
@@ -1764,7 +1824,16 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         if (el.closest("model-thoughts, thoughts-container, response-thoughts")) continue;
         const extracted = extractResponsePreservingCode(el);
         const trimmed = extracted.trim();
-        if (expectedNonce && expectedNonce.trim().length > 0 && trimmed.length < 25 && !/\s/.test(trimmed)) {
+        if (isGeminiUiChipText(trimmed)) {
+          continue;
+        }
+        if (
+          isStreamingNow &&
+          expectedNonce &&
+          expectedNonce.trim().length > 0 &&
+          trimmed.length < 25 &&
+          !/\s/.test(trimmed)
+        ) {
           continue;
         }
         if (trimmed.length > 0 && !isUiStatusChromeText(trimmed) && trimmed.length > bestFallback.trim().length) {
@@ -1794,7 +1863,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         }
         if (
           el.closest(
-            'rich-textarea, .ql-editor, .input-area-container, form, header, nav, footer, aside, [role="navigation"], [role="complementary"], [role="tablist"], [role="listbox"], [role="toolbar"], [role="menu"], [role="dialog"], [role="status"], [aria-live], .mat-mdc-snack-bar-container, .cdk-live-announcer, .cdk-overlay-container, model-thoughts, thoughts-container, response-thoughts, thoughts-header, thought-summary, [data-test-id*="thought" i], [class*="thought" i], [data-test-id*="suggestion" i], [class*="suggestion" i], [class*="welcome" i], [class*="zero-state" i], [class*="greeting" i]'
+            'rich-textarea, .ql-editor, .input-area-container, input-container, .bottom-container, hallucination-disclaimer, .disclaimer, [class*="disclaimer" i], [class*="footer" i], form, header, nav, footer, aside, [role="navigation"], [role="complementary"], [role="tablist"], [role="listbox"], [role="toolbar"], [role="menu"], [role="dialog"], [role="status"], [aria-live], .mat-mdc-snack-bar-container, .cdk-live-announcer, .cdk-overlay-container, model-thoughts, thoughts-container, response-thoughts, thoughts-header, thought-summary, [data-test-id*="thought" i], [class*="thought" i], [data-test-id*="suggestion" i], [class*="suggestion" i], [class*="welcome" i], [class*="zero-state" i], [class*="greeting" i]'
           )
         ) {
           continue;
@@ -1815,6 +1884,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         if (
           trimmed.length < 18 ||
           isUiStatusChromeText(trimmed) ||
+          isGeminiUiChipText(trimmed) ||
           isGeminiWelcomeOrNavigationChrome(trimmed)
         ) {
           continue;
@@ -1880,8 +1950,18 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       } catch {
         // ignore performance API error
       }
+      let lastPTag = "";
+      if (mr === 0 && ps > 0) {
+        for (let k = ps - 1; k >= 0; k--) {
+          const t = (psList[k]?.textContent ?? "").replace(/\s+/g, " ").trim();
+          if (t.length > 0) {
+            lastPTag = `;lastP=${JSON.stringify(t.slice(0, 120))}`;
+            break;
+          }
+        }
+      }
       const tail = mainTxt.slice(-70);
-      return `mainL=${mainTxt.length};mr=${mr};mc=${mc};p=${ps}(${p0Par});lu=${luTag}${resTag};tail=${JSON.stringify(tail)}`;
+      return `mainL=${mainTxt.length};mr=${mr};mc=${mc};p=${ps}(${p0Par});lu=${luTag}${resTag}${lastPTag};tail=${JSON.stringify(tail)}`;
     } catch {
       return "mainDiagErr";
     }
@@ -2742,7 +2822,19 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           : 0;
     };
 
-    const picker = this.findModelPickerButton();
+    let picker = this.findModelPickerButton();
+    if (
+      !picker &&
+      typeof chrome !== "undefined" &&
+      Boolean((chrome as { runtime?: { id?: string } }).runtime?.id)
+    ) {
+      // Cold-tab hydration race: <rich-textarea> can mount 0.5-2s before <bard-mode-switcher> renders.
+      const pickerWaitDeadline = Date.now() + 2_500;
+      while (!picker && Date.now() < pickerWaitDeadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        picker = this.findModelPickerButton();
+      }
+    }
     if (!picker) {
       diagParts.push("picker=null");
       return {
@@ -2879,14 +2971,18 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         return Boolean(cleanBaseTarget && cLow.includes(cleanBaseTarget));
       };
 
+      const startedOnAuto = Boolean(current && isAutoModelLabel(current));
       this.triggerUserClick(bestOpt);
       diagParts.push(`baseClick=${bestOptText.slice(0, 28)}`);
       let postClickModel: string | null = null;
-      const baseDeadline = Date.now() + 480;
+      const baseDeadline = Date.now() + 640;
       while (Date.now() < baseDeadline) {
         await new Promise((r) => setTimeout(r, 80));
         postClickModel = this.getActiveModelName();
-        if (targetTier !== "auto" && postClickModel && isAutoModelLabel(postClickModel)) {
+        // Only treat "Auto" as an immediate forced downgrade if we did NOT start on Auto!
+        // When switching FROM "Auto"/"Tự động" TO "Neon"/"Helium", Angular needs ~160-350ms to
+        // repaint the picker button from the old "Auto" label to the newly selected tier.
+        if (!startedOnAuto && targetTier !== "auto" && postClickModel && isAutoModelLabel(postClickModel)) {
           break;
         }
         if (verifyActiveBase(postClickModel)) {
@@ -2895,7 +2991,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
 
       // Post-click verification: detect if Gemini automatically forced a free/exhausted account back to Auto / Tự động
-      if (targetTier !== "auto" && postClickModel && isAutoModelLabel(postClickModel)) {
+      if (!startedOnAuto && targetTier !== "auto" && postClickModel && isAutoModelLabel(postClickModel)) {
         diagParts.push(`downgraded_post_click=${postClickModel}`);
         return {
           ok: true,
@@ -3809,8 +3905,20 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       ).trim()
     );
     if (rawText) {
+      if (
+        isGeminiUiChipText(rawText) &&
+        Boolean(contentRoot.querySelector?.("svg, button, mat-icon, .code-block-decoration"))
+      ) {
+        return "";
+      }
       return rawText;
     }
+  }
+  if (
+    isGeminiUiChipText(normalized) &&
+    Boolean(contentRoot.querySelector?.("svg, button, mat-icon, .code-block-decoration"))
+  ) {
+    return "";
   }
   return normalized;
 }

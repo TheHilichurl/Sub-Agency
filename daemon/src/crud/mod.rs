@@ -637,8 +637,27 @@ fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// v2.0.0 Escape-Proof Payload Decoder: unwraps `<![CDATA[...]]>` and optional `encoding="base64"`
-/// so HTML/XML/code payloads containing closing tags or `]]>` never corrupt the bridge parser.
+/// v2.0.0 / v4.0.0 Escape-Proof Payload Decoder: unwraps `<![CDATA[...]]>` and optional `encoding="base64"`
+/// verbatim so HTML/XML/code payloads containing closing tags or `]]>` never corrupt the bridge parser.
+/// For plain (non-CDATA, non-base64) bodies, repairs LLM full-body XML entity escaping (e.g. Gemini emitting
+/// `#include &lt;winsock2.h&gt;`, `c &amp; 1u`, `c &gt;&gt; 1` inside `<file_write>`) ONLY when structurally
+/// unambiguous (zero raw `<`/`>` in the body or C/C++ `#include &lt;`), so legitimate XSS sanitizers like
+/// `replace("<", "&lt;")` and normal HTML containing `&lt;` stay 100% intact.
+fn maybe_unescape_xml_code_payload(s: String) -> String {
+    if !s.contains('&') {
+        return s;
+    }
+    let has_raw_angles = s.contains('<') || s.contains('>');
+    let has_c_escaped_include = s.contains("#include &lt;") || s.contains("#include&lt;");
+    let has_escaped_code =
+        s.contains("&lt;") || s.contains("&gt;") || s.contains("&amp;&amp;");
+    if (!has_raw_angles && has_escaped_code) || has_c_escaped_include {
+        unescape_xml_entities(&s)
+    } else {
+        s
+    }
+}
+
 fn decode_xml_payload(raw: &str, encoding: Option<&str>) -> Result<String, String> {
     if let Some(enc) = encoding {
         if enc.trim().eq_ignore_ascii_case("base64") {
@@ -653,7 +672,7 @@ fn decode_xml_payload(raw: &str, encoding: Option<&str>) -> Result<String, Strin
             return Ok(inner.to_string());
         }
     }
-    Ok(strip_single_outer_fence(raw))
+    Ok(maybe_unescape_xml_code_payload(strip_single_outer_fence(raw)))
 }
 
 /// v3.8.0 Script Body Decoder for `<run_script>` (PowerShell / Python / Node):
@@ -990,7 +1009,8 @@ pub fn parse_blindbox_ops(raw_xml: &str) -> Result<Vec<CrudOp>, String> {
                         return Err(format!("unclosed </replace_lines> for path '{path}'"));
                     };
                     let body_end = body_start + close_rel;
-                    let content = strip_single_outer_fence(&text[body_start..body_end]);
+                    let raw_content = decode_xml_payload(&text[body_start..body_end], None)?;
+                    let content = repair_python_markdown_dunders(&path, &raw_content);
                     ops.push(CrudOp::ReplaceLines {
                         path,
                         start_line,
@@ -2561,7 +2581,63 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 .into(),
         );
     }
-    Ok(requests)
+
+    // v4.0.0 Per-Turn Exact Duplicate Tool Guard:
+    // Prevents 2x execution when a web stream or model echoes identical read/skill/fetch/cmd tags
+    // in the same `<blindbox_request>` block. Non-idempotent interactive actions (GUI/bg/debug/spawn)
+    // are never collapsed; duplicate `<update_plan>` calls keep only the latest checklist.
+    let mut deduped: Vec<WorkerContextRequest> = Vec::with_capacity(requests.len());
+    let mut seen_idempotent: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let last_plan_idx = requests
+        .iter()
+        .rposition(|r| matches!(r, WorkerContextRequest::UpdatePlan { .. }));
+    for (idx, req) in requests.into_iter().enumerate() {
+        if matches!(req, WorkerContextRequest::UpdatePlan { .. }) {
+            if Some(idx) == last_plan_idx {
+                deduped.push(req);
+            }
+            continue;
+        }
+        let is_idempotent_dedup = matches!(
+            req,
+            WorkerContextRequest::ReadSkill { .. }
+                | WorkerContextRequest::ReadFile { .. }
+                | WorkerContextRequest::ListDir { .. }
+                | WorkerContextRequest::FindFiles { .. }
+                | WorkerContextRequest::FileOutline { .. }
+                | WorkerContextRequest::FileInfo { .. }
+                | WorkerContextRequest::GrepSearch { .. }
+                | WorkerContextRequest::QueryData { .. }
+                | WorkerContextRequest::WebFetch { .. }
+                | WorkerContextRequest::WebSearch { .. }
+                | WorkerContextRequest::McpList { .. }
+                | WorkerContextRequest::McpHealth { .. }
+                | WorkerContextRequest::GitStatus
+                | WorkerContextRequest::GitBranches
+                | WorkerContextRequest::GitDiff { .. }
+                | WorkerContextRequest::GitLog { .. }
+                | WorkerContextRequest::GitBlame { .. }
+                | WorkerContextRequest::OpenEditors
+                | WorkerContextRequest::PoolStatus { .. }
+                | WorkerContextRequest::ToolHelp { .. }
+                | WorkerContextRequest::SystemInfo
+                | WorkerContextRequest::ProcessList { .. }
+                | WorkerContextRequest::PortList { .. }
+                | WorkerContextRequest::GetDiagnostics { .. }
+                | WorkerContextRequest::RunCmd { .. }
+                | WorkerContextRequest::RunScript { .. }
+                | WorkerContextRequest::SyntaxCheck { .. }
+                | WorkerContextRequest::AuditFile { .. }
+        );
+        if is_idempotent_dedup {
+            let sig = format!("{req:?}");
+            if !seen_idempotent.insert(sig) {
+                continue;
+            }
+        }
+        deduped.push(req);
+    }
+    Ok(deduped)
 }
 
 pub fn normalize_rel_path(raw: &str, allow_root_dot: bool) -> Result<String, String> {
@@ -7658,9 +7734,17 @@ fn read_discovered_skill(workspace_root: &Path, raw_name: &str, ref_file: Option
         }
         match std::fs::read_to_string(&found.abs_path) {
             Ok(raw) => {
-                const MAX_SKILL_CHARS: usize = 24_000;
-                let body: String = raw.chars().take(MAX_SKILL_CHARS).collect();
-                let trunc = if raw.chars().count() > MAX_SKILL_CHARS {
+                const MAX_SKILL_CHARS: usize = 14_000;
+                let mut body: String = raw.chars().take(MAX_SKILL_CHARS).collect();
+                let was_trunc = raw.chars().count() > MAX_SKILL_CHARS;
+                if was_trunc {
+                    if let Some(nl) = body.rfind('\n') {
+                        if nl > body.len() / 2 {
+                            body.truncate(nl);
+                        }
+                    }
+                }
+                let trunc = if was_trunc {
                     "\n...(truncated)"
                 } else {
                     ""
@@ -7905,12 +7989,279 @@ fn parse_rule_frontmatter_globs(raw: &str) -> (bool, Vec<String>, String) {
 }
 
 pub fn load_project_memory_context(workspace_root: &Path) -> String {
-    load_project_memory_context_for_targets(workspace_root, &[])
+    load_project_memory_context_inner(workspace_root, &[], None)
 }
 
 pub fn load_project_memory_context_for_targets(
     workspace_root: &Path,
     active_files: &[String],
+) -> String {
+    load_project_memory_context_inner(workspace_root, active_files, None)
+}
+
+/// v4.0.0 Selective Skill-Aware Project Memory Loader:
+/// Pre-filters `[AVAILABLE SKILLS]` against the user's actual task so unrelated skills
+/// are never shotgun-loaded into context, while preserving explicit `/skill:<name>` requests
+/// and full skill visibility when the user explicitly requests a skill inventory/audit.
+pub fn load_project_memory_context_selective(
+    workspace_root: &Path,
+    active_files: &[String],
+    user_prompt: &str,
+) -> String {
+    load_project_memory_context_inner(workspace_root, active_files, Some(user_prompt))
+}
+
+fn is_skill_inventory_request(prompt_low: &str) -> bool {
+    let mentions_skill = prompt_low.contains("skill") || prompt_low.contains("kỹ năng");
+    if !mentions_skill {
+        return false;
+    }
+    prompt_low.contains("skill coverage")
+        || prompt_low.contains("skills/personas")
+        || prompt_low.contains("kiểm kê")
+        || prompt_low.contains("bảng kiểm")
+        || prompt_low.contains("list skill")
+        || prompt_low.contains("list all skill")
+        || prompt_low.contains("danh sách skill")
+        || prompt_low.contains("tất cả skill")
+        || prompt_low.contains("available skill")
+        || prompt_low.contains("skill nào")
+}
+
+fn score_skill_relevance(skill: &DiscoveredSkillEntry, prompt_low: &str, prompt_len: usize) -> u32 {
+    let name_low = skill.name.to_ascii_lowercase();
+    let folder_low = skill.folder.to_ascii_lowercase();
+
+    // 1. Explicit mention (`/skill:<name>` or exact slug in user prompt) always wins
+    if prompt_low.contains(&format!("/skill:{name_low}"))
+        || prompt_low.contains(&format!("/skill:{folder_low}"))
+        || prompt_low.contains(&name_low)
+    {
+        return 100;
+    }
+
+    let any_kw = |kws: &[&str]| kws.iter().any(|k| prompt_low.contains(k));
+
+    match name_low.as_str() {
+        "orbitagents-orchestrator" => {
+            if any_kw(&["orbitagents", "blindbox-broker", "spawn_agents", "sub-agent"]) {
+                80
+            } else {
+                0
+            }
+        }
+        "skill-creator" => {
+            if any_kw(&["/create-skill", "create skill", "create-skill", "tạo skill", "new skill", "skill.md"]) {
+                92
+            } else {
+                0
+            }
+        }
+        "windows-ops" => {
+            if any_kw(&[
+                "read_screen", "screenshot", "chụp màn hình", "window_control", "gui_action",
+                "ui_tree", "mở app", "tắt app", "đóng app", "mở ứng dụng", "tắt ứng dụng",
+                "process_kill", "taskkill", "hotkey", "nhấn chuột", "desktop window",
+            ]) {
+                85
+            } else {
+                0
+            }
+        }
+        "deep-web-researcher" => {
+            if any_kw(&[
+                "so sánh", "compare ", "pricing", "bảng giá", "rate limit", "undocumented quota",
+                "fact-check", "nghiên cứu sâu", "deep research", "market research", "policy",
+                "conflicting sources", "chính sách",
+            ]) {
+                85
+            } else {
+                0
+            }
+        }
+        "reverse-engineer-anything" => {
+            if any_kw(&[
+                "reverse engineer", "dịch ngược", "decompile", ".apk", "firmware", "ghidra",
+                "frida", "rizin", "radare", "electron bundle", ".asar", "wasm", "agentenv",
+            ]) {
+                88
+            } else {
+                0
+            }
+        }
+        "re-security-specialist" => {
+            if any_kw(&[
+                "binary", "nhị phân", "pe32", "elf", "mach-o", "hex", "crc32", "shannon entropy",
+                "crypto", "vulnerability", "cwe-", "path traversal", "xss", "security audit",
+                "forensics", "deobfuscat", "binary protocol", "giao thức nhị phân",
+            ]) {
+                88
+            } else {
+                0
+            }
+        }
+        "security-auditor" => {
+            if any_kw(&[
+                "security", "bảo mật", "cwe-", "xss", "path traversal", "command injection",
+                "sql injection", "secret redaction", "security audit", "lỗ hổng",
+            ]) {
+                72
+            } else {
+                0
+            }
+        }
+        "ui-systems-designer" | "ui-craftsman" => {
+            if any_kw(&[
+                "frontend", "web ui", "giao diện", "index.html", ".html", ".css", "svg",
+                "dashboard", "biểu đồ", "chart", "ui/ux", "design system", "layout", "webview",
+                "dark mode", "theme", "i18n",
+            ]) {
+                if name_low == "ui-systems-designer" { 86 } else { 70 }
+            } else {
+                0
+            }
+        }
+        "code-reviewer" => {
+            if any_kw(&["code review", "review code", "đánh giá code", "review pr", "git diff", "audit code"]) {
+                82
+            } else {
+                0
+            }
+        }
+        "refactor-architect" => {
+            if any_kw(&["refactor", "tái cấu trúc", "split module", "architecture evolution", "migrate"]) {
+                82
+            } else {
+                0
+            }
+        }
+        "systematic-debugger" => {
+            if any_kw(&[
+                "debug", "sửa lỗi", "fix bug", "stack trace", "crash", "failing test",
+                "breakpoint", "dap", "root cause", "nguyên nhân lỗi",
+            ]) {
+                80
+            } else {
+                0
+            }
+        }
+        "elite-technical-investigator" => {
+            if prompt_len >= 180
+                && any_kw(&[
+                    "architecture", "kiến trúc", "benchmark", "performance", "hiệu năng",
+                    "protocol", "giao thức", "kernel", "concurrency", "deadlock", "root cause",
+                    "nguyên nhân", "distributed", "systems", "compiler", "c emitter", "native",
+                ])
+            {
+                76
+            } else {
+                0
+            }
+        }
+        _ => {
+            // Custom workspace/folder/global skills: match positive keywords (before any "do not use" clause)
+            let desc_low = skill.description.to_ascii_lowercase();
+            let pos_desc = desc_low
+                .split("do not use")
+                .next()
+                .unwrap_or(&desc_low);
+            let combined = format!("{name_low} {pos_desc}");
+            let mut hits = 0u32;
+            let mut seen = std::collections::HashSet::new();
+            for tok in combined.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+                if tok.len() < 4 {
+                    continue;
+                }
+                if matches!(
+                    tok,
+                    "with" | "from" | "that" | "this" | "when" | "used" | "using" | "into"
+                        | "only" | "more" | "your" | "user" | "task" | "tasks" | "tool" | "tools"
+                        | "code" | "file" | "files" | "work" | "help" | "best" | "make" | "does"
+                ) {
+                    continue;
+                }
+                if seen.insert(tok) && prompt_low.contains(tok) {
+                    hits += 1;
+                }
+            }
+            if hits >= 2 {
+                72 + hits.min(5) * 4
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn select_relevant_skills<'a>(
+    skills: &'a [DiscoveredSkillEntry],
+    user_prompt: &str,
+) -> (Vec<&'a DiscoveredSkillEntry>, bool) {
+    let prompt_low = user_prompt.to_ascii_lowercase();
+    let prompt_len = user_prompt.chars().count();
+
+    if is_skill_inventory_request(&prompt_low) {
+        let all: Vec<&DiscoveredSkillEntry> = skills
+            .iter()
+            .filter(|s| {
+                !s.name.eq_ignore_ascii_case("orbitagents-orchestrator")
+                    || prompt_low.contains("orbitagents-orchestrator")
+            })
+            .collect();
+        return (all, true);
+    }
+
+    let mut scored: Vec<(u32, u8, &'a DiscoveredSkillEntry)> = skills
+        .iter()
+        .filter_map(|s| {
+            let sc = score_skill_relevance(s, &prompt_low, prompt_len);
+            if sc == 0 {
+                return None;
+            }
+            let src_rank = match s.source {
+                "workspace" => 3,
+                "folder" => 2,
+                "global" => 1,
+                _ => 0,
+            };
+            Some((sc, src_rank, s))
+        })
+        .collect();
+
+    // Suppress redundant built-in skills when a stronger overlapping global/custom skill matched
+    let has_name = |list: &[(u32, u8, &DiscoveredSkillEntry)], target: &str| {
+        list.iter().any(|(_, _, s)| s.name.eq_ignore_ascii_case(target))
+    };
+    if has_name(&scored, "ui-systems-designer") {
+        scored.retain(|(sc, _, s)| !s.name.eq_ignore_ascii_case("ui-craftsman") || *sc >= 100);
+    }
+    if has_name(&scored, "re-security-specialist") {
+        scored.retain(|(sc, _, s)| !s.name.eq_ignore_ascii_case("security-auditor") || *sc >= 100);
+    }
+    if has_name(&scored, "elite-technical-investigator")
+        && !prompt_low.contains("debug")
+        && !prompt_low.contains("breakpoint")
+        && !prompt_low.contains("dap")
+    {
+        scored.retain(|(sc, _, s)| !s.name.eq_ignore_ascii_case("systematic-debugger") || *sc >= 100);
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    // Keep all explicit mentions (score >= 100) plus top relevant candidates up to 3 total
+    let mut picked: Vec<&'a DiscoveredSkillEntry> = Vec::new();
+    for (sc, _, s) in scored {
+        if sc >= 100 || picked.len() < 3 {
+            picked.push(s);
+        }
+    }
+    (picked, false)
+}
+
+fn load_project_memory_context_inner(
+    workspace_root: &Path,
+    active_files: &[String],
+    user_prompt: Option<&str>,
 ) -> String {
     let mut sections = Vec::new();
     let mut seen_rule_paths = std::collections::HashSet::new();
@@ -8005,13 +8356,15 @@ pub fn load_project_memory_context_for_targets(
         }
     }
 
-    // Progressive-disclosure skills (Workspace + Global Antigravity ~/.gemini/config/skills)
+    // Progressive-disclosure skills (Workspace + OrbitAgents Skills Folder + Global + Built-in)
     let skills = discover_available_skills(workspace_root);
-    if !skills.is_empty() {
-        // Ultra-lean Turn-0 catalog (~52 chars/skill, short scope tag) so every skill remains
-        // discoverable via <read_skill name="..." /> without inflating user prompt size or
-        // leaking specialized jargon into Gemini's safety classifier.
-        let skill_lines: Vec<String> = skills
+    let (selected_skills, is_inventory_mode): (Vec<&DiscoveredSkillEntry>, bool) = match user_prompt {
+        Some(p) => select_relevant_skills(&skills, p),
+        None => (skills.iter().collect(), false),
+    };
+    if !selected_skills.is_empty() {
+        let max_desc_chars: usize = if user_prompt.is_some() && !is_inventory_mode { 115 } else { 64 };
+        let skill_lines: Vec<String> = selected_skills
             .iter()
             .map(|s| {
                 let scope = s.source_label.split(':').next().unwrap_or("local");
@@ -8031,16 +8384,20 @@ pub fn load_project_memory_context_for_targets(
                         .replace("secret redaction", "config hygiene")
                         .replace("binary analysis (PE/ELF/Mach-O", "file format inspection (PE/ELF/Mach-O")
                         .replace("privilege", "permission");
-                    let compact: String = clean_desc.chars().take(52).collect();
-                    let ell = if clean_desc.chars().count() > 52 { "..." } else { "" };
+                    let compact: String = clean_desc.chars().take(max_desc_chars).collect();
+                    let ell = if clean_desc.chars().count() > max_desc_chars { "..." } else { "" };
                     format!("- {} ({scope}): {}{}", s.name, compact.trim(), ell)
                 }
             })
             .collect();
-        sections.push(format!(
-            "[AVAILABLE SKILLS — call <read_skill name=\"...\" /> on demand]\n{}",
-            skill_lines.join("\n")
-        ));
+        let header = if is_inventory_mode {
+            "[AVAILABLE SKILLS — OPTIONAL: report accurately if asked, but ONLY call <read_skill name=\"...\" /> for 1–2 skills whose specialized workflow you will genuinely execute; skip all others]"
+        } else if user_prompt.is_some() {
+            "[AVAILABLE SKILLS — OPTIONAL (pre-filtered): load at most 1–2 via <read_skill name=\"...\" /> ONLY if their workflow clearly improves this task; skip if native reasoning is cleaner]"
+        } else {
+            "[AVAILABLE SKILLS — call <read_skill name=\"...\" /> on demand]"
+        };
+        sections.push(format!("{header}\n{}", skill_lines.join("\n")));
     }
 
     if sections.is_empty() {
@@ -8050,43 +8407,208 @@ pub fn load_project_memory_context_for_targets(
     }
 }
 
+fn strip_html_to_compact_text(raw: &str, max_chars: usize) -> String {
+    // v4.0.0: Strip full <script>, <style>, <noscript>, <svg> element bodies BEFORE removing tags
+    // so fetched spec pages stay crisp (~6KB) instead of dumping JS/CSS noise into checkpoints!
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(2)));
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut skip_end_tag: Option<&'static str> = None;
+    let mut in_tag = false;
+    while i < len && cleaned.len() < max_chars.saturating_mul(2) {
+        if let Some(end_tag) = skip_end_tag {
+            let rem = &raw[i..];
+            let rem_low = rem.to_ascii_lowercase();
+            if let Some(pos) = rem_low.find(end_tag) {
+                i += pos + end_tag.len();
+                skip_end_tag = None;
+                cleaned.push(' ');
+                continue;
+            } else {
+                break;
+            }
+        }
+        let b = bytes[i];
+        if b == b'<' {
+            let probe_end = (i + 16).min(len);
+            let probe = raw[i..probe_end].to_ascii_lowercase();
+            if probe.starts_with("<script") {
+                skip_end_tag = Some("</script>");
+                i += 7;
+                continue;
+            }
+            if probe.starts_with("<style") {
+                skip_end_tag = Some("</style>");
+                i += 6;
+                continue;
+            }
+            if probe.starts_with("<noscript") {
+                skip_end_tag = Some("</noscript>");
+                i += 9;
+                continue;
+            }
+            if probe.starts_with("<svg") {
+                skip_end_tag = Some("</svg>");
+                i += 4;
+                continue;
+            }
+            if probe.starts_with("<nav") && probe.as_bytes().get(4).map_or(true, |c| matches!(c, b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                skip_end_tag = Some("</nav>");
+                i += 4;
+                continue;
+            }
+            if probe.starts_with("<footer") && probe.as_bytes().get(7).map_or(true, |c| matches!(c, b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                skip_end_tag = Some("</footer>");
+                i += 7;
+                continue;
+            }
+            if probe.starts_with("<aside") && probe.as_bytes().get(6).map_or(true, |c| matches!(c, b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                skip_end_tag = Some("</aside>");
+                i += 6;
+                continue;
+            }
+            in_tag = true;
+            cleaned.push('\n');
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            in_tag = false;
+            i += 1;
+            continue;
+        }
+        if !in_tag {
+            if let Some(ch) = raw[i..].chars().next() {
+                cleaned.push(ch);
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let decoded = cleaned
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'");
+    let mut out = String::with_capacity(decoded.len().min(max_chars));
+    let mut in_browser_compat_block = false;
+    let mut compat_skip_budget = 0usize;
+    for line in decoded.lines() {
+        let norm: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.is_empty() {
+            continue;
+        }
+        // v4.0.0 Web Fetch Boilerplate Filter:
+        // Strip repetitive MDN/WHATWG browser-compatibility tables (`Support in all current engines.` ->
+        // `Firefox 6+ / Safari 5+ / Edge (Legacy) ? / Internet Explorer No / Opera Android 12+`) that
+        // otherwise bloat fetched spec docs by 15-20 KB of zero-value noise.
+        let low = norm.to_ascii_lowercase();
+        if low.contains("support in all current engines")
+            || low == "browser compatibility"
+            || (low == "mdn" && out.ends_with("✔"))
+        {
+            in_browser_compat_block = true;
+            compat_skip_budget = 34;
+            continue;
+        }
+        if in_browser_compat_block {
+            let is_compat_row = matches!(
+                low.as_str(),
+                "firefox"
+                    | "safari"
+                    | "chrome"
+                    | "opera"
+                    | "edge"
+                    | "edge (legacy)"
+                    | "internet explorer"
+                    | "firefox android"
+                    | "safari ios"
+                    | "chrome android"
+                    | "webview android"
+                    | "samsung internet"
+                    | "opera android"
+                    | "mdn"
+                    | "no"
+                    | "yes"
+                    | "?"
+                    | "✔"
+                    | "×"
+            ) || (norm.len() <= 8
+                && norm
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '.' | '?' | '-' | ' ')));
+            if is_compat_row && compat_skip_budget > 0 {
+                compat_skip_budget -= 1;
+                continue;
+            }
+            in_browser_compat_block = false;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if out.len() + norm.len() > max_chars {
+            let rem = max_chars.saturating_sub(out.len());
+            out.push_str(&norm.chars().take(rem).collect::<String>());
+            out.push_str("\n... [truncated]");
+            break;
+        }
+        out.push_str(&norm);
+    }
+    out
+}
+
 async fn run_web_fetch(url: &str) -> String {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return format!("\n--- WEB_FETCH '{trimmed}' BLOCKED: only http:// and https:// allowed ---\n");
     }
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(12),
-        tokio::process::Command::new("curl")
-            .args(["-sS", "-L", "--max-time", "10", "--max-filesize", "524288", trimmed])
-            .output(),
-    )
-    .await;
+    #[cfg(windows)]
+    let mut command = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = tokio::process::Command::new("curl.exe");
+        c.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "524288",
+            "-A",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OrbitAgents/4.0",
+            trimmed,
+        ]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = tokio::process::Command::new("curl");
+        c.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "524288",
+            "-A",
+            "Mozilla/5.0 OrbitAgents/4.0",
+            trimmed,
+        ]);
+        c
+    };
+    let res = tokio::time::timeout(std::time::Duration::from_secs(12), command.output()).await;
     match res {
         Ok(Ok(out)) if out.status.success() => {
             let raw = String::from_utf8_lossy(&out.stdout);
-            // Strip HTML script/style blocks and tags cleanly for compact context
-            let mut plain = String::with_capacity(raw.len().min(16384));
-            let mut in_tag = false;
-            for ch in raw.chars() {
-                if ch == '<' {
-                    in_tag = true;
-                    plain.push(' ');
-                } else if ch == '>' {
-                    in_tag = false;
-                } else if !in_tag {
-                    plain.push(ch);
-                }
-                if plain.len() >= 14_000 {
-                    break;
-                }
-            }
-            let compact = plain
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let compact = strip_html_to_compact_text(&raw, 6_000);
             format!("\n--- WEB_FETCH '{trimmed}' ({} chars) ---\n{compact}\n", compact.len())
         }
         Ok(Ok(out)) => {
@@ -8645,6 +9167,72 @@ async fn run_http_request(
     }
 }
 
+async fn run_wikipedia_search_fallback(encoded_query: &str, raw_query: &str) -> Option<String> {
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&utf8=1&format=json&srlimit=5&srsearch={encoded_query}"
+    );
+    #[cfg(windows)]
+    let mut command = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = tokio::process::Command::new("curl.exe");
+        c.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            "131072",
+            "-A",
+            "OrbitAgents/4.0 (https://github.com/TheHilichurl/Sub-Agency)",
+            &url,
+        ]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = tokio::process::Command::new("curl");
+        c.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            "131072",
+            "-A",
+            "OrbitAgents/4.0 (https://github.com/TheHilichurl/Sub-Agency)",
+            &url,
+        ]);
+        c
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let items = json.pointer("/query/search")?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "(DuckDuckGo Lite rate-limited; fallback results via public Wikipedia Search API for '{raw_query}' — you may also call <web_fetch url=\"...\" /> directly on official spec URLs):"
+    ));
+    for item in items.iter().take(5) {
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let snip_raw = item.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+        let snip = strip_html_to_compact_text(snip_raw, 240).replace('\n', " ");
+        let slug = title.replace(' ', "_");
+        if !title.is_empty() {
+            lines.push(format!("- {title} (https://en.wikipedia.org/wiki/{slug}): {snip}"));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 async fn run_web_search(query: &str) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -8671,7 +9259,7 @@ async fn run_web_search(query: &str) -> String {
             "--max-filesize",
             "262144",
             "-A",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OrbitAgents/0.3",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OrbitAgents/4.0",
             &url,
         ]);
         c.creation_flags(CREATE_NO_WINDOW);
@@ -8685,37 +9273,62 @@ async fn run_web_search(query: &str) -> String {
         c
     };
 
+    let wiki_clean: String = trimmed
+        .split_whitespace()
+        .filter(|tok| {
+            let low = tok.to_ascii_lowercase();
+            !low.starts_with("site:") && !low.starts_with("filetype:") && !low.starts_with("inurl:")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let wiki_query = if wiki_clean.trim().is_empty() {
+        trimmed
+    } else {
+        wiki_clean.trim()
+    };
+    let wiki_encoded: String = wiki_query
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+
     match tokio::time::timeout(std::time::Duration::from_secs(12), command.output()).await {
         Ok(Ok(out)) if out.status.success() => {
             let html = String::from_utf8_lossy(&out.stdout);
-            let mut plain = String::with_capacity(html.len().min(12_000));
-            let mut in_tag = false;
-            for ch in html.chars() {
-                if ch == '<' {
-                    in_tag = true;
-                    plain.push(' ');
-                } else if ch == '>' {
-                    in_tag = false;
-                } else if !in_tag {
-                    plain.push(ch);
+            let compact = strip_html_to_compact_text(&html, 6_000);
+            let low = compact.to_ascii_lowercase();
+            let is_rate_limited = low.contains("bots use duckduckgo too")
+                || low.contains("confirm this search was made by a human")
+                || low.contains("select all squares")
+                || compact.trim().len() < 40;
+            if is_rate_limited {
+                if let Some(wiki) = run_wikipedia_search_fallback(&wiki_encoded, wiki_query).await {
+                    return format!("\n--- WEB_SEARCH '{trimmed}' ---\n{wiki}\n");
                 }
-                if plain.len() >= 10_000 {
-                    break;
-                }
+                return format!(
+                    "\n--- WEB_SEARCH '{trimmed}' RATE_LIMITED ---\nSearch endpoint temporarily rate-limited. Call <web_fetch url=\"...\" /> directly on official documentation URLs.\n"
+                );
             }
-            let lines: Vec<String> = plain
+            let lines: Vec<&str> = compact
                 .lines()
-                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|l| l.len() > 24)
-                .take(30)
+                .take(28)
                 .collect();
             let body = lines.join("\n");
             format!("\n--- WEB_SEARCH '{trimmed}' ---\n{body}\n")
         }
-        Ok(Ok(out)) => format!(
-            "\n--- WEB_SEARCH '{trimmed}' FAILED: {} ---\n",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
+        Ok(Ok(out)) => {
+            if let Some(wiki) = run_wikipedia_search_fallback(&wiki_encoded, wiki_query).await {
+                return format!("\n--- WEB_SEARCH '{trimmed}' ---\n{wiki}\n");
+            }
+            format!(
+                "\n--- WEB_SEARCH '{trimmed}' FAILED: {} ---\n",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        }
         Ok(Err(e)) => format!("\n--- WEB_SEARCH '{trimmed}' ERROR: {e} ---\n"),
         Err(_) => format!("\n--- WEB_SEARCH '{trimmed}' TIMED OUT (12s) ---\n"),
     }
@@ -9327,10 +9940,28 @@ pub async fn fulfill_worker_requests_async(
             seq += 1;
             io_join.spawn(async move { (idx, run_web_fetch(&url).await) });
         }
-        for q in searches {
-            let idx = seq;
-            seq += 1;
-            io_join.spawn(async move { (idx, run_web_search(&q).await) });
+        // v4.0.0: Space multiple web_search queries politely (850ms apart) so search endpoints
+        // are never burst-hammered into bot challenges on the same millisecond!
+        if !searches.is_empty() {
+            let search_batch: Vec<(usize, String)> = searches
+                .into_iter()
+                .map(|q| {
+                    let idx = seq;
+                    seq += 1;
+                    (idx, q)
+                })
+                .collect();
+            io_join.spawn(async move {
+                let mut combined = String::new();
+                let first_idx = search_batch[0].0;
+                for (i, (_, q)) in search_batch.into_iter().enumerate() {
+                    if i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+                    }
+                    combined.push_str(&run_web_search(&q).await);
+                }
+                (first_idx, combined)
+            });
         }
         for (meth, url, hdrs, body) in http_reqs {
             let idx = seq;
@@ -10427,6 +11058,11 @@ fn cache_key_for_request(req: &WorkerContextRequest) -> Option<String> {
         WorkerContextRequest::FileOutline { path } => Some(format!("FILE_OUTLINE:{}", path.trim())),
         WorkerContextRequest::ListDir { path } => Some(format!("LIST_DIR:{}", path.trim())),
         WorkerContextRequest::FindFiles { glob } => Some(format!("FIND_FILES:{}", glob.trim())),
+        WorkerContextRequest::ReadSkill { name, ref_file } => Some(format!(
+            "SKILL:{}:{}",
+            name.trim().to_ascii_lowercase(),
+            ref_file.as_deref().unwrap_or("").trim()
+        )),
         _ => None,
     }
 }
@@ -12493,9 +13129,11 @@ pub fn summarize_turn_narration(
     let mut verify_count = 0usize;
     let mut mcp_count = 0usize;
     let mut web_count = 0usize;
+    let mut skill_count = 0usize;
 
     for r in reqs {
         match r {
+            WorkerContextRequest::ReadSkill { .. } => skill_count += 1,
             WorkerContextRequest::ReadFile { path, .. }
             | WorkerContextRequest::FileOutline { path }
             | WorkerContextRequest::FileInfo { path }
@@ -12574,6 +13212,13 @@ pub fn summarize_turn_narration(
             "tra cứu web".to_string()
         } else {
             "searching web".to_string()
+        });
+    }
+    if skill_count > 0 {
+        parts.push(if is_vi {
+            format!("nạp {skill_count} skill")
+        } else {
+            format!("loading {skill_count} skill(s)")
         });
     }
     if parts.is_empty() {
@@ -14771,6 +15416,39 @@ const a = 2;
     }
 
     #[test]
+    fn v400_per_turn_dedup_and_skill_cache_key() {
+        let dup_xml = r#"<blindbox_request job_id="d1" nonce="nd1">
+            <update_plan steps="Step 1:in_progress" />
+            <read_skill name="windows-ops" />
+            <web_fetch url="https://docs.python.org/3/library/zlib.html" />
+            <run_cmd cmd="python --version" />
+            <gui_action action="key" keys="Enter" />
+            <gui_action action="key" keys="Enter" />
+            <read_skill name="windows-ops" />
+            <web_fetch url="https://docs.python.org/3/library/zlib.html" />
+            <run_cmd cmd="python --version" />
+            <update_plan steps="Step 1:done|Step 2:in_progress" />
+        </blindbox_request>"#;
+        let deduped = parse_blindbox_requests(dup_xml).expect("deduped requests should parse");
+        assert_eq!(
+            deduped.len(),
+            6,
+            "Duplicate read_skill/web_fetch/run_cmd/update_plan collapsed, 2x gui_action preserved: {deduped:?}"
+        );
+        assert!(matches!(
+            deduped.last(),
+            Some(WorkerContextRequest::UpdatePlan { steps_raw }) if steps_raw.contains("Step 1:done")
+        ));
+        assert_eq!(
+            cache_key_for_request(&WorkerContextRequest::ReadSkill {
+                name: "Windows-Ops".into(),
+                ref_file: None,
+            }),
+            Some("SKILL:windows-ops:".to_string())
+        );
+    }
+
+    #[test]
     fn load_project_memory_includes_agents_md() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path();
@@ -15818,6 +16496,57 @@ print(raw_html)
         let dbg_help = render_tool_help_group("debug");
         assert!(dbg_help.contains("<debug_start") && dbg_help.contains("<debug_inspect"), "{dbg_help}");
 
+        // 7b. v4.0.0 compact web_fetch HTML sanitizer strips <script>/<style>/<svg> bodies & decodes entities
+        let sample_html = r#"<html><head><style>.foo { color: red; }</style><script>const secret_noise = 12345;</script></head><body><h1>CWE-22 &amp; Path Traversal</h1><svg><text>SVG_NOISE</text></svg><p>Use &lt;is_relative_to&gt; safely.</p></body></html>"#;
+        let compact_html = strip_html_to_compact_text(sample_html, 500);
+        assert!(compact_html.contains("CWE-22 & Path Traversal"), "{compact_html}");
+        assert!(compact_html.contains("Use <is_relative_to> safely."), "{compact_html}");
+        assert!(!compact_html.contains("secret_noise"), "script body must be stripped: {compact_html}");
+        assert!(!compact_html.contains("color: red"), "style body must be stripped: {compact_html}");
+        assert!(!compact_html.contains("SVG_NOISE"), "svg body must be stripped: {compact_html}");
+
+        // 7c. v4.0.0 Selective Skill Router pre-filters & dedups skills by actual task intent
+        let simple_mem = load_project_memory_context_selective(ws, &[], "Viết hàm Python cộng 2 số nguyên.");
+        assert!(
+            !simple_mem.contains("[AVAILABLE SKILLS"),
+            "Simple coding question must NOT inject unrelated skills: {simple_mem}"
+        );
+        let ui_mem = load_project_memory_context_selective(
+            ws,
+            &[],
+            "Thiết kế giao diện Web UI dashboard HTML/CSS/SVG dark mode có biểu đồ trực quan.",
+        );
+        assert!(ui_mem.contains("[AVAILABLE SKILLS — OPTIONAL (pre-filtered)"), "{ui_mem}");
+        assert!(
+            ui_mem.contains("ui-systems-designer") || ui_mem.contains("ui-craftsman"),
+            "UI task must surface a UI skill: {ui_mem}"
+        );
+        assert!(
+            !(ui_mem.contains("ui-systems-designer") && ui_mem.contains("ui-craftsman")),
+            "Built-in ui-craftsman must be deduped when ui-systems-designer matches: {ui_mem}"
+        );
+        assert!(!ui_mem.contains("windows-ops"), "UI task must NOT suggest windows-ops: {ui_mem}");
+        assert!(!ui_mem.contains("skill-creator"), "UI task must NOT suggest skill-creator: {ui_mem}");
+        assert!(!ui_mem.contains("deep-web-researcher"), "UI task must NOT suggest deep-web-researcher: {ui_mem}");
+        let explicit_mem = load_project_memory_context_selective(ws, &[], "Dùng /skill:windows-ops để kiểm tra cổng 8080.");
+        assert!(explicit_mem.contains("windows-ops"), "Explicit /skill:windows-ops must be included: {explicit_mem}");
+        let audit_mem = load_project_memory_context_selective(
+            ws,
+            &[],
+            "Kiểm kê tất cả skills hiện có và lập bảng Skill Coverage.",
+        );
+        assert!(audit_mem.contains("report accurately if asked"), "{audit_mem}");
+        assert!(audit_mem.contains("windows-ops") && audit_mem.contains("security-auditor"));
+        let skill_nar = summarize_turn_narration(
+            &[WorkerContextRequest::ReadSkill {
+                name: "ui-systems-designer".into(),
+                ref_file: None,
+            }],
+            ws,
+            "Vietnamese",
+        );
+        assert!(skill_nar.to_lowercase().contains("nạp 1 skill"), "Got narration: {skill_nar}");
+
         // 8. v2.3.0 Hybrid Image + OCR parsing, safe image path guard, and result formatting
         let ocr_xml = r#"<blindbox_request job_id="o1" nonce="no1">
             <read_screen mode="ocr" lang="vie+eng" format="blocks" find="ÄÄƒng nháº­p" region="10,20,400,300" />
@@ -15856,6 +16585,35 @@ print(raw_html)
         assert!(resolve_safe_ocr_image_path(&canon_ws, "agent-workspace/screenshots/ok.png").is_ok());
         assert!(resolve_safe_ocr_image_path(&canon_ws, "../outside.png").is_err());
         assert!(resolve_safe_ocr_image_path(&canon_ws, ".env").is_err());
+
+        // v4.0.0 decode_xml_payload: repairs LLM full-body XML entity escaping while preserving XSS sanitizers
+        let escaped_c = "#include &lt;winsock2.h&gt;\nint main(void) {\n  for (int i = 0; i &lt; 8; ++i) {\n    if (i &amp;&amp; (i &gt;&gt; 1)) return 0;\n  }\n}\n";
+        let dec_c = decode_xml_payload(escaped_c, None).unwrap();
+        assert!(dec_c.contains("#include <winsock2.h>"), "{dec_c}");
+        assert!(dec_c.contains("i < 8"), "{dec_c}");
+        assert!(dec_c.contains("i && (i >> 1)"), "{dec_c}");
+        let xss_py = "def esc(s):\n    return s.replace(\"&\", \"&amp;\").replace(\"<\", \"&lt;\").replace(\">\", \"&gt;\")";
+        assert_eq!(decode_xml_payload(xss_py, None).unwrap(), xss_py);
+        let html = "<div><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></div>";
+        assert_eq!(decode_xml_payload(html, None).unwrap(), html);
+        let cdata = "<![CDATA[#include &lt;stays_literal.h&gt;]]>";
+        assert_eq!(
+            decode_xml_payload(cdata, None).unwrap(),
+            "#include &lt;stays_literal.h&gt;"
+        );
+
+        // v4.0.0 web_fetch HTML cleaner strips <nav>/<footer>/<aside> & MDN browser compat dumps
+        let mdn_html = "<nav>Home Docs Menu</nav><main><h1>EventSource</h1><p>Server-Sent Events use text/event-stream.</p>\
+            <div>Support in all current engines.</div><div>Firefox</div><div>6+</div><div>Safari</div><div>5+</div>\
+            <div>Chrome</div><div>6+</div><div>Edge (Legacy)</div><div>?</div><div>Internet Explorer</div><div>No</div>\
+            <div>Opera Android</div><div>12+</div><p>Keep real spec sentence.</p></main><footer>Copyright MDN</footer>";
+        let clean_mdn = strip_html_to_compact_text(mdn_html, 4000);
+        assert!(clean_mdn.contains("Server-Sent Events use text/event-stream."), "{clean_mdn}");
+        assert!(clean_mdn.contains("Keep real spec sentence."), "{clean_mdn}");
+        assert!(!clean_mdn.contains("Home Docs Menu"), "{clean_mdn}");
+        assert!(!clean_mdn.contains("Copyright MDN"), "{clean_mdn}");
+        assert!(!clean_mdn.contains("Internet Explorer"), "{clean_mdn}");
+        assert!(!clean_mdn.contains("Opera Android"), "{clean_mdn}");
 
         let mock_resp = serde_json::json!({
             "ok": true,

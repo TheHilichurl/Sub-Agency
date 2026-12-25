@@ -5,17 +5,18 @@ import {
 } from "../shared/delimiter";
 import {
   AlertCondition,
+  isGeminiUiChipText,
   isGeminiWelcomeOrNavigationChrome,
   isUiStatusChromeText,
   WorkerDomAdapter,
 } from "./domAdapter";
-import type { NetTapEvent } from "./netTap";
+import { createWrbParseState, feedWrbStreamChunk, flushWrbStream, type NetTapEvent } from "./netTap";
 
 const GENERIC_REFUSAL_RE =
-  /(tôi (?:chỉ )?là một mô hình ngôn ngữ|tôi chỉ được thiết kế để xử lý và tạo ra văn bản|chỉ được thiết kế để xử lý và tạo ra văn bản|tôi không được lập trình để làm điều đó|nằm ngoài (?:khả năng|mục đích)|chỉ có thể tạo văn bản|công nghệ trí tuệ nhân tạo dựa trên văn bản|không thể trợ giúp về điều đó|i(?:'m| am) (?:just )?a (?:large )?language model|designed (?:solely|only) to process and generate text|i(?:'m| am) a text-based ai and can(?:'t| not) (?:assist|help)|i'm having a hard time fulfilling your request|can i help you with something else instead|try something else for you|i(?:'m| am) not programmed to do that|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i;
+  /((?:^|[\s.,;])(?:tôi (?:chỉ )?)?là một mô hình ngôn ngữ|là một mô hình ngôn ngữ,\s*tôi không thể hỗ trợ bạn việc đó|tôi chỉ được thiết kế để xử lý và tạo ra văn bản|chỉ được thiết kế để xử lý và tạo ra văn bản|không được lập trình để (?:làm|hỗ trợ|giúp|thực hiện)|nằm ngoài (?:khả năng|mục đích)|chỉ có thể tạo văn bản|(?:chỉ )?là một công nghệ trí tuệ nhân tạo dựa trên văn bản|công nghệ trí tuệ nhân tạo dựa trên văn bản|không thể (?:hỗ trợ|giúp|trợ giúp|thực hiện) (?:bạn )?(?:về )?(?:việc|điều) đó|i(?:'m| am) (?:just )?a (?:large )?language model|designed (?:solely|only) to process and generate text|i(?:'m| am) a text-based ai and can(?:'t| not) (?:assist|help)|i'm having a hard time fulfilling your request|can i help you with something else instead|try something else for you|i(?:'m| am) not programmed to (?:do|assist|help|support)|as an ai(?: language model)?, i cannot|outside the purpose for which i was created)/i;
 
 const GEMINI_TRANSIENT_ERROR_RE =
-  /(i encountered an error doing what you asked|i'm having a hard time fulfilling your request|can i help you with something else instead|try something else for you|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|seem to be encountering an error|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|tôi gặp lỗi khi thực hiện|gặp sự cố khi thực hiện|tôi đang gặp (?:lỗi|sự cố)|có vẻ (?:tôi )?đang gặp (?:lỗi|sự cố)|đã xảy ra sự cố|bạn có thể thử lại không|đã xảy ra lỗi(?:\s+khi (?:xử lý|thực hiện)|\.|,)?|không thể xử lý yêu cầu|vui lòng thử lại sau|yêu cầu của bạn nằm ngoài khả năng tôi được lập trình|tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích|tôi chỉ là một công nghệ trí tuệ nhân tạo dựa trên văn bản|tôi chỉ được thiết kế để xử lý và tạo ra văn bản|tôi không thể (?:giúp bạn việc|trợ giúp về) điều đó, vì tôi chỉ là một mô hình ngôn ngữ)/i;
+  /(i encountered an error doing what you asked|i'm having a hard time fulfilling your request|can i help you with something else instead|try something else for you|something went wrong\.?\s*(?:please )?try again|an error occurred\.?\s*(?:please )?try again|seem to be encountering an error|couldn't (?:process|generate|complete) (?:your |the )?(?:request|response|file)|tôi gặp lỗi khi thực hiện|gặp sự cố khi thực hiện|tôi đang gặp (?:lỗi|sự cố)|có vẻ (?:tôi )?đang gặp (?:lỗi|sự cố)|đã xảy ra sự cố|bạn có thể thử lại không|đã xảy ra lỗi(?:\s+khi (?:xử lý|thực hiện)|\.|,)?|không thể xử lý yêu cầu|vui lòng thử lại sau|yêu cầu của bạn nằm ngoài khả năng tôi được lập trình|tôi không được lập trình để (?:làm|hỗ trợ|giúp|thực hiện)|tôi là một mô hình ngôn ngữ nên điều đó nằm ngoài mục đích|tôi (?:chỉ )?là một công nghệ trí tuệ nhân tạo dựa trên văn bản|tôi chỉ được thiết kế để xử lý và tạo ra văn bản|tôi không thể (?:giúp bạn việc|hỗ trợ bạn việc|hỗ trợ việc|trợ giúp về) (?:điều|việc) đó|là một mô hình ngôn ngữ,\s*tôi không thể hỗ trợ bạn việc đó)/i;
 
 export interface NetTapHandle {
   getLatest: () => NetTapEvent | null;
@@ -39,6 +40,7 @@ export function createNetTapHandle(
   let latest: NetTapEvent | null = null;
   const recentEvents: NetTapEvent[] = [];
   const recentDiag: string[] = [];
+  const wireDiag: string[] = [];
   const listeners = new Set<(ev: NetTapEvent) => void>();
 
   const onMsg = (ev: MessageEvent) => {
@@ -46,8 +48,13 @@ export function createNetTapHandle(
     if (!data || data.__orbitNetTap !== true) return;
     if (data.kind === "diag") {
       if (typeof data.detail === "string" && data.detail) {
-        recentDiag.push(data.detail);
-        if (recentDiag.length > 6) recentDiag.shift();
+        if (/^(?:gql_wire|ps_get|psPost|psFetchPost|fetch HTTP|xhr HTTP|pageErr|pageRej)/i.test(data.detail)) {
+          wireDiag.push(data.detail);
+          if (wireDiag.length > 4) wireDiag.shift();
+        } else {
+          recentDiag.push(data.detail);
+          if (recentDiag.length > 4) recentDiag.shift();
+        }
       }
       return;
     }
@@ -72,11 +79,12 @@ export function createNetTapHandle(
   return {
     getLatest: () => latest,
     getRecent: () => recentEvents.slice(),
-    getRecentDiag: () => recentDiag.join(" | "),
+    getRecentDiag: () => [...wireDiag, ...recentDiag].join(" | "),
     reset: () => {
       latest = null;
       recentEvents.length = 0;
       recentDiag.length = 0;
+      wireDiag.length = 0;
       floorStartedAt = Date.now() - 250;
     },
     subscribe: (fn) => {
@@ -108,6 +116,7 @@ export interface CompletionDetectorOptions {
   onRetryUnsent?: () => void;
   onSilentDropRetry?: () => void | Promise<void>;
   silentDropDetectMs?: number;
+  deadProcessSessionLimitMs?: number;
   getDiag?: () => string;
   abortSignal?: { aborted: boolean };
   win?: Window & typeof globalThis;
@@ -165,6 +174,7 @@ export async function waitForCompletion(
   let genDone = false;
   let genEndpoint = "";
   let genBytes = 0;
+  let genReqBytes = 0;
   let genLastByteAt = 0;
   let netIsFallback = false;
   let psActive = false;
@@ -176,8 +186,12 @@ export async function waitForCompletion(
   let netBytes = 0;
   let netEndpoint = "";
   let netCid = "";
+  let netCidHasRid = false;
   let netLastEventAt = 0;
   let psLastEventAt = 0;
+  let lastSubstantiveWireBytesAt = 0;
+  let wireChunksWhileDomIdle = 0;
+  let lastDomStreaming = false;
   let lastStreamEmitAt = 0;
   let lastStreamEmitSig = "";
   let lastEmittedPreview = "";
@@ -187,6 +201,8 @@ export async function waitForCompletion(
   let lastCidFetchAt = 0;
   let cidFetchInFlight = false;
   let cidFetchAttempts = 0;
+  let lastPostStreamCidAt = 0;
+  let postStreamCidAttempts = 0;
 
   // v3.7.5: Read-only lookup of top Gemini sidebar conversation link so 0-quota SSR fetch can
   // resolve `/app/<cid>` even when the browser URL bar stayed on `/app#orbit_worker=1`.
@@ -501,6 +517,254 @@ export async function waitForCompletion(
       }, timeoutMs);
     };
 
+    // v4.0.0 Anti-Regression Watermark Guard:
+    // When Gemini Classic Angular opens a Canvas / Immersive artifact card mid-stream (e.g. for
+    // HTML/SVG `<file_write>`), `<message-content>` collapses from 5,000+ chars down to a tiny
+    // chip/footer. NEVER overwrite substantial captured content (`>= 400` chars or opened protocol
+    // tag) with a tiny `< 200` char non-protocol fragment (unless it is a transient server error)!
+    const isDestructiveDomRegression = (prev: string, next: string): boolean => {
+      const p = prev.trim();
+      const n = next.trim();
+      if (p.length < 400 && !/<blindbox_(?:ops|out|request|error)\b/i.test(p)) return false;
+      if (n.length >= 200) return false;
+      if (/<blindbox_(?:ops|out|request|error)\b/i.test(n)) return false;
+      if (GEMINI_TRANSIENT_ERROR_RE.test(n)) return false;
+      return true;
+    };
+
+    // v4.0.0 Shared 0-Quota `hNvQHb` Conversation Recovery (Mid-Stream Render-Freeze + Post-Stream Canvas-Hijack):
+    // Fetches the complete, server-stored UTF-8 model response directly from Google's `hNvQHb` RPC
+    // without spending quota, without triggering failover, and without double-unescaping JSON-parsed
+    // `wrbSt.bestText` (preserving Python/C/JS `\n` and `\"` literals verbatim!).
+    const triggerCidRecovery = (mode: "mid_stream" | "post_stream"): boolean => {
+      if (settled || cidFetchInFlight || typeof targetWin?.fetch !== "function") return false;
+      const curHref = targetWin?.location?.href || "";
+      if (!curHref.includes("gemini.google.com")) return false;
+      const topSideHref = findTopGeminiSidebarHref();
+      const resolvedConvUrl = (() => {
+        if (/\/app\/[a-zA-Z0-9_-]{6,}/.test(curHref)) return curHref;
+        if (netCid) {
+          const slug = netCid.replace(/^c_/, "");
+          if (slug.length >= 6) return `https://gemini.google.com/app/${encodeURIComponent(slug)}`;
+        }
+        if (topSideHref) {
+          return topSideHref.startsWith("http")
+            ? topSideHref
+            : `https://gemini.google.com${topSideHref.startsWith("/") ? "" : "/"}${topSideHref}`;
+        }
+        return "";
+      })();
+      if (!resolvedConvUrl) return false;
+
+      const nowTs = Date.now();
+      cidFetchInFlight = true;
+      if (mode === "post_stream") {
+        postStreamCidAttempts++;
+        lastPostStreamCidAt = nowTs;
+      } else {
+        cidFetchAttempts++;
+        lastCidFetchAt = nowTs;
+      }
+
+      const fullCidForRpc = (() => {
+        if (netCid && netCid.startsWith("c_")) return netCid;
+        const m = resolvedConvUrl.match(/\/app\/([a-zA-Z0-9_-]{6,})/);
+        return m ? (m[1].startsWith("c_") ? m[1] : `c_${m[1]}`) : "";
+      })();
+      const extractPageWizTokens = (): { at: string; bl: string; fsid: string } | null => {
+        try {
+          const scripts = doc?.scripts;
+          if (!scripts) return null;
+          let at = "";
+          let bl = "";
+          let fsid = "";
+          for (let si = 0; si < scripts.length; si++) {
+            const txt = scripts[si]?.textContent || "";
+            if (!txt || txt.length < 20) continue;
+            if (!at) {
+              const m = txt.match(/"SNlM0e"\s*:\s*"([^"]+)"/);
+              if (m) at = m[1];
+            }
+            if (!bl) {
+              const m = txt.match(/"cfb2h"\s*:\s*"([^"]+)"/);
+              if (m) bl = m[1];
+            }
+            if (!fsid) {
+              const m = txt.match(/"FdrFJe"\s*:\s*"([^"]+)"/);
+              if (m) fsid = m[1];
+            }
+            if (at && bl && fsid) break;
+          }
+          return at ? { at, bl, fsid } : null;
+        } catch {
+          return null;
+        }
+      };
+      const isPromptBoilerplate = (payload: string): boolean => {
+        const p = payload.trim();
+        return (
+          p.length === 0 ||
+          /^(?:\.{2,}|\[Nội dung|\[TASK|\[SYSTEM|\[REQUESTED CONTEXT\])/i.test(p) ||
+          /You are OrbitAgents|MANDATORY LANGUAGE|file_write path="(?:\.\.\.|rel\/f)"|\[SYSTEM EXECUTION CONTRACT|Continuing this local workspace task from saved tool results|Completed tool outputs so far:|### Current Task Plan|### Progress Already Completed|Core: <read_file path="f"|Extra groups via <tool_help/i.test(p)
+        );
+      };
+      const tryExtractFromPayloadText = (
+        rawText: string,
+        viaTag: string,
+        alreadyUnescaped: boolean,
+        allowRelaxedOnPost: boolean
+      ): boolean => {
+        if (settled || !rawText || rawText.length < 20) return false;
+        const norm = alreadyUnescaped
+          ? rawText
+          : rawText
+              .replace(/\\u003c/gi, "<")
+              .replace(/\\u003e/gi, ">")
+              .replace(/\\u0026/gi, "&")
+              .replace(/\\"/g, '"')
+              .replace(/\\n/g, "\n");
+        const tryParse = (candidate: string, relaxed: boolean): boolean => {
+          const parsed = parseWorkerResponse(candidate, opts.jobId, opts.delimiterNonce, relaxed);
+          if (parsed.kind === "incomplete") return false;
+          const bodyToCheck =
+            parsed.kind === "success"
+              ? parsed.artifact
+              : parsed.kind === "ops"
+                ? parsed.opsXml
+                : parsed.kind === "request"
+                  ? parsed.requestXml
+                  : parsed.detail;
+          if (isPromptBoilerplate(bodyToCheck)) return false;
+          finish({ kind: "parsed", result: parsed }, viaTag);
+          return true;
+        };
+        if (alreadyUnescaped) {
+          if (tryParse(norm, false)) return true;
+          if (allowRelaxedOnPost && tryParse(norm, true)) return true;
+          return false;
+        }
+        let searchFrom = norm.length;
+        let checked = 0;
+        while (searchFrom > 0 && checked < 6) {
+          const idx = norm.lastIndexOf(opts.delimiterNonce, searchFrom - 1);
+          if (idx === -1) break;
+          checked++;
+          searchFrom = idx;
+          const snippet = norm.slice(Math.max(0, idx - 2500), Math.min(norm.length, idx + 500_000));
+          if (tryParse(snippet, false)) return true;
+          if (allowRelaxedOnPost && tryParse(snippet, true)) return true;
+        }
+        return false;
+      };
+      const wizTok = fullCidForRpc ? extractPageWizTokens() : null;
+      const allowRelaxed = mode === "post_stream";
+      const tagPrefix = mode === "post_stream" ? "postStream_" : "";
+      const runCidRecovery = async () => {
+        // 1) Primary (v4.0.0): Gemini 4 native 0-quota read-only `hNvQHb` conversation RPC
+        if (fullCidForRpc && wizTok) {
+          try {
+            const qs = new URLSearchParams({ rpcids: "hNvQHb", hl: "en", rt: "c" });
+            if (wizTok.bl) qs.set("bl", wizTok.bl);
+            if (wizTok.fsid) qs.set("f.sid", wizTok.fsid);
+            const fReq = JSON.stringify([
+              [["hNvQHb", JSON.stringify([fullCidForRpc, 10, null, 1, [0], [4], null, 1]), null, "generic"]],
+            ]);
+            const body = new URLSearchParams({ "f.req": fReq, at: wizTok.at }).toString();
+            const r = await targetWin.fetch(
+              `https://gemini.google.com/_/BardChatUi/data/batchexecute?${qs.toString()}`,
+              {
+                method: "POST",
+                credentials: "include",
+                headers: {
+                  "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                  "X-Same-Domain": "1",
+                },
+                body,
+              }
+            );
+            const rpcTxt = r.ok ? await r.text() : "";
+            if (settled) return;
+            if (rpcTxt) {
+              const wrbSt = createWrbParseState();
+              feedWrbStreamChunk(wrbSt, rpcTxt);
+              flushWrbStream(wrbSt);
+              // v4.0.0 Follow-up Baseline Guard: when polling `hNvQHb` on the SAME `cid` during a
+              // follow-up turn, ignore candidates identical to `opts.ignoreText` (Turn N-1's reply/refusal)
+              // so mid-stream/post-stream recovery never re-captures the previous turn!
+              const ignoredBaselineNorm = (opts.ignoreText ?? "").trim();
+              const wrbBestTrim = (wrbSt.bestText ?? "").trim();
+              const isStalePrevTurn =
+                ignoredBaselineNorm.length >= 16 &&
+                wrbBestTrim.length > 0 &&
+                wrbBestTrim === ignoredBaselineNorm;
+              if (
+                !isStalePrevTurn &&
+                wrbSt.bestText &&
+                tryExtractFromPayloadText(wrbSt.bestText, `${tagPrefix}cidFetch_hNvQHb`, true, allowRelaxed)
+              ) {
+                return;
+              }
+              if (
+                !isStalePrevTurn &&
+                tryExtractFromPayloadText(rpcTxt, `${tagPrefix}cidFetch_hNvQHb_raw`, false, allowRelaxed)
+              ) {
+                return;
+              }
+              // If post-stream `wrbSt.bestText` delivered clean longer non-boilerplate response text
+              // (e.g. plain-text answer hidden by Canvas), promote it into `lastObservedText`!
+              if (
+                !isStalePrevTurn &&
+                mode === "post_stream" &&
+                wrbSt.bestText &&
+                !isPromptBoilerplate(wrbSt.bestText) &&
+                !isUiStatusChromeText(wrbSt.bestText) &&
+                !isGeminiUiChipText(wrbSt.bestText) &&
+                wrbSt.bestText.trim().length > lastObservedText.trim().length
+              ) {
+                lastObservedText = wrbSt.bestText;
+                lastMutationAt = Date.now();
+                lastTextChangeAt = Date.now();
+                return;
+              }
+              if (!rpcTxt.includes("1167")) {
+                try {
+                  if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+                    const compactRpc = rpcTxt.replace(/\s+/g, " ");
+                    const preview = wrbSt.bestText
+                      ? `cand=${wrbSt.bestText.slice(0, 120)}`
+                      : `raw=${compactRpc.slice(0, 180)}`;
+                    void chrome.runtime.sendMessage({
+                      type: "CONTENT_KEEPALIVE",
+                      job_id: opts.jobId,
+                      diag: `job_wait(CID:${opts.jobId.slice(-6)}):mode=${mode};rpc=hNvQHb;http=${r.status};len=${rpcTxt.length};cid=${fullCidForRpc};${preview}`,
+                    });
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+              return;
+            }
+          } catch {
+            // fall through to GET SSR check
+          }
+        }
+        // 2) Fallback: GET /app/<cid> SSR HTML check
+        try {
+          const r = await targetWin.fetch(resolvedConvUrl, { method: "GET", credentials: "include" });
+          const html = r.ok ? await r.text() : "";
+          if (settled || !html || html.length < 400) return;
+          if (tryExtractFromPayloadText(html, `${tagPrefix}cidFetch_ssr`, false, allowRelaxed)) return;
+        } catch {
+          // ignore
+        }
+      };
+      void runCidRecovery().finally(() => {
+        cidFetchInFlight = false;
+      });
+      return true;
+    };
+
     const isSameAsIgnored = (txt: string): boolean => {
       if (opts.ignoreText === undefined) return false;
       const normTxt = txt.replace(/\s+/g, " ").trim();
@@ -520,7 +784,7 @@ export async function waitForCompletion(
       // 1. Zero-render instant strict match (resolves in 0ms without waiting for DOM layout!)
       const strict = parseWorkerResponse(trimmed, opts.jobId, opts.delimiterNonce, false);
       if (strict.kind !== "incomplete") {
-        finish({ kind: "parsed", result: strict });
+        finish({ kind: "parsed", result: strict }, "netTap_strict");
         return true;
       }
 
@@ -538,20 +802,20 @@ export async function waitForCompletion(
             reason: "UPSTREAM_ERROR",
             detail: `Gemini returned transient server error (auto-retry)${fbTag}: "${trimmed.slice(0, 140)}"`,
           },
-        });
+        }, "netTap_fallback");
         return true;
       }
       if (trimmed.length < 260 && GENERIC_REFUSAL_RE.test(trimmed)) {
         finish({
           kind: "malformed",
           detail: `Model emitted generic refusal without XML protocol tags (caught via Zero-Render Stream Tap, snip=${JSON.stringify(trimmed.replace(/\s+/g, " ").slice(0, 160))})`,
-        });
+        }, "netTap_refusal");
         return true;
       }
 
       const relaxed = parseWorkerResponse(trimmed, opts.jobId, opts.delimiterNonce, true);
       if (relaxed.kind !== "incomplete") {
-        finish({ kind: "parsed", result: relaxed });
+        finish({ kind: "parsed", result: relaxed }, "netTap_relaxed");
         return true;
       }
 
@@ -566,6 +830,9 @@ export async function waitForCompletion(
           .trim();
         if (
           rescued.length > 0 &&
+          !isUiStatusChromeText(rescued) &&
+          !isGeminiUiChipText(rescued) &&
+          !isGeminiWelcomeOrNavigationChrome(rescued) &&
           !(rescued.length < 320 && GEMINI_TRANSIENT_ERROR_RE.test(rescued)) &&
           !(rescued.length < 260 && GENERIC_REFUSAL_RE.test(rescued))
         ) {
@@ -653,23 +920,33 @@ export async function waitForCompletion(
 
       if (isGenEv) {
         if (typeof data.reqId === "number") {
-          if (genReqId === null || data.reqId >= genReqId || data.kind === "start") {
+          if (genReqId === null || data.reqId > genReqId) {
+            // New StreamGenerate / executeGraphqlStream request (Gemini 4 opens multiple GraphQL
+            // streams per turn!): reset per-request watermark so new chunks always advance genBytes
+            // and genLastByteAt instead of being shadowed by an earlier request's byte count!
             genReqId = data.reqId;
+            genReqBytes = 0;
             netReqId = data.reqId;
+          } else if (data.kind === "start" && data.reqId === genReqId) {
+            genReqBytes = 0;
           }
         }
         genEndpoint = data.endpoint!;
         netEndpoint = data.endpoint!;
       } else if (!genActive && genEndpoint.length === 0) {
-        if (typeof data.reqId === "number" && !isRoutineProcessSessionFrame) {
+        if (typeof data.reqId === "number" && !isRoutineProcessSessionFrame && !(isBatchEp && psActive)) {
           netReqId = data.reqId;
         }
-        if (typeof data.endpoint === "string" && data.endpoint.length > 0 && !isRoutineProcessSessionFrame) {
+        if (typeof data.endpoint === "string" && data.endpoint.length > 0 && !isRoutineProcessSessionFrame && !(isBatchEp && psActive)) {
           netEndpoint = data.endpoint;
         }
       }
 
       if (isPsEv && !isRoutineProcessSessionFrame) {
+        psLastEventAt = now;
+      } else if (isPsEv && psActive && typeof data.bytes === "number" && data.bytes >= 60) {
+        // Google's `processSession` emits live 89B timestamp heartbeats every 20.0s while thinking:
+        // keep `psActive` alive accurately without touching `lastSubstantiveSignalAt`!
         psLastEventAt = now;
       }
       if (!isRoutineProcessSessionFrame) {
@@ -697,12 +974,26 @@ export async function waitForCompletion(
       }
       if (typeof data.bytes === "number") {
         if (isGenEv) {
-          if (data.bytes > genBytes) {
-            genBytes = data.bytes;
+          const isCurrentGenReq =
+            genReqId === null || typeof data.reqId !== "number" || data.reqId === genReqId;
+          if (isCurrentGenReq && data.bytes > genReqBytes) {
+            const delta = data.bytes - genReqBytes;
+            genReqBytes = data.bytes;
+            genBytes += delta;
             genLastByteAt = now;
             netBytes = Math.max(netBytes, genBytes);
-            if (!composerStillUnsent && data.bytes > 0) {
+            if (!composerStillUnsent && delta > 0) {
               lastSubstantiveSignalAt = now;
+              if (delta > 512) {
+                lastSubstantiveWireBytesAt = now;
+                if (!lastDomStreaming) {
+                  wireChunksWhileDomIdle++;
+                }
+                if (postStreamCidAttempts > 0) {
+                  postStreamCidAttempts = 0;
+                  lastPostStreamCidAt = 0;
+                }
+              }
             }
           }
         } else if (isPsEv) {
@@ -710,14 +1001,44 @@ export async function waitForCompletion(
             netBytes += Math.max(0, data.bytes);
             if (!composerStillUnsent && data.bytes > 512) {
               lastSubstantiveSignalAt = now;
+              lastSubstantiveWireBytesAt = now;
+              if (!lastDomStreaming) {
+                wireChunksWhileDomIdle++;
+              }
+              if (postStreamCidAttempts > 0) {
+                postStreamCidAttempts = 0;
+                lastPostStreamCidAt = 0;
+              }
             }
           }
         } else if (data.bytes > netBytes) {
           netBytes = data.bytes;
         }
       }
-      if (Array.isArray(data.conversationCtx) && typeof data.conversationCtx[0] === "string" && data.conversationCtx[0].length > 3) {
-        netCid = data.conversationCtx[0];
+      // v4.0.0 Active-Turn `netCid` Lock:
+      // Only accept `conversationCtx[0]` from the CURRENT turn's generation stream (`executeGraphqlStream` /
+      // `StreamGenerate`) or Classic Angular `processSession` (when no GraphQL stream is active).
+      // NEVER let background `executeQuery`, `batchexecute`, or `multi-watch` sidebar sync packets clobber
+      // the live turn's freshly-issued conversation ID with an older conversation ID!
+      if (
+        Array.isArray(data.conversationCtx) &&
+        typeof data.conversationCtx[0] === "string" &&
+        data.conversationCtx[0].length > 3
+      ) {
+        const isCurrentGenCid =
+          isGenEv &&
+          (genReqId === null || typeof data.reqId !== "number" || data.reqId >= genReqId);
+        const isPrimaryPsCid =
+          data.endpoint === "processSession" && !genActive && genEndpoint.length === 0;
+        if (isCurrentGenCid || isPrimaryPsCid) {
+          const hasRid =
+            typeof data.conversationCtx[1] === "string" &&
+            data.conversationCtx[1].startsWith("r_");
+          if (hasRid || !netCidHasRid || data.conversationCtx[0] === netCid) {
+            netCid = data.conversationCtx[0];
+            if (hasRid) netCidHasRid = true;
+          }
+        }
       }
       if (data.isFallback === true) {
         netIsFallback = true;
@@ -737,7 +1058,7 @@ export async function waitForCompletion(
           genDone = false;
         } else if (isPsEv && !isRoutineProcessSessionFrame) {
           psActive = true;
-        } else if (!isPsEv) {
+        } else if (!isPsEv && !isBatchEp) {
           psActive = true;
         }
         netActive = genActive || psActive;
@@ -759,7 +1080,7 @@ export async function waitForCompletion(
           }
         } else if (isPsEv) {
           psActive = false;
-        } else if (!genActive) {
+        } else if (!genActive && !isBatchEp) {
           psActive = false;
         }
         netActive = genActive || psActive;
@@ -805,9 +1126,22 @@ export async function waitForCompletion(
       targetWin.addEventListener("message", onWindowMessage);
     }
 
-    const finish = (outcome: CompletionOutcome) => {
+    const finish = (outcome: CompletionOutcome, via = "dom") => {
       if (settled) return;
       settled = true;
+      try {
+        if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+          const elSec = Math.round((Date.now() - startedAt) / 1000);
+          const mrCount = doc?.querySelectorAll?.("model-response")?.length ?? 0;
+          void chrome.runtime.sendMessage({
+            type: "CONTENT_KEEPALIVE",
+            job_id: opts.jobId,
+            diag: `job_wait(DONE:${opts.jobId.slice(-6)}):via=${via};kind=${outcome.kind};el=${elSec}s;mr=${mrCount};respLen=${lastObservedText.length};net=${netEndpoint || "none"}:${netText.length}c/${netBytes}B;cid=${netCid || "none"}`,
+          });
+        }
+      } catch {
+        // ignore diag error
+      }
       observer.disconnect();
       if (unsubNetTap) {
         unsubNetTap();
@@ -847,23 +1181,42 @@ export async function waitForCompletion(
         }
       }
 
-      const streaming = adapter.isStreaming();
+      const domStreaming = adapter.isStreaming();
+      lastDomStreaming = domStreaming;
+      if (domStreaming) {
+        wireChunksWhileDomIdle = 0;
+      }
       // Auto-dismiss Gemini onboarding ("Hand off tasks to Gemini") & Connected Apps permission dialogs
       // (avoid scanning every button on the page while streaming cleanly!)
-      if (tickCount === 1 || (!streaming && tickCount % 12 === 0)) {
+      if (tickCount === 1 || (!domStreaming && tickCount % 12 === 0)) {
         adapter.tryDismissOnboardingOrConsentDialog?.();
       }
       if (opts.autoApproveTask && adapter.tryAutoApproveTaskPrompt) {
         adapter.tryAutoApproveTaskPrompt();
       }
       const now = Date.now();
-      // Persistent Gemini 4 `processSession` WebChannel stays open between turns:
-      // decay ONLY `psActive` after 20s of silence — NEVER clear `genActive` while a live
-      // `StreamGenerate` / `GenerateContent` HTTP connection is still open and thinking!
-      if (psActive && psLastEventAt > 0 && now - psLastEventAt >= 20_000) {
+      // Persistent Gemini 4 `processSession` WebChannel stays open between turns and sends 89B
+      // live timestamp heartbeats every 20.0s while thinking: allow 45s while streaming (20s idle)
+      // — NEVER clear `genActive` while a live `StreamGenerate` / `GenerateContent` HTTP stream is open!
+      const psDecayMs = domStreaming ? 45_000 : 20_000;
+      if (psActive && psLastEventAt > 0 && now - psLastEventAt >= psDecayMs) {
         psActive = false;
       }
       netActive = genActive || psActive;
+
+      // v4.0.0 Wire-Active Streaming Continuity (DOM-Blank Proof!):
+      // When Angular/React temporarily clears or unmounts the chat DOM (`domStreaming=false`, `mainL=1805`)
+      // while `processSession` / `executeGraphqlStream` is STILL pouring KB/MB of real generation frames,
+      // keep `streaming = true` so `streamEndedAt` & post-stream `hNvQHb` attempts NEVER burn prematurely
+      // before the real wire payload finishes!
+      const wireActivelyStreaming =
+        !netDone &&
+        netActive &&
+        netBytes >= 2_000 &&
+        wireChunksWhileDomIdle >= 2 &&
+        lastSubstantiveWireBytesAt > 0 &&
+        now - lastSubstantiveWireBytesAt < 4_000;
+      const streaming = domStreaming || wireActivelyStreaming;
 
       // Self-healing unsent-composer guard (v3.9.0):
       // Whenever >20 chars are STILL stuck inside the composer AND no response matching the current turn
@@ -924,7 +1277,14 @@ export async function waitForCompletion(
           lastExtractAt = now;
           const streamingText = adapter.getLatestResponseText(opts.delimiterNonce);
           const isOldTurn = opts.ignoreText !== undefined && streamingText === opts.ignoreText;
-          if (!isOldTurn && !isUiStatusChromeText(streamingText) && streamingText !== lastObservedText) {
+          if (
+            !isOldTurn &&
+            streamingText.trim().length > 0 &&
+            !isUiStatusChromeText(streamingText) &&
+            !isGeminiUiChipText(streamingText) &&
+            !isDestructiveDomRegression(lastObservedText, streamingText) &&
+            streamingText !== lastObservedText
+          ) {
             lastObservedText = streamingText;
             lastMutationAt = now;
             lastTextChangeAt = now;
@@ -1179,87 +1539,19 @@ export async function waitForCompletion(
           const elapsedThinkingMs = now - startedAt;
           const quietSubstantiveMs = now - lastSubstantiveSignalAt;
           const curHref = targetWin?.location?.href || "";
-          // Periodic 0-quota read-only GET /app/<cid> render-freeze rescue:
-          // On hidden Chrome tabs (WS_EX_LAYERED alpha=0), React/Angular occasionally freezes
-          // UI flush after Google's server already finished generating. Checking /app/<cid>
-          // every 25s (after 30s elapsed & 20s quiet, strictly rejecting prompt boilerplate)
-          // rescues completed turns in ~25-30s instead of stalling 160-360s!
+          // Periodic 0-quota read-only `hNvQHb` / GET `/app/<cid>` render-freeze rescue:
+          const cidStartMs = netCid ? 25_000 : 30_000;
+          const cidQuietMs = netCid ? 18_000 : 20_000;
+          const cidIntervalMs = 25_000;
           if (
             !cidFetchInFlight &&
-            cidFetchAttempts < 12 &&
+            cidFetchAttempts < 24 &&
             curHref.includes("gemini.google.com") &&
-            quietSubstantiveMs >= 20_000 &&
-            elapsedThinkingMs >= 30_000 &&
-            (lastCidFetchAt === 0 || now - lastCidFetchAt >= 25_000) &&
-            typeof targetWin?.fetch === "function"
+            quietSubstantiveMs >= cidQuietMs &&
+            elapsedThinkingMs >= cidStartMs &&
+            (lastCidFetchAt === 0 || now - lastCidFetchAt >= cidIntervalMs)
           ) {
-            const topSideHref = findTopGeminiSidebarHref();
-            const resolvedConvUrl = (() => {
-              if (/\/app\/[a-zA-Z0-9_-]{6,}/.test(curHref)) return curHref;
-              if (topSideHref) {
-                return topSideHref.startsWith("http")
-                  ? topSideHref
-                  : `https://gemini.google.com${topSideHref.startsWith("/") ? "" : "/"}${topSideHref}`;
-              }
-              if (netCid) {
-                const slug = netCid.replace(/^c_/, "");
-                if (slug.length >= 6) return `https://gemini.google.com/app/${encodeURIComponent(slug)}`;
-              }
-              return "";
-            })();
-            if (resolvedConvUrl) {
-              cidFetchInFlight = true;
-              cidFetchAttempts++;
-              lastCidFetchAt = now;
-              void targetWin
-                .fetch(resolvedConvUrl, { method: "GET", credentials: "include" })
-                .then((r) => (r.ok ? r.text() : ""))
-                .then((html) => {
-                  if (settled || !html || html.length < 400) return;
-                  const norm = html
-                    .replace(/\\u003c/gi, "<")
-                    .replace(/\\u003e/gi, ">")
-                    .replace(/\\u0026/gi, "&")
-                    .replace(/\\"/g, '"')
-                    .replace(/\\n/g, "\n");
-                  // Walk backwards through occurrences of delimiterNonce so we inspect the model's
-                  // real closing reply first and NEVER match the user prompt's example XML tags!
-                  const isPromptBoilerplate = (payload: string): boolean => {
-                    const p = payload.trim();
-                    return (
-                      p.length === 0 ||
-                      /^(?:\.{2,}|\[Nội dung|\[TASK|\[SYSTEM|\[REQUESTED CONTEXT\])/i.test(p) ||
-                      /You are OrbitAgents|MANDATORY LANGUAGE|file_write path="\.\.\."|\[SYSTEM EXECUTION CONTRACT/i.test(p)
-                    );
-                  };
-                  let searchFrom = norm.length;
-                  let checked = 0;
-                  while (searchFrom > 0 && checked < 6) {
-                    const idx = norm.lastIndexOf(opts.delimiterNonce, searchFrom - 1);
-                    if (idx === -1) break;
-                    checked++;
-                    searchFrom = idx;
-                    const snippet = norm.slice(Math.max(0, idx - 2500), Math.min(norm.length, idx + 150_000));
-                    const strictRec = parseWorkerResponse(snippet, opts.jobId, opts.delimiterNonce, false);
-                    if (strictRec.kind === "incomplete") continue;
-                    const bodyToCheck =
-                      strictRec.kind === "success"
-                        ? strictRec.artifact
-                        : strictRec.kind === "ops"
-                          ? strictRec.opsXml
-                          : strictRec.kind === "request"
-                            ? strictRec.requestXml
-                            : strictRec.detail;
-                    if (isPromptBoilerplate(bodyToCheck)) continue;
-                    finish({ kind: "parsed", result: strictRec });
-                    return;
-                  }
-                })
-                .catch(() => {})
-                .finally(() => {
-                  cidFetchInFlight = false;
-                });
-            }
+            triggerCidRecovery("mid_stream");
           }
           if (
             now - lastThinkingPulseAt >= 10_000 &&
@@ -1285,32 +1577,77 @@ export async function waitForCompletion(
         }
         const domQuietFloorMs = hasGenuineStopButton ? 30_000 : 20_000;
         const hardSigQuietLimitMs = zeroQuietLimitMs + 60_000;
-        // v3.9.0 Dead GraphQL Socket Fast-Fail:
-        // When Gemini 4 `executeGraphqlStream` stops sending even 17B/30s keepalives (0 new bytes,
-        // 0 answer chars, 0 thinking chars, static "Thinking…" placeholder), fail over cleanly at
-        // 150s (Low/Medium) or 260s (High/Ultra) instead of hanging 720s (12 minutes)!
+        // v3.9.0 / v4.0.0 Dead GraphQL Socket Fast-Fail:
+        // When Gemini 4 React/StyleX `executeGraphqlStream` stops delivering new wire bytes with 0
+        // answer chars (either never streamed OR froze mid-thinking after a burst — e.g. 548KB frozen
+        // for 180s+ while DOM spinner ticks every 30s), fail over cleanly instead of hanging 720s!
         const deadGqlSocketLimitMs = opts.isUltraDeepThinking ? 260_000 : 150_000;
+        const deadGqlMidThinkLimitMs = opts.isUltraDeepThinking ? 180_000 : 110_000;
         const deadGraphqlSocket =
           genActive &&
           genEndpoint === "executeGraphqlStream" &&
           genLastByteAt > 0 &&
           lastObservedText.length === 0 &&
           netText.length === 0 &&
+          ((netThinkingChars === 0 &&
+            lastDomThinkingSig.length <= 12 &&
+            now - lastAnyDomMutationAt >= 60_000 &&
+            now - genLastByteAt >= deadGqlSocketLimitMs &&
+            now - startedAt >= deadGqlSocketLimitMs) ||
+            (netThinkingChars > 0 &&
+              now - genLastByteAt >= deadGqlMidThinkLimitMs &&
+              now - lastSubstantiveSignalAt >= deadGqlMidThinkLimitMs));
+        // v4.0.0 Dead Classic Angular `processSession` Zombie Fast-Fail:
+        // When Gemini Classic returns only the initial 152-267B conversation ACK over `processSession`
+        // (`netBytes <= 1_024`) and NEVER mounts `<model-response>` (`mr=0`) or streams thinking/answer
+        // tokens, the spinner still mutates the DOM every ~25s (`domQuiet` never reaches 30s) so
+        // `zeroQuietLimitMs` (720s) would otherwise hang 12-13 minutes! Real silent Neon High turns
+        // begin delivering by 45-215s, so 240s (Ultra) / 110s (Deep) / 65s (Fast/Low) safely preserves
+        // legitimate deep thinking while cutting dead zombie hangs by ~9 minutes.
+        const deadProcessSessionLimitMs =
+          opts.deadProcessSessionLimitMs ??
+          (opts.isUltraDeepThinking ? 240_000 : opts.isDeepThinking ? 110_000 : 65_000);
+        const deadProcessSessionSocket =
+          opts.netTap !== undefined &&
+          !netDone &&
+          !genActive &&
+          ((netActive && netEndpoint === "processSession") ||
+            (hasGenuineStopButton && netCid.length > 0 && (netEndpoint === "processSession" || netEndpoint === ""))) &&
+          netBytes <= 1_024 &&
+          lastObservedText.length === 0 &&
+          netText.length === 0 &&
           netThinkingChars === 0 &&
           lastDomThinkingSig.length <= 12 &&
-          now - genLastByteAt >= deadGqlSocketLimitMs &&
-          now - startedAt >= deadGqlSocketLimitMs;
-        // v3.9.0 Classic Angular Stalled-Submit Fast-Fail:
+          now - lastSubstantiveSignalAt >= deadProcessSessionLimitMs &&
+          now - startedAt >= deadProcessSessionLimitMs &&
+          (() => {
+            try {
+              const d = adapter.getResponseContainer()?.ownerDocument;
+              return !d || d.querySelectorAll("model-response").length === 0;
+            } catch {
+              return true;
+            }
+          })();
+        // v4.0.0 Classic Angular Stalled-Submit Fast-Fail:
         // On Classic Angular Gemini 4, prompt submit fires async `batchexecute:PCck7e` (~700ms) and
-        // responses arrive over persistent `processSession` 10-45s later. Give fast/low models 55s
-        // (and deep-thinking Neon/High models 85s) before failing over on bare `/app` with mr=0,
-        // so live thinking turns are NEVER cut off while dead submits fail over faster than 12m.
-        const angularQuietLimitMs = opts.isDeepThinking ? 75_000 : 50_000;
-        const angularElapsedLimitMs = opts.isDeepThinking ? 85_000 : 55_000;
+        // responses arrive over persistent `processSession`. Give fast/low models 60s, medium 95s,
+        // and ultra-deep thinking (`Neon High`, `Carbon`, `Opus`) 180s before failing over on bare
+        // `/app` with mr=0 — prevents cutting off legitimate >85s Neon High deep-thinking turns!
+        const angularQuietLimitMs = opts.isUltraDeepThinking
+          ? 170_000
+          : opts.isDeepThinking
+            ? 85_000
+            : 55_000;
+        const angularElapsedLimitMs = opts.isUltraDeepThinking
+          ? 180_000
+          : opts.isDeepThinking
+            ? 95_000
+            : 65_000;
         const classicAngularDroppedSubmit =
           opts.netTap !== undefined &&
           hasGenuineStopButton &&
           !isLiveGeminiConvUrl &&
+          netCid.length === 0 &&
           curHrefNow.includes("gemini.google.com/app") &&
           !genActive &&
           genBytes === 0 &&
@@ -1333,23 +1670,27 @@ export async function waitForCompletion(
               return false;
             }
           })();
-        // v3.9.0 Dead Zero-Network Stream Fast-Fail:
-        // If NetTap is active and Stop button is mounted, yet NO network stream is open or finished
-        // (`!netActive && !netDone && netText.length === 0 && netThinkingChars === 0`) and no new
-        // substantive signal moved for >= 90s (even if routine processSession pings bumped netBytes),
-        // fail over cleanly at 90s instead of hanging 12 minutes!
+        // v4.0.0 Dead Zero-Network Stream Fast-Fail:
+        // Only fires when Google NEVER confirmed conversation creation (`netCid.length === 0` and
+        // `!isLiveGeminiConvUrl`) AND no active network channel exists. Once Google returns `c_<hex>`
+        // over `processSession`/`executeGraphqlStream`, the turn is live server-side and respects
+        // the full deep-thinking budget (`zeroQuietLimitMs`) without premature failovers!
+        const deadZeroNetLimitMs = opts.isUltraDeepThinking ? 180_000 : 90_000;
         const deadZeroNetStream =
           opts.netTap !== undefined &&
           hasGenuineStopButton &&
+          !isLiveGeminiConvUrl &&
+          netCid.length === 0 &&
           !netActive &&
           !netDone &&
           netText.length === 0 &&
           netThinkingChars === 0 &&
           lastObservedText.length === 0 &&
-          now - lastSubstantiveSignalAt >= 90_000 &&
-          now - startedAt >= 90_000;
+          now - lastSubstantiveSignalAt >= deadZeroNetLimitMs &&
+          now - startedAt >= deadZeroNetLimitMs;
         const zeroRespFrozen =
           deadGraphqlSocket ||
+          deadProcessSessionSocket ||
           classicAngularDroppedSubmit ||
           deadZeroNetStream ||
           (lastObservedText.length === 0 &&
@@ -1359,13 +1700,17 @@ export async function waitForCompletion(
               (now - lastSubstantiveSignalAt >= hardSigQuietLimitMs &&
                 now - startedAt >= hardSigQuietLimitMs) ||
               now - startedAt >= zeroTotalLimitMs));
-        // v3.8.0: Once non-empty response text has started arriving, measure stagnation strictly by
-        // `lastTextChangeAt` (never spinner DOM mutations inside `<main>`) so a finished response
-        // whose Stop button stays stuck cannot freeze for 15 minutes — while still granting 240s
-        // when Stop button is mounted (and resolving cleanly via relaxed parse first!).
+        // v3.8.0 / v4.0.0: Once non-empty response text has started arriving, measure stagnation by
+        // `lastTextChangeAt` — EXCEPT when `processSession`/`executeGraphqlStream` is actively
+        // receiving wire bytes (e.g. a 10-15 MB Canvas-hijacked stream where DOM `respLen` is frozen
+        // at 7-11 KB while `netBytes` climbs by ~1 MB every 10s!).
+        const activelyReceivingWireBytes =
+          netActive && now - lastSubstantiveSignalAt < 45_000;
         const nonEmptyFrozenLimitMs = hasGenuineStopButton ? 240_000 : 90_000;
         const nonEmptyFrozen =
-          lastObservedText.length > 0 && now - lastTextChangeAt >= nonEmptyFrozenLimitMs;
+          !activelyReceivingWireBytes &&
+          lastObservedText.length > 0 &&
+          now - lastTextChangeAt >= nonEmptyFrozenLimitMs;
         if (zeroRespFrozen || nonEmptyFrozen) {
           const relaxedDone = parseWorkerResponse(
             lastObservedText,
@@ -1405,17 +1750,27 @@ export async function waitForCompletion(
         return;
       }
 
-      // Stream just transitioned true -> false: nudge hidden DOM to flush, read immediately & resolve in 0ms!
+      // Stream just transitioned true -> false: nudge hidden DOM to flush, reset post-stream
+      // quiet clock (critical for 2-3m Canvas-hijacked streams where `lastMutationAt` froze early!),
+      // read immediately & resolve in 0ms if strict tags are already complete!
       if (wasStreaming) {
         wasStreaming = false;
         streamEndedAt = now;
+        lastMutationAt = now;
         dirty = false;
         lastExtractAt = now;
         nudgeHiddenTabRender();
         const endText = adapter.getLatestResponseText(opts.delimiterNonce);
         if (opts.ignoreText === undefined || endText !== opts.ignoreText) {
-          // Monotonic watermark: never regress non-empty text back to "" or a UI status chip ("Hoàn thành")!
-          if (endText.trim().length > 0 && !isUiStatusChromeText(endText) && endText !== lastObservedText) {
+          // Monotonic watermark: never regress non-empty text back to "" or a UI status/code-badge chip
+          // or collapse a large Canvas-hijacked stream down to a tiny disclaimer/tail!
+          if (
+            endText.trim().length > 0 &&
+            !isUiStatusChromeText(endText) &&
+            !isGeminiUiChipText(endText) &&
+            !isDestructiveDomRegression(lastObservedText, endText) &&
+            endText !== lastObservedText
+          ) {
             lastObservedText = endText;
             lastMutationAt = now;
             resetInactivityTimeout();
@@ -1515,8 +1870,15 @@ export async function waitForCompletion(
           }
           return;
         }
-        // Monotonic watermark: accept non-empty non-status updates; never erase captured text with "" or "Hoàn thành"!
-        if (currentText.trim().length > 0 && !isUiStatusChromeText(currentText) && currentText !== lastObservedText) {
+        // Monotonic watermark: accept non-empty non-status updates; never erase captured text with "" or UI chips
+        // or collapse a large Canvas-hijacked `<blindbox_ops>` stream down to a tiny footer!
+        if (
+          currentText.trim().length > 0 &&
+          !isUiStatusChromeText(currentText) &&
+          !isGeminiUiChipText(currentText) &&
+          !isDestructiveDomRegression(lastObservedText, currentText) &&
+          currentText !== lastObservedText
+        ) {
           lastObservedText = currentText;
           lastMutationAt = now;
           resetInactivityTimeout();
@@ -1538,6 +1900,11 @@ export async function waitForCompletion(
       }
 
       const quietElapsed = now - lastMutationAt;
+      // v4.0.0 Post-Stream Clock: on long Canvas-hijacked streams where DOM text stopped mutating
+      // minutes before streaming ended, NEVER let stale `lastMutationAt` trip `FORMAT_ERROR` or
+      // plain-text rescue at 0.9s post-stream before `hNvQHb` retry schedule completes!
+      const postStreamElapsed =
+        streamEndedAt > 0 ? Math.min(quietElapsed, Math.max(0, now - streamEndedAt)) : quietElapsed;
 
       // Fast-Path Strict Completion: if valid closed tags already match exact job_id & nonce, resolve after just 250ms!
       if (quietElapsed >= fastSettleMs) {
@@ -1615,6 +1982,35 @@ export async function waitForCompletion(
         }
       }
 
+      // v4.0.0 Post-Stream 0-Quota `hNvQHb` Full-Response Rescue (Canvas-Hijack Proof!):
+      // Progressive retry schedule after stream ends (`0.8s -> 2.5s -> 5.0s -> 8.5s -> 13.0s`,
+      // up to 5 attempts) so Google has plenty of time to commit massive 10-15 MB Canvas turns
+      // into `hNvQHb` before `FORMAT_ERROR` or plain-text rescue is EVER allowed to fire!
+      const postStreamScheduleMs = [800, 2_500, 5_000, 8_500, 13_000];
+      const curHrefPost = targetWin?.location?.href || "";
+      const canRunPostStreamCid =
+        (hasEverStreamed || netDone) &&
+        curHrefPost.includes("gemini.google.com") &&
+        typeof targetWin?.fetch === "function" &&
+        (netCid.length > 0 || /\/app\/[a-zA-Z0-9_-]{6,}/.test(curHrefPost));
+      if (canRunPostStreamCid && postStreamCidAttempts < postStreamScheduleMs.length) {
+        const nextDelayMs = postStreamScheduleMs[postStreamCidAttempts];
+        const postBaseMs = streamEndedAt > 0 ? Math.max(0, now - streamEndedAt) : postStreamElapsed;
+        const minGapOk = lastPostStreamCidAt === 0 || now - lastPostStreamCidAt >= 1_500;
+        if (postBaseMs >= nextDelayMs && minGapOk) {
+          if (triggerCidRecovery("post_stream")) {
+            return;
+          }
+        }
+        // Hold off FORMAT_ERROR / plain-text rescue while post-stream `hNvQHb` rescue retries are pending!
+        if (postBaseMs < postStreamScheduleMs[postStreamScheduleMs.length - 1] + 2_000) {
+          return;
+        }
+      }
+      if (cidFetchInFlight) {
+        return;
+      }
+
       // Fail-fast if stream settled with non-empty text but malformed/missing closing tags.
       // On weak networks, if an opening <blindbox_*> tag is already present, grant extra stall grace before failing.
       const hasOpenedBlindboxTag =
@@ -1630,8 +2026,8 @@ export async function waitForCompletion(
       if (
         opts.malformedGraceMs === undefined &&
         !hasOpenedBlindboxTag &&
-        quietElapsed >= 4_000 &&
-        (hasEverStreamed || quietElapsed >= 6_000)
+        postStreamElapsed >= 4_000 &&
+        (hasEverStreamed || postStreamElapsed >= 6_000)
       ) {
         const plainCandidate =
           lastObservedText.trim().length > 0
@@ -1662,6 +2058,8 @@ export async function waitForCompletion(
         if (
           plainCandidate.length > 0 &&
           !isUiStatusChromeText(plainCandidate) &&
+          !isGeminiUiChipText(plainCandidate) &&
+          !isGeminiWelcomeOrNavigationChrome(plainCandidate) &&
           !isOld &&
           !hasPartialXml &&
           !isGenericRefusal
@@ -1680,7 +2078,7 @@ export async function waitForCompletion(
 
       if (
         lastObservedText.trim().length > 0 &&
-        quietElapsed >= debounceMs + effectiveGraceMs
+        postStreamElapsed >= debounceMs + effectiveGraceMs
       ) {
         finish({
           kind: "malformed",
@@ -1773,6 +2171,15 @@ export async function waitForCompletion(
           emitLiveStreamPreview("", Math.max(netThinkingChars, liveThinkNow.length), true);
           return;
         }
+        // Final 0-quota `hNvQHb` rescue guard before ever throwing STREAM_STALL on a completed multi-KB wire stream
+        if (
+          canRunPostStreamCid &&
+          netBytes >= 2_000 &&
+          postStreamCidAttempts === 0 &&
+          triggerCidRecovery("post_stream")
+        ) {
+          return;
+        }
         const domDiag = adapter.getMainDomDiag?.() ?? "";
         finish({
           kind: "alert",
@@ -1843,20 +2250,21 @@ export async function waitForCompletion(
             // ignore diag read error
           }
           const gqlDiagRaw = opts.netTap?.getRecentDiag?.() ?? "";
+          const hasWireDiag = /(?:gql_wire|ps_get|psPost|psFetchPost|HTTP )/i.test(gqlDiagRaw);
           const gqlDiagTag =
             lastObservedText.length === 0 && gqlDiagRaw
-              ? gqlDiagRaw.includes("gql_wire")
-                ? `;gql=${gqlDiagRaw.slice(-220)}`
+              ? hasWireDiag
+                ? `;wire=${gqlDiagRaw.slice(0, 180)}`
                 : !netActive && !netDone
-                  ? `;netDiag=${gqlDiagRaw.slice(-180)}`
+                  ? `;netDiag=${gqlDiagRaw.slice(-140)}`
                   : ""
               : "";
           const elSec = Math.round((Date.now() - startedAt) / 1000);
           const mainDiagTag =
             lastObservedText.length === 0 && elSec >= 20 && elSec <= 35
-              ? `;dom=${(adapter.getMainDomDiag?.() ?? "").slice(0, 460)}`
+              ? `;dom=${(adapter.getMainDomDiag?.() ?? "").slice(0, 320)}`
               : "";
-          const diag = `job_wait(${opts.jobId.slice(-6)}):el=${elSec}s;stream=${adapter.isStreaming()};wasStr=${wasStreaming};inLen=${inLen};respLen=${lastObservedText.length}${mrTag};${netTag}${gqlDiagTag}${mainDiagTag};${opts.getDiag?.() ?? ""}`;
+          const diag = `job_wait(${opts.jobId.slice(-6)}):el=${elSec}s;stream=${adapter.isStreaming()};wasStr=${wasStreaming};inLen=${inLen};respLen=${lastObservedText.length}${mrTag};${netTag};cid=${netCid || "none"}${mainDiagTag}${gqlDiagTag};${opts.getDiag?.() ?? ""}`;
           void chrome.runtime.sendMessage({
             type: "CONTENT_KEEPALIVE",
             job_id: opts.jobId,
