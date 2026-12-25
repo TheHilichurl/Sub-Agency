@@ -225,6 +225,7 @@ async fn probe_framing() -> Result<(), Box<dyn std::error::Error>> {
         extension_version: "0.1.0".into(),
         browser_pid: std::process::id(),
         initial_state: Some(SlotState::Idle),
+        bundle_nonce: None,
     })?;
     write_native_frame(&mut c_stdin, &reg).await?;
 

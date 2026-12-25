@@ -41,6 +41,17 @@ const MAX_BRIDGE_DOWNSTREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 struct ChromeSlotLauncher {
     config: Arc<ConfigManager>,
     extension_dir: PathBuf,
+    recent_launches: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl ChromeSlotLauncher {
+    fn new(config: Arc<ConfigManager>, extension_dir: PathBuf) -> Self {
+        Self {
+            config,
+            extension_dir,
+            recent_launches: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
 }
 
 impl SlotLauncher for ChromeSlotLauncher {
@@ -52,6 +63,25 @@ impl SlotLauncher for ChromeSlotLauncher {
     fn launch_slot<'a>(&'a self, slot: &'a SlotRuntime) -> BoxFuture<'a, Result<(), String>> {
         let cfg = Arc::clone(&self.config);
         let ext_dir = self.extension_dir.clone();
+        // Per-profile 45s launch cooldown: prevents spawning duplicate Chrome windows if a slot
+        // briefly flickers Offline during MV3 extension reload or Service Worker restart!
+        {
+            if let Ok(mut map) = self.recent_launches.lock() {
+                let now = std::time::Instant::now();
+                let key = slot.profile_directory.to_ascii_lowercase();
+                if let Some(prev) = map.get(&key) {
+                    if now.duration_since(*prev) < std::time::Duration::from_secs(45) {
+                        tracing::info!(
+                            slot_id = %slot.slot_id,
+                            profile = %slot.profile_directory,
+                            "skipping duplicate Chrome launch within 45s cooldown"
+                        );
+                        return Box::pin(async { Ok(()) });
+                    }
+                }
+                map.insert(key, now);
+            }
+        }
         let slot_def = SlotDefinition {
             slot_id: slot.slot_id.clone(),
             profile_directory: slot.profile_directory.clone(),
@@ -951,16 +981,17 @@ fn start_core_bridge_runtime(
             app_data_dir.join("blindbox").join("jobs"),
         )?);
         let mux = NativeMessagingMultiplexer::new();
+        mux.set_extension_dir(app_data_dir.join("extension"));
         let broker = Broker::new(
             Arc::clone(&cfg),
             Arc::clone(&locks),
             Arc::clone(&packager),
             Arc::clone(&mux) as _,
         );
-        broker.set_launcher(Arc::new(ChromeSlotLauncher {
-            config: Arc::clone(&cfg),
-            extension_dir: app_data_dir.join("extension"),
-        }));
+        broker.set_launcher(Arc::new(ChromeSlotLauncher::new(
+            Arc::clone(&cfg),
+            app_data_dir.join("extension"),
+        )));
         broker
             .attach_quota_store(app_data_dir.join("config").join("quota_state.json"))
             .await;
@@ -1019,7 +1050,7 @@ fn start_core_bridge_runtime(
         let mut ev_rx = broker.subscribe_events();
         let cfg_for_ev = Arc::clone(&cfg);
         let quarantine_ui_handle = tokio::spawn(async move {
-            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(5));
+            let mut hide_sweep = tokio::time::interval(tokio::time::Duration::from_secs(2));
             loop {
                 tokio::select! {
                     ev = ev_rx.recv() => {
@@ -1041,6 +1072,11 @@ fn start_core_bridge_runtime(
                         if s.hide_chrome_windows {
                             VirtualDesktopManager::set_all_gemini_windows_hidden(
                                 true,
+                                s.window_width,
+                                s.window_height,
+                            );
+                        } else {
+                            VirtualDesktopManager::normalize_all_worker_window_geometry(
                                 s.window_width,
                                 s.window_height,
                             );

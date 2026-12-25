@@ -272,6 +272,7 @@ async fn single_exe_isolated_bootstrap_multirepo_mcp_and_native_host() {
         extension_version: "0.2.0".into(),
         browser_pid: 8888,
         initial_state: Some(SlotState::Idle),
+        bundle_nonce: None,
     })
     .unwrap();
     write_native_frame(&mut nh_in, &reg).await.unwrap();
@@ -383,6 +384,7 @@ async fn native_ui_service_add_profile_model_select_quota_refresh_and_idle_offli
         extension_version: "0.2.0".into(),
         browser_pid: 4321,
         initial_state: Some(SlotState::Idle),
+        bundle_nonce: None,
     })
     .unwrap();
     write_native_frame(&mut pw, &reg).await.unwrap();
@@ -561,6 +563,7 @@ async fn fair_round_robin_distributes_jobs_equally_across_all_accounts() {
             extension_version: "0.2.0".into(),
             browser_pid: 5000 + i as u32,
             initial_state: Some(SlotState::Idle),
+            bundle_nonce: None,
         })
         .unwrap();
         write_native_frame(&mut pw, &reg).await.unwrap();
@@ -601,6 +604,7 @@ async fn fair_round_robin_distributes_jobs_equally_across_all_accounts() {
                         executed_provider: None,
                         executed_model: None,
                         executed_lane: None,
+                        msg_id: None,
                     })
                     .unwrap();
                     write_native_frame(&mut pw, &res).await.unwrap();
@@ -1018,6 +1022,7 @@ async fn register_slot_with_queued_job_sends_ack_before_wake_without_quarantine(
         extension_version: "0.2.0".into(),
         browser_pid: 9999,
         initial_state: Some(SlotState::Hibernated),
+        bundle_nonce: None,
     })
     .unwrap();
     write_native_frame(&mut pw, &reg).await.unwrap();
@@ -1078,6 +1083,8 @@ fn round_robin_prioritizes_highest_remaining_usage_first() {
         quarantine_reason: None,
         jobs_dispatched: dispatched,
         last_dispatched_at: None,
+        last_completed_at: None,
+        recent_turn_timestamps: Default::default(),
         consecutive_failures: 0,
         total_failures: 0,
         total_successes: 0,

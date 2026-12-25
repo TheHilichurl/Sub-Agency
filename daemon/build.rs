@@ -5,6 +5,37 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/orbitagents.rc");
     println!("cargo:rerun-if-changed=assets/orbitagents.ico");
+    // Ensure Cargo ALWAYS recompiles `blindbox_broker` lib whenever embedded extension/config/VS Code assets change!
+    for rel in [
+        "../extension/manifest.json",
+        "../extension/selectors.json",
+        "../extension/rules/asset_diet.json",
+        "../extension/dist/background.js",
+        "../extension/dist/content.js",
+        "../extension/dist/netTap.js",
+        "../extension/dist/bundle_nonce.txt",
+        "../config/system.toml",
+        "../config/selectors.json",
+        "../config/setup-guide.html",
+        "../config/providers.toml",
+        "../vscode-extension/package.json",
+        "../vscode-extension/icon.svg",
+        "../vscode-extension/extension.js",
+    ] {
+        println!("cargo:rerun-if-changed={rel}");
+    }
+    let manifest_dir_early = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let nonce_path = manifest_dir_early
+        .join("..")
+        .join("extension")
+        .join("dist")
+        .join("bundle_nonce.txt");
+    let ext_bundle_nonce = std::fs::read_to_string(&nonce_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=ORBIT_EXT_BUNDLE_NONCE={ext_bundle_nonce}");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

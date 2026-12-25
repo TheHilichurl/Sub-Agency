@@ -20,6 +20,8 @@ pub enum ExtToDaemonMessage {
         browser_pid: u32,
         #[serde(default)]
         initial_state: Option<SlotState>,
+        #[serde(default)]
+        bundle_nonce: Option<String>,
     },
     #[serde(rename = "HEARTBEAT")]
     Heartbeat {
@@ -38,6 +40,8 @@ pub enum ExtToDaemonMessage {
     },
     #[serde(rename = "JOB_RESULT")]
     JobResult {
+        #[serde(default)]
+        msg_id: Option<String>,
         slot_id: String,
         job_id: String,
         status: String,
@@ -60,6 +64,8 @@ pub enum ExtToDaemonMessage {
     },
     #[serde(rename = "JOB_RESULT_CHUNK")]
     JobResultChunk {
+        #[serde(default)]
+        msg_id: Option<String>,
         slot_id: String,
         job_id: String,
         chunk_index: usize,
@@ -78,6 +84,8 @@ pub enum ExtToDaemonMessage {
     },
     #[serde(rename = "SLOT_ALERT")]
     SlotAlert {
+        #[serde(default)]
+        msg_id: Option<String>,
         slot_id: String,
         job_id: Option<String>,
         reason: String,
@@ -89,6 +97,10 @@ pub enum ExtToDaemonMessage {
         job_id: String,
         #[serde(default)]
         text_preview: String,
+        #[serde(default)]
+        delta_offset: Option<usize>,
+        #[serde(default)]
+        is_delta: Option<bool>,
         #[serde(default)]
         thinking_chars: usize,
         #[serde(default)]
@@ -123,6 +135,8 @@ pub enum DaemonToExtMessage {
         #[serde(default)]
         zero_dom_mode: Option<bool>,
     },
+    #[serde(rename = "MSG_ACK")]
+    MsgAck { msg_id: String },
     #[serde(rename = "WAKE_TAB")]
     WakeTab { slot_id: String, target_url: String },
     #[serde(rename = "DISPATCH_JOB")]
@@ -182,6 +196,8 @@ pub enum DaemonToExtMessage {
         chunk_index: usize,
         total_chunks: usize,
         data_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_text: Option<String>,
     },
     #[serde(rename = "SET_ASSET_DIET")]
     SetAssetDiet { enabled: bool },

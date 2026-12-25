@@ -1,8 +1,8 @@
 export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
-export const MAX_SAFE_JSON_BYTES = 850_000;
+export const MAX_SAFE_JSON_BYTES = 700_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "3.7.7";
+export const EXTENSION_VERSION = "3.9.0";
 
 export type SlotState =
   | "OFFLINE"
@@ -20,7 +20,9 @@ export type AlertReason =
   | "NEEDS_HUMAN"
   | "SESSION_EXPIRED"
   | "DOM_ERROR"
-  | "RATE_LIMITED";
+  | "RATE_LIMITED"
+  | "UPSTREAM_ERROR"
+  | "STREAM_STALL";
 
 export type QuotaStatus = "OK" | "LOW" | "EXHAUSTED" | "UNKNOWN";
 export type ProviderAuthReportStatus = "CONNECTED" | "LOGGED_OUT" | "RATE_LIMITED" | "UNKNOWN";
@@ -98,6 +100,7 @@ export interface RegisterSlotMessage {
   extension_version: string;
   browser_pid: number;
   initial_state?: SlotState;
+  bundle_nonce?: string;
 }
 
 export interface HeartbeatMessage {
@@ -120,6 +123,7 @@ export type JobResultKind = "artifact" | "ops" | "request";
 
 export interface JobResultMessage {
   type: "JOB_RESULT";
+  msg_id?: string;
   slot_id: string;
   job_id: string;
   status: "ok" | "error";
@@ -137,6 +141,7 @@ export interface JobResultMessage {
 
 export interface JobResultChunkMessage {
   type: "JOB_RESULT_CHUNK";
+  msg_id?: string;
   slot_id: string;
   job_id: string;
   chunk_index: number;
@@ -152,6 +157,7 @@ export interface JobResultChunkMessage {
 
 export interface SlotAlertMessage {
   type: "SLOT_ALERT";
+  msg_id?: string;
   slot_id: string;
   job_id: string | null;
   reason: AlertReason;
@@ -163,6 +169,8 @@ export interface StreamProgressMessage {
   slot_id: string;
   job_id: string;
   text_preview: string;
+  delta_offset?: number;
+  is_delta?: boolean;
   thinking_chars: number;
   total_chars: number;
   thinking_text?: string;
@@ -242,6 +250,7 @@ export interface DispatchJobChunkCommand {
   chunk_index: number;
   total_chunks: number;
   data_base64: string;
+  data_text?: string;
 }
 
 export interface RecycleTabCommand {
@@ -300,6 +309,11 @@ export interface CancelJobCommand {
   job_id: string;
 }
 
+export interface MsgAckCommand {
+  type: "MSG_ACK";
+  msg_id: string;
+}
+
 export interface ErrorCommand {
   type: "ERROR";
   message: string;
@@ -307,6 +321,7 @@ export interface ErrorCommand {
 
 export type DaemonToExtMessage =
   | RegisterAckCommand
+  | MsgAckCommand
   | WakeTabCommand
   | DispatchJobCommand
   | DispatchJobChunkCommand

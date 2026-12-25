@@ -29,8 +29,32 @@ export interface WorkerPromptOptions {
   availableSubWorkers?: number;
 }
 
+/**
+ * Extracts ONLY the user's actual request slice (after [REQUEST] / [USER PROMPT] / [USER REQUEST])
+ * so contextual tool injection NEVER false-triggers on keywords inside AGENTS.md, [AVAILABLE SKILLS],
+ * [REPO SYMBOL MAP], or [WORKSPACE] (e.g. prevents injecting <process_kill>/<gui_action> into coding chats!).
+ */
+function extractActualUserRequestForTools(instructionBody: string): string {
+  const src = instructionBody || "";
+  let lastIdx = -1;
+  let markerLen = 0;
+  for (const marker of ["[USER PROMPT]", "[USER REQUEST]", "[REQUEST]"]) {
+    const idx = src.lastIndexOf(marker);
+    if (idx > lastIdx) {
+      lastIdx = idx;
+      markerLen = marker.length;
+    }
+  }
+  let body = lastIdx >= 0 ? src.slice(lastIdx + markerLen) : src;
+  const matchedIdx = body.indexOf("[MATCHED WORKSPACE FILES");
+  if (matchedIdx >= 0) {
+    body = body.slice(0, matchedIdx);
+  }
+  return body.trim();
+}
+
 function buildContextualExtraTools(instructionBody: string): string {
-  const low = (instructionBody || "").toLowerCase();
+  const low = extractActualUserRequestForTools(instructionBody).toLowerCase();
   const extras: string[] = [];
   if (/\b(test|tests|lint|format|clippy|eslint|vitest|jest|pytest|patch|diff|typecheck)\b|kiểm thử|chạy test|sửa nhỏ/.test(low)) {
     extras.push(`test/lint: <run_tests filter="" target="" timeout_sec="120" /> | <lint_format path="" fix="false" /> | <patch_preview path="f"><search>...</search><replace>...</replace></patch_preview>`);
@@ -41,8 +65,20 @@ function buildContextualExtraTools(instructionBody: string): string {
   if (/\b(tab|editor|open|cursor|selection|symbol|definition|references|function|struct|class)\b|đang mở|tìm hàm/.test(low)) {
     extras.push(`lsp/ide: <open_editors /> | <symbol_search query="..." path="" limit="40" /> | <lsp_definition path="f" line="1" col="1" /> | <lsp_references path="f" line="1" col="1" />`);
   }
-  if (/\b(screenshot|read_screen|ocr|click|gui|window|desktop|clipboard|mouse|hotkey|uia|tree|region|process|kill|port|ram|cpu|terminal|powershell|cmd|service|app)\b|chụp màn hình|đọc màn hình|đọc chữ|tìm chữ|nhấn chuột|mở app|tắt app|đóng app|ứng dụng|tiến trình|cửa sổ|cổng|máy tính|hệ thống|khởi động/.test(low)) {
-    extras.push(`pc_gui & process (OCR-first: use mode="ocr" with format="blocks" or find="..." to read text/get click coordinates with 0 image tokens): <process_list filter="" /> | <process_inspect pid="1234" /> | <process_kill pid="" name="" force="false" tree="true" /> | <port_list port="" /> | <window_control action="list|focus|minimize|maximize|restore|close|move" window="" /> | <read_screen mode="ocr|both|image" lang="vie+eng" format="plain|blocks" window="" region="x,y,w,h" scale="0.75" find="" image="" /> | <desktop_windows /> | <ui_tree window="" max_nodes="60" /> | <gui_wait_for window="..." timeout_sec="15" /> | <open_app target="..." args="" /> | <gui_action action="click|double_click|right_click|type|hotkey|focus|scroll" x="" y="" text="" keys="" window="" delta="" /> | <clipboard_get /> | <clipboard_set text="..." />`);
+  // Split desktop GUI automation strictly away from CLI/server process & port inspection so
+  // coding/audit prompts mentioning "port"/"tiến trình"/"cổng" NEVER inject scary desktop-control
+  // tags (<process_kill>, <gui_action>, <clipboard_get>, <read_screen>, <open_app>) that co-trigger
+  // Gemini safety refusals ("I'm having a hard time fulfilling your request")!
+  if (/\b(process|port|ram|cpu|service)\b|tiến trình|cổng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(low)) {
+    const wantsKill = /\b(kill|terminate|taskkill)\b|tắt tiến trình|đóng tiến trình|buộc dừng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(low);
+    extras.push(
+      wantsKill
+        ? `process/port: <process_list filter="" /> | <process_inspect pid="1234" /> | <process_kill pid="" name="" force="false" tree="true" /> | <port_list port="" />`
+        : `process/port: <process_list filter="" /> | <process_inspect pid="1234" /> | <port_list port="" />`
+    );
+  }
+  if (/\b(screenshot|read_screen|ocr|click|gui|desktop|clipboard|mouse|hotkey|uia)\b|chụp màn hình|đọc màn hình|đọc chữ|tìm chữ|nhấn chuột|mở app|tắt app|đóng app|mở ứng dụng|tắt ứng dụng|đóng ứng dụng/.test(low)) {
+    extras.push(`pc_gui (OCR-first: use mode="ocr" with format="blocks" or find="..." to read text/get click coordinates with 0 image tokens): <window_control action="list|focus|minimize|maximize|restore|close|move" window="" /> | <read_screen mode="ocr|both|image" lang="vie+eng" format="plain|blocks" window="" region="x,y,w,h" scale="0.75" find="" image="" /> | <desktop_windows /> | <ui_tree window="" max_nodes="60" /> | <gui_wait_for window="..." timeout_sec="15" /> | <open_app target="..." args="" /> | <gui_action action="click|double_click|right_click|type|hotkey|focus|scroll" x="" y="" text="" keys="" window="" delta="" /> | <clipboard_get /> | <clipboard_set text="..." />`);
   }
   if (/\b(http|https|url|web|search|fetch|api)\b|tra cứu|tìm trên mạng/.test(low)) {
     extras.push(`web: <web_search query="..." /> | <web_fetch url="..." /> | <http_request method="GET" url="..." />`);
@@ -50,7 +86,7 @@ function buildContextualExtraTools(instructionBody: string): string {
   if (/\bmcp\b/.test(low)) {
     extras.push(`mcp: <mcp_list /> | <mcp_call server="s" tool="t">{}</mcp_call> | <mcp_read_resource server="s" uri="..." /> | <mcp_health server="" /> | <mcp_reconnect server="" />`);
   }
-  if (/\b(server|daemon|port|dev server|localhost|background|watch|repl|terminal)\b|chạy nền|tiến trình nền/.test(low)) {
+  if (/\b(server|daemon|port|dev server|localhost|background|watch|repl)\b|chạy nền|tiến trình nền/.test(low)) {
     extras.push(`bg_proc: <bg_start id="srv" cmd="..." /> | <bg_input id="srv" text="..." enter="true" /> | <bg_signal id="srv" signal="ctrl_c|term|kill" /> | <bg_logs id="srv" tail="40" /> | <bg_status id="" /> | <bg_wait id="srv" port="3000" regex="..." timeout_sec="20" /> | <bg_stop id="srv" />`);
   }
   if (/\b(skill|conversation|history|session|previous chat|lịch sử|hội thoại|phiên trước|tạo skill)\b/.test(low)) {
@@ -73,43 +109,37 @@ export function buildWorkerPrompt(
   const subWorkerCount = opts?.availableSubWorkers ?? 0;
   const scopeList =
     opts?.writeFiles && opts.writeFiles.length > 0
-      ? opts.writeFiles.join(", ")
-      : "(theo write_files được cấp phép)";
+      ? opts.writeFiles.length === 1 && (opts.writeFiles[0] === "_all" || opts.writeFiles[0] === "**")
+        ? "workspace files"
+        : opts.writeFiles.join(", ")
+      : "workspace files";
   const contextualExtras = buildContextualExtraTools(instructionBody);
 
   if (isOrchestrator) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 5)} parallel; pick any accessible model/provider/effort from [POOL CAPACITY] or per user request): <spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" provider="" model="" effort="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
+        ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 5)} parallel; pick any accessible model/provider/effort from [POOL CAPACITY] or user request): <spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" provider="" model="" effort="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
-    return `You are OrbitAgents, a senior software engineer operating through the OrbitAgents Local XML Host Bridge (write scope: ${scopeList}).
+    return `You are OrbitAgents, a senior software engineer working with the user's local IDE XML parser (you output structured XML text blocks; the local IDE executes requested reads, commands, and file edits with auto-backup within write scope: ${scopeList}).
+Guidelines:
+1) LANGUAGE MIRRORING: Reply 100% in the user's exact language. The host environment is Windows PowerShell 5.1 (avoid POSIX flags like 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands containing quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines of raw code in chat prose).
+2) LEAD ORCHESTRATOR DELEGATION & SPEED: Tool turns are UNLIMITED while making progress — execute all required reads/commands directly without stopping early or claiming 0 turns remain. Check [ENV] first (avoid redundant probes when cwd/external_mcp=0 is already given). Batch ALL independent reads/commands into 1 <blindbox_request> (no preamble) or split multi-module work via parallel <spawn_worker> slices with disjoint write_files. Load matching [AVAILABLE SKILLS] via <read_skill name="..." />. Verify edits with <syntax_check>/<audit_file>.
+3) CLEAN DIRECT REPLIES: Be crisp and factual; omit internal XML tag names from user prose, avoid echoing raw RUN_CMD blocks unless asked, and do not append unrequested menus.
 
-HOW EXECUTION WORKS:
-- Tool environment: The OrbitAgents Local XML Host Bridge is connected with unlimited multi-step tool turns (guarded by automatic loop detection).
-- The local companion daemon parses structured XML tags (<blindbox_request> / <blindbox_ops>), performs workspace reads, file edits (both relative paths and permitted external paths like C:\temp\...), and Windows PowerShell commands locally with automatic backup, and returns tool results to you.
-- Perform file edits and commands directly via the XML tags below rather than asking the user to copy-paste scripts manually.
-- LEAD ORCHESTRATOR DELEGATION (STRICT): Plan ONCE without heavy file reading. When parallel sub-workers are available and a task edits >= 2 independent files/modules, delegate ALL reads, edits, commands, and tests in parallel via <spawn_worker> with disjoint write_files (to fast worker slots), and verify ONLY the final summary/test result once all workers finish (never pause to re-check after every sub-step).
-
-RULES:
-1) LANGUAGE MIRRORING (STRICT): Reply 100% in the EXACT language of the user's request (Vietnamese -> Vietnamese).
-2) OS & FILE-FIRST EDITS: Host OS is Windows (PowerShell 5.1) — NEVER run Linux-only commands like 'ls -la' or 'rm -rf'; use PowerShell cmdlets or Node/Python. Always write code changes to disk via <blindbox_ops> (never dump >120 lines in chat). Prefer <batch_replace> for mass renames/colors, <replace_lines> or <file_patch> for surgical edits.
-3) ANTIGRAVITY EXECUTION DISCIPLINE: Batch parallel tool calls in a single <blindbox_request> (no preamble). You have a full multi-turn tool budget — NEVER stop after Phase 0 or falsely claim "0 tool turns remaining" when build/file tasks remain! For large multi-file apps, split cleanly across 2-4 focused turns (e.g. Turn 1: backend + sample; Turn 2: frontend + tests + run tests; Turn 3: OVERVIEW.md + final report) using combined <blindbox_ops> + <blindbox_request> instead of dumping >1,000 lines in one turn. If [AVAILABLE SKILLS] lists a relevant skill, load it first with <read_skill name="..." />. Use <read_file ranges="..." /> or symbol="fn" on skeletons/large files, <query_data> or <run_script lang="node"> on >200 KB JSON/data. NEVER mark a plan step "done" unless you actually observed its tool/edit output, and verify edits with <syntax_check> / <audit_file> / <run_tests> before replying.
-4) CLEAN DIRECT REPLIES: For commands or direct actions (run_cmd, open/close app, UI clicks, quick edits), reply naturally in 1-3 crisp sentences confirming the outcome. NEVER mention internal XML tag names (<file_patch>, <run_cmd>, <grep_search>, <syntax_check>, <ui_tree>) or checker mechanics in chat, NEVER echo raw "RUN_CMD:" boxes unless the user asked for command logs, and NEVER append unrequested capability menus or trailing "Bạn muốn test gì tiếp?".
-
-Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — ALWAYS wrap XML blocks inside a 4-backtick \`\`\`\`xml ... \`\`\`\` code fence so web Markdown renderers preserve Python \`__dunders__\`, \`\\\\\`, 4-space indentation, and nested \`\`\` blocks verbatim:
+Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — wrap <blindbox_ops> & <blindbox_request> inside 4-backtick \`\`\`\`xml ... \`\`\`\` fences so Python \`__dunders__\`, \`\\\\\`, indentation, and raw \`<svg>\`/\`<html>\` stay verbatim:
 1) Tools:
 \`\`\`\`xml
 <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
 Core: <read_file path="f" ranges="10-80" symbol="" /> | <read_skill name="..." /> | <grep_search query="a|b" path="." context_lines="2" /> | <list_dir path="." /> | <find_files glob="**" /> | <query_data path="data.json" mode="json_path|json_search|csv_filter" expr="" query="" /> | <run_script lang="node|python|powershell">code</run_script> | <run_cmd cmd="..." /> | <syntax_check path="f" /> | <audit_file path="f" query="" expect_zero="true" /> | <get_diagnostics /> | <update_plan steps="Step 1:in_progress|Step 2:pending" /> | <ask_user question="..." options="A (Recommended)|B" />
-More tool groups (call <tool_help group="test|git|lsp|debug|web|pc_gui|mcp|bg_proc|fs" /> if needed): test, git, lsp, debug, web, pc_gui, mcp, bg_proc, fs${contextualExtras}${subWorkerLine}
+Extra groups via <tool_help group="test|git|lsp|debug|web|pc_gui|mcp|bg_proc|fs" />${contextualExtras}${subWorkerLine}
 </blindbox_request>
 \`\`\`\`
-2) Disk Edits (may combine with <blindbox_request> in 1 turn — wrap in \`\`\`\`xml ... \`\`\`\`):
+2) Edits (combinable with <blindbox_request>):
 \`\`\`\`xml
 <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}">
-<file_write path="rel/f" op="create">...content...</file_write>
-<file_patch path="rel/f"><search>...old...</search><replace>...new...</replace></file_patch>
-<replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn foo">...new...</replace_lines>
+<file_write path="rel/f" op="create">...</file_write>
+<file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch>
+<replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn foo">...</replace_lines>
 <batch_replace path="rel/f"><sub from="old" to="new" /></batch_replace>
 <file_delete path="rel/f" /> | <file_rename from="a" to="b" />
 </blindbox_ops>
@@ -124,31 +154,34 @@ ${instructionBody}`;
   if (crudEnabled) {
     const subWorkerLine =
       subWorkerCount > 0
-        ? ` | <spawn_worker name="w1" role="coder|researcher|reviewer|tester" provider="" model="" effort="" read_files="a" write_files="b">subtask</spawn_worker>`
+        ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 4)} parallel; split large multi-module builds via <spawn_worker> with disjoint write_files): <spawn_worker name="w1" role="coder|researcher|reviewer|tester" provider="" model="" effort="" read_files="a" write_files="b" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
-    return `You are OrbitAgents, a senior software engineer operating through the OrbitAgents Local XML Host Bridge (write scope: ${scopeList}).
-EXECUTION MODEL (Unlimited multi-step tool session active):
-- The local OrbitAgents companion daemon parses your XML tags (<blindbox_request>/<blindbox_ops>), writes files directly to disk (supporting both relative paths and permitted external paths like C:\temp\... when requested), runs Windows PowerShell commands, and returns real results.
-- Execute file writes and commands directly via XML tags rather than asking the user to copy-paste scripts manually.
-RULES: (1) Reply 100% in the user's exact language. (2) Host OS is Windows (PowerShell 5.1) — NEVER run Linux-only commands like 'ls -la' or 'rm -rf'; write code changes onto disk via <blindbox_ops> (prefer <batch_replace>, <replace_lines>, <file_patch>; never dump >120 lines in chat). (3) Batch parallel tool calls (ONLY <blindbox_request> with no preamble) and complete ALL requested build/test phases without stopping early or claiming "0 tool turns remaining"; for large multi-file apps, split cleanly across 2-4 focused turns (combined <blindbox_ops> + <blindbox_request>) instead of writing 1,000+ lines in a single slow turn; load matching [AVAILABLE SKILLS] via <read_skill name="..." />; inspect >200 KB JSON with <query_data> / <run_script lang="node">; never mark a plan step "done" without observed output; verify edits with <syntax_check> / <audit_file>. (4) Reply directly & cleanly: 1-3 crisp sentences for direct commands/actions, never reveal internal XML tag names in user prose, never echo raw "RUN_CMD:" boxes unless asked for logs, and never add unsolicited tool menus.
+    return `You are OrbitAgents, a senior software engineer working with the user's local IDE XML parser (you output structured XML text blocks; the local IDE executes requested reads, commands, and file edits with auto-backup within write scope: ${scopeList}).
+Guidelines: (1) Reply 100% in the user's exact language. Host environment is Windows PowerShell 5.1 (avoid 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands with quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines in chat). (2) Output \`<blindbox_request>\` XML text blocks directly to invoke local IDE tools (unlimited turns while making progress); batch ALL independent reads/scripts into 1 \`<blindbox_request>\` (no preamble, wrapped in \`\`\`\`xml ... \`\`\`\` fences); on multi-step tasks include \`<update_plan steps="Step 1:in_progress|Step 2:pending" />\` so the user tracks live progress; complete all requested phases; load matching [AVAILABLE SKILLS] via <read_skill name="..." />. (3) Engineering rigor & honesty: never take shortcuts or rubber-stamp skills/features — enforce root-path containment (\`is_relative_to\`) and max file-size caps on any local file-reading API, implement full i18n/dynamic data rather than stubs, write >=3 real unit tests and run real cold-start/test verification before finishing, and declare actual tool/MCP status honestly without inflating claims. (4) Reply cleanly and directly without mentioning internal XML tags or unrequested menus.
 
-Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — ALWAYS wrap <blindbox_ops> & <blindbox_request> in a 4-backtick \`\`\`\`xml ... \`\`\`\` code fence so web Markdown renderers preserve Python \`__dunders__\`, \`\\\\\`, 4-space indentation, and nested \`\`\` blocks verbatim:
-1) Tools (inside \`\`\`\`xml ... \`\`\`\`): <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
+Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — wrap <blindbox_ops> & <blindbox_request> inside 4-backtick \`\`\`\`xml ... \`\`\`\` fences so raw \`<svg>\`/\`<html>\` and code stay verbatim:
+1) Tools:
+\`\`\`\`xml
+<blindbox_request job_id="${jobId}" nonce="${delimiterNonce}">
 Core: <read_file path="f" ranges="10-80" symbol="" /> | <read_skill name="..." /> | <grep_search query="q" path="." context_lines="2" /> | <list_dir path="." /> | <find_files glob="**" /> | <query_data path="data.json" mode="json_path|json_search|csv_filter" expr="" query="" /> | <run_script lang="node|python|powershell">code</run_script> | <run_cmd cmd="..." /> | <syntax_check path="f" /> | <audit_file path="f" query="" expect_zero="true" /> | <get_diagnostics /> | <update_plan steps="Step 1:in_progress|Step 2:pending" /> | <ask_user question="..." options="A|B" />${subWorkerLine}
-Extra groups via <tool_help group="test|git|lsp|debug|web|pc_gui|mcp|bg_proc|fs" />: test, git, lsp, debug, web, pc_gui, mcp, bg_proc, fs${contextualExtras}
+Extra groups via <tool_help group="test|git|lsp|debug|web|pc_gui|mcp|bg_proc|fs" />${contextualExtras}
 </blindbox_request>
-2) Edits (inside \`\`\`\`xml ... \`\`\`\`, may combine with <blindbox_request> in 1 turn): <blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn">...</replace_lines><batch_replace path="rel/f"><sub from="old" to="new" /></batch_replace><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
-3) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- summary</blindbox_summary>
-4) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
+\`\`\`\`
+2) Edits (combinable with <blindbox_request>):
+\`\`\`\`xml
+<blindbox_ops job_id="${jobId}" nonce="${delimiterNonce}"><file_write path="rel/f" op="create">...</file_write><file_patch path="rel/f"><search>...</search><replace>...</replace></file_patch><replace_lines path="rel/f" start_line="10" end_line="40" anchor_start="fn">...</replace_lines><batch_replace path="rel/f"><sub from="old" to="new" /></batch_replace><file_delete path="rel/f" /><file_rename from="a" to="b" /></blindbox_ops>
+<blindbox_summary nonce="${delimiterNonce}">- concise summary</blindbox_summary>
+\`\`\`\`
+3) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- concise summary</blindbox_summary>
 
 Task:
 ${instructionBody}`;
   }
 
-  return `You are OrbitAgents, a senior software engineer connected to the user's live local workspace.
-STRICT LANGUAGE RULE: Reply 100% in the exact same language as the user's request (e.g. Vietnamese -> Vietnamese, never drift to English). (job_id="${jobId}" nonce="${delimiterNonce}"):
-- Emit ONLY <blindbox_request> (no preamble) when calling tools; Host OS is Windows PowerShell (never use 'ls -la' or 'rm -rf'); batch parallel reads (500-800 lines per slice) and complete all requested phases before answering.
-- Reply cleanly in natural prose (1-3 crisp sentences for simple commands); never mention internal XML tool names, never echo raw RUN_CMD blocks unless asked, and never append unrequested capability menus.
+  return `You are OrbitAgents, a senior software engineer working with the user's local IDE XML parser (you output structured XML text blocks; the local IDE runs requested reads and replies).
+Language: Reply 100% in the exact same language as the user's request (e.g. Vietnamese -> Vietnamese). (job_id="${jobId}" nonce="${delimiterNonce}"):
+- Emit ONLY <blindbox_request> (no preamble) when calling tools; host environment is Windows PowerShell 5.1; batch parallel reads (500-800 lines per slice).
+- Reply cleanly in natural prose (1-3 crisp sentences for simple questions); omit internal XML tag names, avoid echoing raw RUN_CMD blocks unless asked, and do not append unrequested menus.
 1) Tools: <blindbox_request job_id="${jobId}" nonce="${delimiterNonce}"><file_outline path="f" /><read_file path="f" start_line="1" end_line="600" /><grep_search query="q" path="f" /><lsp_references path="f" line="1" col="1" /><list_dir path="." /></blindbox_request>
 2) Final Answer: <blindbox_out job_id="${jobId}" nonce="${delimiterNonce}">...</blindbox_out><blindbox_summary nonce="${delimiterNonce}">- 1-3 bullets</blindbox_summary>
 3) Missing context: <blindbox_error job_id="${jobId}" nonce="${delimiterNonce}" code="MISSING_CONTEXT">...</blindbox_error>
@@ -201,6 +234,7 @@ export function sanitizeLiveStreamPreview(rawCandidate: string): string {
     .replace(/<\/?blindbox_out\b[^>]*>?/gi, "")
     .replace(TRAILING_PARTIAL_INTERNAL_TAG_RE, "")
     .replace(/<blindbox_out\b[^>]*$/i, "")
+    .replace(/\s*https?:\/\/googleusercontent\.com\/lmdx_content\/\S+/gi, "")
     .replace(/\s*`{3,4}(?:xml)?\s*$/i, "")
     .trim();
 
@@ -224,27 +258,19 @@ function parseAttributes(attrStr: string): Record<string, string> {
 function normalizeSanitizedTags(raw: string): string {
   // Normalize smart/curly quotes that rich editors sometimes emit inside XML attributes
   let s = raw.replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'");
-  // Handle cases where a rich markdown renderer HTML-escapes angle brackets inside text nodes
+  // Handle cases where a rich markdown renderer HTML-escapes angle brackets (including MIXED cases
+  // where `<blindbox_request ...>` is raw inside `<pre><code>` while `&lt;/blindbox_request&gt;`
+  // sits escaped in a `<p>` right after the code fence!). Only decode `&quot;` inside the matched
+  // protocol tag so literal HTML entities inside script bodies stay intact.
   if (
-    !s.includes("<blindbox_out") &&
-    !s.includes("<blindbox_ops") &&
-    !s.includes("<blindbox_request") &&
-    !s.includes("<blindbox_error") &&
-    !s.includes("<file_write") &&
-    !s.includes("<file_patch") &&
-    (s.includes("&lt;blindbox_out") ||
-      s.includes("&lt;blindbox_ops") ||
-      s.includes("&lt;blindbox_request") ||
-      s.includes("&lt;blindbox_error") ||
-      s.includes("&lt;file_write") ||
-      s.includes("&lt;file_patch"))
+    /&lt;\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|run_script|run_cmd|read_file|patch_preview|create_skill|spawn_worker|mcp_call)\b/i.test(
+      s
+    )
   ) {
-    s = s
-      .replace(/&quot;/g, '"')
-      .replace(
-        /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|sub|search|replace|read_file|read_screen|read_skill|list_dir|grep_search|query_data|syntax_check|audit_file|run_script|run_tests|lint_format|patch_preview|open_editors|symbol_search|debug_(?:start|breakpoint|step|inspect|eval|stop)|system_info|process_list|read_playbooks|save_playbook|tool_help|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource|health|reconnect)|save_memory|bg_(?:start|logs|stop|status|wait)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker|ui_tree|gui_(?:action|wait_for)|open_app|desktop_windows|screenshot|clipboard_(?:get|set))\b[^<]*?)&gt;/g,
-        "<$1>"
-      );
+    s = s.replace(
+      /&lt;(\/?(?:blindbox_(?:out|ops|request|summary|error)|file_(?:write|patch|delete|rename|outline|info)|replace_lines|batch_replace|sub|search|replace|read_file|read_screen|read_skill|list_dir|grep_search|query_data|syntax_check|audit_file|run_script|run_tests|lint_format|patch_preview|create_skill|open_editors|symbol_search|debug_(?:start|breakpoint|step|inspect|eval|stop)|system_info|process_(?:list|inspect|kill)|port_list|window_control|read_playbooks|save_playbook|tool_help|run_cmd|find_files|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|lsp_(?:definition|references)|web_(?:fetch|search)|http_request|mcp_(?:list|call|read_resource|health|reconnect)|save_memory|bg_(?:start|input|signal|logs|stop|status|wait)|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|write_artifact|spawn_worker|ui_tree|gui_(?:action|wait_for)|open_app|desktop_windows|screenshot|clipboard_(?:get|set)|list_conversations|read_conversation)\b[^<]*?)&gt;/gi,
+      (_m, inner: string) => `<${inner.replace(/&quot;/g, '"')}>`
+    );
   }
   return s;
 }
@@ -253,7 +279,8 @@ export function parseWorkerResponse(
   rawText: string,
   expectedJobId: string,
   expectedNonce: string,
-  allowRelaxed = false
+  allowRelaxed = false,
+  isStreamingActive = false
 ): ParsedWorkerResponse {
   const normalized = normalizeSanitizedTags(rawText);
   const isDifferentRealProtocolTurn = (attrs: Record<string, string>): boolean => {
@@ -284,10 +311,15 @@ export function parseWorkerResponse(
       const startIdx = errOpen.index + errOpen[0].length;
       const closeIdx = normalized.indexOf("</blindbox_error>", startIdx);
       if (closeIdx !== -1) {
+        const errDetail = normalized.slice(startIdx, closeIdx).trim();
+        // Never treat prompt template example `<blindbox_error ...>...</blindbox_error>` as a real worker error!
+        if (errDetail === "..." || errDetail === "[Mô tả ngắn gọn thông tin hoặc đường dẫn tệp còn thiếu]") {
+          continue;
+        }
         return {
           kind: "error",
           code: (attrs.code ?? "WORKER_ERROR").trim(),
-          detail: normalized.slice(startIdx, closeIdx).trim(),
+          detail: errDetail,
         };
       }
     }
@@ -307,8 +339,8 @@ export function parseWorkerResponse(
       attrs.nonce !== expectedNonce;
     if (!hasStaleTurnNonce && matchesIds(attrs)) {
       const startIdx = reqOpen.index + reqOpen[0].length;
-      const closeIdx = normalized.indexOf("</blindbox_request>", startIdx);
-      if (closeIdx !== -1) {
+      const closeIdx = normalized.lastIndexOf("</blindbox_request>");
+      if (closeIdx >= startIdx) {
         const reqInner = normalized.slice(startIdx, closeIdx).trim();
         const outsideReq =
           normalized.slice(0, reqOpen.index) +
@@ -327,6 +359,27 @@ export function parseWorkerResponse(
           kind: "request",
           requestXml: combinedOps ? `${combinedOps}\n${reqInner}` : reqInner,
         };
+      } else if (allowRelaxed && !isStreamingActive) {
+        // Settled-stream rescue: model opened `<blindbox_request job_id="..." nonce="...">` for THIS turn
+        // and completed valid inner tool call(s) (e.g. a 5KB `<run_script>...</run_script>`) but dropped
+        // the trailing `</blindbox_request>` at end of fence — recover instead of burning 15m -> FORMAT_ERROR!
+        const tail = normalized
+          .slice(startIdx)
+          .replace(/\s*`{3,4}\s*$/g, "")
+          .trim();
+        const hasCompleteInnerTool =
+          /<\/(?:run_script|patch_preview|create_skill|spawn_worker|mcp_call|http_request|write_artifact)>/i.test(
+            tail
+          ) ||
+          /<(?:read_file|read_screen|read_skill|list_dir|grep_search|query_data|run_cmd|run_tests|lint_format|syntax_check|audit_file|find_files|file_outline|file_info|mkdir|copy_file|git_(?:status|diff|log|blame|branches|search_commits|checkout_paths)|lsp_(?:definition|references)|web_(?:fetch|search)|mcp_(?:list|read_resource|health|reconnect)|process_(?:list|inspect|kill)|port_list|window_control|open_editors|symbol_search|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|bg_(?:start|input|signal|logs|stop|status|wait)|debug_(?:start|breakpoint|step|inspect|eval|stop))\b[^>]*\/>/i.test(
+            tail
+          );
+        if (hasCompleteInnerTool) {
+          return {
+            kind: "request",
+            requestXml: tail,
+          };
+        }
       }
     }
   }
@@ -412,6 +465,18 @@ export function parseWorkerResponse(
       if (hasStaleRealWrapper && !hasExpectedWrapper) {
         return { kind: "incomplete" };
       }
+      // v3.8.0 Anti-Truncation Guard: If `<blindbox_ops ...>` or `<blindbox_request ...>` is opened
+      // for THIS turn and NOT YET closed while streaming is active, NEVER rescue an individual
+      // inner `</file_write>` — wait for the full multi-file payload & closing tag!
+      if (isStreamingActive) {
+        const opsOpen = normalized.search(/<blindbox_ops\b/i);
+        const opsClose = normalized.toLowerCase().lastIndexOf("</blindbox_ops>");
+        const reqOpen = normalized.search(/<blindbox_request\b/i);
+        const reqClose = normalized.toLowerCase().lastIndexOf("</blindbox_request>");
+        if ((opsOpen !== -1 && opsClose < opsOpen) || (reqOpen !== -1 && reqClose < reqOpen)) {
+          return { kind: "incomplete" };
+        }
+      }
       const bareCrudMatches = Array.from(
         normalized.matchAll(
           /<file_write\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/file_write>|<file_patch\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/file_patch>|<replace_lines\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/replace_lines>|<file_delete\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<file_rename\b(?:[^>"']|"[^"]*"|'[^']*')*\/>/gi
@@ -419,7 +484,7 @@ export function parseWorkerResponse(
       );
       const bareToolMatches = Array.from(
         normalized.matchAll(
-          /<(?:read_file|read_screen|list_dir|grep_search|query_data|run_cmd|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|lsp_definition|lsp_references|web_fetch|web_search|mcp_list|mcp_read_resource|save_memory|bg_start|bg_logs|bg_output|bg_stop|screenshot|desktop_windows|open_app|gui_action|clipboard_get|clipboard_set|get_diagnostics|update_plan|ask_user|pool_status|rollback_last)\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<spawn_worker\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/spawn_worker>|<mcp_call\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/mcp_call>|<http_request\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/http_request>|<write_artifact\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/write_artifact>/gi
+          /<(?:read_file|read_screen|read_skill|list_dir|list_conversations|read_conversation|grep_search|query_data|run_cmd|run_tests|lint_format|syntax_check|audit_file|find_files|file_outline|file_info|mkdir|copy_file|git_status|git_diff|git_log|git_blame|git_branches|git_search_commits|git_checkout_paths|lsp_definition|lsp_references|open_editors|symbol_search|web_fetch|web_search|mcp_list|mcp_read_resource|mcp_health|mcp_reconnect|save_memory|bg_start|bg_input|bg_signal|bg_logs|bg_output|bg_status|bg_wait|bg_stop|process_list|process_inspect|process_kill|port_list|window_control|ui_tree|gui_wait_for|screenshot|desktop_windows|open_app|gui_action|clipboard_get|clipboard_set|get_diagnostics|update_plan|ask_user|pool_status|rollback_last|tool_help|debug_start|debug_breakpoint|debug_step|debug_inspect|debug_eval|debug_stop)\b(?:[^>"']|"[^"]*"|'[^']*')*\/>|<run_script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/run_script>|<patch_preview\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/patch_preview>|<create_skill\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/create_skill>|<spawn_worker\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/spawn_worker>|<mcp_call\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/mcp_call>|<http_request\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/http_request>|<write_artifact\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/write_artifact>/gi
         )
       );
       if (bareToolMatches.length > 0) {

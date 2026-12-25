@@ -102,8 +102,8 @@ impl BrowserLauncher {
         extension_dir: &Path,
         slot: &SlotDefinition,
     ) -> Result<Vec<String>, LauncherError> {
-        let width = sys.window_width.max(800);
-        let height = sys.window_height.max(600);
+        let width = sys.window_width.max(1280);
+        let height = sys.window_height.max(800);
 
         let mut args = vec![
             format!("--user-data-dir={}", user_data_dir.display()),
@@ -124,20 +124,23 @@ impl BrowserLauncher {
             "--disable-breakpad".to_string(),
             "--metrics-recording-only".to_string(),
             "--mute-audio".to_string(),
-            "--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache".to_string(),
+            "--disable-features=Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,BackForwardCache,CalculateNativeWinOcclusion".to_string(),
         ];
         if sys.zero_dom_mode {
-            // Eco RAM flags for Zero-DOM mode: eliminate ~110 MB GPU process & cap V8 heap bloat!
-            args.push("--disable-gpu".to_string());
-            args.push("--js-flags=--max-old-space-size=256".to_string());
+            // Keep 512 MB V8 headroom without `--disable-gpu` so Gemini 4 React/StyleX tabs
+            // (Neon / Helium High) use normal compositor flushing instead of stalled SwiftShader CPU rendering.
+            args.push("--js-flags=--max-old-space-size=512".to_string());
         }
         if sys.use_load_extension_flag {
             args.push(format!("--load-extension={}", extension_dir.display()));
         }
         if sys.zero_dom_mode {
-            // Start parked on a blank [OrbitWorker] document (~0 MB Renderer RAM) so the
-            // Win32 worker filter identifies ONLY dedicated worker windows and ignores personal Chrome.
-            args.push("data:text/html,%3Ctitle%3E%5BOrbitWorker%5D%3C/title%3E".to_string());
+            // Start parked on our 0-network static extension page (`[OrbitWorker]` title, ~0 MB Gemini RAM)
+            // which ALWAYS boots/wakes the unpacked MV3 Service Worker (unlike `data:text/html`!).
+            args.push(format!(
+                "chrome-extension://{}/park.html",
+                crate::native_msg::PINNED_EXTENSION_ID
+            ));
         } else if let Some(url) = &slot.target_url {
             let trimmed = url.trim();
             if !trimmed.is_empty() {
@@ -175,8 +178,8 @@ impl BrowserLauncher {
         urls: &[String],
     ) -> Result<Child, LauncherError> {
         let exe = Self::detect_browser_executable(&sys.browser_executable)?;
-        let width = sys.window_width.max(800);
-        let height = sys.window_height.max(600);
+        let width = sys.window_width.max(1280);
+        let height = sys.window_height.max(800);
         let mut args = vec![
             format!("--user-data-dir={}", user_data_dir.display()),
             format!("--profile-directory={}", profile_directory.trim()),

@@ -162,7 +162,7 @@ impl VirtualDesktopManager {
     }
 
     /// Applies hidden/visible state across all existing Gemini Chrome worker windows.
-    /// Personal Chrome windows without Gemini titles are never modified.
+    /// Personal Chrome windows without `[OrbitWorker]` titles are never modified.
     pub fn set_all_gemini_windows_hidden(hidden: bool, width: i32, height: i32) -> usize {
         #[cfg(windows)]
         {
@@ -171,6 +171,21 @@ impl VirtualDesktopManager {
         #[cfg(not(windows))]
         {
             let _ = (hidden, width, height);
+            0
+        }
+    }
+
+    /// Enforces canonical desktop geometry (`>= 1280x800`, never minimized) across all visible
+    /// `[OrbitWorker]` Chrome windows without changing Z-order, flashing, or stealing focus.
+    /// Ensures the extension ALWAYS reads the clean desktop layout even when Hide Chrome is OFF.
+    pub fn normalize_all_worker_window_geometry(width: i32, height: i32) -> usize {
+        #[cfg(windows)]
+        {
+            win32::normalize_all_worker_window_geometry_win32(width, height)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (width, height);
             0
         }
     }
@@ -212,7 +227,7 @@ mod win32 {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE};
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
@@ -223,12 +238,12 @@ mod win32 {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindow, IsWindowVisible, SetLayeredWindowAttributes, SetWindowLongW,
-        SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-        SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT,
+        EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetLayeredWindowAttributes,
+        SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, LWA_ALPHA,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     fn hidden_style_cache() -> &'static std::sync::Mutex<std::collections::HashMap<isize, bool>> {
@@ -413,8 +428,21 @@ mod win32 {
     }
 
     unsafe fn apply_hidden_style(hwnd: HWND, hidden: bool, width: i32, height: i32) -> bool {
-        let w = width.max(800);
-        let h = height.max(600);
+        // Always enforce canonical desktop viewport (>= 1280x800) so Gemini/Claude/DeepSeek
+        // never collapse into narrow/mobile responsive layouts even when hidden or in Zero-DOM!
+        let w = width.max(1280);
+        let h = height.max(800);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let needs_canonical_resize = if GetWindowRect(hwnd, &mut rect) != 0 {
+            (rect.right - rect.left) < 1200 || (rect.bottom - rect.top) < 720
+        } else {
+            false
+        };
         let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if hidden {
             let already_hidden = (cur_ex & WS_EX_TOOLWINDOW) != 0
@@ -422,6 +450,19 @@ mod win32 {
                 && (cur_ex & WS_EX_TRANSPARENT) != 0
                 && (cur_ex & WS_EX_APPWINDOW) == 0;
             if already_hidden && IsIconic(hwnd) == 0 {
+                // If a hidden worker window somehow shrank below desktop width, restore 1280x800
+                // immediately without activating or flashing it.
+                if needs_canonical_resize {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        0,
+                        0,
+                        w,
+                        h,
+                        SWP_NOMOVE | SWP_NOACTIVATE,
+                    );
+                }
                 // Skip DWM SetLayeredWindowAttributes, SetWindowPos Z-order, & COM ITaskbarList::DeleteTab
                 // when this HWND was already hidden (prevents periodic 1s screen FPS drops / stutter!).
                 let key = hwnd as isize;
@@ -558,6 +599,54 @@ mod win32 {
         adjusted
     }
 
+    pub fn normalize_all_worker_window_geometry_win32(width: i32, height: i32) -> usize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+        let w = width.max(1280);
+        let h = height.max(800);
+        let mut hwnds: Vec<HWND> = Vec::new();
+        unsafe {
+            EnumWindows(
+                Some(enum_gemini_windows_cb),
+                &mut hwnds as *mut Vec<HWND> as LPARAM,
+            );
+        }
+        let mut adjusted = 0usize;
+        for hwnd in hwnds {
+            unsafe {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let is_min = IsIconic(hwnd) != 0;
+                let needs_resize = if GetWindowRect(hwnd, &mut rect) != 0 {
+                    (rect.right - rect.left) < 1200 || (rect.bottom - rect.top) < 720
+                } else {
+                    false
+                };
+                if is_min {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                if is_min || needs_resize {
+                    if SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        w,
+                        h,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    ) != 0
+                    {
+                        adjusted += 1;
+                    }
+                }
+            }
+        }
+        adjusted
+    }
+
     pub fn close_all_gemini_chrome_windows_win32() -> usize {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
         let mut hwnds: Vec<HWND> = Vec::new();
@@ -668,8 +757,8 @@ mod win32 {
                     HWND_BOTTOM,
                     0,
                     0,
-                    width.max(800),
-                    height.max(600),
+                    width.max(1280),
+                    height.max(800),
                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 ) != 0
             }

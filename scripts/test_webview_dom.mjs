@@ -24,7 +24,7 @@ const fnSource = src.slice(startIdx, endIdx);
 const sandbox = { module: {}, exports: {} };
 vm.runInNewContext(`${fnSource}\nmodule.exports = { buildChatWebviewHtml };`, sandbox);
 const html = sandbox.module.exports.buildChatWebviewHtml(false, 0);
-assert.ok(html.includes("v1.1.2"), "Expected v1.1.2 badge in rendered Webview HTML");
+assert.ok(html.includes("v3.9.0"), "Expected v3.9.0 badge in rendered Webview HTML");
 assert.ok(html.includes("cfgZeroDomBtn"), "Expected Zero-DOM Turbo toggle in Settings modal");
 
 const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -481,6 +481,194 @@ assert.ok(
   `Lua -- comment must still be highlighted cleanly: ${luaCode.innerHTML}`
 );
 
+// Test O (v3.8.0): Multi-Skill Folder Loader UI (path, Open Folder, Load/Reload Skills, custom + built-in list)
+const skillsDirEl = window.document.getElementById("cfgSkillsDirPath");
+const openSkillsBtn = window.document.getElementById("cfgOpenSkillsDirBtn");
+const reloadSkillsBtn = window.document.getElementById("cfgReloadSkillsBtn");
+const skillsListEl = window.document.getElementById("cfgSkillsList");
+assert.ok(skillsDirEl && openSkillsBtn && reloadSkillsBtn && skillsListEl, "Missing Multi-Skill Folder Loader UI controls");
+openSkillsBtn.click();
+reloadSkillsBtn.click();
+assert.ok(postedMessages.some((m) => m.type === "openSkillsFolder"), "Open Skills Folder button must post openSkillsFolder");
+assert.ok(postedMessages.some((m) => m.type === "reloadSkills" && m.notify === true), "Reload Skills button must post reloadSkills");
+sendMsg({
+  type: "skillsCatalog",
+  toast: "Đã nạp 9 skills (2 từ thư mục + 7 built-in)",
+  catalog: {
+    skills_dir: "C:\\SubAgentsBridge\\skills",
+    total: 9,
+    folder_count: 2,
+    workspace_count: 0,
+    global_count: 0,
+    builtin_count: 7,
+    skills: [
+      { name: "rust-unsafe-audit", description: "Audit unsafe Rust", source: "folder", path: "C:\\SubAgentsBridge\\skills\\rust-unsafe-audit\\SKILL.md" },
+      { name: "sql-tuning", description: "Optimize SQL", source: "folder", path: "C:\\SubAgentsBridge\\skills\\sql-tuning.md" },
+      { name: "systematic-debugger", description: "Root-cause debugger", source: "builtin", path: "" },
+    ],
+  },
+});
+assert.equal(skillsDirEl.textContent, "C:\\SubAgentsBridge\\skills");
+assert.equal(skillsListEl.children.length, 3, "Expected 3 rendered skill rows");
+assert.ok(skillsListEl.textContent.includes("rust-unsafe-audit") && skillsListEl.textContent.includes("Folder"));
+skillsListEl.children[0].click();
+assert.ok(
+  window.document.getElementById("prompt").value.startsWith("/skill:rust-unsafe-audit "),
+  "Clicking a folder skill should insert /skill:<name> into composer"
+);
+
+// Test P (v3.8.0): VS Code Node Extension Host smoke test — catches ReferenceErrors like undefined BRIDGE_DIR!
+assert.ok(
+  !/\bBRIDGE_DIR\b/.test(src),
+  "vscode-extension/extension.js must never reference undefined BRIDGE_DIR (use getBridgeDataDir())"
+);
+const hostVm = vm.createContext({
+  require: (id) => {
+    if (id === "vscode") {
+      return {
+        workspace: {
+          workspaceFolders: [{ uri: { fsPath: root } }],
+          getConfiguration: () => ({ get: (_k, d) => d }),
+        },
+        window: {
+          showErrorMessage: () => {},
+          showInformationMessage: () => {},
+          showWarningMessage: () => {},
+        },
+        env: { clipboard: { writeText: async () => {} }, openExternal: async () => {} },
+        Uri: { file: (p) => ({ fsPath: p }) },
+        ViewColumn: { One: 1 },
+      };
+    }
+    return require(id);
+  },
+  module: { exports: {} },
+  exports: {},
+  __filename: extPath,
+  __dirname: path.dirname(extPath),
+  process,
+  console,
+  Buffer,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+});
+vm.runInContext(
+  src +
+    "\n;globalThis.__orbitTestExports = { getBridgeDataDir, getOrbitSkillsDir, scanOrbitSkillsCatalogLocal, discoverCustomSlashCommands };",
+  hostVm,
+  { filename: "extension.js" }
+);
+const hostApi = hostVm.__orbitTestExports;
+const bridgeDir = hostApi.getBridgeDataDir();
+const skillsDir = hostApi.getOrbitSkillsDir();
+assert.ok(typeof bridgeDir === "string" && bridgeDir.length > 0, `Invalid getBridgeDataDir(): ${bridgeDir}`);
+assert.ok(skillsDir.endsWith(`${path.sep}skills`), `Expected skills subdir, got: ${skillsDir}`);
+const localCatalog = hostApi.scanOrbitSkillsCatalogLocal(root);
+assert.ok(localCatalog && localCatalog.total >= 7 && localCatalog.builtin_count === 7, `Unexpected local catalog: ${JSON.stringify(localCatalog)}`);
+const slashCmds = hostApi.discoverCustomSlashCommands(root);
+assert.ok(Array.isArray(slashCmds), "discoverCustomSlashCommands must return an array");
+
+// Test Q (v3.8.0): Account Routing selector & live-stream bubble clears immediately on Auto-failover
+const routingSel = window.document.getElementById("cfgRoutingMode");
+assert.ok(routingSel, "Expected #cfgRoutingMode selector in Settings modal");
+const routingOpts = Array.from(routingSel.options).map((o) => o.value);
+assert.deepEqual(routingOpts, ["sticky_session", "drain_one_by_one", "round_robin"]);
+sendMsg({ type: "busyStart", label: "Connecting..." });
+sendMsg({ type: "busyProgress", stage: "stream_delta", detail: JSON.stringify({ text: "Partial attempt 1 output" }) });
+assert.ok(window.document.querySelector(".live-stream-card"), "Expected live stream bubble during attempt 1");
+sendMsg({ type: "busyProgress", stage: "failover", detail: "Auto-failover: slot slot_chrome_profile_4 interrupted (FORMAT_ERROR) — routing to another profile (attempt 3/3)" });
+assert.equal(window.document.querySelector(".live-stream-card"), null, "Auto-failover must immediately clear stale preview bubble");
+
+// Test R (v3.9.0): Antigravity-grade Task Banner, Adaptive Phase Pill, Live Thought Strip, Welcome-Chrome Guard & Turn Done ✓
+sendMsg({ type: "assistantResult", elapsedSec: 1, markdown: "Reset", completed: [{ job_id: "r0" }], failed: [] });
+sendMsg({
+  type: "busyStart",
+  label: "Connecting...",
+  taskTitle: "LỆNH KIỂM TOÁN TỪ GIÁM KHẢO (JUDGE AUDIT — CODE FREEZE)",
+  modelLabel: "Neon (High)",
+});
+assert.ok(
+  window.document.querySelector(".live-task-name")?.textContent.includes("JUDGE AUDIT"),
+  "Expected task title rendered in live task banner"
+);
+sendMsg({
+  type: "busyProgress",
+  stage: "step",
+  detail: "Adaptive Effort Turn 0: Neon (Low) (fast tools) → Neon (High) (deep analysis)",
+});
+assert.ok(
+  window.document.querySelector(".live-phase-pill")?.textContent.includes("Neon (Low) → Neon (High)"),
+  "Expected Adaptive Effort promoted cleanly to live phase pill"
+);
+// Welcome-chrome leak guard inside sanitizeStreamForUi
+sendMsg({
+  type: "busyProgress",
+  stage: "stream_delta",
+  detail: JSON.stringify({
+    text: "Chat\n\nTask\n\ncode\n\nprompt_suggestion\n\nPlan a day trip for me\n\nattach_file\n\nBuild a weekly checklist from my routine",
+    thinking_chars: 0,
+    thinking_sec: 0,
+  }),
+});
+assert.equal(
+  window.document.querySelector(".live-stream-card"),
+  null,
+  "Welcome/suggestion/Material-icon chrome must NEVER render in .live-stream-card"
+);
+// Live plain-text thinking headline + reasoning strip
+sendMsg({
+  type: "busyProgress",
+  stage: "stream_delta",
+  detail: JSON.stringify({
+    text: "",
+    thinking_chars: 95,
+    thinking_sec: 8,
+    thinking_text: "Checking server.py security boundaries.\nWill probe GET /api/analyze for path traversal.",
+  }),
+});
+const thinkStrip = window.document.querySelector(".live-thought-strip");
+assert.ok(thinkStrip && thinkStrip.classList.contains("show"), "Expected live thought strip visible while thinking");
+assert.ok(
+  window.document.querySelector(".live-acc-hdr")?.textContent.includes("Checking server.py") ||
+    window.document.querySelector(".live-thought-head")?.textContent.includes("Checking server.py") ||
+    window.document.querySelector(".live-thought-head")?.textContent.includes("path traversal"),
+  "Expected live thinking headline extracted even without **bold** markers"
+);
+// Structured Turn block + expandable script preview + turn completion ✓
+sendMsg({
+  type: "busyProgress",
+  stage: "tool_activity",
+  detail: JSON.stringify({
+    turn: 1,
+    phase: "running",
+    summary: "Đọc OVERVIEW.md, server.py & chạy 1 lệnh/script kiểm tra",
+    thought_sec: 10,
+    thought_preview: "Reading OVERVIEW.md and running security probes on port 8765.",
+    items: [
+      { kind: "read", label: "Analyzed OVERVIEW.md", file: "OVERVIEW.md", line: 1 },
+      { kind: "cmd", label: "Ran python · HTTP, anti-mock & security probes", detail: "import urllib.request\n# probe 8765" },
+    ],
+  }),
+});
+assert.ok(window.document.querySelector(".turn-hdr")?.textContent.includes("Turn 1 · Đọc OVERVIEW.md"), "Expected Turn 1 narration header");
+assert.ok(window.document.querySelector(".cmd-detail-body")?.textContent.includes("urllib.request"), "Expected expandable script preview body");
+sendMsg({
+  type: "busyProgress",
+  stage: "tool_turn_done",
+  detail: JSON.stringify({
+    turn: 1,
+    tool_count: 2,
+    elapsed_ms: 1420,
+    summary: "Đọc OVERVIEW.md, server.py & chạy 1 lệnh/script kiểm tra",
+    next_model: "Neon (High)",
+  }),
+});
+assert.ok(window.document.querySelector(".turn-hdr.done .turn-check")?.textContent === "✓", "Expected Turn 1 spinner flipped to ✓");
+assert.ok(window.document.querySelector(".turn-hdr.done .turn-meta")?.textContent === "1.4s", "Expected Turn 1 elapsed duration");
+assert.ok(window.document.querySelector(".live-acc-hdr")?.textContent.includes("Neon (High)"), "Expected live header transitioning to Neon (High)");
+
 assert.equal(uncaughtErrors.length, 0, `Uncaught Webview errors: ${uncaughtErrors.map(String).join("; ")}`);
-console.log(`PASS: Tier-2 VS Code Webview Headless DOM Suite (inline script ${inlineScript.length} bytes, 15/15 assertions OK, 0 runtime errors)`);
+console.log(`PASS: Tier-2 VS Code Webview Headless DOM + Node Host Suite (inline script ${inlineScript.length} bytes, 19/19 assertions OK, 0 runtime errors)`);
 process.exit(0);

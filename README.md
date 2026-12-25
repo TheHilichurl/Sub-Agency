@@ -5,12 +5,24 @@
 **Local-First Multi-Account Autonomous AI Agent & Quota Pool for VS Code and Antigravity IDE**
 
 - **Website & Visual Setup Guide (GitHub Pages):** https://thehilichurl.github.io/Sub-Agency/
-- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v3.7.7.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.7.7.exe) (`10.61 MB` · `SHA-256: DA6F1523724F94FBFECD4104BADEC03A7C5777B99338E85DE49866A1575D3C06`)
-- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v3.7.7.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
+- **Direct Download (Windows x64 Portable `.exe`):** [OrbitAgents_v3.9.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.9.0.exe) (`11.05 MB` · `SHA-256: 724ACF99FC78BC434483D7804502590A117F8473CEFCDE83E69F6AC8F1CBF9E7`)
+- **Full Bundle (`App + Prebuilt OrbitOCR` via Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — includes `dist/OrbitAgents_v3.9.0.exe` and unpacked `OCR/` (`OrbitOCR 1.0.0` + ONNX models), auto-synced on first launch!
 
 ![OrbitAgents Desktop Control Plane](docs/assets/desktop-app.png)
 
 ---
+
+## What's New in `v3.9.0`
+
+- **Gemini 4 `executeGraphqlStream` Decoder, `containsFallbackForSignedInNudge` Detection & Zero-DOM Instant Bypass (`netTap.ts` + `zeroDomClient.ts` + `completionDetector.ts` + `tabLifecycle.ts`):** Added a balanced-brace `feedGraphqlStreamChunk()` decoder for Gemini 4's `executeGraphqlStream` wire format (tracking thoughts, final text, `turnFinished`, and `containsFallbackForSignedInNudge` / `containsFallback`), immediately bypassing legacy `StreamGenerate` (`0.0s` + 60-min cooldown) on Gemini 4 `boq_gemini-web-uiserver` accounts to eliminate 33s–70s 0-byte hangs, classifying localized EN/VI Google fallback nudges immediately as `UPSTREAM_ERROR` (`0ms`) instead of `FORMAT_ERROR`, fixing `isEmptyBackgroundRpc` start-frame drops, and guarding against unsent composer prompts (`inLen > 0`) + dirty bare-`/app` error tabs.
+- **Stateless Fresh-Chat Tool Turns + Ping-Pong Slot Rotation for Gemini `Neon` (`broker/mod.rs` + `tabLifecycle.ts`):** Eliminated Gemini 4 `Neon`'s in-place Turn-1+ refusal loop by dispatching clean stateless fresh-chat turns (`instruction_turn_N.md`) carrying deduplicated tool checkpoints (raised to `36 KB` per turn / `64 KB` sliding window), automatically ping-pong rotating turns across connected idle Chrome profiles while hard-reloading the previous tab in the background (`RecycleMode::Reload`), forcing clean `/app` hard navigation on Neon chat reuse, resetting `upstream_error_count` & `failed_slots` on real tool progress, and prioritizing connected `Idle`/`Hibernated` slots before cold-launching dead `Offline` profiles (eliminating `3 × 18s = 54s` wake-timeout cascades).
+- **2-Phase Same-Model Adaptive Effort, Antigravity-Grade Live Thinking/Progress UX, Pre-Finish Quality & Security Self-Audit Gate & KaTeX Pipe Repair (`broker/mod.rs` + `crud/mod.rs` + `domAdapter.ts` + `completionDetector.ts` + `vscode-extension/extension.js`):** Runs Turn 0 at `<SameModel> (Low)` for fast file/tool gathering across `Neon (High/Medium)` and `Helium (High/Medium)` before stepping straight up to the user's exact effort ceiling for deep reasoning and synthesis; eliminates Gemini 4 welcome-screen/Material-icon (`prompt_suggestion`/`attach_file`/`Chat`/`Task`) leaks into live previews across all 4 layers; upgrades VS Code's live execution panel with a Task Title banner, Adaptive Phase pill, live Thinking reasoning strip, structured per-turn `✓` progress headers, relative file paths, and smart script purpose descriptions (`Ran python · HTTP, anti-mock & security probes`); adds a zero-token Pre-Finish Quality & Security Self-Audit hook catching path traversal, unbounded file reads, shallow i18n, insufficient unit tests, and rubber-stamped skill inventories on build tasks; repairs KaTeX `\vert{}` PowerShell pipe corruption; and raises the inline tool-output spill threshold from `8 KB` to `28 KB`.
+
+## What's New in `v3.8.0`
+
+- **Hybrid Account Routing (`Sticky Session` · `Drain One-by-One` · `Round-Robin`) w/ Soft Quota Cushion Priority (`5h > 15%` & `weekly > 30%`), Clean Role Split (VS Code Default Web Orchestrator vs Antigravity Flat Sub-Agent Spawning), Anti-Burst Pacing, Universal Sub-Agent Authority & Anti-382KB-Truncation (`broker/mod.rs` + `broker/lifecycle.rs` + `bootstrap/mod.rs` + `mcp/mod.rs` + `crud/mod.rs` + `completionDetector.ts` + `domAdapter.ts` + `delimiter.ts` + `zeroDomClient.ts` + `native_ui.rs` + `vscode-extension/extension.js`):** Added 3 selectable account routing policies in both Desktop App & VS Code Settings backed by soft cushion priority (`5h > 15%` AND `weekly > 30%` preferred first across all modes, gracefully falling back to cushion reserves when no Tier-0 account remains — never hard-blocking), defaulted VS Code Extension to **Web Orchestrator** for clean multi-part context isolation while auto-syncing Antigravity's global Rule & Skill (`~/.gemini/GEMINI.md` & `orbitagents-orchestrator/SKILL.md`) so Antigravity acts as the Orchestrator spawning flat Chrome sub-agents (`is_orchestrator: false`), added Zero-DOM instant-`Idle` handoff + `35s` mid-stream stall self-heal, per-slot inter-turn pacing (`1.8–3.2s` + jitter) + same-IP `750ms` parallel launch stagger, **Universal Sub-Agent Authority** with explicit external `write_files` scope (`C:\temp\...`) and cascading parent cancel, nonce-anchored Gemini 4 React/StyleX Turn 2+ DOM extraction, strict mid-stream guard preventing `Fast Large-Response Rescue` or bare `</file_write>` from truncating massive `300KB+` `<blindbox_ops>` streams, rich auto-synthesized file/verify summaries, and automatic clearing of stale live-preview bubbles on failover.
+- **Multi-Skill Folder Loader for OrbitAgents (`crud/mod.rs` + `mcp/mod.rs` + `desktop/native_ui.rs` + `vscode-extension/extension.js`):** Dedicated persistent skills folder (`<data_dir>\skills\`, e.g. `C:\SubAgentsBridge\skills\`) supporting unlimited custom skills side-by-side with the 7 built-in skills and workspace `.agents/skills/` (supports both `<skill-name>/SKILL.md` packages with `references/` and single drop-in `<skill-name>.md` files, up to 64 skills). Both the Desktop App (`Agent Skills` modal + `Open Skills Dir`) and VS Code Sidebar (`Agent Skills Folder` in Settings & `More` menu) display the exact folder path, **Open Folder** button, **Load / Reload Skills** button (instant hot-reload via private internal pipe RPC without touching Antigravity's MCP tool list), and clickable `/skill:<name>` list.
+- **Smart Gemini 4 Transport Routing, Zero-Warmup Header Synthesis, `processSession` NetTap, Effort Integrity Guard & DeepSeek/Claude Auth Fixes (`tabLifecycle.ts` + `zeroDomClient.ts` + `broker/mod.rs` + `netTap.ts` + `completionDetector.ts` + `domAdapter.ts` + `background/index.ts`):** Verified exact live Gemini 4 `[arr[14], arr[15]]` mapping (`Auto [6,null]`, `Helium Low/Med/High [1,1]/[1,4]/[1,2]`, `Neon Low/Med/High [3,1]/[3,4]/[3,2]`), auto-repaired poisoned effort headers (`4_hydrogen_high` `[1,1]` → `[1,2]`), added Smart Transport Routing so `Auto`/`Helium Low`/`Helium Medium` stay on 0-RAM Zero-DOM (`3–7s`) while Gemini 4 deep-thinking tiers (`Helium High`, `Neon Low/Med/High`, `Carbon`) auto-route to the hidden `processSession` Chrome Tab (eliminating 60–180s legacy `StreamGenerate` stalls), enabled persistent `geminiweb-pa.clients6.google.com/v1/processSession` WebChannel tracking in `netTap.ts`, stripped stray `googleusercontent.com/lmdx_content/...` widget links, fixed versioned Claude model ID collisions (`Sonnet 5.5` vs `Sonnet 5.6`), and fixed DeepSeek Bearer-token session probing (`localStorage.userToken`).
 
 ## What's New in `v3.7.7`
 
@@ -90,9 +102,9 @@
 
 ---
 
-## Core Architecture & Features (`v2.0.0` – `v3.7.7`)
+## Core Architecture & Features (`v2.0.0` – `v3.9.0`)
 
-- **Single Portable `.exe` (`10.58 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
+- **Single Portable `.exe` (`11.02 MB`, `WINDOWS_GUI`):** Embeds the Rust Local Daemon + egui Desktop UI, Unpacked Chrome Extension MV3 (strictly Zero-CDP via Chrome Native Messaging), and VS Code Sidebar Extension — zero Python or Node runtime required for end users.
 - **Zero-DOM Turbo Fast Lane & Eco Chrome Hosting (`default: ON`):** Executes text turns over authenticated `fetch()` with ~0 MB renderer RAM, 0-quota `GET /app/<cid>` conversation reload recovery on stream drops, seamless fallback to hidden Native Chrome Tabs (`1280×720`) for PDF/image/office/video uploads, and single-process multi-profile Eco Chrome flags.
 - **Hybrid Image + Offline OCR Screen Channel (`<read_screen>` / `<screenshot mode="image|ocr|both">`):** Integrates optional local OCR sidecar (`ocr/OrbitOCR.exe --serve`, `180s` idle auto-shutdown) with `plain` or `blocks` bounding-box output, `lang`, `window`, `region`, and `scale` options (skipping image uploads in `mode="ocr"` so turns stay on Zero-DOM), falling back cleanly to native PowerShell capture when no OCR sidecar is installed.
 - **Lazy Tray GUI, Zero-Stutter FPS & Branded Notifications:** Defers borderless OpenGL `eframe` window creation in `--background` mode until opened from System Tray (0 frame-0 black window flashes), caches already-hidden Win32 Chrome `HWND` state, pauses idle GL/LSP polling, triggers native Win32 toast notifications + sound chime on completion, and persists VS Code `Keep All` / `✓` / `Undo` / `Commit` / `Apply staged` review controls across history reloads.
@@ -108,7 +120,7 @@
 
 ## Quick Start (End Users)
 
-1. **Standalone Download:** Download **[OrbitAgents_v3.7.7.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.7.7.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v3.7.7.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
+1. **Standalone Download:** Download **[OrbitAgents_v3.9.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.9.0.exe)** — **or** clone the repo (`git clone https://github.com/TheHilichurl/Sub-Agency.git`) to get both `dist\OrbitAgents_v3.9.0.exe` and the ready-to-use local `OCR\` runtime (`OrbitOCR 1.0.0` + PP-OCRv6 / ZaloRec models).
 2. Double-click to run and select your data folder (default `C:\OrbitAgents`). OrbitAgents automatically extracts the Chrome MV3 extension, registers Chrome Native Messaging, installs the VS Code extension, patches Antigravity MCP config, and mirrors sibling `OCR\` runtime files into `<data_dir>\ocr\` when present.
 3. Click **`+ Add Profile`** (or **`Setup`**) to connect your Chrome accounts, enable **Master Switch: ON**, and open **OrbitAgents** in VS Code (`Ctrl+Alt+O`) or restart **Antigravity IDE**.
 
@@ -129,17 +141,17 @@ Full illustrated guide: **https://thehilichurl.github.io/Sub-Agency/**
 git clone https://github.com/TheHilichurl/Sub-Agency.git
 cd Sub-Agency
 
-# 1. Run all Rust unit & integration tests (52 unit + 38 integration = 90 tests)
-cargo test --manifest-path daemon\Cargo.toml
+# 1. Run all Rust unit & integration tests (70 unit tests + integration tests)
+cargo test --manifest-path daemon\Cargo.toml --lib
 
-# 2. Verify VS Code Webview DOM suite (15 assertions)
+# 2. Verify VS Code Webview DOM + Node Host suite (19 assertions)
 node scripts\test_webview_dom.mjs
 
-# 3. Typecheck, bundle & test Extension MV3 (75 tests) + compile dist\OrbitAgents_v3.7.7.exe
+# 3. Typecheck, bundle & test Extension MV3 (109 tests) + compile dist\OrbitAgents_v3.9.0.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`72` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v3.6.8.exe`.
+> `scripts\build_single_exe.ps1` automatically runs `npm ci` inside `extension/` on a fresh clone, typechecks & tests the MV3 extension (`109` tests), verifies VS Code extension + inline webview syntax, compiles the release GUI binary (`WINDOWS_GUI`), embeds icons + both extensions, and outputs `dist\OrbitAgents_v3.9.0.exe`.
 
 ---
 
@@ -147,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 
 ```text
 Sub-Agency/
-├── dist/                 # Ready-to-run portable executable (OrbitAgents_v3.7.7.exe)
+├── dist/                 # Ready-to-run portable executable (OrbitAgents_v3.9.0.exe)
 ├── OCR/                  # Unpacked OrbitOCR 1.0.0 sidecar (OrbitOCR.exe, ONNX Runtime DLLs, PP-OCRv6/ZaloRec models, C++ source & docs)
 ├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
 ├── extension/            # TypeScript Chrome Extension MV3 (Zero-CDP Isolated Content Script + Zero-DOM Service Worker)

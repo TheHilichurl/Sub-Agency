@@ -8,6 +8,7 @@
     "div.ProseMirror[contenteditable=\"true\"][data-testid=\"chat-input\"]",
     "div.ProseMirror[contenteditable=\"true\"]",
     "textarea[placeholder*=\"DeepSeek\" i]",
+    "#chat-input",
     "div[contenteditable=\"true\"][role=\"textbox\"]",
     "textarea[data-blindbox-input]",
     "textarea"
@@ -40,7 +41,11 @@
     "button[aria-label*=\"Stop\" i]",
     "button[aria-label*=\"Dừng phản hồi\" i]",
     "button[aria-label*=\"Ngừng tạo\" i]",
+    "button[aria-label*=\"Ngừng\" i]",
+    "button[aria-label*=\"Dừng\" i]",
     "[role=\"button\"][aria-label*=\"Stop\" i]",
+    "[role=\"button\"][aria-label*=\"Ngừng\" i]",
+    "[role=\"button\"][aria-label*=\"Dừng\" i]",
     "[data-testid=\"stop-button\"]",
     "mat-icon[fonticon=\"stop\"]",
     "[data-blindbox-streaming=\"true\"]"
@@ -99,6 +104,7 @@
     "[role=\"alert\"]",
     "[role=\"dialog\"]",
     ".cdk-overlay-container",
+    ".mat-mdc-snack-bar-container",
     "[data-blindbox-alert]"
   ],
   "quotaBannerSelectors": [

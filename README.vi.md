@@ -5,12 +5,24 @@
 **Hệ thống Điều phối Multi-Agent Cục Bộ & Chia Tải Quota Đa Tài Khoản cho VS Code và Antigravity IDE**
 
 - **Trang giới thiệu & Hướng dẫn trực quan (GitHub Pages):** https://thehilichurl.github.io/Sub-Agency/
-- **Tải trực tiếp (Windows x64 Portable `.exe`):** [OrbitAgents_v3.7.7.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.7.7.exe) (`10.61 MB` · `SHA-256: DA6F1523724F94FBFECD4104BADEC03A7C5777B99338E85DE49866A1575D3C06`)
-- **Bản đầy đủ (`App + OrbitOCR` qua Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — bao gồm sẵn `dist/OrbitAgents_v3.7.7.exe` và thư mục `OCR/` (`OrbitOCR 1.0.0` + model ONNX), tự đồng bộ ở lần chạy đầu!
+- **Tải trực tiếp (Windows x64 Portable `.exe`):** [OrbitAgents_v3.9.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.9.0.exe) (`11.05 MB` · `SHA-256: 724ACF99FC78BC434483D7804502590A117F8473CEFCDE83E69F6AC8F1CBF9E7`)
+- **Bản đầy đủ (`App + OrbitOCR` qua Git Clone):** `git clone https://github.com/TheHilichurl/Sub-Agency.git` — bao gồm sẵn `dist/OrbitAgents_v3.9.0.exe` và thư mục `OCR/` (`OrbitOCR 1.0.0` + model ONNX), tự đồng bộ ở lần chạy đầu!
 
 ![Giao diện OrbitAgents Desktop](docs/assets/desktop-app.png)
 
 ---
+
+## Điểm mới ở phiên bản `v3.9.0`
+
+- **Bộ giải mã `executeGraphqlStream` cho Gemini 4, Nhận diện `containsFallbackForSignedInNudge` & Bỏ qua Zero-DOM tức thì (`netTap.ts` + `zeroDomClient.ts` + `completionDetector.ts` + `tabLifecycle.ts`):** Bổ sung bộ giải mã đếm ngoặc cân bằng `feedGraphqlStreamChunk()` cho luồng `executeGraphqlStream` mới của Gemini 4 (đọc riêng suy luận, văn bản cuối, cờ `turnFinished` và `containsFallbackForSignedInNudge`/`containsFallback`), bỏ qua ngay `StreamGenerate` cũ (`0.0s` + cooldown 60 phút) trên tài khoản Gemini 4 `boq_gemini-web-uiserver` (dứt điểm lỗi treo 0-byte 33–70s), phân loại tức thì lỗi fallback bản địa hóa Việt/Anh sang `UPSTREAM_ERROR` (`0ms`) thay vì chờ `FORMAT_ERROR`, sửa lỗi rơi gói `start` trong `isEmptyBackgroundRpc` và bổ sung bảo vệ chống kẹt composer chưa gửi (`inLen > 0`) + reset sạch tab `/app` bẩn sau lỗi.
+- **Lượt Tool Stateless Fresh-Chat + Ping-Pong Slot Rotation cho Gemini `Neon` (`broker/mod.rs` + `tabLifecycle.ts`):** Triệt tiêu hoàn toàn vòng lặp từ chối ở lượt 2+ của Gemini 4 `Neon` bằng cách gửi các lượt tool dưới dạng chat mới sạch (`instruction_turn_N.md`) mang đầy đủ checkpoint đã khử trùng lặp (nâng hạn mức lên `36 KB`/lượt và `64 KB` cửa sổ trượt), tự động **Ping-Pong Rotate** luân phiên sang profile Chrome đang kết nối rảnh khác trong khi `Reload` tab cũ ở nền (`RecycleMode::Reload`), ép nạp sạch `/app` khi dùng lại tab Neon, reset `upstream_error_count` & `failed_slots` mỗi khi có tiến triển tool thật, và ưu tiên slot đang kết nối (`Idle`/`Hibernated`) trước khi đánh thức profile `Offline` (cắt hẳn `3 × 18s = 54s` treo wake-timeout).
+- **2-Phase Adaptive Effort cùng họ model, Giao diện Thinking/Tiến độ chuẩn Antigravity, Tự-Audit Bảo mật & Chất lượng trước khi bàn giao & Sửa lỗi KaTeX (`broker/mod.rs` + `crud/mod.rs` + `domAdapter.ts` + `completionDetector.ts` + `vscode-extension/extension.js`):** Tự động dùng bậc `Low` cùng họ model (`Neon (Low)` / `Helium (Low)`) ở Turn 0 để gom file/chạy lệnh siêu nhanh rồi tự nâng về đúng trần effort người dùng chọn (`High`/`Medium`/`Low`) ở pha suy luận sâu & tổng hợp; chặn triệt để rò rỉ màn hình chào/Material-icon Gemini 4 (`prompt_suggestion`/`attach_file`/`Chat`/`Task`) trên cả 4 lớp; nâng cấp khung tiến độ VS Code với thanh tên Task, huy hiệu Adaptive Phase, dải suy nghĩ trực tiếp (live thinking strip), tiêu đề từng Turn tự bật dấu `✓` kèm thời gian thực thi, đường dẫn tương đối gọn và mô tả mục đích script thông minh (`Ran python · HTTP, anti-mock & security probes`); bổ sung hook Tự-Audit tĩnh không tốn token trước khi bàn giao tác vụ build để chặn sớm lỗi Path Traversal, đọc file không trần RAM, i18n sơ sài, thiếu unit test và tô hồng bảng skill; tự khôi phục pipe KaTeX `\vert{}`; và nâng ngưỡng inline kết quả tool từ `8 KB` lên `28 KB`.
+
+## Điểm mới ở phiên bản `v3.8.0`
+
+- **Định tuyến tài khoản Hybrid (`Sticky Session` · `Drain One-by-One` · `Round-Robin`) kèm Ưu tiên khoảng đệm mềm (`5h > 15%` & `weekly > 30%`), Phân vai rõ VS Code Web Orchestrator vs Antigravity Sub-Agent Spawning, Chống bắn dồn dập & Chống cắt cụt stream lớn (`broker/mod.rs` + `broker/lifecycle.rs` + `bootstrap/mod.rs` + `mcp/mod.rs` + `crud/mod.rs` + `completionDetector.ts` + `domAdapter.ts` + `delimiter.ts` + `zeroDomClient.ts` + `native_ui.rs` + `vscode-extension/extension.js`):** Bổ sung 3 chế độ chọn tài khoản trên cả Desktop App & VS Code Settings với phân tầng ưu tiên mềm (`5h > 15%` VÀ `weekly > 30%` ưu tiên trước, tự hạ dùng phần đệm khi hết Tầng 0 — không bao giờ chặn cứng), mặc định bật **Web Orchestrator** trên VS Code Extension để tách phần việc & giữ context sạch trong khi bộ cài tự động của App tự ghi Rule & Skill Antigravity (`~/.gemini/GEMINI.md` & `orbitagents-orchestrator/SKILL.md`) giữ đúng vai Antigravity làm Orchestrator chỉ spawn sub-agent con phẳng (`is_orchestrator: false`), trả `Idle` tức thì cho Zero-DOM + tự phục hồi stall `35s`, giãn nhịp tự động (`1.8–3.2s` + jitter) + lệch pha `750ms`, cấp quyền **Hybrid Sub-Agent** hỗ trợ `write_files` đường dẫn ngoài `C:\temp\...` và hủy dây chuyền, neo DOM Turn 2+ cho Gemini 4 React/StyleX, chặn cắt ngang stream `<blindbox_ops>` `300KB+`, tự tổng hợp tóm tắt file/verify và tự xóa preview lỗi cũ khi failover.
+- **Bộ Nạp Nhiều Skill Từ Thư Mục Riêng Cho OrbitAgents (`crud/mod.rs` + `mcp/mod.rs` + `desktop/native_ui.rs` + `vscode-extension/extension.js`):** Bổ sung thư mục skills bền vững `<data_dir>\skills\` (ví dụ `C:\SubAgentsBridge\skills\`) cho phép thả không giới hạn nhiều custom skill dùng song song cùng 7 built-in skills và `.agents/skills/` (hỗ trợ cả gói thư mục `<tên>/SKILL.md` kèm `references/` lẫn file rời `<tên>.md`, tối đa 64 skills). Cả Desktop App (cửa sổ `Agent Skills` + nút `Open Skills Dir`) lẫn VS Code Sidebar (mục `Agent Skills Folder` trong Settings & menu `More`) đều hiển thị rõ đường dẫn thư mục, nút **Mở thư mục**, nút **Nạp Skills** (quét nóng tức thì qua internal pipe RPC, không làm phình danh sách MCP tool của Antigravity) và danh sách skill click để chèn `/skill:<tên>`.
+- **Định tuyến thông minh Gemini 4 (`Smart Transport Routing`), Đồng bộ Header Zero-Warmup, Hỗ trợ `processSession` NetTap, Khóa Toàn Vẹn Effort & Sửa Probe Claude/DeepSeek (`tabLifecycle.ts` + `zeroDomClient.ts` + `broker/mod.rs` + `netTap.ts` + `completionDetector.ts` + `domAdapter.ts` + `background/index.ts`):** Ánh xạ chính xác cặp `[arr[14], arr[15]]` thực tế của Gemini 4 (`Auto [6,null]`, `Helium Low/Med/High [1,1]/[1,4]/[1,2]`, `Neon Low/Med/High [3,1]/[3,4]/[3,2]`), tự sửa header bị nhiễu (`4_hydrogen_high` `[1,1]` → `[1,2]`), tự động giữ `Auto`/`Helium Low`/`Helium Medium` trên làn Zero-DOM 0 MB RAM (`3–7s`) còn các bậc thinking sâu (`Helium High`, `Neon Low/Med/High`, `Carbon`) tự đi qua tab Chrome ẩn `processSession` (dứt điểm lỗi treo 60–180s của `StreamGenerate` cũ), theo dõi WebChannel `geminiweb-pa.clients6.google.com/v1/processSession` trực tiếp trong `netTap.ts`, lọc sạch link widget `googleusercontent.com/lmdx_content/...`, tách ID riêng cho `Sonnet 5.5` / `Sonnet 5.6` và sửa kiểm tra đăng nhập DeepSeek bằng `Authorization: Bearer <userToken>`.
 
 ## Điểm mới ở phiên bản `v3.7.7`
 
@@ -90,9 +102,9 @@
 
 ---
 
-## Kiến trúc & Tính năng cốt lõi (`v2.0.0` – `v3.7.7`)
+## Kiến trúc & Tính năng cốt lõi (`v2.0.0` – `v3.9.0`)
 
-- **Đóng gói duy nhất 1 file `.exe` (`10.58 MB`, `WINDOWS_GUI`):** Nhúng sẵn Rust Local Daemon + giao diện Desktop `egui`, Unpacked Chrome Extension MV3 (thuần **Zero-CDP**, giao tiếp qua Chrome Native Messaging) và VS Code Sidebar Extension — người dùng cuối không cần cài Python hay Node.js.
+- **Đóng gói duy nhất 1 file `.exe` (`11.02 MB`, `WINDOWS_GUI`):** Nhúng sẵn Rust Local Daemon + giao diện Desktop `egui`, Unpacked Chrome Extension MV3 (thuần **Zero-CDP**, giao tiếp qua Chrome Native Messaging) và VS Code Sidebar Extension — người dùng cuối không cần cài Python hay Node.js.
 - **Zero-DOM Turbo Fast Lane & Chrome Siêu Nhẹ (`mặc định: ON`):** Chạy tác vụ văn bản trực tiếp qua `fetch()` đã xác thực (~0 MB RAM Renderer), tự phục hồi câu trả lời qua `GET /app/<cid>` với **0 quota** khi rớt stream giữa chừng, tự fallback sang Native Tab ẩn (`1280×720`) khi cần upload PDF/ảnh/Office/video, và gom nhiều `--profile-directory` trong cùng một tiến trình Chrome thương mại gốc.
 - **Kênh Ảnh & OCR Offline Hybrid (`<read_screen>` / `<screenshot mode="image|ocr|both">`):** Tích hợp tùy chọn OCR sidecar cục bộ (`ocr/OrbitOCR.exe --serve`, tự tắt sau `180s` nhàn rỗi) hỗ trợ xuất văn bản `plain` hoặc tọa độ click `blocks`, `lang`, cắt vùng `window`/`region` và `scale` (ở `mode="ocr"` không đính kèm ảnh để chạy Zero-DOM không tốn token ảnh), tự chuyển về chụp PowerShell gốc nếu máy không có thư mục OCR.
 - **Tối ưu GPU/FPS & Thông báo hoàn thành kiểu Antigravity:** Ở chế độ `--background`, trì hoãn khởi tạo cửa sổ OpenGL/egui đến khi bấm mở từ System Tray (không nháy cửa sổ đen), cache trạng thái `HWND` đã ẩn để tránh drop FPS, tắt polling dư thừa, bật Windows Toast + âm báo khi hoàn tất job, và lưu bền trạng thái duyệt file (`Keep All` / `✓` / `Undo` / `Commit` / `Apply staged`) khi mở lại lịch sử chat VS Code.
@@ -108,7 +120,7 @@
 
 ## Bắt đầu nhanh (Người dùng cuối)
 
-1. **Tải lẻ file `.exe`:** Tải **[OrbitAgents_v3.7.7.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.7.7.exe)** — **hoặc** `git clone https://github.com/TheHilichurl/Sub-Agency.git` để lấy trọn bộ cả `dist\OrbitAgents_v3.7.7.exe` lẫn thư mục `OCR\` (`OrbitOCR 1.0.0` + model PP-OCRv6 / ZaloRec).
+1. **Tải lẻ file `.exe`:** Tải **[OrbitAgents_v3.9.0.exe](https://github.com/TheHilichurl/Sub-Agency/raw/main/dist/OrbitAgents_v3.9.0.exe)** — **hoặc** `git clone https://github.com/TheHilichurl/Sub-Agency.git` để lấy trọn bộ cả `dist\OrbitAgents_v3.9.0.exe` lẫn thư mục `OCR\` (`OrbitOCR 1.0.0` + model PP-OCRv6 / ZaloRec).
 2. Nhấp đúp để chạy và chọn thư mục dữ liệu (mặc định `C:\OrbitAgents`). Ứng dụng tự cài Chrome Extension MV3, đăng ký Native Messaging Registry, cài VS Code Sidebar Extension, cấu hình MCP cho Antigravity IDE và tự chép `OCR\` vào `<thư_mục_app>\ocr\` nếu thấy cạnh bản clone.
 3. Bấm **`+ Add Profile`** (hoặc **`Setup`**) để mở hồ sơ Chrome đăng nhập tài khoản, bật **Master Switch: ON**, rồi mở **OrbitAgents** trong VS Code (`Ctrl+Alt+O`) hoặc khởi động lại **Antigravity IDE**.
 
@@ -129,17 +141,17 @@ Hướng dẫn trực quan đầy đủ: **https://thehilichurl.github.io/Sub-Ag
 git clone https://github.com/TheHilichurl/Sub-Agency.git
 cd Sub-Agency
 
-# 1. Chạy toàn bộ unit & integration test Rust (52 unit + 38 integration = 90 tests)
-cargo test --manifest-path daemon\Cargo.toml
+# 1. Chạy toàn bộ unit test Rust (70 unit tests + integration tests)
+cargo test --manifest-path daemon\Cargo.toml --lib
 
-# 2. Kiểm tra VS Code Webview DOM suite (15 assertions)
+# 2. Kiểm tra VS Code Webview DOM + Node Host suite (19 assertions)
 node scripts\test_webview_dom.mjs
 
-# 3. Kiểm tra typecheck, build & test Extension MV3 (75 tests) + xuất dist\OrbitAgents_v3.7.7.exe
+# 3. Kiểm tra typecheck, build & test Extension MV3 (109 tests) + xuất dist\OrbitAgents_v3.9.0.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 ```
 
-> `scripts\build_single_exe.ps1` tự động chạy `npm ci` trong `extension/` khi mới clone, chạy typecheck + `75` test Extension MV3, kiểm tra cú pháp VS Code Extension & inline Webview, biên dịch binary `WINDOWS_GUI`, nhúng icon + cả 2 extension và tạo `dist\OrbitAgents_v3.6.8.exe`.
+> `scripts\build_single_exe.ps1` tự động chạy `npm ci` trong `extension/` khi mới clone, chạy typecheck + `109` test Extension MV3, kiểm tra cú pháp VS Code Extension & inline Webview, biên dịch binary `WINDOWS_GUI`, nhúng icon + cả 2 extension và tạo `dist\OrbitAgents_v3.9.0.exe`.
 
 ---
 
@@ -147,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_single_exe.ps1
 
 ```text
 Sub-Agency/
-├── dist/                 # File thực thi di động sẵn dùng (OrbitAgents_v3.7.7.exe)
+├── dist/                 # File thực thi di động sẵn dùng (OrbitAgents_v3.9.0.exe)
 ├── OCR/                  # OCR sidecar đã giải nén (OrbitOCR.exe, DLL ONNX Runtime, model PP-OCRv6/ZaloRec, mã nguồn C++ & tài liệu)
 ├── daemon/               # Rust Local Daemon, Broker, MCP Server/Client Hub, CRUD Engine & Native egui UI
 ├── extension/            # Chrome Extension MV3 viết bằng TypeScript (Zero-CDP Content Script + Zero-DOM Service Worker)

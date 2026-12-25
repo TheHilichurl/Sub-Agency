@@ -7,6 +7,7 @@ pub const EXT_ASSET_DIET_JSON: &[u8] = include_bytes!("../../../extension/rules/
 pub const EXT_BACKGROUND_JS: &[u8] = include_bytes!("../../../extension/dist/background.js");
 pub const EXT_CONTENT_JS: &[u8] = include_bytes!("../../../extension/dist/content.js");
 pub const EXT_NET_TAP_JS: &[u8] = include_bytes!("../../../extension/dist/netTap.js");
+pub const EXT_PARK_HTML: &[u8] = include_bytes!("../../../extension/park.html");
 pub const CFG_SYSTEM_TOML: &[u8] = include_bytes!("../../../config/system.toml");
 pub const CFG_SELECTORS_JSON: &[u8] = include_bytes!("../../../config/selectors.json");
 pub const CFG_SETUP_GUIDE_HTML: &[u8] = include_bytes!("../../../config/setup-guide.html");
@@ -71,6 +72,7 @@ pub fn extract_embedded_assets(app_data_dir: &Path) -> Result<AssetExtractReport
         ("extension/dist/background.js", EXT_BACKGROUND_JS),
         ("extension/dist/content.js", EXT_CONTENT_JS),
         ("extension/dist/netTap.js", EXT_NET_TAP_JS),
+        ("extension/park.html", EXT_PARK_HTML),
         ("config/selectors.json", CFG_SELECTORS_JSON),
         ("setup-guide.html", CFG_SETUP_GUIDE_HTML),
         ("config/providers.toml", CFG_PROVIDERS_TOML),

@@ -911,13 +911,17 @@ pub const AUTO_MCP_START_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -
 pub const AUTO_MCP_END_MARKER: &str = "<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_END -->";
 
 const AUTO_MCP_RULE_BODY: &str = r#"<!-- SUB_AGENTS_BRIDGE_AUTO_MCP_START -->
-# OrbitAgents — Thin Orchestrator & Autonomous Chrome Workers
+# OrbitAgents — Antigravity Sub-Agent Spawner & Autonomous Chrome Workers
+
+**Role Split (CRITICAL):**
+- **In Antigravity IDE (`blindbox-broker` MCP):** **Antigravity itself IS the Orchestrator.** Use `blindbox-broker.spawn_agents` ONLY to spawn **focused, flat Chrome sub-agent workers** (`is_orchestrator: false` by default — do NOT nest a second Web Orchestrator inside spawned workers unless the user explicitly asks). Antigravity owns the plan, decomposes work into clean slices, and reviews compact receipts.
+- **In VS Code Extension (`OrbitAgents` Sidebar):** Runs in **Web Orchestrator** mode by default (a web Lead agent decomposes large tasks via `<spawn_worker>` to keep chat context clean).
 
 When starting any multi-file implementation, refactoring, code review, architecture, debugging, or parallel sub-agent task in ANY workspace:
 1. Call `blindbox-broker.list_capabilities` first (`OrbitAgents` runs in the background automatically even when its GUI window is closed).
 2. If `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`:
-   - Activate the companion skill `orbitagents-orchestrator` (`~/.gemini/config/skills/orbitagents-orchestrator/SKILL.md`) for model/provider routing, parallel disjoint-write decomposition, and failure recovery playbooks.
-   - Act as an **ultra-thin Orchestrator**: use `blindbox-broker.scan_workspace` when needed, then delegate execution via `blindbox-broker.spawn_agents` (`wait: true`) instead of built-in `invoke_subagent` or writing all code yourself.
+   - Activate the companion skill `orbitagents-orchestrator` (`~/.gemini/config/skills/orbitagents-orchestrator/SKILL.md`) for sub-agent decomposition, model/provider routing, soft quota cushion priority (`5h > 15%` & `weekly > 30%`), and failure recovery playbooks.
+   - Act as an **ultra-thin Antigravity Orchestrator**: use `blindbox-broker.scan_workspace` when needed, split the task into clean independent slices with disjoint `write_files`, and spawn Chrome worker sub-agents via `blindbox-broker.spawn_agents` (`wait: true`, `is_orchestrator: false`) instead of built-in `invoke_subagent` or writing all code yourself.
    - **Per-Task Accessible Model Control:** Freely select `model` (`model_override`), `provider` (`gemini` | `claude` | `deepseek`), and `effort` (`Low` | `Medium` | `High` | `Max` | `Extended`) from any unlocked (`locked == false`) model on connected providers in `list_capabilities.available_models` & `provider_matrix`, honoring any user-requested model switch.
    - Always pass canonical relative paths/globs in `read_files` / `write_files` (Pass-by-Reference; never paste full files) and supply `verify_cmd` whenever applicable.
    - In **`autonomous_crud`** mode, Chrome workers apply scoped CRUD with auto-backup in `<workspace>/agent-workspace/backups/` and self-fix `verify_cmd` failures, returning compact receipts (`applied_files`, `backup_id`, `verify_status`, `summary`). Do NOT re-read full generated files or re-emit worker code — review receipts and use `rollback_blindbox` if needed (`apply_blindbox` + `release_lock` in `staged` mode).
@@ -930,15 +934,19 @@ pub const ORBITAGENTS_SKILL_MARKER: &str = "<!-- ORBITAGENTS_MANAGED_SKILL -->";
 const ORBITAGENTS_SKILL_BODY: &str = r#"---
 name: orbitagents-orchestrator
 description: >-
-  Companion orchestration playbook for OrbitAgents (blindbox-broker MCP).
-  Use when delegating multi-file coding, refactoring, debugging, code review, or
-  parallel sub-agent tasks to connected Chrome worker slots via blindbox-broker.
+  Companion playbook for Antigravity IDE using OrbitAgents (blindbox-broker MCP).
+  Antigravity acts as the Orchestrator and spawns focused Chrome worker sub-agents
+  in parallel for multi-file coding, refactoring, debugging, and code review.
 ---
 
 <!-- ORBITAGENTS_MANAGED_SKILL -->
-# OrbitAgents Orchestrator Playbook
+# OrbitAgents Sub-Agent Spawning Playbook (Antigravity IDE)
 
 Use this skill alongside the global `OrbitAgents` rule whenever `blindbox-broker.list_capabilities` reports `app_active == true`, `master_switch == true`, `auto_mcp_delegation == true`, and `total_slots > 0`.
+
+## 0. Architecture Role Split
+- **Antigravity IDE (You):** You ARE the Orchestrator. You plan once, split work into clean independent slices, spawn flat Chrome worker sub-agents via `blindbox-broker.spawn_agents` (`is_orchestrator: false` — never nest a second Web Orchestrator inside a worker unless explicitly asked), and verify compact receipts. This keeps Antigravity's main context clean and avoids slow nested delegation.
+- **VS Code Extension (`OrbitAgents` Sidebar):** Separate client that defaults to **Web Orchestrator** mode on Chrome web tabs so standalone VS Code users get automatic task splitting and clean rolling context.
 
 ## 1. Pre-Flight Pool Audit
 1. Call `blindbox-broker.list_capabilities` once at task start.
@@ -946,27 +954,28 @@ Use this skill alongside the global `OrbitAgents` rule whenever `blindbox-broker
    - `available_models`: unlocked (`locked == false`) models per provider (`gemini`, `claude`, `deepseek`) and their supported `efforts`.
    - `provider_matrix`: which providers are `CONNECTED` vs `LOGIN_REQUIRED` per Chrome profile.
    - `slots_info` / `quota_by_model`: remaining 5h & weekly quota percentages.
+   - **Soft Quota Cushion Priority (handled automatically by the daemon):** Across `Sticky Session` (default), `Drain One-by-One`, and `Round-Robin`, the broker prioritizes healthy accounts with **`5h > 15%` AND `weekly > 30%`** first, and softly falls back to cushion accounts (`> 0%`) only when no Tier-0 account remains — never hard-blocking.
 3. If the target repository is unfamiliar or large, call `blindbox-broker.scan_workspace` once (do not manually `list_dir` dozens of folders).
 
 ## 2. Per-Task Model, Provider & Effort Routing
-You may choose any unlocked model/provider/effort on connected slots per agent in `spawn_agents` / `dispatch_blindbox`:
+You may choose any unlocked model/provider/effort on connected slots per sub-agent in `spawn_agents` / `dispatch_blindbox`:
 - **User-requested model/provider:** Always honor the exact accessible model/provider/effort requested by the user.
-- **Complex architecture, multi-file debugging, deep review:** Prefer high-capability unlocked models (`Neon (High)`, `Carbon`, `Sonnet 5.5 (High)`, `Claude Opus 4 (Max)`, `DeepSeek R1`).
-- **Fast parallel edits, focused refactors, discovery:** Prefer fast unlocked models (`Helium (Medium/High)`, `Haiku 5.5`, `DeepSeek V3`).
+- **Complex architecture, multi-file debugging, deep review:** Prefer high-capability unlocked models (`Neon (High)`, `Carbon`, `Sonnet 5.6 (High)`, `Claude Opus 4 (Max)`, `DeepSeek R1`).
+- **Fast parallel edits, focused refactors, tests, discovery:** Prefer fast unlocked models (`Helium (Medium/High)`, `Haiku 5.5`, `DeepSeek V3`).
 - Never request a `locked == true` model or a `LOGIN_REQUIRED` provider.
 
-## 3. Parallel Decomposition & Disjoint Write Scopes
-- Split independent modules/files across multiple agents in a single `spawn_agents` (`wait: true`) call so Chrome profiles execute in parallel (LRU Round-Robin, highest quota first).
-- **Disjoint `write_files`:** Give each parallel agent non-overlapping `write_files` paths or globs (e.g., `["daemon/src/config/**"]` vs `["extension/src/**"]`) to eliminate `LOCK_WAIT` contention.
+## 3. Parallel Slice Decomposition & Disjoint Write Scopes
+- Split independent modules/files across multiple flat sub-agents (`is_orchestrator: false`) in a single `spawn_agents` (`wait: true`) call so Chrome profiles execute in parallel with anti-burst pacing.
+- **Disjoint `write_files`:** Give each parallel sub-agent non-overlapping `write_files` paths or globs (e.g., `["daemon/src/config/**"]` vs `["extension/src/**"]`) to eliminate `LOCK_WAIT` contention.
 - **Pass-by-Reference:** Pass canonical relative paths in `read_files` / `write_files`. Never inline full source files into `task` prompts.
-- **Verification:** Attach `verify_cmd` (e.g., `cargo check`, `npm --prefix extension run test`, `npx tsc --noEmit`) whenever the task edits compilable/testable code.
+- **Verification:** Attach `verify_cmd` (e.g., `cargo check`, `npm --prefix extension run test`, `npx tsc --noEmit`) whenever the sub-agent edits compilable/testable code.
 
-## 4. High-Reliability Worker Prompting
-Each worker `task` string should be concise and concrete:
-- Exact goal and acceptance criteria.
+## 4. High-Reliability Sub-Agent Prompting
+Each sub-agent `task` string should be concise, self-contained, and concrete:
+- Exact slice goal, shared interface contracts (paths/signatures/routes), and acceptance criteria.
 - Target files/symbols to inspect or modify.
 - Expected verification command or test assertions.
-- Note that workers already have full local XML tools (`<read_file>`, `<grep_search>`, `<run_cmd>`, `<blindbox_ops>`) — never tell them to "output code in chat for me to copy".
+- Note that Chrome sub-agents already have full local XML tools (`<read_file>`, `<grep_search>`, `<run_cmd>`, `<blindbox_ops>`) — never tell them to "output code in chat for me to copy".
 
 ## 5. Receipt-First Review & Failure Recovery
 - In `autonomous_crud` mode, inspect compact receipts (`applied_files`, `backup_id`, `verify_status`, `summary`). Do NOT re-read entire unchanged files or re-write worker edits manually.
@@ -1199,10 +1208,39 @@ pub fn run_zero_touch_bootstrap(
     };
 
     if !skip_host_provision {
+        let mut legacy_ext_updated = false;
         if let Some(legacy) = legacy_localappdata_dir() {
             if legacy != app_data_dir && legacy.join("extension").is_dir() {
-                let _ = extract_embedded_assets(&legacy);
+                if let Ok(leg_rep) = extract_embedded_assets(&legacy) {
+                    legacy_ext_updated = leg_rep
+                        .updated_files
+                        .iter()
+                        .any(|f| f.starts_with("extension/"));
+                }
             }
+        }
+        let ext_updated = legacy_ext_updated
+            || extract
+                .updated_files
+                .iter()
+                .any(|f| f.starts_with("extension/"));
+        let compiled_bundle_nonce = env!("ORBIT_EXT_BUNDLE_NONCE");
+        let nonce_file = app_data_dir.join("extension").join(".reload_nonce");
+        let existing_nonce = std::fs::read_to_string(&nonce_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if ext_updated || (compiled_bundle_nonce != "unknown" && existing_nonce != compiled_bundle_nonce) {
+            // Sync exact compiled bundle nonce so old in-memory extensions reload once, while
+            // up-to-date extensions NEVER spuriously reload on daemon restart!
+            let nonce = if compiled_bundle_nonce != "unknown" {
+                compiled_bundle_nonce.to_string()
+            } else {
+                let hash = crate::blindbox::compute_sha256_bytes(assets::EXT_BACKGROUND_JS);
+                let hash_c = crate::blindbox::compute_sha256_bytes(assets::EXT_CONTENT_JS);
+                format!("auto_{}_{}", &hash[..12], &hash_c[..12])
+            };
+            let _ = std::fs::write(&nonce_file, nonce);
         }
         let sys_loaded = std::fs::read_to_string(app_data_dir.join("config").join("system.toml"))
             .ok()

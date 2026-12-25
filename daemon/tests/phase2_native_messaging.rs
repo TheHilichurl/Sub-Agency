@@ -77,6 +77,7 @@ async fn connect_and_register_profile(
         extension_version: "0.1.0".to_string(),
         browser_pid,
         initial_state: Some(SlotState::Idle),
+        bundle_nonce: None,
     })
     .unwrap();
     write_native_frame(&mut w, &reg).await.unwrap();
@@ -221,6 +222,7 @@ async fn phase2_two_profiles_shared_pid_native_messaging_and_manifest() {
             executed_provider: None,
             executed_model: None,
             executed_lane: None,
+            msg_id: None,
         })
         .unwrap();
         write_native_frame(&mut writer, &res).await.unwrap();

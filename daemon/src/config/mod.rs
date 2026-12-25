@@ -55,13 +55,36 @@ impl Default for StorageMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadBalancingMode {
+    StickySession,
+    DrainOneByOne,
     RoundRobin,
     PriorityFirst,
 }
 
 impl Default for LoadBalancingMode {
     fn default() -> Self {
-        Self::RoundRobin
+        Self::StickySession
+    }
+}
+
+impl LoadBalancingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StickySession => "sticky_session",
+            Self::DrainOneByOne | Self::PriorityFirst => "drain_one_by_one",
+            Self::RoundRobin => "round_robin",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sticky" | "sticky_session" | "hybrid" => Some(Self::StickySession),
+            "drain" | "drain_one_by_one" | "drain_one" | "priority_first" => {
+                Some(Self::DrainOneByOne)
+            }
+            "round_robin" | "rr" | "roundrobin" => Some(Self::RoundRobin),
+            _ => None,
+        }
     }
 }
 
@@ -185,7 +208,7 @@ impl Default for SystemConfig {
             master_switch: true,
             architect_mode: ArchitectMode::IdeLed,
             storage_mode: StorageMode::LocalDirect,
-            load_balancing_mode: LoadBalancingMode::RoundRobin,
+            load_balancing_mode: LoadBalancingMode::StickySession,
             worker_write_mode: WorkerWriteMode::AutonomousCrud,
             allow_worker_shell: true,
             hide_chrome_windows: true,
@@ -241,7 +264,7 @@ impl Default for SystemConfig {
             browser_executable: String::new(),
             browser_user_data_dir: String::new(),
             window_width: 1280,
-            window_height: 720,
+            window_height: 800,
             virtual_desktop_index: 1,
         }
     }

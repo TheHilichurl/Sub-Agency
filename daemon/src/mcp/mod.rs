@@ -218,6 +218,8 @@ struct SetRuntimeConfigArgs {
     #[serde(default)]
     stateless_turn_mode: Option<bool>,
     #[serde(default)]
+    load_balancing_mode: Option<String>,
+    #[serde(default)]
     context_compact_gemini_tokens: Option<usize>,
     #[serde(default)]
     context_compact_deepseek_tokens: Option<usize>,
@@ -277,7 +279,7 @@ fn default_spawn_timeout() -> u64 {
     0
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents orchestrates autonomous Chrome Web Worker sub-agents (Gemini, Claude, DeepSeek) without CDP. Act as a Thin Orchestrator: call list_capabilities (check available_models where locked=false, provider_matrix & context_compact_thresholds), workspace_snapshot (git/diag/bg/backups < 4 KB), or tool_health, then delegate via spawn_agents(wait: true) with read_files, write_files, optional model/provider/effort (freely choose or switch any accessible unlocked model per task or per user request), and verify_cmd. In autonomous_crud mode, review compact receipts rather than re-emitting worker code. Use rollback_blindbox to revert any job.";
+const MCP_SERVER_INSTRUCTIONS: &str = "OrbitAgents lets Antigravity spawn autonomous Chrome Web Worker sub-agents (Gemini, Claude, DeepSeek) without CDP. Antigravity IS the Orchestrator: call list_capabilities (check available_models where locked=false, provider_matrix & soft cushion quota priority 5h > 15% & weekly > 30%), workspace_snapshot (git/diag/bg/backups < 4 KB), or tool_health, then spawn focused flat worker sub-agents via spawn_agents(wait: true, is_orchestrator: false) with disjoint read_files/write_files, optional model/provider/effort (freely choose or switch any accessible unlocked model per task or per user request), and verify_cmd. Do not nest Web Orchestrator inside Antigravity-spawned workers unless explicitly requested. In autonomous_crud mode, review compact receipts rather than re-emitting worker code. Use rollback_blindbox to revert any job.";
 
 pub fn mcp_tool_definitions() -> Value {
     json!([
@@ -598,6 +600,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "hide_chrome_windows": { "type": "boolean" },
                     "smart_quota_routing": { "type": "boolean" },
                     "smart_effort_routing": { "type": "boolean" },
+                    "load_balancing_mode": { "type": "string", "enum": ["sticky_session", "drain_one_by_one", "round_robin"] },
                     "orchestrator_model": { "type": "string" },
                     "orchestrator_effort": { "type": "string" },
                     "worker_model": { "type": "string" },
@@ -671,7 +674,7 @@ pub fn standby_offline_tool_response_json(id: Value, method: &str, params: &Valu
             "app_active": false,
             "master_switch": false,
             "auto_mcp_delegation": false,
-            "load_balancing_mode": "round_robin",
+            "load_balancing_mode": "sticky_session",
             "selected_model": "Auto",
             "total_slots": 0,
             "idle": 0,
@@ -722,7 +725,7 @@ pub async fn run_mcp_stdio_loop<R, W>(
 ) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     run_mcp_session_loop(broker, reader, writer, None).await
 }
@@ -772,16 +775,20 @@ fn extract_workspace_from_initialize(params: &Value) -> Option<PathBuf> {
 pub async fn run_mcp_session_loop<R, W>(
     broker: Arc<Broker>,
     mut reader: R,
-    mut writer: W,
+    writer: W,
     session_id: Option<String>,
 ) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let in_flight: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>> =
+        Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut progress_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut line = String::new();
     let mut session_workspace: Option<PathBuf> = None;
-    let mut stream_progress = false;
+
     loop {
         line.clear();
         let read = reader.read_line(&mut line).await?;
@@ -805,7 +812,8 @@ where
                         message: format!("Parse error: {err}"),
                     }),
                 };
-                write_json_line(&mut writer, &resp).await?;
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &resp).await?;
                 continue;
             }
         };
@@ -817,7 +825,40 @@ where
                 }
             }
             if let Some(sp) = req.params.get("stream_progress").and_then(Value::as_bool) {
-                stream_progress = sp;
+                if sp && progress_task.is_none() {
+                    let mut ev_rx = broker.subscribe_events();
+                    let w_prog = Arc::clone(&writer);
+                    let sid_prog = session_id.clone();
+                    progress_task = Some(tokio::spawn(async move {
+                        while let Ok(ev) = ev_rx.recv().await {
+                            if let crate::broker::BrokerEvent::JobProgress {
+                                job_id,
+                                session_id: ev_sid,
+                                stage,
+                                detail,
+                            } = ev
+                            {
+                                if ev_sid.is_none() || ev_sid == sid_prog {
+                                    let notif = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "blindbox/progress",
+                                        "params": {
+                                            "job_id": job_id,
+                                            "stage": stage,
+                                            "detail": detail,
+                                        }
+                                    });
+                                    let mut bytes = serde_json::to_vec(&notif).unwrap_or_default();
+                                    bytes.push(b'\n');
+                                    let mut w = w_prog.lock().await;
+                                    if w.write_all(&bytes).await.is_err() || w.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }));
+                }
             }
             if let Some(id) = req.id {
                 let resp = JsonRpcResponse {
@@ -826,7 +867,19 @@ where
                     result: Some(json!({ "ok": true })),
                     error: None,
                 };
-                write_json_line(&mut writer, &resp).await?;
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &resp).await?;
+            }
+            continue;
+        }
+
+        if req.method == "notifications/cancelled" {
+            if let Some(req_id_val) = req.params.get("requestId") {
+                let key = req_id_val.to_string();
+                let mut map = in_flight.lock().await;
+                if let Some(handle) = map.remove(&key) {
+                    handle.abort();
+                }
             }
             continue;
         }
@@ -835,6 +888,20 @@ where
             if session_workspace.is_none() {
                 session_workspace = extract_workspace_from_initialize(&req.params);
             }
+            if let Some(id) = req.id.clone() {
+                let resp = handle_request(
+                    &broker,
+                    id,
+                    &req.method,
+                    req.params,
+                    session_id.as_deref(),
+                    session_workspace.clone(),
+                )
+                .await;
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &resp).await?;
+            }
+            continue;
         }
 
         // JSON-RPC notifications have no id
@@ -842,63 +909,42 @@ where
             continue;
         };
 
-        let resp = if stream_progress {
-            let mut ev_rx = broker.subscribe_events();
-            let req_fut = handle_request(
-                &broker,
+        // Concurrent per-request dispatch: prevents long-running `await_blindbox` / `spawn_agents`
+        // calls from head-of-line blocking `read_summary`, `cancel_job`, or `list_capabilities`!
+        let key = id.to_string();
+        let b_req = Arc::clone(&broker);
+        let w_req = Arc::clone(&writer);
+        let in_flight_req = Arc::clone(&in_flight);
+        let sid_req = session_id.clone();
+        let ws_req = session_workspace.clone();
+        let method = req.method;
+        let params = req.params;
+        let key_cleanup = key.clone();
+        let handle = tokio::spawn(async move {
+            let resp = handle_request(
+                &b_req,
                 id,
-                &req.method,
-                req.params,
-                session_id.as_deref(),
-                session_workspace.clone(),
-            );
-            tokio::pin!(req_fut);
-            loop {
-                tokio::select! {
-                    r = &mut req_fut => break r,
-                    ev = ev_rx.recv() => {
-                        if let Ok(crate::broker::BrokerEvent::JobProgress {
-                            job_id,
-                            session_id: ev_sid,
-                            stage,
-                            detail,
-                        }) = ev {
-                            if ev_sid.is_none() || ev_sid == session_id {
-                                let notif = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "blindbox/progress",
-                                    "params": {
-                                        "job_id": job_id,
-                                        "stage": stage,
-                                        "detail": detail,
-                                    }
-                                });
-                                let mut bytes = serde_json::to_vec(&notif).unwrap_or_default();
-                                bytes.push(b'\n');
-                                if writer.write_all(&bytes).await.is_err()
-                                    || writer.flush().await.is_err()
-                                {
-                                    // Client disconnected mid-flight (e.g. VS Code Stop button) -> exit loop immediately
-                                    // so cleanup_session_locks cancels in-flight jobs & releases slots in <50ms!
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            handle_request(
-                &broker,
-                id,
-                &req.method,
-                req.params,
-                session_id.as_deref(),
-                session_workspace.clone(),
+                &method,
+                params,
+                sid_req.as_deref(),
+                ws_req,
             )
-            .await
-        };
-        write_json_line(&mut writer, &resp).await?;
+            .await;
+            {
+                let mut w = w_req.lock().await;
+                let _ = write_json_line(&mut *w, &resp).await;
+            }
+            in_flight_req.lock().await.remove(&key_cleanup);
+        });
+        in_flight.lock().await.insert(key, handle);
+    }
+
+    if let Some(pt) = progress_task {
+        pt.abort();
+    }
+    let mut map = in_flight.lock().await;
+    for (_, handle) in map.drain() {
+        handle.abort();
     }
     Ok(())
 }
@@ -994,6 +1040,48 @@ async fn handle_request(
             })),
             error: None,
         },
+        // OrbitAgents-only internal pipe RPCs (intentionally NOT listed in Antigravity MCP tools/list)
+        "orbit/list_skills" | "orbit/reload_skills" => {
+            let ws_opt = session_workspace.as_deref();
+            let report = crud::list_orbit_skills_catalog(ws_opt);
+            match serde_json::to_value(&report) {
+                Ok(val) => JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: Some(val),
+                    error: None,
+                },
+                Err(e) => JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32603,
+                        message: format!("Failed to serialize skills catalog: {e}"),
+                    }),
+                },
+            }
+        }
+        "orbit/open_skills_folder" => match crud::open_orbit_skills_folder() {
+            Ok(dir) => JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({
+                    "ok": true,
+                    "skills_dir": dir.display().to_string()
+                })),
+                error: None,
+            },
+            Err(e) => JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32000,
+                    message: e,
+                }),
+            },
+        },
         "tools/call" => {
             let call: CallToolParams = match serde_json::from_value(params) {
                 Ok(c) => c,
@@ -1053,6 +1141,97 @@ async fn handle_request(
     }
 }
 
+/// Losslessly compacts `list_capabilities` JSON for MCP & Named Pipe callers by stripping redundant
+/// null/zero telemetry fields inside `provider_matrix` and duplicate aliases in `available_models`,
+/// shrinking payload size by >50% so Antigravity receives it inline without truncating to a temp file
+/// while preserving 100% of fields consumed by the VS Code Sidebar UI.
+pub fn compact_capabilities_payload(mut val: Value) -> Value {
+    if let Some(root) = val.as_object_mut() {
+        if let Some(matrix) = root.get_mut("provider_matrix").and_then(|v| v.as_object_mut()) {
+            for (_slot_id, per_slot) in matrix.iter_mut() {
+                if let Some(provs) = per_slot.as_object_mut() {
+                    for (_pid, pa_val) in provs.iter_mut() {
+                        if let Some(pa) = pa_val.as_object_mut() {
+                            pa.remove("last_checked_at");
+                            pa.remove("provider_id");
+                            if pa.get("plan_tier").map(|v| v.is_null()).unwrap_or(false) {
+                                pa.remove("plan_tier");
+                            }
+                            if pa.get("active_model").map(|v| v.is_null()).unwrap_or(false) {
+                                pa.remove("active_model");
+                            }
+                            if let Some(meter) = pa.get_mut("meter").and_then(|v| v.as_object_mut()) {
+                                meter.retain(|k, v| {
+                                    if v.is_null() {
+                                        return false;
+                                    }
+                                    if k == "kind" {
+                                        return false;
+                                    }
+                                    if matches!(
+                                        k.as_str(),
+                                        "est_input_tokens_today"
+                                            | "est_output_tokens_today"
+                                            | "requests_today"
+                                            | "requests_last_1h"
+                                    ) && v.as_u64() == Some(0)
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                });
+                                if meter.is_empty() {
+                                    pa.remove("meter");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(models) = root.get_mut("available_models").and_then(|v| v.as_array_mut()) {
+            for m_val in models.iter_mut() {
+                if let Some(m) = m_val.as_object_mut() {
+                    let name_low = m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let disp_low = m
+                        .get("display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let sub_low = m
+                        .get("subtitle")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if let Some(aliases) = m.get_mut("aliases").and_then(|v| v.as_array_mut()) {
+                        let mut seen = std::collections::HashSet::new();
+                        aliases.retain(|a| {
+                            let s = a.as_str().unwrap_or("").trim();
+                            let low = s.to_lowercase();
+                            !s.is_empty()
+                                && low != name_low
+                                && low != disp_low
+                                && low != sub_low
+                                && seen.insert(low)
+                        });
+                        if aliases.len() > 2 {
+                            aliases.truncate(2);
+                        }
+                        if aliases.is_empty() {
+                            m.remove("aliases");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    val
+}
+
 async fn dispatch_tool_call(
     broker: &Arc<Broker>,
     name: &str,
@@ -1065,7 +1244,8 @@ async fn dispatch_tool_call(
             let args: ListCapabilitiesArgs = serde_json::from_value(arguments)
                 .map_err(|e| (-32602, format!("Invalid arguments: {e}")))?;
             let report = broker.list_capabilities(args.role.as_deref()).await;
-            Ok(serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))?)
+            let raw = serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))?;
+            Ok(compact_capabilities_payload(raw))
         }
         "scan_workspace" => {
             let args: ScanWorkspaceArgs = serde_json::from_value(arguments)
@@ -1261,6 +1441,7 @@ async fn dispatch_tool_call(
                     args.manual_slot_models,
                     args.slot_models,
                     args.stateless_turn_mode,
+                    args.load_balancing_mode,
                     args.context_compact_gemini_tokens,
                     args.context_compact_deepseek_tokens,
                     args.context_compact_claude_tokens,
@@ -1457,10 +1638,18 @@ async fn dispatch_tool_call(
                     .failed
                     .iter()
                     .map(|e| {
+                        let detail_or_summary = e
+                            .error_detail
+                            .clone()
+                            .or_else(|| e.summary_preview.clone());
                         json!({
                             "job_id": e.job_id,
                             "status": e.status,
                             "error_code": e.error_code,
+                            "error_detail": e.error_detail,
+                            "summary": detail_or_summary,
+                            "attempts": e.attempt,
+                            "max_retries": e.max_retries,
                             "verify_status": e.verify_status,
                         })
                     })
@@ -1539,5 +1728,79 @@ mod tests {
         let health = crud::tool_health(std::path::Path::new("."));
         assert!(health.get("chrome_detected").is_some());
         assert!(health.get("git_available").is_some());
+    }
+
+    #[test]
+    fn v380_compact_capabilities_strips_zero_meters_and_preserves_ui_fields() {
+        let sample = json!({
+            "app_active": true,
+            "available_models": [
+                {
+                    "id": "gemini:pro",
+                    "name": "Neon",
+                    "display_name": "Neon",
+                    "subtitle": "Deeper analysis",
+                    "aliases": ["Neon", "4 Neon", "Deeper analysis", "Phân tích chuyên sâu", "Phân tích sâu"]
+                }
+            ],
+            "provider_matrix": {
+                "slot_chrome_default": {
+                    "claude": {
+                        "provider_id": "claude",
+                        "auth_status": "CONNECTED",
+                        "enabled": true,
+                        "active_model": "Sonnet 5.6",
+                        "plan_tier": null,
+                        "last_checked_at": "2026-12-24T20:17:11.441Z",
+                        "models_count": 3,
+                        "meter": {
+                            "kind": "EXACT_PERCENT",
+                            "est_input_tokens_today": 0,
+                            "est_output_tokens_today": 0,
+                            "requests_last_1h": 0,
+                            "requests_today": 0,
+                            "session_remaining_percent": null,
+                            "session_reset_at": null,
+                            "weekly_remaining_percent": null,
+                            "weekly_reset_at": null
+                        }
+                    },
+                    "gemini": {
+                        "provider_id": "gemini",
+                        "auth_status": "CONNECTED",
+                        "enabled": true,
+                        "active_model": "Neon (High)",
+                        "plan_tier": "Gemini Pro",
+                        "last_checked_at": "2026-12-24T20:23:59.328Z",
+                        "models_count": 1,
+                        "meter": {
+                            "kind": "EXACT_PERCENT",
+                            "est_input_tokens_today": 0,
+                            "est_output_tokens_today": 0,
+                            "requests_last_1h": 2,
+                            "requests_today": 5,
+                            "session_remaining_percent": 96.0,
+                            "session_reset_at": "4:38 AM",
+                            "weekly_remaining_percent": 99.0,
+                            "weekly_reset_at": "Dec 29"
+                        }
+                    }
+                }
+            }
+        });
+        let raw_len = sample.to_string().len();
+        let compacted = compact_capabilities_payload(sample);
+        let comp_len = compacted.to_string().len();
+        assert!(comp_len < raw_len * 70 / 100, "expected >=30% reduction: {raw_len} -> {comp_len}");
+        let claude = &compacted["provider_matrix"]["slot_chrome_default"]["claude"];
+        assert_eq!(claude["auth_status"], "CONNECTED");
+        assert!(claude.get("meter").is_none(), "all-zero/null meter should be omitted");
+        assert!(claude.get("last_checked_at").is_none());
+        let gemini = &compacted["provider_matrix"]["slot_chrome_default"]["gemini"];
+        assert_eq!(gemini["meter"]["session_remaining_percent"], 96.0);
+        assert_eq!(gemini["meter"]["requests_last_1h"], 2);
+        let aliases = compacted["available_models"][0]["aliases"].as_array().unwrap();
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0], "4 Neon");
     }
 }

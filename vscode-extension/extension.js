@@ -5,6 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const crypto = require("crypto");
 const cp = require("child_process");
+const { StringDecoder } = require("string_decoder");
 
 const PIPE_PATH = "\\\\.\\pipe\\blindbox_bridge_mcp";
 const MAX_ATTACHED_FILES = 10;
@@ -44,6 +45,10 @@ function resolveOrbitInstallRoot() {
     if (fs.existsSync(dir)) return dir;
   }
   return null;
+}
+
+function getBridgeDataDir() {
+  return resolveOrbitInstallRoot() || (process.platform === "win32" ? "C:\\SubAgentsBridge" : path.join(os.homedir(), ".orbitagents"));
 }
 
 function resolveOrbitExePath() {
@@ -267,6 +272,7 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 0, opts = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(PIPE_PATH);
     if (typeof opts.onSocket === "function") opts.onSocket(socket);
+    const utf8Decoder = new StringDecoder("utf8");
     let buffer = "";
     let settled = false;
     let timer = null;
@@ -327,7 +333,7 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 0, opts = {}) {
     });
 
     socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      buffer += utf8Decoder.write(chunk);
       let nl;
       while ((nl = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, nl).trim();
@@ -370,11 +376,211 @@ function callOrbitPipe(toolName, argsObj, timeoutMs = 0, opts = {}) {
     });
 
     socket.on("close", () => {
+      const rem = utf8Decoder.end();
+      if (rem) buffer += rem;
       if (!settled) {
         finish(new Error("OrbitAgents closed the connection before responding."));
       }
     });
   });
+}
+
+function callOrbitRpc(method, paramsObj, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(PIPE_PATH);
+    const utf8Decoder = new StringDecoder("utf8");
+    let buffer = "";
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            socket.destroy();
+            reject(new Error(`Timed out waiting for ${method}`));
+          }
+        }, timeoutMs)
+      : null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      socket.end();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    socket.on("error", (err) => finish(err));
+    socket.on("connect", () => {
+      const wsRoot = getWorkspaceRoot();
+      socket.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "blindbox/session_init",
+          params: { workspace_root: wsRoot, stream_progress: false },
+        }) + "\n"
+      );
+      socket.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: paramsObj || {},
+        }) + "\n"
+      );
+    });
+    socket.on("data", (chunk) => {
+      buffer += utf8Decoder.write(chunk);
+      let nl;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg.id === 1) {
+            if (msg.error) finish(new Error(msg.error.message || JSON.stringify(msg.error)));
+            else finish(null, msg.result || {});
+            return;
+          }
+        } catch {}
+      }
+    });
+    socket.on("close", () => {
+      if (!settled) finish(new Error(`Connection closed before ${method} response`));
+    });
+  });
+}
+
+function getOrbitSkillsDir() {
+  return path.join(getBridgeDataDir(), "skills");
+}
+
+function ensureOrbitSkillsDirLocal() {
+  const dir = getOrbitSkillsDir();
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const readmePath = path.join(dir, "README.txt");
+    if (!fs.existsSync(readmePath)) {
+      fs.writeFileSync(
+        readmePath,
+        [
+          "OrbitAgents — Custom Agent Skills Folder",
+          "========================================",
+          "",
+          "Drop multiple custom skills into this folder, then click 'Nạp Skills' / 'Load / Reload Skills':",
+          "  1) Folder package: <skill-name>\\SKILL.md (supports references/ & scripts/)",
+          "  2) Single file:    <skill-name>.md",
+          "",
+          "Example:",
+          "---",
+          "name: my-skill",
+          "description: Short 1-line description of when OrbitAgents should use this skill.",
+          "---",
+          "# My Skill",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+    }
+  } catch {}
+  return dir;
+}
+
+function scanOrbitSkillsCatalogLocal(wsRoot) {
+  const skillsDir = ensureOrbitSkillsDirLocal();
+  const seen = new Set();
+  const skills = [];
+  const scanDir = (dir, source, prefix, skipOrch) => {
+    if (!dir || !fs.existsSync(dir)) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir).sort(); } catch { return; }
+    for (const d of entries) {
+      if (skills.length >= 64 || d.startsWith(".")) continue;
+      const full = path.join(dir, d);
+      let stat;
+      try { stat = fs.statSync(full); } catch { continue; }
+      let skillFile = "";
+      let folderSlug = d;
+      let suffix = "";
+      if (stat.isDirectory()) {
+        const sf = path.join(full, "SKILL.md");
+        if (!fs.existsSync(sf)) continue;
+        skillFile = sf;
+        suffix = `${d}/SKILL.md`;
+      } else if (stat.isFile()) {
+        const low = d.toLowerCase();
+        if (!low.endsWith(".md") || low === "readme.md") continue;
+        skillFile = full;
+        folderSlug = d.slice(0, -3);
+        suffix = d;
+      } else {
+        continue;
+      }
+      if (skipOrch && folderSlug.toLowerCase() === "orbitagents-orchestrator") continue;
+      let sName = folderSlug;
+      let sDesc = "";
+      try {
+        const head = fs.readFileSync(skillFile, "utf8").slice(0, 800);
+        const nm = head.match(/^name:\s*(.+)$/m);
+        if (nm && nm[1]) sName = nm[1].trim().replace(/^["']|["']$/g, "");
+        const dm = head.match(/^description:\s*(?![>|])(.+)$/m) || head.match(/^#\s+(.+)$/m);
+        if (dm && dm[1]) sDesc = dm[1].trim().replace(/^["']|["']$/g, "").slice(0, 140);
+      } catch {}
+      if (skipOrch && sName.toLowerCase() === "orbitagents-orchestrator") continue;
+      const key = sName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      skills.push({
+        name: sName,
+        folder: folderSlug,
+        description: sDesc,
+        source,
+        source_label: `${prefix}/${suffix}`,
+        path: skillFile,
+      });
+    }
+  };
+  if (wsRoot) {
+    for (const rel of [".agents/skills", ".agent/skills", ".orbit/skills"]) {
+      scanDir(path.join(wsRoot, rel), "workspace", rel, false);
+    }
+  }
+  scanDir(skillsDir, "folder", "skills-folder", true);
+  const homeDir = process.env.USERPROFILE || process.env.HOME || "";
+  if (homeDir) {
+    scanDir(path.join(homeDir, ".gemini", "config", "skills"), "global", "global", true);
+  }
+  const BUILTINS = [
+    ["skill-creator", "Author reusable SKILL.md via <create_skill>"],
+    ["systematic-debugger", "Evidence-led root-cause debugging loop"],
+    ["code-reviewer", "High-signal diff & bug/security review"],
+    ["refactor-architect", "Safe multi-file refactoring & invariants"],
+    ["ui-craftsman", "Modern UI/UX polish, CSS/SVG & zero jank"],
+    ["windows-ops", "Windows terminal, process/port/window & OCR ops"],
+    ["security-auditor", "Path, shell, secret & privilege audit"],
+  ];
+  for (const [bName, bDesc] of BUILTINS) {
+    if (seen.has(bName)) continue;
+    seen.add(bName);
+    skills.push({
+      name: bName,
+      folder: bName,
+      description: bDesc,
+      source: "builtin",
+      source_label: `builtin:${bName}/SKILL.md`,
+      path: "",
+    });
+  }
+  return {
+    skills_dir: skillsDir,
+    total: skills.length,
+    folder_count: skills.filter((s) => s.source === "folder").length,
+    workspace_count: skills.filter((s) => s.source === "workspace").length,
+    global_count: skills.filter((s) => s.source === "global").length,
+    builtin_count: skills.filter((s) => s.source === "builtin").length,
+    skills,
+  };
 }
 
 function readFirstExistingUtf8(candidates) {
@@ -659,7 +865,7 @@ class OrbitChatSession {
       if (
         m.kind !== "user" &&
         rawBody.length < 2800 &&
-        /(không có quyền truy cập filesystem|không có kết nối trực tiếp tới hệ thống tệp|không thể trực tiếp sửa|không thể thao tác máy|không thể điều khiển máy|không thể tắt ứng dụng|không thể đóng ứng dụng|không thể chạy terminal|trình chạy lệnh trên máy bạn|tự ghi đè file hoặc chạy|cannot directly access|cannot control your computer|cannot close applications|don't have access to your local|don't have filesystem access)/i.test(
+        /(tôi (?:chỉ )?là một mô hình ngôn ngữ|chỉ được thiết kế để xử lý và tạo ra văn bản|không có quyền truy cập filesystem|không có kết nối trực tiếp tới hệ thống tệp|không thể trực tiếp sửa|không thể thao tác máy|không thể điều khiển máy|không thể tắt ứng dụng|không thể đóng ứng dụng|không thể chạy terminal|trình chạy lệnh trên máy bạn|tự ghi đè file hoặc chạy|cannot directly access|cannot control your computer|cannot close applications|don't have access to your local|don't have filesystem access|designed (?:solely|only) to process and generate text)/i.test(
           rawBody
         )
       ) {
@@ -674,7 +880,11 @@ class OrbitChatSession {
           provParts.push(`Verify: ${m.verifyStatus}`);
         }
         if (provParts.length > 0) {
-          rawBody = `${rawBody}\n[${provParts.join(" | ")}]`;
+          if (/^applied file operations\.?$/i.test(rawBody)) {
+            rawBody = `Completed file edits (${provParts.join(" | ")})`;
+          } else {
+            rawBody = `${rawBody}\n[${provParts.join(" | ")}]`;
+          }
         }
       }
       const perMsgCap = isLast ? 10000 : m.kind === "assistant" ? 6000 : 4000;
@@ -695,7 +905,7 @@ class OrbitChatSession {
     lines.reverse();
     const hdr = interruptedPrompt
       ? "[RECENT CONVERSATION — CONTINUED SEAMLESSLY AFTER DIRECT INTERRUPT (DO NOT greet as a brand-new chat; respond directly in context of the ongoing discussion and interrupted message)]"
-      : `[STATELESS CONVERSATION HISTORY — ${lines.length} PRIOR MESSAGE(S) · KEEP FULL CONTINUITY]`;
+      : `[CONVERSATION CONTEXT — ${lines.length} PRIOR MESSAGE(S) IN THIS WORKSPACE · CONTINUE SEAMLESSLY]`;
     return `${hdr}\n${lines.join("\n\n")}\n\n`;
   }
 
@@ -1593,7 +1803,17 @@ class OrbitChatSession {
     };
     this._messages.push(userMsg);
     this._post({ type: "userMessage", ...userMsg });
-    this._post({ type: "busyStart", label: "Connecting..." });
+    const cleanTaskTitle = String(prompt || "")
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[\s#>*`-]+/, "").trim())
+      .find((l) => l.length >= 3) || "Task";
+    const shortTaskTitle = cleanTaskTitle.length > 72 ? cleanTaskTitle.slice(0, 70) + "…" : cleanTaskTitle;
+    this._post({
+      type: "busyStart",
+      label: "Connecting...",
+      taskTitle: shortTaskTitle,
+      modelLabel: String(explicitModel || "").trim(),
+    });
     const capturedSteps = [];
     const capturedActivity = [];
     let latestThinkingSec = 0;
@@ -1678,10 +1898,18 @@ class OrbitChatSession {
         fullTask = `${activeHeader}\n[REQUEST]\n${prompt}`;
       }
 
+      const routeLbl =
+        caps.load_balancing_mode === "drain_one_by_one" || caps.load_balancing_mode === "priority_first"
+          ? "Drain-1-Acc"
+          : caps.load_balancing_mode === "round_robin"
+            ? "Round-Robin"
+            : "Sticky Session";
       this._post({
         type: "busyProgress",
         stage: "dispatch",
-        detail: isOrches ? "Dispatching to Lead Orchestrator..." : "Running Chrome agent (Round-Robin)...",
+        detail: isOrches
+          ? `Dispatching to Lead Orchestrator (${routeLbl})...`
+          : `Running Chrome agent (${routeLbl})...`,
       });
 
       // Smart Mentioned-File Resolver (ALL turns, ANY file size, root + depth <= 3):
@@ -1809,6 +2037,7 @@ class OrbitChatSession {
           "false", "true", "null", "void", "char", "byte", "line", "text", "code", "file", "plan",
           "step", "mode", "auto", "high", "dark", "neon", "menu", "icon", "name", "type", "list",
           "this", "that", "with", "from", "into", "cho", "cua", "biet", "xem", "them", "moi", "vua",
+          "extension", "daemon", "config", "scripts", "assets", "shared", "content", "background",
         ]);
         const promptWords = Array.from(
           new Set(
@@ -1850,8 +2079,9 @@ class OrbitChatSession {
               const allowShortStem =
                 hasFileKeywordInPrompt && isRootFile && stem.length >= 3 && !stopStems.has(stem);
               if (
+                !stopStems.has(stem) &&
                 (stem.length >= 5 || allowShortStem) &&
-                new RegExp(`\\b${escStem}\\b`, "i").test(prompt)
+                new RegExp(`\\b${escStem}\\b(?![\\\\/])`, "i").test(prompt)
               ) {
                 registerMatch(f);
               }
@@ -1962,7 +2192,12 @@ class OrbitChatSession {
                   if (capturedActivity.length < 40) {
                     capturedActivity.push(act);
                   }
+                  // Reset final-turn thinking counters so Turn N's thought isn't duplicated onto final answer
+                  latestThinkingSec = 0;
+                  latestThinkingText = "";
                 } catch {}
+              } else if (st === "tool_turn_done") {
+                // Handled live by webview turn block status flip; no noisy raw JSON in stepLog
               } else if (st !== "subworker_live" && st !== "loading_status" && capturedSteps.length < 30) {
                 capturedSteps.push({ stage: st, detail: String(ev.detail).slice(0, 220) });
               }
@@ -2154,6 +2389,24 @@ class OrbitChatSession {
         await this._manager.openMcpConfigFile();
       } else if (msg.type === "openAgentsMd") {
         await this._manager.openOrCreateAgentsMd();
+      } else if (msg.type === "openSkillsFolder") {
+        const dir = await this._manager.openSkillsFolder();
+        this._post({ type: "skillsActionToast", text: `Đã mở thư mục: ${dir}` });
+      } else if (msg.type === "reloadSkills") {
+        const catalog = await this._manager.reloadSkillsCatalog(Boolean(msg.notify));
+        const ws = getWorkspaceRoot();
+        this._post({
+          type: "skillsCatalog",
+          catalog,
+          customCommands: discoverCustomSlashCommands(ws),
+          toast: msg.notify
+            ? `Đã nạp ${catalog.total} skills (${catalog.folder_count} từ thư mục + ${catalog.builtin_count} built-in)`
+            : "",
+        });
+      } else if (msg.type === "copySkillsPath") {
+        const p = String(msg.path || getOrbitSkillsDir());
+        await vscode.env.clipboard.writeText(p);
+        this._post({ type: "skillsActionToast", text: "Đã copy đường dẫn thư mục Skills" });
       } else if (msg.type === "prewarmLead") {
         // Focus Pre-Warming: silently wake 1 highest-quota Chrome Lead slot while the user is typing!
         void callOrbitPipe("prewarm_workers", { max_count: 1 }, 6000).catch(() => {});
@@ -2674,6 +2927,10 @@ class OrbitChatManager {
             typeof payload.stateless_turn_mode === "boolean"
               ? payload.stateless_turn_mode
               : undefined,
+          load_balancing_mode:
+            typeof payload.load_balancing_mode === "string" && payload.load_balancing_mode.trim()
+              ? payload.load_balancing_mode.trim()
+              : undefined,
           context_compact_gemini_tokens:
             Number.isFinite(Number(payload.context_compact_gemini_tokens)) && Number(payload.context_compact_gemini_tokens) >= 16000
               ? Math.floor(Number(payload.context_compact_gemini_tokens))
@@ -2892,9 +3149,43 @@ class OrbitChatManager {
     }
   }
 
+  async openSkillsFolder() {
+    let dir = ensureOrbitSkillsDirLocal();
+    try {
+      const res = await callOrbitRpc("orbit/open_skills_folder", {}, 5000);
+      if (res && typeof res.skills_dir === "string" && res.skills_dir.trim()) {
+        dir = res.skills_dir.trim();
+        return dir;
+      }
+    } catch {
+      // Fallback: open folder directly from VS Code Extension host if daemon offline
+    }
+    try {
+      await vscode.env.openExternal(vscode.Uri.file(dir));
+    } catch {
+      try {
+        cp.spawn("explorer.exe", [dir], { detached: true, stdio: "ignore" }).unref();
+      } catch {}
+    }
+    return dir;
+  }
+
+  async reloadSkillsCatalog() {
+    const ws = getWorkspaceRoot();
+    try {
+      const res = await callOrbitRpc("orbit/reload_skills", {}, 5000);
+      if (res && Array.isArray(res.skills)) {
+        return res;
+      }
+    } catch {
+      // Fallback to direct local filesystem scan
+    }
+    return scanOrbitSkillsCatalogLocal(ws);
+  }
+
   async openMcpConfigFile() {
     const ws = getWorkspaceRoot();
-    const globalPath = path.join(BRIDGE_DIR, "config", "mcp_servers.json");
+    const globalPath = path.join(getBridgeDataDir(), "config", "mcp_servers.json");
     const wsPath = path.join(ws, ".orbitmcp.json");
     const choice = await vscode.window.showQuickPick(
       [
@@ -3591,37 +3882,165 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     padding: 1px 6px;
   }
 
-  /* Live Activity Timeline — Antigravity-Style Compact Collapsible Accordion */
+  /* Live Activity Timeline — Antigravity-Style Structured Focus, Thinking & Turn Progress */
   .live-timeline {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
     font-size: 12.2px;
     color: var(--muted);
-    padding: 2px 0;
+    background: rgba(255, 255, 255, 0.018);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
   }
   .live-acc-hdr {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     cursor: pointer;
     user-select: none;
-    color: var(--text-soft);
+    color: var(--text);
     font-size: 12.2px;
-    padding: 3px 2px;
-    width: fit-content;
+    font-weight: 500;
+    padding: 1px 0;
+    width: 100%;
     transition: color 0.14s;
   }
   .live-acc-hdr:hover { color: #fff; }
+  .live-acc-lbl {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .live-phase-pill {
+    flex-shrink: 0;
+    font-size: 10.4px;
+    font-weight: 500;
+    color: var(--accent-soft);
+    background: rgba(var(--accent-rgb), 0.13);
+    border: 1px solid rgba(var(--accent-rgb), 0.28);
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-variant-numeric: tabular-nums;
+  }
+  .live-task-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.2px;
+    color: var(--muted);
+    padding: 0 0 2px 20px;
+  }
+  .live-task-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .live-thought-strip {
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    margin: 2px 0 3px 20px;
+    padding: 6px 9px;
+    border-left: 2px solid rgba(var(--accent-rgb), 0.5);
+    background: rgba(var(--accent-rgb), 0.055);
+    border-radius: 0 6px 6px 0;
+    font-size: 11.4px;
+    line-height: 1.44;
+    color: var(--text-soft);
+  }
+  .live-thought-strip.show { display: flex; }
+  .live-thought-head {
+    font-size: 11.2px;
+    font-weight: 600;
+    color: var(--accent-soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .live-thought-text {
+    font-style: italic;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   .live-acc-body {
     display: none;
     flex-direction: column;
-    gap: 3px;
-    padding: 3px 0 4px 14px;
+    gap: 4px;
+    padding: 4px 0 2px 12px;
     border-left: 1px solid rgba(255, 255, 255, 0.08);
     margin-left: 5px;
   }
   .live-acc-body.open { display: flex; }
+  .turn-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 2px 0;
+  }
+  .turn-hdr {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.8px;
+    font-weight: 500;
+    color: var(--text-soft);
+  }
+  .turn-hdr.done { color: var(--text-soft); }
+  .turn-check {
+    color: var(--ok);
+    font-size: 11.5px;
+    font-weight: 700;
+    width: 12px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .turn-meta {
+    font-size: 10.6px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+  .turn-items {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-left: 18px;
+  }
+  .act-line.failover-note {
+    color: #fbbf24;
+    font-size: 11.3px;
+  }
+  .cmd-detail-body {
+    display: none;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 10.8px;
+    line-height: 1.42;
+    color: var(--text-soft);
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    margin: 2px 0 4px 4px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 120px;
+    overflow-y: auto;
+  }
+  .cmd-detail-body.open { display: block; }
   .act-group-hdr {
     display: inline-flex;
     align-items: center;
@@ -4727,7 +5146,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v1.1.2${winBadge}</span>
+      <span id="verTag" class="ver-tag">v3.9.0${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -4752,6 +5171,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   <div id="moreMenu" class="more-menu">
     <button id="menuOrchCfg"><span>Orchestrator &amp; Models</span><span id="menuPolicyBadge" class="menu-pill">Auto</span></button>
+    <button id="menuSkillsCfg"><span>Agent Skills Folder…</span><span id="menuSkillsBadge" class="menu-pill">7</span></button>
     <button id="menuMcpCfg"><span>External MCP Servers…</span></button>
     <button id="menuSmartQuota"><span>Quota Fallback</span><span id="menuSmartQuotaPill" class="menu-pill">ON</span></button>
     <button id="menuSafety"><span>Write Mode</span><span id="menuSafetyPill" class="menu-pill">Turbo</span></button>
@@ -4763,7 +5183,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v1.1.2</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v3.9.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
@@ -4810,6 +5230,23 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
           <span>External MCP Servers</span>
           <button id="cfgOpenMcpBtn" class="btn-ghost" style="padding:3px 9px;font-size:11.4px;">Edit MCP JSON…</button>
         </div>
+      </div>
+
+      <div class="modal-sec" id="cfgSkillsSection">
+        <div class="modal-sec-hdr">
+          <span>Agent Skills Folder</span>
+          <span id="cfgSkillsCountPill" class="menu-pill">7 skills</span>
+        </div>
+        <div class="cfg-note">Đặt nhiều skill (<code>&lt;tên&gt;/SKILL.md</code> hoặc <code>&lt;tên&gt;.md</code>) vào thư mục bên dưới rồi bấm <b>Nạp Skills</b> để agent dùng ngay cùng built-in skills.</div>
+        <div class="cfg-row" style="gap:6px;flex-wrap:wrap;margin-top:4px;">
+          <code id="cfgSkillsDirPath" title="Click để copy đường dẫn" style="flex:1;min-width:140px;font-size:10.8px;padding:4px 7px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2);color:var(--fg);cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">C:\SubAgentsBridge\skills</code>
+          <div class="cfg-controls" style="gap:5px;">
+            <button id="cfgOpenSkillsDirBtn" type="button" class="btn-ghost" style="padding:3px 9px;font-size:11.2px;">Mở thư mục</button>
+            <button id="cfgReloadSkillsBtn" type="button" class="btn-primary" style="padding:3px 10px;font-size:11.2px;">Nạp Skills</button>
+          </div>
+        </div>
+        <div id="cfgSkillsToast" style="display:none;font-size:11px;color:#34d399;margin-top:4px;"></div>
+        <div id="cfgSkillsList" style="margin-top:6px;max-height:132px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
       </div>
 
       <div class="modal-sec">
@@ -4871,6 +5308,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <div class="cfg-row">
           <span>Command Safety Gate (Ask Destructive)</span>
           <button id="cfgSafeGateBtn" class="toggle-pill">OFF</button>
+        </div>
+        <div class="cfg-row">
+          <span>Account Routing (Hybrid / Drain / RR)</span>
+          <select id="cfgRoutingMode" class="cfg-sel">
+            <option value="sticky_session">Sticky Session (Hybrid)</option>
+            <option value="drain_one_by_one">Drain One-by-One</option>
+            <option value="round_robin">Round-Robin</option>
+          </select>
         </div>
         <div class="cfg-row">
           <span>True Stateless Turn Mode (API-like Context)</span>
@@ -5125,6 +5570,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const menuSmartQuotaPill = document.getElementById("menuSmartQuotaPill");
   const cfgAgentsMdPill = document.getElementById("cfgAgentsMdPill");
   const cfgOpenAgentsMdBtn = document.getElementById("cfgOpenAgentsMdBtn");
+  const cfgSkillsSection = document.getElementById("cfgSkillsSection");
+  const cfgSkillsCountPill = document.getElementById("cfgSkillsCountPill");
+  const cfgSkillsDirPath = document.getElementById("cfgSkillsDirPath");
+  const cfgOpenSkillsDirBtn = document.getElementById("cfgOpenSkillsDirBtn");
+  const cfgReloadSkillsBtn = document.getElementById("cfgReloadSkillsBtn");
+  const cfgSkillsToast = document.getElementById("cfgSkillsToast");
+  const cfgSkillsList = document.getElementById("cfgSkillsList");
+  const menuSkillsCfg = document.getElementById("menuSkillsCfg");
+  const menuSkillsBadge = document.getElementById("menuSkillsBadge");
   const menuPolicyBadge = document.getElementById("menuPolicyBadge");
   const menuVerNote = document.getElementById("menuVerNote");
   const popOrchHint = document.getElementById("popOrchHint");
@@ -5648,6 +6102,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const cfgQuotaResetBtn = document.getElementById("cfgQuotaResetBtn");
   const cfgZeroDomBtn = document.getElementById("cfgZeroDomBtn");
   const cfgStatelessBtn = document.getElementById("cfgStatelessBtn");
+  const cfgRoutingMode = document.getElementById("cfgRoutingMode");
   const cfgCompactGemini = document.getElementById("cfgCompactGemini");
   const cfgCompactDeepseek = document.getElementById("cfgCompactDeepseek");
   const cfgCompactClaude = document.getElementById("cfgCompactClaude");
@@ -5676,6 +6131,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   let draftZeroDom = true;
   let statelessTurnEnabled = true;
   let draftStatelessTurn = true;
+  let routingMode = "sticky_session";
   let compactThresholds = { gemini: 512000, deepseek: 256000, claude: 128000 };
   let smartEffortEnabled = false;
   let draftSmartEffort = false;
@@ -6274,6 +6730,9 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       cfgStatelessBtn.textContent = draftStatelessTurn ? "ON" : "OFF";
       cfgStatelessBtn.classList.toggle("on", draftStatelessTurn);
     }
+    if (cfgRoutingMode) {
+      cfgRoutingMode.value = routingMode || "sticky_session";
+    }
     if (cfgSmartEffortBtn) {
       cfgSmartEffortBtn.textContent = draftSmartEffort ? "ON" : "OFF";
       cfgSmartEffortBtn.classList.toggle("on", draftSmartEffort);
@@ -6300,7 +6759,68 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       });
     }
     renderManualSlotEditor();
+    vscode.postMessage({ type: "reloadSkills", notify: false });
     orchModal.classList.add("show");
+  }
+
+  function renderSkillsCatalogUi(cat, toastText) {
+    if (!cat || typeof cat !== "object") return;
+    const total = Number(cat.total || (Array.isArray(cat.skills) ? cat.skills.length : 0));
+    const folderCount = Number(cat.folder_count || 0);
+    if (cfgSkillsDirPath && cat.skills_dir) {
+      cfgSkillsDirPath.textContent = cat.skills_dir;
+      cfgSkillsDirPath.title = cat.skills_dir + " (click để copy)";
+    }
+    if (cfgSkillsCountPill) {
+      cfgSkillsCountPill.textContent = folderCount > 0
+        ? total + " (" + folderCount + " folder)"
+        : total + " skills";
+    }
+    if (menuSkillsBadge) {
+      menuSkillsBadge.textContent = String(total);
+    }
+    if (cfgSkillsToast && toastText) {
+      cfgSkillsToast.textContent = toastText;
+      cfgSkillsToast.style.display = "block";
+    }
+    if (cfgSkillsList && Array.isArray(cat.skills)) {
+      cfgSkillsList.innerHTML = "";
+      for (const sk of cat.skills) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "btn-ghost";
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;text-align:left;padding:4px 7px;font-size:11.2px;width:100%;";
+        row.title = (sk.description || sk.source_label || "") + (sk.path ? "\\n" + sk.path : "") + "\\nClick để chèn /skill:" + sk.name;
+        const left = document.createElement("span");
+        left.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;";
+        const nm = document.createElement("strong");
+        nm.textContent = sk.name;
+        left.appendChild(nm);
+        if (sk.description) {
+          const sp = document.createElement("span");
+          sp.style.cssText = "opacity:0.72;margin-left:5px;";
+          sp.textContent = "— " + sk.description;
+          left.appendChild(sp);
+        }
+        const badge = document.createElement("span");
+        badge.className = "menu-pill";
+        const src = String(sk.source || "builtin");
+        badge.textContent = src === "folder" ? "Folder" : src === "workspace" ? "Workspace" : src === "global" ? "Global" : "Built-in";
+        if (src === "folder") {
+          badge.style.color = "#34d399";
+          badge.style.borderColor = "rgba(52,211,153,0.4)";
+        }
+        row.appendChild(left);
+        row.appendChild(badge);
+        row.onclick = () => {
+          orchModal.classList.remove("show");
+          const prefix = "/skill:" + sk.name + " ";
+          promptEl.value = promptEl.value ? prefix + promptEl.value : prefix;
+          promptEl.focus();
+        };
+        cfgSkillsList.appendChild(row);
+      }
+    }
   }
 
   if (cfgQuotaResetBtn) {
@@ -6486,6 +7006,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       zero_dom_mode: zeroDomEnabled,
       safe_cmd_gate: safeCmdGateEnabled,
       stateless_turn_mode: draftStatelessTurn,
+      load_balancing_mode: cfgRoutingMode ? cfgRoutingMode.value : routingMode,
       context_compact_gemini_tokens: cfgCompactGemini ? Number(cfgCompactGemini.value) : 512000,
       context_compact_deepseek_tokens: cfgCompactDeepseek ? Number(cfgCompactDeepseek.value) : 256000,
       context_compact_claude_tokens: cfgCompactClaude ? Number(cfgCompactClaude.value) : 128000,
@@ -6496,6 +7017,15 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
   const cfgOpenMcpBtn = document.getElementById("cfgOpenMcpBtn");
   if (cfgOpenMcpBtn) cfgOpenMcpBtn.onclick = () => { orchModal.classList.remove("show"); vscode.postMessage({ type: "openMcpConfig" }); };
   if (cfgOpenAgentsMdBtn) cfgOpenAgentsMdBtn.onclick = () => { orchModal.classList.remove("show"); vscode.postMessage({ type: "openAgentsMd" }); };
+  if (cfgOpenSkillsDirBtn) cfgOpenSkillsDirBtn.onclick = () => { vscode.postMessage({ type: "openSkillsFolder" }); };
+  if (cfgReloadSkillsBtn) cfgReloadSkillsBtn.onclick = () => { vscode.postMessage({ type: "reloadSkills", notify: true }); };
+  if (cfgSkillsDirPath) cfgSkillsDirPath.onclick = () => { vscode.postMessage({ type: "copySkillsPath", path: cfgSkillsDirPath.textContent || "" }); };
+  if (menuSkillsCfg) menuSkillsCfg.onclick = () => {
+    openOrchModal();
+    if (cfgSkillsSection && typeof cfgSkillsSection.scrollIntoView === "function") {
+      setTimeout(() => cfgSkillsSection.scrollIntoView({ behavior: "smooth", block: "start" }), 40);
+    }
+  };
   orchQuickBtn.onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("popOpenOrchSettings").onclick = (e) => { e.stopPropagation(); openOrchModal(); };
   document.getElementById("menuOrchCfg").onclick = () => openOrchModal();
@@ -7113,10 +7643,20 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
 
   let liveStartedAt = 0;
   let liveTickTimer = null;
-  let liveAccExpanded = false;
+  let liveAccExpanded = true;
   let liveAccLatestLabel = "Working…";
+  let liveTaskTitle = "";
+  let livePhaseBadgeText = "";
+  let liveTurnCount = 0;
+  let liveToolTotal = 0;
+  let liveTurnHeaders = {};
   let liveAccBodyEl = null;
   let liveAccHdrLabelEl = null;
+  let livePhasePillEl = null;
+  let liveTaskBarEl = null;
+  let liveThoughtStripEl = null;
+  let liveThoughtHeadEl = null;
+  let liveThoughtTextEl = null;
 
   function formatDurationShort(secs) {
     const s = Math.max(1, Math.round(Number(secs || 1)));
@@ -7126,9 +7666,41 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     return rem > 0 ? m + "m " + rem + "s" : m + "m";
   }
 
+  function extractThoughtHeadlineJs(raw) {
+    const t = String(raw || "").trim();
+    if (!t || t === "Thinking…" || t === "Thinking...") return "";
+    const boldMatches = Array.from(t.matchAll(/\\*\\*([^*\\n]{3,84})\\*\\*/g));
+    if (boldMatches.length > 0) {
+      return boldMatches[boldMatches.length - 1][1].trim();
+    }
+    const lines = t.split(/\\r?\\n/).map((l) => l.trim()).filter((l) => l.length >= 6 && !l.startsWith("<") && !l.startsWith("\\x60\\x60\\x60"));
+    const pick = (lines.length > 0 ? lines[lines.length - 1] : t).replace(/^[-*#>\\s]+/, "").split(/[.!?\\n]/)[0].trim();
+    if (!pick) return "";
+    return pick.length > 68 ? pick.slice(0, 66) + "…" : pick;
+  }
+
+  function looksLikeWelcomeChromeJs(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.length > 2400) return false;
+    if (/<blindbox_|<file_(?:write|patch)/i.test(s)) return false;
+    if (/(?:^|\\n)\\s*(?:prompt_suggestion|attach_file|add_photo_alternate|edit_square|auto_awesome|keyboard_arrow_down)\\s*(?:\\n|$)/i.test(s)) {
+      return true;
+    }
+    if (/(?:plan a day trip for me|build a weekly checklist from my routine|where should we start|hôm nay tôi có thể giúp gì)/i.test(s) && s.length < 700) {
+      return true;
+    }
+    const lines = s.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length >= 2 && lines.length <= 24) {
+      const hasChat = lines.some((l) => /^(?:chat|trò chuyện)$/i.test(l));
+      const hasTask = lines.some((l) => /^(?:task|nhiệm vụ|tác vụ)$/i.test(l));
+      if (hasChat && hasTask) return true;
+    }
+    return false;
+  }
+
   function sanitizeStreamForUi(raw) {
     let s = String(raw || "");
-    if (!s) return "";
+    if (!s || looksLikeWelcomeChromeJs(s)) return "";
     // Unwrap <blindbox_out ...> if present
     const outM = s.match(/<blindbox_out\\b[^>]*>/i);
     if (outM && typeof outM.index === "number") {
@@ -7137,12 +7709,13 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       if (closeIdx !== -1) s = s.slice(0, closeIdx);
     }
     // Truncate strictly before ANY internal XML protocol/tool tag (even unclosed or after prose!)
-    const tagRe = /<\\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|read_(?:file|screen)|grep_search|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|bg_(?:start|logs|stop)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker|screenshot|ui_tree|gui_(?:action|wait_for)|open_app|desktop_windows)\\b/i;
+    const tagRe = /<\\/?(?:blindbox_(?:request|ops|summary|error)|update_plan|file_(?:write|patch|delete|rename|outline|info)|read_(?:file|screen)|grep_search|list_dir|find_files|mkdir|copy_file|git_(?:status|diff|log|blame)|get_diagnostics|lsp_(?:definition|references)|save_memory|rollback_last|run_cmd|run_script|bg_(?:start|logs|stop)|web_(?:search|fetch)|http_request|mcp_(?:list|call|read_resource)|pool_status|write_artifact|ask_user|spawn_worker|screenshot|ui_tree|gui_(?:action|wait_for)|open_app|desktop_windows)\\b/i;
     const hit = s.search(tagRe);
     if (hit !== -1) s = s.slice(0, hit);
     // Strip partial opening tag currently streaming at the tail (e.g. "<blindbox_" or "<file_")
-    s = s.replace(/<\\/?(?:blindbox|update_plan|file|read_(?:file|screen)|grep_search|list_dir|find_files|run_cmd|spawn_worker|lsp|git|get_diagnostics|write_artifact|ask_user|mcp|bg|web|http|pool|save_memory|rollback|screenshot|ui_tree|gui_|open_app|desktop_)[a-z0-9_]*$/i, "");
-    return s.replace(/<\\/?blindbox_out\\b[^>]*>?/gi, "").trim();
+    s = s.replace(/<\\/?(?:blindbox|update_plan|file|read_(?:file|screen)|grep_search|list_dir|find_files|run_cmd|run_script|spawn_worker|lsp|git|get_diagnostics|write_artifact|ask_user|mcp|bg|web|http|pool|save_memory|rollback|screenshot|ui_tree|gui_|open_app|desktop_)[a-z0-9_]*$/i, "");
+    const cleaned = s.replace(/<\\/?blindbox_out\\b[^>]*>?/gi, "").trim();
+    return looksLikeWelcomeChromeJs(cleaned) ? "" : cleaned;
   }
 
   function buildActRowEl(item) {
@@ -7150,16 +7723,21 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     wrap.className = "act-row";
     const line = document.createElement("div");
     const isThought = item.kind === "thought";
+    const isFailover = item.kind === "failover";
     const hasFile = Boolean(item.file);
-    const hasThoughtBody = isThought && Boolean(item.detail && String(item.detail).trim());
-    line.className = "act-line" + (isThought ? " thought" : "") + (hasFile || hasThoughtBody ? " clickable" : "");
+    const hasDetailBody = Boolean(item.detail && String(item.detail).trim()) && (isThought || item.kind === "cmd");
+    line.className =
+      "act-line" +
+      (isThought ? " thought" : "") +
+      (isFailover ? " failover-note" : "") +
+      (hasFile || hasDetailBody ? " clickable" : "");
     line.innerHTML =
       "<span>" + escHtml(item.label || "") + "</span>" +
-      (hasFile || hasThoughtBody ? '<span class="act-chev">›</span>' : "");
+      (hasFile || hasDetailBody ? '<span class="act-chev">›</span>' : "");
     wrap.appendChild(line);
-    if (hasThoughtBody) {
+    if (hasDetailBody) {
       const tb = document.createElement("div");
-      tb.className = "thought-body";
+      tb.className = isThought ? "thought-body" : "cmd-detail-body";
       tb.textContent = String(item.detail).trim();
       line.onclick = () => {
         const open = tb.classList.toggle("open");
@@ -7175,11 +7753,42 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     return wrap;
   }
 
-  function ensureLiveAccordion(initialLabel) {
+  function refreshLivePhasePill() {
+    if (!livePhasePillEl) return;
+    const parts = [];
+    if (liveTurnCount > 0) parts.push("Turn " + liveTurnCount);
+    if (liveToolTotal > 0) parts.push(liveToolTotal + (liveToolTotal === 1 ? " tool" : " tools"));
+    if (livePhaseBadgeText) parts.push(livePhaseBadgeText);
+    const txt = parts.join(" · ");
+    livePhasePillEl.textContent = txt;
+    livePhasePillEl.style.display = txt ? "inline-flex" : "none";
+  }
+
+  function updateLiveThoughtStrip(headline, body) {
+    if (!liveThoughtStripEl || !liveThoughtHeadEl || !liveThoughtTextEl) return;
+    const h = String(headline || "").trim();
+    const b = String(body || "").trim();
+    if (!h && !b) {
+      liveThoughtStripEl.classList.remove("show");
+      return;
+    }
+    liveThoughtHeadEl.textContent = h || "Reasoning…";
+    const cleanBody = b === h || b === "Thinking…" ? "" : b;
+    liveThoughtTextEl.textContent = cleanBody;
+    liveThoughtTextEl.style.display = cleanBody ? "-webkit-box" : "none";
+    liveThoughtStripEl.classList.add("show");
+  }
+
+  function ensureLiveAccordion(initialLabel, taskTitle, modelLabel) {
     hideWelcome();
+    if (taskTitle) liveTaskTitle = String(taskTitle).trim();
+    if (modelLabel && !livePhaseBadgeText) livePhaseBadgeText = String(modelLabel).trim();
     if (!liveTimelineEl) {
       liveStartedAt = Date.now();
-      liveAccExpanded = false;
+      liveAccExpanded = true;
+      liveTurnCount = 0;
+      liveToolTotal = 0;
+      liveTurnHeaders = {};
       liveAccLatestLabel = initialLabel || "Working…";
       liveTimelineEl = document.createElement("div");
       liveTimelineEl.className = "live-timeline";
@@ -7188,10 +7797,24 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       hdr.innerHTML =
         '<span class="spinner"></span>' +
         '<span class="live-acc-lbl">' + escHtml(liveAccLatestLabel) + "</span>" +
-        '<span class="act-chev">›</span>';
+        '<span class="live-phase-pill" style="display:none"></span>' +
+        '<span class="act-chev">⌄</span>';
       liveAccHdrLabelEl = hdr.querySelector(".live-acc-lbl");
+      livePhasePillEl = hdr.querySelector(".live-phase-pill");
+
+      liveTaskBarEl = document.createElement("div");
+      liveTaskBarEl.className = "live-task-bar";
+      liveTaskBarEl.style.display = liveTaskTitle ? "flex" : "none";
+      liveTaskBarEl.innerHTML = '<span class="live-task-name">' + escHtml(liveTaskTitle) + "</span>";
+
+      liveThoughtStripEl = document.createElement("div");
+      liveThoughtStripEl.className = "live-thought-strip";
+      liveThoughtStripEl.innerHTML = '<div class="live-thought-head"></div><div class="live-thought-text"></div>';
+      liveThoughtHeadEl = liveThoughtStripEl.querySelector(".live-thought-head");
+      liveThoughtTextEl = liveThoughtStripEl.querySelector(".live-thought-text");
+
       liveAccBodyEl = document.createElement("div");
-      liveAccBodyEl.className = "live-acc-body";
+      liveAccBodyEl.className = "live-acc-body open";
       hdr.onclick = () => {
         liveAccExpanded = !liveAccExpanded;
         liveAccBodyEl.classList.toggle("open", liveAccExpanded);
@@ -7199,8 +7822,11 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         if (ch) ch.textContent = liveAccExpanded ? "⌄" : "›";
       };
       liveTimelineEl.appendChild(hdr);
+      liveTimelineEl.appendChild(liveTaskBarEl);
+      liveTimelineEl.appendChild(liveThoughtStripEl);
       liveTimelineEl.appendChild(liveAccBodyEl);
       messagesEl.appendChild(liveTimelineEl);
+      refreshLivePhasePill();
 
       if (liveTickTimer) clearInterval(liveTickTimer);
       liveTickTimer = setInterval(() => {
@@ -7208,12 +7834,17 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         const sec = Math.max(1, Math.round((Date.now() - liveStartedAt) / 1000));
         liveAccHdrLabelEl.textContent = "Working " + formatDurationShort(sec) + " · " + liveAccLatestLabel;
       }, 1000);
+    } else if (liveTaskBarEl && liveTaskTitle) {
+      liveTaskBarEl.style.display = "flex";
+      const nm = liveTaskBarEl.querySelector(".live-task-name");
+      if (nm) nm.textContent = liveTaskTitle;
+      refreshLivePhasePill();
     }
   }
 
   function setLiveAccordionStatus(label) {
     ensureLiveAccordion(label);
-    liveAccLatestLabel = String(label || "Working…").slice(0, 72);
+    liveAccLatestLabel = String(label || "Working…").slice(0, 76);
     if (liveAccHdrLabelEl && liveStartedAt) {
       const sec = Math.max(0, Math.round((Date.now() - liveStartedAt) / 1000));
       liveAccHdrLabelEl.textContent =
@@ -7221,12 +7852,32 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     }
   }
 
+  function resetLiveStreamBubble() {
+    stopLiveStreamAnim();
+    if (liveStreamEl) {
+      liveStreamEl.remove();
+      liveStreamEl = null;
+      liveStreamDoneEl = null;
+      liveStreamTailEl = null;
+    }
+  }
+
   function clearLiveTimeline(finalizePlan) {
     stopLiveStreamAnim();
     if (liveTickTimer) { clearInterval(liveTickTimer); liveTickTimer = null; }
     liveStartedAt = 0;
+    liveTaskTitle = "";
+    livePhaseBadgeText = "";
+    liveTurnCount = 0;
+    liveToolTotal = 0;
+    liveTurnHeaders = {};
     liveAccBodyEl = null;
     liveAccHdrLabelEl = null;
+    livePhasePillEl = null;
+    liveTaskBarEl = null;
+    liveThoughtStripEl = null;
+    liveThoughtHeadEl = null;
+    liveThoughtTextEl = null;
     if (liveTimelineEl) { liveTimelineEl.remove(); liveTimelineEl = null; }
     if (liveStreamEl) { liveStreamEl.remove(); liveStreamEl = null; liveStreamDoneEl = null; liveStreamTailEl = null; }
     if (livePlanEl) {
@@ -7339,27 +7990,35 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     let payload = null;
     try { payload = JSON.parse(detailJsonStr); } catch { return; }
     if (!payload) return;
-    const text = sanitizeStreamForUi(String(payload.text || ""));
+    const rawChunk = String(payload.text || "");
+    const assembledRaw =
+      payload.is_delta === true && typeof payload.delta_offset === "number"
+        ? (streamTargetText.slice(0, payload.delta_offset) + rawChunk)
+        : rawChunk;
+    const text = sanitizeStreamForUi(assembledRaw);
     const thinkingChars = Number(payload.thinking_chars || 0);
     const thinkingSec = Number(payload.thinking_sec || 0);
     const rawThinking = String(payload.thinking_text || "");
     let thinkingHeadline = String(payload.thinking_headline || "").trim();
     if (!thinkingHeadline && rawThinking) {
-      const boldMatches = Array.from(rawThinking.matchAll(/\\*\\*([^*\\n]{3,80})\\*\\*/g));
-      if (boldMatches.length > 0) {
-        thinkingHeadline = boldMatches[boldMatches.length - 1][1].trim();
-      }
+      thinkingHeadline = extractThoughtHeadlineJs(rawThinking);
     }
     if (thinkingHeadline && !text) {
       const shortH = thinkingHeadline.length > 62 ? thinkingHeadline.slice(0, 60) + "…" : thinkingHeadline;
       setLiveAccordionStatus("Thinking · " + shortH);
+      updateLiveThoughtStrip(thinkingHeadline, rawThinking);
     } else if (thinkingSec > 0 && !text) {
       setLiveAccordionStatus("Thought for " + formatDurationShort(thinkingSec) + "…");
+      if (rawThinking && rawThinking !== "Thinking…") {
+        updateLiveThoughtStrip("Thought for " + formatDurationShort(thinkingSec), rawThinking);
+      }
     } else if (thinkingChars > 0 && !text) {
       const k = thinkingChars >= 1000 ? (thinkingChars / 1000).toFixed(1) + "k" : String(thinkingChars);
       setLiveAccordionStatus("Thinking (" + k + " chars)…");
     }
     if (!text) return;
+    // Answer text is now streaming cleanly -> tuck away the live thinking strip
+    updateLiveThoughtStrip("", "");
 
     if (!liveStreamEl) {
       liveStreamEl = document.createElement("div");
@@ -7398,22 +8057,89 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     let act = null;
     try { act = JSON.parse(detailJsonStr); } catch { return; }
     if (!act) return;
+    resetLiveStreamBubble();
+    updateLiveThoughtStrip("", "");
     ensureLiveAccordion("Running tools…");
+    const items = Array.isArray(act.items) ? act.items : [];
+    const turnNum = Number(act.turn || 0);
+    if (turnNum > liveTurnCount) liveTurnCount = turnNum;
+    liveToolTotal += items.length;
+    refreshLivePhasePill();
+
     if (Number(act.thought_sec || 0) > 0 && liveAccBodyEl) {
+      const thHead = extractThoughtHeadlineJs(act.thought_preview || "");
+      const thLabel =
+        "Thought for " +
+        formatDurationShort(act.thought_sec) +
+        (thHead ? " · " + thHead : "");
       liveAccBodyEl.appendChild(
         buildActRowEl({
           kind: "thought",
-          label: "Thought for " + formatDurationShort(act.thought_sec),
+          label: thLabel,
           detail: act.thought_preview || "",
         })
       );
     }
-    const items = Array.isArray(act.items) ? act.items : [];
-    items.forEach((it) => {
-      if (liveAccBodyEl) liveAccBodyEl.appendChild(buildActRowEl(it));
-      if (it && it.label) setLiveAccordionStatus(it.label);
-    });
+    const turnSummary = String(act.summary || "").trim();
+    if (liveAccBodyEl && (turnSummary || items.length > 0)) {
+      const blk = document.createElement("div");
+      blk.className = "turn-block";
+      if (turnNum > 0 && turnSummary) {
+        const th = document.createElement("div");
+        th.className = "turn-hdr";
+        th.innerHTML =
+          '<span class="spinner"></span>' +
+          '<span>Turn ' + escHtml(String(turnNum)) + " · " + escHtml(turnSummary) + "</span>" +
+          '<span class="turn-meta"></span>';
+        blk.appendChild(th);
+        liveTurnHeaders[turnNum] = th;
+      }
+      const list = document.createElement("div");
+      list.className = turnSummary ? "turn-items" : "act-group-list open";
+      items.forEach((it) => {
+        list.appendChild(buildActRowEl(it));
+      });
+      blk.appendChild(list);
+      liveAccBodyEl.appendChild(blk);
+    }
+    const focusLbl =
+      (items.length > 0 && items[items.length - 1] && items[items.length - 1].label) ||
+      turnSummary ||
+      "Running tools…";
+    setLiveAccordionStatus(focusLbl);
     scrollBottom(false);
+  }
+
+  function markLiveTurnDone(detailJsonStr) {
+    let info = null;
+    try { info = JSON.parse(detailJsonStr); } catch { return; }
+    if (!info) return;
+    resetLiveStreamBubble();
+    const turnNum = Number(info.turn || 0);
+    const hdr = liveTurnHeaders[turnNum];
+    if (hdr) {
+      hdr.classList.add("done");
+      const sp = hdr.querySelector(".spinner");
+      if (sp) {
+        const chk = document.createElement("span");
+        chk.className = "turn-check";
+        chk.textContent = "✓";
+        sp.replaceWith(chk);
+      }
+      const metaEl = hdr.querySelector(".turn-meta");
+      const ms = Number(info.elapsed_ms || 0);
+      if (metaEl && ms > 0) {
+        metaEl.textContent = ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms";
+      }
+    }
+    const nextModel = String(info.next_model || "").trim();
+    if (nextModel) {
+      livePhaseBadgeText = nextModel;
+      refreshLivePhasePill();
+      setLiveAccordionStatus("Reasoning with " + nextModel + "…");
+    } else {
+      setLiveAccordionStatus("Synthesizing results…");
+    }
   }
 
   function renderArtifactCard(detailJsonStr) {
@@ -7475,10 +8201,43 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     scrollBottom();
   }
 
-  function addLiveStep(detail) {
-    setLiveAccordionStatus(detail);
-    if (liveAccBodyEl && detail) {
-      liveAccBodyEl.appendChild(buildActRowEl({ kind: "step", label: String(detail) }));
+  function addLiveStep(detail, stage) {
+    const raw = String(detail || "").trim();
+    if (!raw) return;
+    // Detect Adaptive Effort phase announcement -> promote cleanly into header badge instead of noisy line
+    const adaptM = raw.match(/Adaptive Effort Turn 0:\\s*(.+?)\\s*\\(fast tools\\)\\s*→\\s*(.+?)\\s*\\([^()]+\\)\\s*$/i);
+    if (adaptM) {
+      livePhaseBadgeText = adaptM[1].trim() + " → " + adaptM[2].trim();
+      refreshLivePhasePill();
+      setLiveAccordionStatus("Gathering workspace context (" + adaptM[1].trim() + ")…");
+      return;
+    }
+    // Keep low-level connection plumbing ONLY in the live header, never cluttering the step timeline
+    const isPlumbing =
+      stage === "boot" ||
+      stage === "scan" ||
+      stage === "dispatch" ||
+      /^(?:Connecting\\.\\.\\.|Scanning workspace\\.\\.\\.|Running Chrome agent|Dispatching to Lead)/i.test(raw);
+    if (isPlumbing) {
+      setLiveAccordionStatus(raw);
+      return;
+    }
+    // Render failovers concisely as a calm amber notice
+    if (stage === "failover" || /Auto-failover:/i.test(raw)) {
+      const cachedM = raw.match(/(\\d+)\\s+cached tool result/i);
+      const compact = cachedM
+        ? "↻ Switched Chrome profile (carrying " + cachedM[1] + " cached tool results)"
+        : "↻ Switched Chrome profile — continuing…";
+      setLiveAccordionStatus(compact);
+      if (liveAccBodyEl) {
+        liveAccBodyEl.appendChild(buildActRowEl({ kind: "failover", label: compact }));
+      }
+      scrollBottom(false);
+      return;
+    }
+    setLiveAccordionStatus(raw);
+    if (liveAccBodyEl) {
+      liveAccBodyEl.appendChild(buildActRowEl({ kind: "step", label: raw }));
     }
     scrollBottom(false);
   }
@@ -7659,9 +8418,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     let editCount = 0;
     activityLog.forEach((entry) => {
       if (Number(entry.thought_sec || 0) > 0) {
+        const thHead = extractThoughtHeadlineJs(entry.thought_preview || "");
         flatActItems.push({
           kind: "thought",
-          label: "Thought for " + formatDurationShort(entry.thought_sec),
+          label: "Thought for " + formatDurationShort(entry.thought_sec) + (thHead ? " · " + thHead : ""),
           detail: entry.thought_preview || "",
         });
       }
@@ -7673,9 +8433,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       });
     });
     if (Number(msg.finalThoughtSec || 0) > 0) {
+      const finalHead = extractThoughtHeadlineJs(msg.finalThoughtPreview || "");
       flatActItems.push({
         kind: "thought",
-        label: "Thought for " + formatDurationShort(msg.finalThoughtSec),
+        label: "Thought for " + formatDurationShort(msg.finalThoughtSec) + (finalHead ? " · " + finalHead : ""),
         detail: msg.finalThoughtPreview || "",
       });
     }
@@ -7738,10 +8499,21 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       wRow.innerHTML = '<span><span class="badge ok">DONE</span> ' + escHtml((job.task_name || "Agent") + slot + vStatus) + "</span>";
       details.appendChild(wRow);
     });
+    const formatErrLabel = (code) => {
+      const c = String(code || "FAILED");
+      if (c === "UPSTREAM_ERROR") return "Gemini Server Error (UPSTREAM_ERROR)";
+      if (c === "STREAM_STALL") return "Stream Stalled (STREAM_STALL)";
+      if (c === "DOM_ERROR") return "DOM Selector Error (DOM_ERROR)";
+      return c;
+    };
     failed.forEach((job) => {
       const wRow = document.createElement("div");
       wRow.className = "worker-row";
-      wRow.innerHTML = '<span><span class="badge err">ERR</span> ' + escHtml(job.error_code || job.status || "Error") + "</span>";
+      const det = job.error_detail || job.summary || "";
+      wRow.innerHTML =
+        '<span><span class="badge err">ERR</span> ' +
+        escHtml(formatErrLabel(job.error_code || job.status || "Error") + (det ? " — " + det : "")) +
+        "</span>";
       details.appendChild(wRow);
     });
 
@@ -7863,7 +8635,14 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     } else if (!askMatch && failed.length > 0) {
       mdContainer.innerHTML =
         '<div class="error-box">' +
-        failed.map((f) => escHtml((f.error_code || "FAILED") + (f.summary ? ": " + f.summary : ""))).join("<br/>") +
+        failed
+          .map((f) => {
+            const lbl = formatErrLabel(f.error_code || "FAILED");
+            const det = f.error_detail || f.summary || "";
+            const att = f.attempts ? " (" + f.attempts + "/" + (f.max_retries || f.attempts) + " attempts)" : "";
+            return escHtml(lbl + att + (det ? ": " + det : ""));
+          })
+          .join("<br/>") +
         "</div>";
     } else if (!askMatch) {
       if ((msg.changeStats && msg.changeStats.files > 0) || completed.length > 0) {
@@ -8284,6 +9063,10 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
             if (typeof msg.caps.stateless_turn_mode === "boolean") {
               statelessTurnEnabled = msg.caps.stateless_turn_mode;
             }
+            if (typeof msg.caps.load_balancing_mode === "string" && msg.caps.load_balancing_mode.trim()) {
+              const rawRm = msg.caps.load_balancing_mode.trim().toLowerCase();
+              routingMode = rawRm === "priority_first" ? "drain_one_by_one" : rawRm;
+            }
             if (msg.caps.context_compact_thresholds) {
               compactThresholds = {
                 gemini: Number(msg.caps.context_compact_thresholds.gemini) || 512000,
@@ -8328,6 +9111,16 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         cfgAgentsMdPill.textContent = activeAgents ? "Active ✓" : "Not set";
         cfgAgentsMdPill.classList.toggle("safe", !activeAgents);
         cfgOpenAgentsMdBtn.textContent = activeAgents ? "Edit…" : "Create…";
+      }
+    } else if (msg.type === "skillsCatalog") {
+      if (Array.isArray(msg.customCommands)) {
+        customSlashCommands = msg.customCommands;
+      }
+      renderSkillsCatalogUi(msg.catalog, msg.toast || "");
+    } else if (msg.type === "skillsActionToast") {
+      if (cfgSkillsToast && msg.text) {
+        cfgSkillsToast.textContent = msg.text;
+        cfgSkillsToast.style.display = "block";
       }
     } else if (msg.type === "playCompletionChime") {
       try {
@@ -8614,7 +9407,8 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
       if (cmdTriggerKind === "@") refreshCmdSuggestions();
     } else if (msg.type === "busyStart") {
       setBusy(true);
-      addLiveStep(msg.label || "Working...");
+      ensureLiveAccordion(msg.label || "Working…", msg.taskTitle || "", msg.modelLabel || "");
+      setLiveAccordionStatus(msg.label || "Working…");
     } else if (msg.type === "busyProgress") {
       if (msg.stage === "plan_update") {
         renderLivePlan(msg.detail || "[]");
@@ -8626,10 +9420,21 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         setLiveAccordionStatus(msg.detail || "Loading Gemini…");
       } else if (msg.stage === "tool_activity") {
         addLiveToolActivity(msg.detail || "{}");
+      } else if (msg.stage === "tool_turn_done") {
+        markLiveTurnDone(msg.detail || "{}");
       } else if (msg.stage === "subworker_live") {
         updateSubworkerLiveStatus(msg.detail || "{}");
       } else {
-        addLiveStep(msg.detail || "Working...");
+        const stepText = String(msg.detail || "Working...");
+        if (
+          msg.stage === "failover" ||
+          msg.stage === "retrying" ||
+          /auto-failover|routing to another profile|retrying/i.test(stepText)
+        ) {
+          resetLiveStreamBubble();
+          updateLiveThoughtStrip("", "");
+        }
+        addLiveStep(stepText, msg.stage || "step");
       }
     } else if (msg.type === "assistantError") {
       hideWelcome();
@@ -8805,29 +9610,52 @@ function discoverCustomSlashCommands(wsRoot) {
       if (out.length >= 16) return out;
     }
   }
-  // Discover Antigravity / Orbit skills (workspace + global ~/.gemini/config/skills)
+  // Discover OrbitAgents skills (Workspace + OrbitAgents Skills Folder + Global ~/.gemini/config/skills)
   const skillRoots = [
     ...([".agents/skills", ".agent/skills", ".orbit/skills"].map((rel) => ({
       dir: path.join(wsRoot, rel),
       label: rel,
+      skipOrch: false,
     }))),
+    {
+      dir: getOrbitSkillsDir(),
+      label: "folder",
+      skipOrch: true,
+    },
   ];
   const homeDir = process.env.USERPROFILE || process.env.HOME || "";
   if (homeDir) {
     skillRoots.push({
       dir: path.join(homeDir, ".gemini", "config", "skills"),
       label: "global",
+      skipOrch: true,
     });
   }
   for (const sr of skillRoots) {
-    if (!fs.existsSync(sr.dir)) continue;
+    if (!sr.dir || !fs.existsSync(sr.dir)) continue;
     let dirs = [];
-    try { dirs = fs.readdirSync(sr.dir); } catch { continue; }
+    try { dirs = fs.readdirSync(sr.dir).sort(); } catch { continue; }
     for (const d of dirs) {
-      if (d.toLowerCase() === "orbitagents-orchestrator") continue;
-      const skillFile = path.join(sr.dir, d, "SKILL.md");
-      if (!fs.existsSync(skillFile)) continue;
-      let sName = d;
+      if (d.startsWith(".")) continue;
+      const full = path.join(sr.dir, d);
+      let st;
+      try { st = fs.statSync(full); } catch { continue; }
+      let skillFile = "";
+      let slug = d;
+      if (st.isDirectory()) {
+        const sf = path.join(full, "SKILL.md");
+        if (!fs.existsSync(sf)) continue;
+        skillFile = sf;
+      } else if (st.isFile()) {
+        const low = d.toLowerCase();
+        if (!low.endsWith(".md") || low === "readme.md") continue;
+        skillFile = full;
+        slug = d.slice(0, -3);
+      } else {
+        continue;
+      }
+      if (sr.skipOrch && slug.toLowerCase() === "orbitagents-orchestrator") continue;
+      let sName = slug;
       let sDesc = `Skill (${sr.label})`;
       try {
         const head = fs.readFileSync(skillFile, "utf8").slice(0, 600);
@@ -8836,6 +9664,7 @@ function discoverCustomSlashCommands(wsRoot) {
         const dm = head.match(/^description:\s*(?![>|])(.+)$/m) || head.match(/^#\s+(.+)$/m);
         if (dm && dm[1]) sDesc = dm[1].trim().replace(/^["']|["']$/g, "").slice(0, 72);
       } catch {}
+      if (sr.skipOrch && sName.toLowerCase() === "orbitagents-orchestrator") continue;
       const key = `/skill:${sName.toLowerCase()}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -8845,7 +9674,7 @@ function discoverCustomSlashCommands(wsRoot) {
         desc: sDesc,
         template: `Use <read_skill name="${sName}" /> and apply its instructions to this task: `,
       });
-      if (out.length >= 28) return out;
+      if (out.length >= 64) return out;
     }
   }
   const BUILTIN_ORBIT_SKILLS = [

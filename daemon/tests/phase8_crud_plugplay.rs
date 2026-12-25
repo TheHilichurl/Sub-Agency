@@ -112,6 +112,8 @@ fn setup_test_broker(
     let mut sys = SystemConfig::default();
     sys.worker_write_mode = write_mode;
     sys.cooldown_ms = 0;
+    sys.jitter_min_ms = 0;
+    sys.jitter_max_ms = 0;
     sys.max_worker_tool_turns = 3;
     sys.max_verify_retries = 2;
 
@@ -1144,7 +1146,8 @@ async fn test_v350_multiturn_refusal_nudge_and_antigravity_skill_sync() {
             } => {
                 assert_eq!(turn_index, 2);
                 assert!(
-                    prompt_text.contains("LOCAL IDE XML PARSER CONTRACT — DO NOT REFUSE"),
+                    prompt_text.contains("## Next Step")
+                        && prompt_text.contains("structured XML response format"),
                     "Expected multi-turn refusal nudge, got: {prompt_text}"
                 );
             }

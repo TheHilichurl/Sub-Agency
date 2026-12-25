@@ -1,7 +1,9 @@
 use blindbox_broker::blindbox::{compute_sha256_bytes, BlindboxPackager};
 use blindbox_broker::broker::models::{JobStatus, SlotState};
 use blindbox_broker::broker::{BoxFuture, Broker, DispatchPayload, RecycleMode, WorkerTransport};
-use blindbox_broker::config::{ConfigManager, RuntimeConfig, SlotDefinition, SlotsConfig, SystemConfig};
+use blindbox_broker::config::{
+    ConfigManager, RuntimeConfig, SlotDefinition, SlotsConfig, SystemConfig, WorkerWriteMode,
+};
 use blindbox_broker::lock::FileLockManager;
 use blindbox_broker::mcp::run_mcp_stdio_loop;
 use serde_json::{json, Value};
@@ -64,6 +66,7 @@ impl WorkerTransport for MockWorkerTransport {
 fn make_test_config() -> Arc<ConfigManager> {
     let mut sys = SystemConfig::default();
     sys.cooldown_ms = 0;
+    sys.worker_write_mode = WorkerWriteMode::Staged;
     let slots = SlotsConfig {
         slots: vec![
             SlotDefinition {

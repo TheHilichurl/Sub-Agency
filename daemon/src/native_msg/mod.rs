@@ -40,12 +40,15 @@ pub struct NativeHostManifest {
 
 pub struct NativeMessagingMultiplexer {
     broker: StdMutex<Option<Arc<Broker>>>,
-    connections: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<DaemonToExtMessage>>>>,
+    next_conn_id: std::sync::atomic::AtomicU64,
+    connections: Arc<RwLock<HashMap<String, (u64, mpsc::UnboundedSender<DaemonToExtMessage>)>>>,
     chunk_buffers: Arc<Mutex<HashMap<String, ChunkAssembly>>>,
     ipc_info: StdMutex<Option<IpcConnectionInfo>>,
+    ext_dir: StdMutex<Option<PathBuf>>,
 }
 
 struct ChunkAssembly {
+    slot_id: String,
     total_chunks: usize,
     parts: HashMap<usize, String>,
     summary_text: Option<String>,
@@ -54,16 +57,26 @@ struct ChunkAssembly {
     executed_provider: Option<String>,
     executed_model: Option<String>,
     executed_lane: Option<String>,
+    updated_at: std::time::Instant,
 }
 
 impl NativeMessagingMultiplexer {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             broker: StdMutex::new(None),
+            next_conn_id: std::sync::atomic::AtomicU64::new(1),
             connections: Arc::new(RwLock::new(HashMap::new())),
             chunk_buffers: Arc::new(Mutex::new(HashMap::new())),
             ipc_info: StdMutex::new(None),
+            ext_dir: StdMutex::new(None),
         })
+    }
+
+    /// Configures the installed unpacked extension directory so the daemon can compare
+    /// connected extensions' compiled `bundle_nonce` and `extension_version` against disk.
+    /// Left unset in unit/integration tests so tests never read host `C:\SubAgentsBridge`.
+    pub fn set_extension_dir(&self, dir: PathBuf) {
+        *self.ext_dir.lock().expect("ext_dir lock poisoned") = Some(dir);
     }
 
     pub fn attach_broker(&self, broker: Arc<Broker>) {
@@ -165,7 +178,7 @@ impl NativeMessagingMultiplexer {
 
     pub async fn broadcast_asset_diet(&self, enabled: bool) {
         let guard = self.connections.read().await;
-        for tx in guard.values() {
+        for (_, tx) in guard.values() {
             let _ = tx.send(DaemonToExtMessage::SetAssetDiet { enabled });
         }
     }
@@ -203,7 +216,11 @@ impl NativeMessagingMultiplexer {
             }
         });
 
+        let conn_id = self
+            .next_conn_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut bound_slot_id: Option<String> = None;
+        let mut reload_requested = false;
 
         match (first_msg, expected_token) {
             (ExtToDaemonMessage::Auth { token }, Some(exp)) => {
@@ -226,7 +243,7 @@ impl NativeMessagingMultiplexer {
                 return Err("missing AUTH frame".into());
             }
             (other, _) => {
-                self.process_ext_message(other, &tx, &mut bound_slot_id)
+                self.process_ext_message(other, &tx, conn_id, &mut bound_slot_id, &mut reload_requested)
                     .await?;
             }
         }
@@ -245,7 +262,7 @@ impl NativeMessagingMultiplexer {
                         }
                     };
                     if let Err(err) = self
-                        .process_ext_message(msg, &tx, &mut bound_slot_id)
+                        .process_ext_message(msg, &tx, conn_id, &mut bound_slot_id, &mut reload_requested)
                         .await
                     {
                         tracing::warn!(error = %err, "native process_ext_message failed");
@@ -260,11 +277,26 @@ impl NativeMessagingMultiplexer {
             }
         }
 
-        // Cleanup on disconnect
+        // Cleanup on disconnect — ONLY remove/disconnect if this connection is still the active
+        // port for `slot_id` and was NOT intentionally closed by a live extension reload!
         if let Some(slot_id) = bound_slot_id {
-            self.connections.write().await.remove(&slot_id);
-            if let Some(broker) = self.broker() {
-                let _ = broker.handle_slot_disconnected(&slot_id).await;
+            let removed_current = {
+                let mut map = self.connections.write().await;
+                if map.get(&slot_id).map(|(id, _)| *id) == Some(conn_id) {
+                    map.remove(&slot_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed_current && !reload_requested {
+                {
+                    let mut cbuf = self.chunk_buffers.lock().await;
+                    cbuf.retain(|_, v| v.slot_id != slot_id);
+                }
+                if let Some(broker) = self.broker() {
+                    let _ = broker.handle_slot_disconnected(&slot_id).await;
+                }
             }
         }
         writer_task.abort();
@@ -275,7 +307,9 @@ impl NativeMessagingMultiplexer {
         self: &Arc<Self>,
         msg: ExtToDaemonMessage,
         tx: &mpsc::UnboundedSender<DaemonToExtMessage>,
+        conn_id: u64,
         bound_slot_id: &mut Option<String>,
+        reload_requested: &mut bool,
     ) -> Result<(), String> {
         let broker = self
             .broker()
@@ -288,6 +322,7 @@ impl NativeMessagingMultiplexer {
                 extension_version,
                 browser_pid,
                 initial_state,
+                bundle_nonce,
             } => {
                 let state = initial_state.unwrap_or(SlotState::Idle);
                 let runtime = broker
@@ -299,52 +334,67 @@ impl NativeMessagingMultiplexer {
                 self.connections
                     .write()
                     .await
-                    .insert(runtime.slot_id.clone(), tx.clone());
+                    .insert(runtime.slot_id.clone(), (conn_id, tx.clone()));
 
                 let sys = broker.config_manager().get().system;
                 let slot_model = Some(sys.effective_model_for_slot(&runtime.slot_id));
                 let daemon_ver = env!("CARGO_PKG_VERSION");
-                let disk_ext_matches_daemon = [
-                    "C:\\SubAgentsBridge\\extension\\manifest.json",
-                    "C:\\OrbitAgents\\extension\\manifest.json",
-                ]
-                .iter()
-                .any(|p| {
-                    std::fs::read_to_string(p)
+                let configured_ext_dir = self
+                    .ext_dir
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let needs_ext_reload = if let Some(ext_dir) = configured_ext_dir {
+                    let disk_ext_matches_daemon = std::fs::read_to_string(ext_dir.join("manifest.json"))
                         .ok()
                         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                         .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s == daemon_ver))
-                        .unwrap_or(false)
-                });
-                let disk_reload_nonce = [
-                    "C:\\SubAgentsBridge\\extension\\.reload_nonce",
-                    "C:\\OrbitAgents\\extension\\.reload_nonce",
-                ]
-                .iter()
-                .find_map(|p| std::fs::read_to_string(p).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-                let nonce_requests_reload = if let Some(ref nonce) = disk_reload_nonce {
-                    static RELOADED_NONCES: std::sync::OnceLock<
-                        std::sync::Mutex<std::collections::HashSet<String>>,
-                    > = std::sync::OnceLock::new();
-                    let set = RELOADED_NONCES
-                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-                    let key = format!("{}:{}", runtime.slot_id, nonce);
-                    let mut g = set.lock().unwrap();
-                    if g.contains(&key) {
+                        .unwrap_or(false);
+                    let disk_reload_nonce = std::fs::read_to_string(ext_dir.join(".reload_nonce"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let already_matches_bundle = disk_reload_nonce
+                        .as_deref()
+                        .map(|n| bundle_nonce.as_deref().map(str::trim) == Some(n))
+                        .unwrap_or(false);
+                    let version_mismatched = !extension_version.trim().is_empty()
+                        && extension_version.trim() != daemon_ver
+                        && disk_ext_matches_daemon;
+                    let raw_wants_reload = if already_matches_bundle && !version_mismatched {
                         false
+                    } else if disk_reload_nonce.is_some() {
+                        !already_matches_bundle || version_mismatched
                     } else {
-                        g.insert(key);
-                        true
+                        version_mismatched
+                    };
+                    if raw_wants_reload {
+                        // Strict once-per-(slot, daemon_ver, nonce) guard: prevents infinite reload loops
+                        // even if Chrome caches an older manifest version string until full browser restart!
+                        static RELOADED_NONCES: std::sync::OnceLock<
+                            std::sync::Mutex<std::collections::HashSet<String>>,
+                        > = std::sync::OnceLock::new();
+                        let set = RELOADED_NONCES
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                        let key = format!(
+                            "{}:{}:{}",
+                            runtime.slot_id,
+                            daemon_ver,
+                            disk_reload_nonce.as_deref().unwrap_or("")
+                        );
+                        let mut g = set.lock().unwrap();
+                        if g.contains(&key) {
+                            false
+                        } else {
+                            g.insert(key);
+                            true
+                        }
+                    } else {
+                        false
                     }
                 } else {
                     false
                 };
-                let needs_ext_reload = nonce_requests_reload
-                    || (!extension_version.trim().is_empty()
-                        && extension_version.trim() != daemon_ver
-                        && disk_ext_matches_daemon);
                 let _ = tx.send(DaemonToExtMessage::RegisterAck {
                     slot_id: runtime.slot_id.clone(),
                     role: runtime.role,
@@ -357,6 +407,7 @@ impl NativeMessagingMultiplexer {
                     zero_dom_mode: Some(sys.zero_dom_mode),
                 });
                 if needs_ext_reload {
+                    *reload_requested = true;
                     tracing::info!(
                         slot_id = %runtime.slot_id,
                         ext_version = %extension_version,
@@ -366,6 +417,9 @@ impl NativeMessagingMultiplexer {
                     let _ = tx.send(DaemonToExtMessage::ReloadExtension {
                         slot_id: runtime.slot_id.clone(),
                     });
+                    // Do NOT dispatch queued jobs onto this dying pre-reload port; wait for the
+                    // freshly reloaded extension to reconnect ~500ms later!
+                    return Ok(());
                 }
                 tracing::info!(
                     slot_id = %runtime.slot_id,
@@ -387,7 +441,7 @@ impl NativeMessagingMultiplexer {
                 heap_mb,
                 quota,
             } => {
-                tracing::info!(
+                tracing::debug!(
                     slot_id = %slot_id,
                     state = ?state,
                     tab_id = ?tab_id,
@@ -395,6 +449,19 @@ impl NativeMessagingMultiplexer {
                     raw_label = ?quota.as_ref().and_then(|q| q.raw_label.as_deref()),
                     "heartbeat from extension"
                 );
+                if let Some(raw_lbl) = quota.as_ref().and_then(|q| q.raw_label.as_deref()) {
+                    if raw_lbl.starts_with("job_wait(")
+                        || raw_lbl.starts_with("[MODEL]")
+                        || raw_lbl.starts_with("model_sync:")
+                        || raw_lbl.starts_with("sync_err:")
+                        || raw_lbl.starts_with("auto_fallback:")
+                        || raw_lbl.starts_with("[ZD]")
+                    {
+                        broker
+                            .record_ext_console(&slot_id, "info", "keepalive", raw_lbl)
+                            .await;
+                    }
+                }
                 broker
                     .record_heartbeat_with_quota(&slot_id, state, tab_id, heap_mb, quota)
                     .await
@@ -416,6 +483,7 @@ impl NativeMessagingMultiplexer {
                 Ok(())
             }
             ExtToDaemonMessage::JobResult {
+                msg_id,
                 slot_id,
                 job_id,
                 status,
@@ -430,6 +498,9 @@ impl NativeMessagingMultiplexer {
                 executed_model,
                 executed_lane,
             } => {
+                if let Some(mid) = msg_id {
+                    let _ = tx.send(DaemonToExtMessage::MsgAck { msg_id: mid });
+                }
                 broker
                     .record_executed_provenance(
                         &slot_id,
@@ -441,8 +512,9 @@ impl NativeMessagingMultiplexer {
                     .await;
                 if status.eq_ignore_ascii_case("error") || error_code.is_some() {
                     let code = error_code.unwrap_or_else(|| "WORKER_ERROR".to_string());
+                    let detail = summary_text.as_deref().unwrap_or("");
                     broker
-                        .handle_job_result(&slot_id, &job_id, b"", "", None, Some(&code), None)
+                        .handle_job_result(&slot_id, &job_id, b"", detail, None, Some(&code), None)
                         .await
                         .map_err(|e| e.to_string())?;
                     return Ok(());
@@ -480,6 +552,7 @@ impl NativeMessagingMultiplexer {
                 Ok(())
             }
             ExtToDaemonMessage::JobResultChunk {
+                msg_id,
                 slot_id,
                 job_id,
                 chunk_index,
@@ -492,9 +565,15 @@ impl NativeMessagingMultiplexer {
                 executed_model,
                 executed_lane,
             } => {
+                if let Some(mid) = msg_id {
+                    let _ = tx.send(DaemonToExtMessage::MsgAck { msg_id: mid });
+                }
                 let complete = {
                     let mut guard = self.chunk_buffers.lock().await;
+                    let now_inst = std::time::Instant::now();
+                    guard.retain(|_, v| now_inst.duration_since(v.updated_at).as_secs() < 120);
                     let entry = guard.entry(job_id.clone()).or_insert_with(|| ChunkAssembly {
+                        slot_id: slot_id.clone(),
                         total_chunks,
                         parts: HashMap::new(),
                         summary_text: None,
@@ -503,7 +582,9 @@ impl NativeMessagingMultiplexer {
                         executed_provider: None,
                         executed_model: None,
                         executed_lane: None,
+                        updated_at: now_inst,
                     });
+                    entry.updated_at = now_inst;
                     entry.parts.insert(chunk_index, data_base64);
                     if summary_text.is_some() {
                         entry.summary_text = summary_text;
@@ -565,11 +646,15 @@ impl NativeMessagingMultiplexer {
                 Ok(())
             }
             ExtToDaemonMessage::SlotAlert {
+                msg_id,
                 slot_id,
                 job_id,
                 reason,
                 detail,
             } => {
+                if let Some(mid) = msg_id {
+                    let _ = tx.send(DaemonToExtMessage::MsgAck { msg_id: mid });
+                }
                 broker
                     .handle_slot_alert(&slot_id, job_id.as_deref(), &reason, &detail)
                     .await
@@ -580,17 +665,28 @@ impl NativeMessagingMultiplexer {
                 slot_id,
                 job_id,
                 text_preview,
+                delta_offset,
+                is_delta,
                 thinking_chars,
                 total_chars,
                 thinking_text,
                 thinking_sec,
                 status_label,
             } => {
+                if let Some(lbl) = status_label.as_deref() {
+                    if lbl.starts_with("[ZD]") {
+                        broker
+                            .record_ext_console(&slot_id, "info", "zero_dom", lbl)
+                            .await;
+                    }
+                }
                 broker
-                    .handle_stream_progress(
+                    .handle_stream_progress_delta(
                         &slot_id,
                         &job_id,
                         &text_preview,
+                        delta_offset,
+                        is_delta.unwrap_or(false),
                         thinking_chars,
                         total_chars,
                         thinking_text.as_deref(),
@@ -631,7 +727,7 @@ impl NativeMessagingMultiplexer {
     async fn send_to_slot(&self, slot_id: &str, msg: DaemonToExtMessage) -> Result<(), String> {
         let tx = {
             let guard = self.connections.read().await;
-            guard.get(slot_id).cloned()
+            guard.get(slot_id).map(|(_, tx)| tx.clone())
         };
         let Some(sender) = tx else {
             return Err(format!("slot '{slot_id}' has no active Native Messaging connection"));
@@ -791,15 +887,24 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 model_endpoint_hint: payload.model_endpoint_hint,
             };
 
-            let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
+            let encoded_json = serde_json::to_string(&full_msg).map_err(|e| e.to_string())?;
             if encoded_json.len() <= MAX_OUTBOUND_FRAME_BYTES {
                 self.send_to_slot(&sid, full_msg).await
             } else {
-                let b64 = encode_base64(&encoded_json);
-                let chunks: Vec<&[u8]> = b64.as_bytes().chunks(OUTBOUND_CHUNK_B64_SIZE).collect();
+                // Direct UTF-8 char-boundary chunking (eliminates +33%..+78% double-base64 overhead!)
+                let mut chunks: Vec<String> = Vec::new();
+                let mut start = 0usize;
+                let bytes_len = encoded_json.len();
+                while start < bytes_len {
+                    let mut end = (start + OUTBOUND_CHUNK_B64_SIZE).min(bytes_len);
+                    while end > start && !encoded_json.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    chunks.push(encoded_json[start..end].to_string());
+                    start = end;
+                }
                 let total_chunks = chunks.len();
-                for (idx, chunk) in chunks.into_iter().enumerate() {
-                    let chunk_str = std::str::from_utf8(chunk).unwrap_or_default().to_string();
+                for (idx, chunk_str) in chunks.into_iter().enumerate() {
                     self.send_to_slot(
                         &sid,
                         DaemonToExtMessage::DispatchJobChunk {
@@ -807,7 +912,8 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                             job_id: job_id.clone(),
                             chunk_index: idx,
                             total_chunks,
-                            data_base64: chunk_str,
+                            data_base64: String::new(),
+                            data_text: Some(chunk_str),
                         },
                     )
                     .await?;
@@ -1004,16 +1110,25 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                 provider: prov,
                 selected_model: smodel,
             };
-            let encoded_json = serde_json::to_vec(&full_msg).map_err(|e| e.to_string())?;
+            let encoded_json = serde_json::to_string(&full_msg).map_err(|e| e.to_string())?;
             if encoded_json.len() <= MAX_OUTBOUND_FRAME_BYTES {
                 self.send_to_slot(&sid, full_msg).await
             } else {
-                let b64 = encode_base64(&encoded_json);
-                let chunks: Vec<&[u8]> = b64.as_bytes().chunks(OUTBOUND_CHUNK_B64_SIZE).collect();
+                // Direct UTF-8 char-boundary chunking (eliminates double-base64 overhead!)
+                let mut chunks: Vec<String> = Vec::new();
+                let mut start = 0usize;
+                let bytes_len = encoded_json.len();
+                while start < bytes_len {
+                    let mut end = (start + OUTBOUND_CHUNK_B64_SIZE).min(bytes_len);
+                    while end > start && !encoded_json.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    chunks.push(encoded_json[start..end].to_string());
+                    start = end;
+                }
                 let total_chunks = chunks.len();
                 let chunk_key = format!("{jid}_t{turn_index}");
-                for (idx, chunk) in chunks.into_iter().enumerate() {
-                    let chunk_str = std::str::from_utf8(chunk).unwrap_or_default().to_string();
+                for (idx, chunk_str) in chunks.into_iter().enumerate() {
                     self.send_to_slot(
                         &sid,
                         DaemonToExtMessage::DispatchJobChunk {
@@ -1021,7 +1136,8 @@ impl WorkerTransport for NativeMessagingMultiplexer {
                             job_id: chunk_key.clone(),
                             chunk_index: idx,
                             total_chunks,
-                            data_base64: chunk_str,
+                            data_base64: String::new(),
+                            data_text: Some(chunk_str),
                         },
                     )
                     .await?;

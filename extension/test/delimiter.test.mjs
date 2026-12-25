@@ -570,7 +570,12 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   const { readFileSync } = await import("node:fs");
   const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "3.7.7");
+  assert.equal(manifest.version, "3.9.0");
+  const protocolSrc = readFileSync(new URL("../src/shared/protocol.ts", import.meta.url), "utf8");
+  assert.ok(
+    protocolSrc.includes(`EXTENSION_VERSION = "${manifest.version}"`),
+    `protocol.ts EXTENSION_VERSION must stay in sync with manifest.json (${manifest.version})`
+  );
 
   const prompt = buildWorkerPrompt("job_v2", "bbx_v2", "Hãy chạy test cargo, đặt breakpoint debugpy và tìm hàm parse_ops đang mở trong editor", {
     isOrchestrator: true,
@@ -610,6 +615,19 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   assert.ok(pcPrompt.includes("LEAD ORCHESTRATOR DELEGATION"), "Expected Orchestrator delegation rule");
   assert.equal(sanitizeLiveStreamPreview('Đang đóng app <process_kill name="notepad"'), "Đang đóng app");
   assert.equal(sanitizeLiveStreamPreview('Đang tạo skill <create_skill name="foo"'), "Đang tạo skill");
+
+  // System-prompt hygiene: AGENTS.md / [AVAILABLE SKILLS] / [WORKSPACE] containing "process/kill/debug/mcp"
+  // must NEVER leak <process_kill>, <gui_action>, or <debug_start> into a plain git/code [REQUEST]!
+  const scopedPrompt = buildWorkerPrompt(
+    "job_scoped",
+    "bbx_scp1",
+    "[PROJECT RULES]\nAGENTS.md mentions powershell, process, kill, debug, mcp, server, app.\n\n[WORKSPACE]\nREADME.md\n\n[REQUEST]\nKiểm tra git log -n 3",
+    { isOrchestrator: true, writeFiles: ["*"], availableSubWorkers: 2 }
+  );
+  assert.ok(scopedPrompt.includes("<git_log"), "Actual [REQUEST] mentions git -> should include git tools");
+  assert.ok(!scopedPrompt.includes("<process_kill"), "AGENTS.md/skills must NOT falsely inject <process_kill>");
+  assert.ok(!scopedPrompt.includes("<gui_action"), "AGENTS.md/skills must NOT falsely inject <gui_action>");
+  assert.ok(!scopedPrompt.includes("<debug_start"), "AGENTS.md/skills must NOT falsely inject <debug_start>");
 });
 
 test("parseWorkerResponse relaxed mode rejects stale previous-turn real job_id/nonce and never rescues bare ops from it", () => {
@@ -690,14 +708,30 @@ test("v3.7.0 sanitizeGeminiModelHeader strips leaked cid, generates fresh UUID p
   assert.equal(rStore[4], null);
   assert.equal(rStore[16], "00000000-0000-4000-8000-000000000000");
 
-  // Model-family integrity guard prevents Helium [1,1] poisoning 4_neon_high and vice versa
-  const { isHeaderCompatibleWithModelKey } = await import("../dist/lib/zeroDomClient.mjs");
-  const heliumHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,1,1,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
-  const neonHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,3,2,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
-  assert.equal(isHeaderCompatibleWithModelKey("4_neon_high", heliumHdr), false);
-  assert.equal(isHeaderCompatibleWithModelKey("4_neon_high", neonHdr), true);
-  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", neonHdr), false);
-  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", heliumHdr), true);
+  // v3.8.0 Model-family + effort integrity guard prevents BOTH family poisoning (Helium <-> Neon)
+  // AND effort poisoning (Helium Low [1,1] cached under 4_hydrogen_high which requires [1,2])
+  const { isHeaderCompatibleWithModelKey, synthesizeGeminiModelHeader } = await import("../dist/lib/zeroDomClient.mjs");
+  const heliumLowHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,1,1,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
+  const heliumHighHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,1,2,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
+  const neonHighHdr = JSON.stringify([1,null,null,null,null,null,"en",null,[4],null,null,null,null,null,3,2,"00000000-0000-4000-8000-000000000000",["boq_gemini-web-uiserver_20261218.13_p0"]]);
+  assert.equal(isHeaderCompatibleWithModelKey("4_neon_high", heliumLowHdr), false);
+  assert.equal(isHeaderCompatibleWithModelKey("4_neon_high", neonHighHdr), true);
+  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", neonHighHdr), false);
+  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", heliumLowHdr), false, "Helium Low [1,1] must NOT poison 4_hydrogen_high [1,2]");
+  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_low", heliumLowHdr), true);
+  assert.equal(isHeaderCompatibleWithModelKey("4_hydrogen_high", heliumHighHdr), true);
+
+  // Zero-warmup header synthesizer derives exact [14, 15] for all Gemini 4 models/efforts
+  const synthHeliHigh = JSON.parse(synthesizeGeminiModelHeader("4_hydrogen_high", neonHighHdr, "boq_gemini-web-uiserver_20261223.01_p0"));
+  assert.equal(synthHeliHigh[14], 1);
+  assert.equal(synthHeliHigh[15], 2);
+  assert.deepEqual(synthHeliHigh[17], ["boq_gemini-web-uiserver_20261223.01_p0"]);
+  const synthAuto = JSON.parse(synthesizeGeminiModelHeader("auto", neonHighHdr, null));
+  assert.equal(synthAuto[14], 6);
+  assert.equal(synthAuto[15], null);
+  const synthNeonMed = JSON.parse(synthesizeGeminiModelHeader("4_neon_medium", heliumLowHdr, null));
+  assert.equal(synthNeonMed[14], 3);
+  assert.equal(synthNeonMed[15], 4);
 });
 
 test("v3.7.3 extractResponsePreservingCode preserves Python dunders & indented methods inside unfenced <file_write>", async () => {
@@ -714,4 +748,156 @@ test("v3.7.3 extractResponsePreservingCode preserves Python dunders & indented m
   assert.ok(out.includes('if __name__ == "__main__":'), `Expected __name__/__main__ restored: ${out}`);
   assert.ok(!out.includes("```"), `Must NOT inject stray code fences inside <file_write>: ${out}`);
   assert.ok(out.includes("    def test_pe(self):"), `Expected 4-space indentation restored: ${out}`);
+});
+
+test("v3.8.0 parseWorkerResponse never truncates a live multi-file <blindbox_ops> stream after first </file_write>", async () => {
+  const { parseWorkerResponse } = await import("../dist/lib/delimiter.mjs");
+  const partialLiveStream = `<blindbox_ops job_id="job_382k" nonce="bbx_382k">
+<file_write path="C:\\temp\\localscope\\backend\\__init__.py" op="create">
+"""LocalScope package."""
+</file_write>
+<file_write path="C:\\temp\\localscope\\backend\\pe_parser.py" op="create">
+def parse_pe(path):
+    # still streaming 382KB...`;
+
+  // While streaming is active, relaxed parse MUST return incomplete (never chop after file 1!)
+  const midStream = parseWorkerResponse(partialLiveStream, "job_382k", "bbx_382k", true, true);
+  assert.equal(midStream.kind, "incomplete", "Must NOT rescue file 1 while <blindbox_ops> is still streaming!");
+
+  // Once the full </blindbox_ops> arrives, strict parse returns ALL files intact
+  const completedStream = `${partialLiveStream}
+    return {"ok": True}
+</file_write>
+</blindbox_ops>
+<blindbox_summary nonce="bbx_382k">- Created backend package and PE parser</blindbox_summary>`;
+  const done = parseWorkerResponse(completedStream, "job_382k", "bbx_382k", false, false);
+  assert.equal(done.kind, "ops");
+  assert.ok(done.opsXml.includes("__init__.py") && done.opsXml.includes("pe_parser.py"));
+});
+
+test("v3.8.0 DefaultDomAdapter extracts Gemini 4 React/StyleX Turn 2 response even on nonce drift or plain text", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter } = await import("../dist/lib/domAdapter.mjs");
+  // Simulate Gemini 4 React/StyleX DOM with NO <user-query> or <model-response> tags:
+  // Turn 1 wrote a file with bbx_turn1, Turn 2 prompt arrived, and Turn 2 assistant reused bbx_turn1!
+  const dom = new JSDOM(`<!DOCTYPE html><html><body><main>
+    <div class="turn-wrap">
+      <div class="user-bubble">You are OrbitAgents, Protocol (job_id="job_t2" nonce="bbx_turn1")...</div>
+      <div class="assistant-reply"><p>&lt;blindbox_ops job_id="job_t2" nonce="bbx_turn1"&gt;&lt;file_write path="math_utils.py"&gt;x=1&lt;/file_write&gt;&lt;/blindbox_ops&gt;</p></div>
+    </div>
+    <div class="turn-wrap">
+      <div class="user-bubble">[LOCAL TOOL RESULTS for job_id="job_t2"] Updated math_utils.py. [T2/0 job_id="job_t2" nonce="bbx_turn2"]</div>
+      <div class="assistant-reply"><p>&lt;blindbox_out job_id="job_t2" nonce="bbx_turn1"&gt;Created math_utils.py and verified tests pass!&lt;/blindbox_out&gt;&lt;blindbox_summary nonce="bbx_turn1"&gt;- Done&lt;/blindbox_summary&gt;</p></div>
+    </div>
+  </main></body></html>`);
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const out = adapter.getLatestResponseText("bbx_turn2");
+  assert.ok(out.includes("Created math_utils.py and verified tests pass!"), `Expected Turn 2 output rescued despite drifted nonce, got: ${out}`);
+  assert.ok(!out.includes("<file_write"), "Must NOT regress back to Turn 1's old response!");
+
+  // Regression guard: tiny UI badge like "SVG" inside generic [class*="response"] must NEVER be extracted!
+  const domChip = new JSDOM(`<!DOCTYPE html><html><body><main>
+    <div class="user-bubble">You are OrbitAgents, Protocol (job_id="job_svg" nonce="bbx_svg")...</div>
+    <div class="response-chip">SVG</div>
+  </main></body></html>`);
+  const adapterChip = new DefaultDomAdapter(domChip.window.document);
+  assert.equal(adapterChip.getLatestResponseText("bbx_svg"), "", "Must NEVER extract a 3-letter 'SVG' chip as response!");
+});
+
+test("v3.8.0 extractResponsePreservingCode never leaks Gemini 4 thought header or 'Gemini said' while <message-content> is empty", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { DefaultDomAdapter, extractResponsePreservingCode } = await import("../dist/lib/domAdapter.mjs");
+  const domThinking = new JSDOM(`<!DOCTYPE html><html><body><main>
+    <user-query>Audit localscope</user-query>
+    <model-response>
+      <div class="thoughts-header">Translating system bridge requests into standard execution parameters</div>
+      <span class="cdk-visually-hidden">Gemini said</span>
+      <message-content></message-content>
+    </model-response>
+  </main></body></html>`);
+  const mr = domThinking.window.document.querySelector("model-response");
+  assert.equal(extractResponsePreservingCode(mr), "", "Empty <message-content> must NOT fall back to thought header or 'Gemini said'");
+  const adapter = new DefaultDomAdapter(domThinking.window.document);
+  assert.equal(adapter.getLatestResponseText("bbx_audit"), "", "getLatestResponseText must stay empty while Neon High is still thinking");
+
+  // Once real content arrives inside <message-content>, extract ONLY the real answer (no thought header / 'Gemini said')
+  domThinking.window.document.querySelector("message-content").innerHTML =
+    '<p>&lt;blindbox_out job_id="job_a" nonce="bbx_audit"&gt;Audit complete.&lt;/blindbox_out&gt;</p>';
+  const extracted = adapter.getLatestResponseText("bbx_audit");
+  assert.ok(extracted.includes("Audit complete."), `Expected real answer, got: ${extracted}`);
+  assert.ok(!extracted.includes("Translating system bridge"), "Must NOT leak thinking headline into response");
+  assert.ok(!extracted.includes("Gemini said"), "Must NOT leak 'Gemini said' heading into response");
+});
+
+test("v3.8.0 buildContextualExtraTools ignores [MATCHED WORKSPACE FILES] after [REQUEST]", () => {
+  const instr = `[PROJECT RULES & PERSISTENT MEMORY]
+AGENTS.md mentions process kill debug mcp.
+[WORKSPACE]
+process_manager.rs
+gui_window.ts
+
+[REQUEST]
+Explain the architecture of parser.ts
+
+[MATCHED WORKSPACE FILES]
+- process_manager.rs
+- gui_window.ts
+- debug_helper.py`;
+  const prompt = buildWorkerPrompt("job_scope", "bbx_12345678", instr, {
+    crudEnabled: true,
+    isOrchestrator: true,
+    writeFiles: ["**"],
+  });
+  assert.ok(!prompt.includes("<process_kill"), "Must NOT inject <process_kill> from [MATCHED WORKSPACE FILES]");
+  assert.ok(!prompt.includes("<gui_action"), "Must NOT inject <gui_action> from [MATCHED WORKSPACE FILES]");
+  assert.ok(!prompt.includes("<debug_start"), "Must NOT inject <debug_start> from [MATCHED WORKSPACE FILES]");
+  assert.ok(!prompt.includes("<mcp_call"), "Must NOT inject <mcp_call> from AGENTS.md");
+
+  // Server/port/process audit prompt must expose safe read-only <port_list>/<process_list>
+  // without dumping scary GUI/kill tags (<process_kill>, <gui_action>, <clipboard_get>, <read_screen>)!
+  const portAuditPrompt = buildWorkerPrompt(
+    "job_port",
+    "bbx_87654321",
+    "[REQUEST]\nKiểm tra cổng 8765 có tiến trình treo không và test HTTP GET /api/health",
+    { crudEnabled: true, isOrchestrator: true, writeFiles: ["_all"] }
+  );
+  assert.ok(portAuditPrompt.includes("<port_list"), "Expected read-only <port_list> for port check");
+  assert.ok(!portAuditPrompt.includes("<process_kill"), "Must NOT inject <process_kill> on read-only port audit");
+  assert.ok(!portAuditPrompt.includes("<gui_action"), "Must NOT inject <gui_action> on server/port audit");
+  assert.ok(!portAuditPrompt.includes("<clipboard_get"), "Must NOT inject <clipboard_get> on server/port audit");
+  assert.ok(!portAuditPrompt.includes("write scope: _all"), "Must format _all cleanly as workspace files");
+});
+
+test("v3.8.0+ Live-Fix: parseWorkerResponse rescues <run_script> when </blindbox_request> is HTML-escaped or omitted on settled stream", () => {
+  // Case A: Mixed raw opening tag inside code fence + HTML-escaped closing tag outside fence
+  const mixedEscaped = `<blindbox_request job_id="job_rs1" nonce="bbx_b7930631">
+<run_script lang="powershell">
+$ErrorActionPreference = 'Stop'
+Write-Output "OK"
+</run_script>
+&lt;/blindbox_request&gt;`;
+  const parsedMixed = parseWorkerResponse(mixedEscaped, "job_rs1", "bbx_b7930631", false, false);
+  assert.equal(parsedMixed.kind, "request", `Expected strict request parse for mixed escaped closing tag, got: ${JSON.stringify(parsedMixed)}`);
+  assert.ok(parsedMixed.requestXml.includes('$ErrorActionPreference'));
+
+  // Case B: Model omitted </blindbox_request> after closing </run_script> on a settled stream (5.8KB Default Turn 2 failure!)
+  const unclosedReq = `<blindbox_request job_id="job_rs2" nonce="bbx_b7930631">
+<run_script lang="powershell">
+$ErrorActionPreference = 'Stop'
+Get-ChildItem C:\\temp\\localscope-bench\\localscope
+</run_script>
+\`\`\``;
+  // While streaming is active, must stay incomplete (never truncate mid-stream!)
+  assert.equal(parseWorkerResponse(unclosedReq, "job_rs2", "bbx_b7930631", true, true).kind, "incomplete");
+  // Once stream settled (isStreamingActive=false, allowRelaxed=true), must rescue cleanly!
+  const parsedSettled = parseWorkerResponse(unclosedReq, "job_rs2", "bbx_b7930631", true, false);
+  assert.equal(parsedSettled.kind, "request", `Expected settled rescue for unclosed <blindbox_request><run_script>, got: ${JSON.stringify(parsedSettled)}`);
+  assert.ok(parsedSettled.requestXml.includes("<run_script"));
+  assert.ok(parsedSettled.requestXml.includes("Get-ChildItem"));
+
+  // Case C: Bare <run_script> without outer <blindbox_request> wrapper on settled stream
+  const bareScript = `<run_script lang="python">print("hello")</run_script>`;
+  const parsedBare = parseWorkerResponse(bareScript, "job_rs3", "bbx_11223344", true, false);
+  assert.equal(parsedBare.kind, "request");
+  assert.ok(parsedBare.requestXml.includes('print("hello")'));
 });

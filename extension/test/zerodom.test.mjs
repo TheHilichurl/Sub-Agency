@@ -7,6 +7,7 @@ import {
 } from "../dist/lib/zeroDomClient.mjs";
 import { NativeClient } from "../dist/lib/nativeClient.mjs";
 import { TabLifecycleController } from "../dist/lib/tabLifecycle.mjs";
+import { createWrbParseState, feedGraphqlStreamChunk } from "../dist/lib/netTap.mjs";
 
 test("extractSessionTokensFromHtml parses SNlM0e, cfb2h, FdrFJe and rejects login HTML", () => {
   const html = `<html><script>window.WIZ_global_data = {"SNlM0e":"AJ_test_token_123","cfb2h":"boq_bard_2026","FdrFJe":"-99887766"};</script>${" ".repeat(220)}</html>`;
@@ -512,4 +513,199 @@ test("ZeroDomClient v3.7.5 refuses to clobber explicit effort header [3,2] with 
   const sent = JSON.parse(capturedHdrs[0]);
   assert.equal(sent[14], 3);
   assert.equal(sent[15], 2, "Neon High effort ID (2) must NOT be clobbered to null!");
+});
+
+test("TabLifecycleController v3.9.0 falls back to Chrome Tab on Zero-DOM GEMINI_TRANSIENT_ERROR without SLOT_ALERT failover and activates cooldown", async () => {
+  const sent = [];
+  const runtime = {
+    connectNative() {
+      const listeners = [];
+      return {
+        postMessage(msg) {
+          sent.push(msg);
+          if (msg.type === "REGISTER_SLOT") {
+            setTimeout(() => {
+              for (const fn of listeners) {
+                fn({
+                  type: "REGISTER_ACK",
+                  slot_id: "slot_zd_fb",
+                  role: "coder",
+                  proxy_url: null,
+                  target_url: "https://gemini.google.com/app",
+                  heartbeat_interval_sec: 60,
+                });
+              }
+            }, 0);
+          }
+        },
+        disconnect() {},
+        onMessage: { addListener(fn) { listeners.push(fn); } },
+        onDisconnect: { addListener() {} },
+      };
+    },
+  };
+  const client = new NativeClient(runtime, { profileDir: "Default", extensionVersion: "3.9.0" });
+  client.start();
+  await new Promise((r) => setTimeout(r, 15));
+
+  try {
+    let zdPostCalls = 0;
+    let tabExecCalls = 0;
+    const fakeTabs = {
+      async get(id) { return { id, status: "complete", url: "https://gemini.google.com/app#orbit_worker=1" }; },
+      async create(props) { return { id: 707, status: "complete", url: props.url }; },
+      async update(id, props) { return { id, status: "complete", url: props.url }; },
+      async reload() {},
+      async discard() {},
+      async sendMessage(_id, msg) {
+        if (msg?.type === "CHECK_DOM_HEALTH") return { ok: true, missing_anchors: [], checked_anchors: {} };
+        if (msg?.type === "EXECUTE_JOB") {
+          tabExecCalls++;
+          return {
+            ok: true,
+            artifact: `Tab succeeded #${tabExecCalls}`,
+            summary: "- ok",
+            checksum_sha256: `sha_${tabExecCalls}`,
+            executed_lane: "chrome_tab",
+          };
+        }
+        return { ok: true };
+      },
+      onUpdated: { addListener() {}, removeListener() {} },
+    };
+    const fakeFetch = async (url) => {
+      if (String(url).endsWith("/app")) {
+        return new Response(
+          `<html><script>{"SNlM0e":"AT_FB","cfb2h":"boq_assistant-bard-web-server_20261218.13_p0","FdrFJe":"11"}</script>${" ".repeat(220)}</html>`,
+          { status: 200 }
+        );
+      }
+      zdPostCalls++;
+      const inner = JSON.stringify([
+        null,
+        ["c_fb", "r_fb"],
+        null,
+        null,
+        [["rc_fb", ["I'm having a hard time fulfilling your request. Can I help you with something else instead?"]]],
+      ]);
+      return new Response(
+        ")]}'\n\n120\n" + JSON.stringify([["wrb.fr", null, inner, null, null, null, "generic"]]) + "\n",
+        { status: 200 }
+      );
+    };
+    const zc = new ZeroDomClient(fakeFetch);
+    const controller = new TabLifecycleController(client, fakeTabs, undefined, zc);
+    controller.setZeroDomMode(true);
+
+    // Job 1: Zero-DOM fails with GEMINI_TRANSIENT_ERROR -> MUST fall back to Chrome Tab on same slot (0 SLOT_ALERT!)
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_zd_fb",
+      job_id: "job_fb_1",
+      instruction_path: "instruction.md",
+      instruction_text: "Test 1",
+      context_files: [],
+      context_payloads: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_fb1",
+      target_url: "https://gemini.google.com/app",
+      selected_model: "Auto",
+      zero_dom_mode: true,
+    });
+    assert.equal(tabExecCalls, 1, "Job 1 must fall back to Chrome Tab instead of failing over");
+    assert.equal(
+      sent.some((m) => m.type === "SLOT_ALERT"),
+      false,
+      "Must NOT emit SLOT_ALERT(UPSTREAM_ERROR) when Chrome Tab fallback succeeds"
+    );
+    assert.ok(sent.some((m) => m.type === "JOB_RESULT" && m.job_id === "job_fb_1" && m.artifact_text === "Tab succeeded #1"));
+
+    // Job 2: Zero-DOM cooldown is now active -> MUST bypass Zero-DOM completely (0 extra zdPostCalls!)
+    const zdBeforeJob2 = zdPostCalls;
+    await controller.dispatchJob({
+      type: "DISPATCH_JOB",
+      slot_id: "slot_zd_fb",
+      job_id: "job_fb_2",
+      instruction_path: "instruction.md",
+      instruction_text: "Test 2",
+      context_files: [],
+      context_payloads: [],
+      drive_refs: [],
+      delimiter_nonce: "bbx_fb2",
+      target_url: "https://gemini.google.com/app",
+      selected_model: "Auto",
+      zero_dom_mode: true,
+    });
+    assert.equal(zdPostCalls, zdBeforeJob2, "Job 2 must skip Zero-DOM during 20m cooldown");
+    assert.equal(tabExecCalls, 2);
+  } finally {
+    client.stop();
+  }
+});
+
+test("feedGraphqlStreamChunk v3.9.0 decodes Gemini 4 executeGraphqlStream JSON arrays split mid-object + thoughts + hasNext=false", () => {
+  const st = createWrbParseState();
+  // Chunk 1: streaming JSON array opening + thought object split across chunk boundary
+  const c1 = ')]}\'\n[\n{"data":{"conversationId":"c_gql_123456","thoughtProcess":{"thoughtSummary":"Analyzing manifest.json';
+  const c2 = ' permissions"}},"hasNext":true}\n,{"incremental":[{"items":[{"responseText":"<blindbox_out job_id=\\"j1\\" nonce=\\"bbx_g1\\">Version 3.9.0</blindbox_out>"}]}],"hasNext":false}\n]';
+  assert.equal(feedGraphqlStreamChunk(st, c1), false);
+  assert.equal(feedGraphqlStreamChunk(st, c2), true);
+  assert.equal(st.conversationCtx?.[0], "c_gql_123456");
+  assert.ok(st.thinkingText.includes("Analyzing manifest.json permissions"));
+  assert.ok(st.bestText.includes("Version 3.9.0"));
+  assert.equal(st.turnFinished, true);
+
+  // Gemini 4 double-encoded `event.payloadJson` with echoed prompt (`[REQUESTED CONTEXT]`) MUST be ignored
+  // so real shorter assistant reply is extracted cleanly and `phase: "COMPLETED"` marks turnFinished!
+  const st2 = createWrbParseState();
+  const payloadEcho = JSON.stringify({
+    data: {
+      generate: {
+        phase: "ROUTED",
+        conversationId: "c_d522c205f3d4dbe1",
+        userPrompt: { text: "[REQUESTED CONTEXT]\n" + "x".repeat(5000) },
+      },
+    },
+  });
+  const payloadReply = JSON.stringify({
+    data: {
+      generate: {
+        phase: "COMPLETED",
+        conversationId: "c_d522c205f3d4dbe1",
+        responseText: '<blindbox_out job_id="j2" nonce="bbx_g2">Real concise reply</blindbox_out>',
+      },
+    },
+  });
+  const frame1 = `28000\n[[3,[{"subscriptionId":"1","event":{"payloadJson":${JSON.stringify(payloadEcho)}}}]]]\n`;
+  const frame2 = `500\n[[3,[{"subscriptionId":"1","event":{"payloadJson":${JSON.stringify(payloadReply)}}}]]]\n`;
+  feedGraphqlStreamChunk(st2, frame1);
+  assert.equal(st2.bestText, "", "Echoed userPrompt inside payloadJson must NEVER poison bestText!");
+  assert.equal(feedGraphqlStreamChunk(st2, frame2), true);
+  assert.ok(st2.bestText.includes("Real concise reply"));
+  assert.equal(st2.turnFinished, true);
+});
+
+test("ZeroDomClient v3.9.0 immediately bypasses StreamGenerate on Gemini 4 boq_gemini-web-uiserver accounts", async () => {
+  let streamPostCalls = 0;
+  const fakeFetch = async (url) => {
+    if (String(url).endsWith("/app")) {
+      return new Response(
+        `<html><script>{"SNlM0e":"AT_G4","cfb2h":"boq_gemini-web-uiserver_20261218.13_p0","FdrFJe":"22"}</script>${" ".repeat(220)}</html>`,
+        { status: 200 }
+      );
+    }
+    streamPostCalls++;
+    return new Response("", { status: 200 });
+  };
+  const zc = new ZeroDomClient(fakeFetch);
+  const res = await zc.executePrompt({
+    jobId: "job_g4_skip",
+    promptText: "Hello",
+    delimiterNonce: "bbx_g4",
+    requestedModel: "Auto",
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error_code, "GEMINI4_GRAPHQL_TAB_ONLY");
+  assert.equal(res.fallbackToTab, true);
+  assert.equal(streamPostCalls, 0, "Must NEVER burn 33s calling legacy StreamGenerate on boq_gemini-web-uiserver!");
 });

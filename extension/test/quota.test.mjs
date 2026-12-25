@@ -540,3 +540,47 @@ test("v2.4.0 selectModelDetailed + discoverAvailableModels handle Hydrogen->Heli
   assert.equal(normalizeModelKey("Helium Cao"), "4_hydrogen_high");
   assert.equal(normalizeModelKey("Everyday help (Medium)"), "4_hydrogen_medium");
 });
+
+test("v3.8.0 narrow-window responsive header picker ('Gemini Heli') skips hidden 0x0 composer pill and switches to Neon (High)", async () => {
+  const dom = new JSDOM(`<!DOCTYPE html><html><body>
+    <header>
+      <button id="hdr-picker" aria-haspopup="menu">Gemini Heli</button>
+    </header>
+    <div class="input-area-container">
+      <bard-mode-switcher><button id="hidden-composer-picker" data-test-id="bard-mode-menu-button">Heli</button></bard-mode-switcher>
+    </div>
+    <div class="cdk-overlay-container" id="overlay"></div>
+  </body></html>`);
+  const doc = dom.window.document;
+  doc.body.getBoundingClientRect = () => ({ width: 640, height: 720, left: 0, top: 0, right: 640, bottom: 720 });
+  const hiddenBtn = doc.getElementById("hidden-composer-picker");
+  hiddenBtn.getBoundingClientRect = () => ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 });
+  const hdrBtn = doc.getElementById("hdr-picker");
+  hdrBtn.getBoundingClientRect = () => ({ width: 120, height: 32, left: 48, top: 12, right: 168, bottom: 44 });
+
+  const overlay = doc.getElementById("overlay");
+  let hiddenClicks = 0;
+  hiddenBtn.addEventListener("click", () => { hiddenClicks += 1; });
+  hdrBtn.addEventListener("click", () => {
+    overlay.innerHTML = `
+      <div role="menu">
+        <button role="menuitem" id="opt-heli"><div>Everyday help</div><div>Heli</div></button>
+        <button role="menuitem" id="opt-neon"><div>Deeper analysis</div><div>Neon</div></button>
+        <button role="menuitem" aria-haspopup="menu" id="opt-think"><div>Thinking level</div><div>High</div></button>
+      </div>`;
+    doc.getElementById("opt-neon").addEventListener("click", () => {
+      hdrBtn.textContent = "Gemini Neon High";
+      overlay.innerHTML = "";
+    });
+  });
+
+  const { DefaultDomAdapter, compileSelectorProfile, DEFAULT_EXTERNAL_SELECTORS } = await import(
+    "../dist/lib/domAdapter.mjs"
+  );
+  const adapter = new DefaultDomAdapter(doc, compileSelectorProfile(DEFAULT_EXTERNAL_SELECTORS));
+  const res = await adapter.selectModelDetailed("Neon (High)");
+  assert.equal(hiddenClicks, 0, "Must NEVER click hidden 0x0 composer pill when visible header picker exists!");
+  assert.equal(res.ok, true, `Expected narrow-window switch ok, diag=${res.diag}`);
+  assert.equal(res.base_matched, true);
+  assert.equal(res.active_model, "Gemini Neon High");
+});

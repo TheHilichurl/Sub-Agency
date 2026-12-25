@@ -69,22 +69,85 @@ function generateUpperUuidV4(): string {
  * 4) Preserving exact model/effort selectors (`arr[14]`, `arr[15]`) untouched.
  */
 /**
- * v3.7.0 Model-Family Integrity Guard:
- * Prevents cross-family header poisoning in chrome.storage.local or learned_model_headers.json
- * (e.g. a Helium [1,1] header accidentally cached under 4_neon_high, or Neon [3,2] under 4_hydrogen_high).
+ * v3.8.0 Model-Family + Effort Integrity Guard:
+ * Verified live against Gemini 4 (`x-goog-ext-525001261-jspb` indices [14, 15]):
+ *   - arr[14]: 1 = Helium/Hydrogen, 3 = Neon, 6 = Auto
+ *   - arr[15]: 1 = Low, 4 = Medium, 2 = High, null = Default
+ * Prevents BOTH cross-family poisoning (Helium <-> Neon) AND cross-effort poisoning
+ * (e.g. Helium Low [1,1] cached under 4_hydrogen_high which requires [1,2]).
  */
+export function expectedGeminiHeaderIds(modelKey: string): {
+  modelId: number | null;
+  effortId: number | null;
+  requireExactEffort: boolean;
+} | null {
+  if (modelKey === "auto") {
+    return { modelId: 6, effortId: null, requireExactEffort: false };
+  }
+  const effortId = modelKey.endsWith("_low")
+    ? 1
+    : modelKey.endsWith("_medium")
+      ? 4
+      : modelKey.endsWith("_high")
+        ? 2
+        : null;
+  const requireExactEffort = effortId !== null;
+  if (modelKey.startsWith("4_neon_")) {
+    return { modelId: 3, effortId, requireExactEffort };
+  }
+  if (modelKey.startsWith("4_hydrogen_")) {
+    return { modelId: 1, effortId, requireExactEffort };
+  }
+  return null;
+}
+
 export function isHeaderCompatibleWithModelKey(modelKey: string, rawHeader: string): boolean {
   const trimmed = (rawHeader || "").trim();
   if (!trimmed.startsWith("[")) return true;
   try {
     const parsed = JSON.parse(trimmed);
     if (!Array.isArray(parsed) || parsed.length <= 16) return true;
+    const expected = expectedGeminiHeaderIds(modelKey);
+    if (!expected) return true;
     const modelId = parsed[14];
-    if (modelKey.startsWith("4_neon_") && modelId === 1) return false;
-    if (modelKey.startsWith("4_hydrogen_") && modelId === 3) return false;
+    const effortId = parsed[15];
+    if (expected.modelId !== null && typeof modelId === "number" && modelId !== expected.modelId) {
+      return false;
+    }
+    if (expected.requireExactEffort && typeof effortId === "number" && effortId !== expected.effortId) {
+      return false;
+    }
     return true;
   } catch {
     return true;
+  }
+}
+
+/**
+ * v3.8.0 Zero-Warmup Gemini 4 Header Synthesizer:
+ * Given ANY valid learned Gemini 4 template header (`arr.length > 17`), deterministically
+ * derives the exact `[arr[14], arr[15]]` header for any Gemini 4 model+effort (`auto`,
+ * `4_hydrogen_low/med/high`, `4_neon_low/med/high`) while preserving live feature flags
+ * (`arr[8]`), build label (`arr[17]`), and timezone (`arr[27]`).
+ */
+export function synthesizeGeminiModelHeader(
+  modelKey: string,
+  templateHeader: string,
+  liveBl?: string | null
+): string | null {
+  const expected = expectedGeminiHeaderIds(modelKey);
+  if (!expected) return null;
+  const trimmed = (templateHeader || "").trim();
+  if (!trimmed.startsWith("[")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed) || parsed.length <= 17) return null;
+    parsed[4] = null;
+    parsed[14] = expected.modelId;
+    parsed[15] = expected.effortId;
+    return sanitizeGeminiModelHeader(JSON.stringify(parsed), liveBl, false);
+  } catch {
+    return null;
   }
 }
 
@@ -366,6 +429,25 @@ export class ZeroDomClient implements ProviderAdapter {
     }
   }
 
+  private findAnyGemini4TemplateHeader(hint?: string | null): LearnedModelHeader | null {
+    const isFullV4 = (h?: string | null): boolean => {
+      if (!h || !h.trim().startsWith("[")) return false;
+      try {
+        const a = JSON.parse(h.trim());
+        return Array.isArray(a) && a.length > 17;
+      } catch {
+        return false;
+      }
+    };
+    if (isFullV4(hint)) {
+      return { header: hint!.trim(), updatedAt: Date.now() };
+    }
+    for (const v of this.learnedHeaders.values()) {
+      if (isFullV4(v.header)) return v;
+    }
+    return null;
+  }
+
   public async canHandleModel(
     requestedModel?: string | null,
     modelHeaderHint?: string | null
@@ -373,11 +455,14 @@ export class ZeroDomClient implements ProviderAdapter {
     await this.ensureLoadedHeaders();
     const key = normalizeModelKey(requestedModel);
     // Default/Auto works without a specific model header; specific Gemini 4 models require
-    // a live-learned x-goog-ext-525001261-jspb header (local OR daemon-shared hint) so we NEVER
-    // silently run the wrong model!
+    // a live-learned x-goog-ext-525001261-jspb header (exact OR synthesizable from any full Gemini 4 template!)
     if (key === "default" || key === "auto") return true;
     if (modelHeaderHint && modelHeaderHint.trim().length > 0) return true;
-    return this.learnedHeaders.has(key);
+    if (this.learnedHeaders.has(key)) return true;
+    if (expectedGeminiHeaderIds(key) !== null && this.findAnyGemini4TemplateHeader(modelHeaderHint) !== null) {
+      return true;
+    }
+    return false;
   }
 
   public async probeQuotaZeroDom(): Promise<QuotaInfo | null> {
@@ -649,7 +734,29 @@ export class ZeroDomClient implements ProviderAdapter {
         params.modelEndpointHint || undefined
       );
     }
-    const learned = this.learnedHeaders.get(modelKey);
+    let learned = this.learnedHeaders.get(modelKey);
+    if (learned && !isHeaderCompatibleWithModelKey(modelKey, learned.header)) {
+      const fixed = synthesizeGeminiModelHeader(modelKey, learned.header, null);
+      if (fixed) {
+        learned = { ...learned, header: sanitizeGeminiModelHeader(fixed, null, true) };
+        this.learnedHeaders.set(modelKey, learned);
+      } else {
+        learned = undefined;
+      }
+    }
+    if (!learned && expectedGeminiHeaderIds(modelKey) !== null) {
+      const tpl = this.findAnyGemini4TemplateHeader(params.modelHeaderHint);
+      if (tpl) {
+        const derived = synthesizeGeminiModelHeader(modelKey, tpl.header, null);
+        if (derived) {
+          learned = {
+            header: sanitizeGeminiModelHeader(derived, null, true),
+            endpointUrl: tpl.endpointUrl || params.modelEndpointHint || undefined,
+            updatedAt: Date.now(),
+          };
+        }
+      }
+    }
     if (modelKey !== "default" && modelKey !== "auto" && !learned) {
       return {
         ok: false,
@@ -723,6 +830,21 @@ export class ZeroDomClient implements ProviderAdapter {
       params.onStatus?.(
         `[ZD] tok_ok key=${modelKey} bl=${(tokens.bl || "").slice(0, 42)} t=${Math.round((Date.now() - startedAt) / 1000)}s`
       );
+      // v3.9.0 Gemini 4 GraphQL Fast-Path Detection:
+      // Accounts migrated to `boq_gemini-web-uiserver_*` serve real UI traffic via `executeGraphqlStream`
+      // and consistently hang 33s (0 bytes) or refuse legacy `BardChatUi/.../StreamGenerate`.
+      // Skip legacy StreamGenerate immediately (0.3s) and route straight to the warm Chrome Tab!
+      if ((tokens.bl || "").toLowerCase().startsWith("boq_gemini-web-uiserver")) {
+        params.onStatus?.(
+          `[ZD] skip_gql_tab_only key=${modelKey} bl=${(tokens.bl || "").slice(0, 42)}`
+        );
+        return {
+          ok: false,
+          fallbackToTab: true,
+          error_code: "GEMINI4_GRAPHQL_TAB_ONLY",
+          detail: `Account uses Gemini 4 GraphQL (${tokens.bl}); routing directly to Chrome Tab`,
+        };
+      }
 
       const runRequest = async (tok: GeminiSessionTokens): Promise<Response> => {
         const baseEndpoint = learned?.endpointUrl || DEFAULT_STREAM_ENDPOINT;
@@ -754,14 +876,16 @@ export class ZeroDomClient implements ProviderAdapter {
           );
         }
 
-        const isDeepThinkingFirstByte = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
-          params.requestedModel || ""
-        );
+        const reqModelStr = params.requestedModel || "";
+        const isDeepThinkingFirstByte =
+          /\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelStr) ||
+          (/\b(neon|pro)\b/i.test(reqModelStr) && !/\b(low|medium)\b/i.test(reqModelStr));
         const fetchWithFirstByteTimeout = async (): Promise<Response> => {
-          // v3.7.5 Model-Aware First-Byte Timeout:
-          // Deep thinking models (Neon High / Pro / Ultra) legitimately think 150-240s before first stream
-          // frames; cap at 270s so stuck server-side thinking hands off cleanly to Chrome Tab ("Answer now")!
-          const firstByteCapMs = isDeepThinkingFirstByte ? 270_000 : 60_000;
+          // v3.9.0 Model-Aware First-Byte Timeout:
+          // Deep thinking models (High/Ultra/Opus) may think 150-240s; fast/Low/Medium models
+          // (including Neon Low / Helium Low) get a crisp 35s cap so any unsupported StreamGenerate
+          // tier fails fast to Chrome Tab instead of burning 270s!
+          const firstByteCapMs = isDeepThinkingFirstByte ? 270_000 : 35_000;
           const firstByteMs = Math.min(firstByteCapMs, Math.max(5_000, overallDeadline - Date.now()));
           let fbTimer: ReturnType<typeof setTimeout> | null = null;
           try {
@@ -885,11 +1009,12 @@ export class ZeroDomClient implements ProviderAdapter {
             // keepalive ping at 60s and may stream thinking tokens for 3-5 min on complex prompts.
             // Cap pure thinking with 0 answer chars at 270s (then check 0-quota [cid] & fall back to
             // Chrome Tab where Google's native "Answer now" button finishes the turn cleanly!).
-            const isDeepThinkingModel = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
-              params.requestedModel || ""
-            );
-            const zeroFrameLimitMs = isDeepThinkingModel ? 240_000 : 55_000;
-            const thinkingNoAnswerLimitMs = isDeepThinkingModel ? 270_000 : 95_000;
+            const reqModelStream = params.requestedModel || "";
+            const isDeepThinkingModel =
+              /\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelStream) ||
+              (/\b(neon|pro)\b/i.test(reqModelStream) && !/\b(low|medium)\b/i.test(reqModelStream));
+            const zeroFrameLimitMs = isDeepThinkingModel ? 240_000 : 30_000;
+            const thinkingNoAnswerLimitMs = isDeepThinkingModel ? 270_000 : 75_000;
             const elapsedMs = Date.now() - startedAt;
             if (
               st.bestText.length === 0 &&
@@ -903,7 +1028,9 @@ export class ZeroDomClient implements ProviderAdapter {
               remainingOverall,
               st.bestText.length === 0
                 ? Math.max(15_000, thinkingNoAnswerLimitMs - elapsedMs)
-                : 180_000
+                : isDeepThinkingModel
+                  ? 120_000
+                  : 35_000
             );
             let readTimer: ReturnType<typeof setTimeout> | null = null;
             let onSigAbort: (() => void) | null = null;
@@ -1055,7 +1182,10 @@ export class ZeroDomClient implements ProviderAdapter {
         };
       }
 
-      const rawText = st.bestText.trim();
+      const rawText = st.bestText
+        .replace(/^\s*https?:\/\/googleusercontent\.com\/lmdx_content\/\S+\s*$/gim, "")
+        .replace(/\s*https?:\/\/googleusercontent\.com\/lmdx_content\/\S+/gi, "")
+        .trim();
       params.onStatus?.(
         `[ZD] eof key=${modelKey} http=${httpStatusSeen} bytes=${streamBytesTotal} frames=${streamFramesTotal} th=${streamThinkingTotal} txt=${rawText.length} t=${Math.round((Date.now() - startedAt) / 1000)}s preview=${rawText.replace(/\s+/g, " ").slice(0, 120)}`
       );

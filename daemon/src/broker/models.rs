@@ -88,6 +88,8 @@ pub struct Envelope {
     pub checksum_sha256: Option<String>,
     pub error_code: Option<String>,
     #[serde(default)]
+    pub error_detail: Option<String>,
+    #[serde(default)]
     pub applied_files: Vec<String>,
     #[serde(default)]
     pub backup_id: Option<String>,
@@ -319,6 +321,11 @@ pub struct SlotRuntime {
     pub total_successes: u64,
     #[serde(default)]
     pub health_cooldown_until: Option<DateTime<Utc>>,
+    /// v3.8.0 Anti-Burst Pacing: tracks last completion time & rolling 3-min turn timestamps per slot
+    #[serde(skip)]
+    pub last_completed_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub recent_turn_timestamps: std::collections::VecDeque<DateTime<Utc>>,
     #[serde(default)]
     pub quota: Option<QuotaInfo>,
     #[serde(default)]

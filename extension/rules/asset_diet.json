@@ -89,16 +89,6 @@
     }
   },
   {
-    "id": 10,
-    "priority": 1,
-    "action": { "type": "block" },
-    "condition": {
-      "initiatorDomains": ["gemini.google.com", "aistudio.google.com"],
-      "urlFilter": "||ogads-pa.clients6.google.com^",
-      "resourceTypes": ["xmlhttprequest", "ping", "image", "other"]
-    }
-  },
-  {
     "id": 11,
     "priority": 1,
     "action": { "type": "block" },

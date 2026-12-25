@@ -399,6 +399,17 @@ export async function injectAndSubmitPrompt(
     throw new Error("DOM_ERROR: prompt input element not found");
   }
 
+  // Clear any lingering CDK menu backdrop before focusing so Angular focus-trap never blocks execCommand/paste!
+  const preBackdrop = input.ownerDocument?.querySelector<HTMLElement>(".cdk-overlay-backdrop");
+  if (preBackdrop) {
+    try {
+      preBackdrop.click();
+    } catch {
+      // ignore
+    }
+    await new Promise((r) => setTimeout(r, 70));
+  }
+
   input.focus();
 
   if (input instanceof win.HTMLTextAreaElement || input instanceof win.HTMLInputElement) {
@@ -425,6 +436,11 @@ export async function injectAndSubmitPrompt(
     const isProseMirror =
       input.classList.contains("ProseMirror") ||
       (input.getAttribute("data-testid") ?? "").includes("chat-input");
+    const isReactStyleXEditor =
+      !isProseMirror &&
+      !input.classList.contains("ql-editor") &&
+      (input.getAttribute("contenteditable") === "true" ||
+        input.getAttribute("role") === "textbox");
     const minExpectedLen = Math.min(promptText.trim().length, 16);
     const matchesInsertedLen = () => {
       const curLen = (input.textContent ?? "").trim().length;
@@ -445,10 +461,15 @@ export async function injectAndSubmitPrompt(
       }
     };
 
-    // 1a. For Claude ProseMirror: synthetic ClipboardEvent("paste") updates ProseMirror EditorState reliably
-    //     even in background/unfocused tabs and preserves large payloads without execCommand limits.
+    // 1a. For Claude ProseMirror, Gemini 4 React/StyleX/Lexical editors (multi-line / >500 chars),
+    //     and large Quill prompts (>12KB): synthetic ClipboardEvent("paste") updates editor internal
+    //     state reliably in hidden tabs without execCommand truncation or .txt ProcessFile upload stalls.
+    const preferPasteFirst =
+      isProseMirror ||
+      (isReactStyleXEditor && (promptText.length > 500 || promptText.includes("\n"))) ||
+      (input.classList.contains("ql-editor") && promptText.length > 12_000);
     if (
-      isProseMirror &&
+      preferPasteFirst &&
       typeof win.ClipboardEvent === "function" &&
       typeof win.DataTransfer === "function"
     ) {
@@ -476,6 +497,30 @@ export async function injectAndSubmitPrompt(
         if (!matchesInsertedLen()) {
           inserted = false;
         }
+      } catch {
+        inserted = false;
+      }
+    }
+
+    // 1c. Secondary Quill/Rich-Editor paste fallback when execCommand was blocked (e.g. hidden tab / post-menu focus):
+    //     Keeps Quill Delta & Angular FormControl synchronized so Send button mounts (avoids btn=null mic fallback!).
+    if (
+      !inserted &&
+      !preferPasteFirst &&
+      typeof win.ClipboardEvent === "function" &&
+      typeof win.DataTransfer === "function"
+    ) {
+      try {
+        selectAllInInput();
+        const dt = new win.DataTransfer();
+        dt.setData("text/plain", promptText);
+        const pasteEv = new win.ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        input.dispatchEvent(pasteEv);
+        inserted = matchesInsertedLen();
       } catch {
         inserted = false;
       }

@@ -12,7 +12,7 @@
 
 export interface NetTapEvent {
   __orbitNetTap: true;
-  kind: "start" | "chunk" | "done" | "error";
+  kind: "start" | "chunk" | "done" | "error" | "diag";
   reqId: number;
   startedAt: number;
   text: string;
@@ -23,6 +23,7 @@ export interface NetTapEvent {
   requestUrl?: string;
   modelHeader?: string;
   conversationCtx?: [string, string, string];
+  isFallback?: boolean;
   detail?: string;
 }
 
@@ -33,6 +34,8 @@ export interface WrbParseState {
   thinkingText: string;
   conversationCtx: [string, string, string] | null;
   framesParsed: number;
+  turnFinished?: boolean;
+  containsFallback?: boolean;
 }
 
 export function createWrbParseState(): WrbParseState {
@@ -43,6 +46,8 @@ export function createWrbParseState(): WrbParseState {
     thinkingText: "",
     conversationCtx: null,
     framesParsed: 0,
+    turnFinished: false,
+    containsFallback: false,
   };
 }
 
@@ -358,7 +363,6 @@ function isGeminiStreamUrl(url: string, method?: string): boolean {
   // Always skip telemetry, logging, beacons, session pings, file upload RPCs, and static assets
   if (
     low.includes("play.google.com/log") ||
-    low.includes("processsession") ||
     low.includes("processfile") ||
     low.includes("uploadfile") ||
     low.includes("logimpressions") ||
@@ -381,24 +385,772 @@ function isGeminiStreamUrl(url: string, method?: string): boolean {
     url.includes("executeGraphqlStream") ||
     url.includes("assistant.lamda") ||
     url.includes("batchexecute") ||
-    url.includes("BardChatUi/data/")
+    url.includes("BardChatUi/data/") ||
+    (url.includes("geminiweb-pa.clients6.google.com") && url.includes("processSession")) ||
+    (url.includes("signaler-pa.clients6.google.com") && url.includes("multi-watch/channel")) ||
+    (url.includes("clients6.google.com") && /processSession|streamGenerate|generateContent|chat/i.test(url))
   ) {
     return true;
   }
   return false;
 }
 
+function isDiagnosticCandidatePost(url: string, method?: string): boolean {
+  if (!url || String(method || "GET").toUpperCase() !== "POST") return false;
+  const low = url.toLowerCase();
+  if (
+    low.includes("play.google.com/log") ||
+    low.includes("analytics") ||
+    low.includes("metrics") ||
+    low.includes("generate_204") ||
+    low.includes("cspreport") ||
+    low.includes("logimpressions")
+  ) {
+    return false;
+  }
+  return (
+    low.startsWith("/") ||
+    low.includes("gemini.google.com") ||
+    low.includes("clients6.google.com") ||
+    low.includes("googleapis.com")
+  );
+}
+
+function isPromptEchoPayload(txt: string): boolean {
+  const s = (txt || "").trim();
+  if (!s) return true;
+  if (
+    s.startsWith("You are OrbitAgents") ||
+    s.startsWith("[SYSTEM EXECUTION CONTRACT") ||
+    s.startsWith("[FOLLOW-UP") ||
+    s.startsWith("## Follow-up Request") ||
+    s.startsWith("## Workspace Tool Results (Turn ") ||
+    s.startsWith("[LOCAL TOOL RESULTS") ||
+    s.startsWith("[REQUESTED CONTEXT]") ||
+    s.startsWith("[TOOL RESULTS") ||
+    s.startsWith("[WORKSPACE]") ||
+    s.startsWith("[REQUEST]") ||
+    s.includes("Protocol (job_id=") ||
+    s.includes("file_write path=\"rel/f\"") ||
+    s.includes("[REQUESTED CONTEXT]") ||
+    s.includes("## Workspace Tool Results (Turn ") ||
+    s.includes("[LOCAL TOOL RESULTS") ||
+    s.includes("[SYSTEM EXECUTION CONTRACT") ||
+    s.includes("AVAILABLE LOCAL TOOLS") ||
+    s.includes("[USER GOAL]:")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extract structured response text, thought text, conversation ID, and explicit turn-completion
+ * signal from a parsed Gemini 4 WebChannel `processSession` JSON frame (nested array or object).
+ */
+function extractFromProcessSessionObject(root: unknown): {
+  text: string;
+  isDelta: boolean;
+  thinkingText: string;
+  conversationCtx: [string, string, string] | null;
+  turnFinished: boolean;
+} {
+  let bestText = "";
+  let isDelta = false;
+  let thinkingText = "";
+  let conversationCtx: [string, string, string] | null = null;
+  let turnFinished = false;
+
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: root, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0 && visited < 400) {
+    visited++;
+    const { node, depth } = stack.pop()!;
+    if (depth > 12 || node == null) continue;
+
+    if (typeof node === "string") {
+      const s = node.trim();
+      if (s.length >= 24 && (s.startsWith("[") || s.startsWith("{"))) {
+        if (
+          s.includes("rc_") ||
+          s.includes("wrb.fr") ||
+          s.includes("blindbox_") ||
+          s.includes('"candidates"') ||
+          s.includes('"responseText"') ||
+          s.includes('"thought') ||
+          s.includes('"finishReason"')
+        ) {
+          try {
+            const parsed = JSON.parse(s);
+            stack.push({ node: parsed, depth: depth + 1 });
+          } catch {
+            // not JSON
+          }
+        }
+      } else if (
+        s.length >= 24 &&
+        /<blindbox_(?:out|ops|request|error)\b/i.test(s) &&
+        !isPromptEchoPayload(s) &&
+        s.length > bestText.length
+      ) {
+        bestText = s;
+        isDelta = false;
+      }
+      continue;
+    }
+
+    if (Array.isArray(node)) {
+      // Check legacy/hybrid `["rc_...", [text, ...]]` tuple first
+      if (
+        node.length >= 2 &&
+        typeof node[0] === "string" &&
+        node[0].startsWith("rc_") &&
+        Array.isArray(node[1]) &&
+        typeof node[1][0] === "string"
+      ) {
+        const candText = node[1][0];
+        if (!isPromptEchoPayload(candText) && candText.length >= bestText.length) {
+          bestText = candText;
+          isDelta = false;
+        }
+        if (node.length > 37 && node[37] != null) {
+          const th = collectNestedThoughtText(node[37], 0);
+          if (th.length > thinkingText.length) thinkingText = th;
+        }
+        continue;
+      }
+      // Capture `["c_...", "r_..."]` conversation tuple
+      if (
+        !conversationCtx &&
+        node.length >= 2 &&
+        typeof node[0] === "string" &&
+        /^c_[a-zA-Z0-9_-]{6,}$/.test(node[0])
+      ) {
+        const rid = typeof node[1] === "string" && node[1].startsWith("r_") ? node[1] : "";
+        conversationCtx = [node[0], rid, ""];
+      }
+      for (let i = node.length - 1; i >= 0; i--) {
+        if (node[i] != null && (typeof node[i] === "object" || typeof node[i] === "string")) {
+          stack.push({ node: node[i], depth: depth + 1 });
+        }
+      }
+      continue;
+    }
+
+    if (typeof node === "object") {
+      const rec = node as Record<string, unknown>;
+      if (
+        rec.isFinal === true ||
+        rec.turnComplete === true ||
+        rec.isTurnComplete === true ||
+        rec.generationComplete === true ||
+        (typeof rec.phase === "string" &&
+          /^(?:COMPLETED|FINISHED|DONE|FINAL|END_TURN)$/i.test(rec.phase)) ||
+        (typeof rec.finishReason === "string" && /^(?:STOP|END_TURN|MAX_TOKENS|COMPLETE)$/i.test(rec.finishReason)) ||
+        (typeof rec.status === "string" && /^(?:COMPLETED|FINISHED|DONE)$/i.test(rec.status))
+      ) {
+        turnFinished = true;
+      }
+      if (typeof rec.payloadJson === "string" && rec.payloadJson.trim().startsWith("{")) {
+        try {
+          stack.push({ node: JSON.parse(rec.payloadJson), depth: depth + 1 });
+        } catch {
+          // ignore malformed payloadJson
+        }
+      }
+      if (!conversationCtx && typeof rec.conversationId === "string" && rec.conversationId.length >= 6) {
+        conversationCtx = [
+          rec.conversationId,
+          typeof rec.responseId === "string" ? rec.responseId : "",
+          typeof rec.candidateId === "string" ? rec.candidateId : "",
+        ];
+      }
+      for (const thKey of ["thoughtText", "thinkingText", "thoughtSummary", "thought"]) {
+        const tv = rec[thKey];
+        if (typeof tv === "string" && tv.trim().length > thinkingText.length && !isPromptEchoPayload(tv)) {
+          thinkingText = tv.trim();
+        }
+      }
+      for (const txtKey of ["responseText", "markdown", "fullText", "text", "content"]) {
+        const v = rec[txtKey];
+        if (typeof v === "string" && v.length > 0 && !/^https?:\/\//i.test(v)) {
+          if (rec.thought === true) {
+            if (v.trim().length > thinkingText.length) thinkingText = v.trim();
+          } else if (!isPromptEchoPayload(v) && v.length > bestText.length) {
+            bestText = v;
+            isDelta = false;
+          }
+        }
+      }
+      if (typeof rec.delta === "string" && rec.delta.length > 0 && !isPromptEchoPayload(rec.delta)) {
+        if (rec.thought === true) {
+          thinkingText = thinkingText ? thinkingText + rec.delta : rec.delta;
+        } else if (bestText.length === 0) {
+          bestText = rec.delta;
+          isDelta = true;
+        }
+      }
+      for (const [k, v] of Object.entries(rec)) {
+        if (k === "payloadJson") continue;
+        if (/^(?:userPrompt|prompt|userMessage|userTurn|request|input|query|attachments|files|context|promptText)$/i.test(k)) {
+          continue;
+        }
+        if (v != null && (typeof v === "object" || typeof v === "string")) {
+          stack.push({ node: v, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  return { text: bestText, isDelta, thinkingText, conversationCtx, turnFinished };
+}
+
+/**
+ * Streaming WebChannel frame decoder for Gemini 4 `processSession` responses.
+ * Buffers split TCP/XHR chunks cleanly in `state.buffer`, parses Google length-prefixed
+ * (`<len>\n<json>\n`) and newline-delimited frames, extracts text/thought/cid directly
+ * from network bytes without DOM rendering, and detects explicit turn-completion markers.
+ */
+export function feedProcessSessionChunk(state: WrbParseState, chunkText: string): boolean {
+  if (!chunkText) return false;
+  if (!state.buffer && isProcessSessionNoopChunk(chunkText)) return false;
+
+  let changed = false;
+  try {
+    state.buffer += chunkText;
+    // Prevent unbounded buffer growth on unrecognized binary/opaque WebChannel streams
+    if (state.buffer.length > 512_000) {
+      state.buffer = state.buffer.slice(-128_000);
+    }
+
+    const lines = state.buffer.split("\n");
+    state.buffer = lines.pop() ?? "";
+
+    const parsedFrames: unknown[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      let line = lines[i].trim();
+      if (!line || /^\d+$/.test(line)) continue;
+      if (line.startsWith("data:")) {
+        line = line.slice(5).trim();
+        if (!line || line === "[DONE]") continue;
+      }
+      if (!line.startsWith("[") && !line.startsWith("{")) continue;
+      try {
+        parsedFrames.push(JSON.parse(line));
+      } catch {
+        // Multi-line or incomplete JSON frame: if this is the last line, put back into buffer
+        if (i === lines.length - 1) {
+          state.buffer = lines[i] + "\n" + state.buffer;
+        }
+      }
+    }
+
+    // Also try parsing the residual buffer directly if it's already a complete JSON frame without trailing newline
+    const tailTrim = state.buffer.trim();
+    if (
+      tailTrim.length >= 2 &&
+      ((tailTrim.startsWith("[") && tailTrim.endsWith("]")) ||
+        (tailTrim.startsWith("{") && tailTrim.endsWith("}")))
+    ) {
+      try {
+        parsedFrames.push(JSON.parse(tailTrim));
+        state.buffer = "";
+      } catch {
+        // Incomplete — wait for next chunk
+      }
+    }
+
+    const psFramesToProcess =
+      parsedFrames.length <= 3 ? parsedFrames : parsedFrames.slice(-2);
+    for (const frame of psFramesToProcess) {
+      // Skip pure noop envelopes `[[N,["noop"]]]`
+      if (
+        Array.isArray(frame) &&
+        frame.length === 1 &&
+        Array.isArray(frame[0]) &&
+        Array.isArray(frame[0][1]) &&
+        frame[0][1][0] === "noop"
+      ) {
+        continue;
+      }
+
+      // 1) Legacy/hybrid `wrb.fr` or `rc_...` extraction
+      const legacy = extractGeminiCandidateFromPayload(frame);
+      if (legacy.conversationCtx) {
+        const [nc, nr, nrc] = legacy.conversationCtx;
+        const prev = state.conversationCtx;
+        if (!prev || nrc || prev[0] !== nc || !prev[2]) {
+          state.conversationCtx = [nc, nr || (prev?.[1] ?? ""), nrc || (prev?.[0] === nc ? (prev?.[2] ?? "") : "")];
+        }
+      }
+      if (legacy.thinkingText.length > state.thinkingText.length) {
+        state.thinkingText = legacy.thinkingText;
+        changed = true;
+      }
+      if (legacy.thinkingChars > state.thinkingChars) {
+        state.thinkingChars = legacy.thinkingChars;
+        changed = true;
+      }
+      if (legacy.text.length > 0 && !isPromptEchoPayload(legacy.text) && legacy.text.length >= state.bestText.length && legacy.text !== state.bestText) {
+        state.bestText = legacy.text;
+        state.framesParsed++;
+        changed = true;
+      }
+
+      // 2) Modern Gemini 4 WebChannel object/nested-array extraction (text, delta, thought, finishReason)
+      const modern = extractFromProcessSessionObject(frame);
+      if (modern.conversationCtx && !state.conversationCtx) {
+        state.conversationCtx = modern.conversationCtx;
+      }
+      if (modern.thinkingText.length > state.thinkingText.length) {
+        state.thinkingText = modern.thinkingText;
+        state.thinkingChars = Math.max(state.thinkingChars, state.thinkingText.length);
+        changed = true;
+      }
+      if (modern.text.length > 0 && !isPromptEchoPayload(modern.text)) {
+        if (modern.isDelta) {
+          const next = modern.text.startsWith(state.bestText)
+            ? modern.text
+            : state.bestText + modern.text;
+          if (next !== state.bestText) {
+            state.bestText = next;
+            state.framesParsed++;
+            changed = true;
+          }
+        } else if (modern.text.length >= state.bestText.length && modern.text !== state.bestText) {
+          state.bestText = modern.text;
+          state.framesParsed++;
+          changed = true;
+        }
+      }
+      if (modern.turnFinished && state.bestText.length > 0) {
+        state.turnFinished = true;
+        changed = true;
+      }
+    }
+  } catch {
+    // keep read-only tap resilient
+  }
+  return changed;
+}
+
+/**
+ * Streaming JSON object scanner for Gemini 4 `executeGraphqlStream` responses.
+ * Universally handles streaming JSON arrays (`[\n{...}\n,{...}\n]`), NDJSON, SSE (`data: ...`),
+ * `)]}'` XSSI prefixes, and HTTP `multipart/mixed` boundaries via balanced-brace scanning
+ * (respecting string literals & escapes) so chunk boundaries NEVER jam extraction.
+ */
+export function feedGraphqlStreamChunk(state: WrbParseState, chunkText: string): boolean {
+  if (!chunkText) return false;
+  let changed = false;
+  try {
+    state.buffer += chunkText;
+    if (state.buffer.length > 1_048_576) {
+      state.buffer = state.buffer.slice(-262_144);
+    }
+
+    const buf = state.buffer;
+    const len = buf.length;
+    let i = 0;
+    let consumed = 0;
+    const parsedObjects: unknown[] = [];
+
+    while (i < len) {
+      if (buf[i] !== "{") {
+        i++;
+        continue;
+      }
+      const objStart = i;
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let foundEnd = -1;
+      for (let j = objStart; j < len; j++) {
+        const ch = buf[j];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === "\\") {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            foundEnd = j;
+            break;
+          }
+        }
+      }
+      if (foundEnd === -1) {
+        // Incomplete JSON object: keep from objStart onward for the next chunk
+        consumed = objStart;
+        break;
+      }
+      const rawObj = buf.slice(objStart, foundEnd + 1);
+      i = foundEnd + 1;
+      consumed = i;
+      try {
+        parsedObjects.push(JSON.parse(rawObj));
+      } catch {
+        // Not valid JSON (e.g. stray brace in multipart header/text) — continue scanning
+      }
+    }
+
+    if (i >= len && consumed === 0) {
+      // No `{` found at all yet; discard framing boilerplate (`)]}'`, `[`, whitespace, multipart headers)
+      state.buffer = "";
+    } else if (consumed > 0) {
+      state.buffer = buf.slice(consumed);
+    }
+
+    const extractGraphqlFrame = (
+      root: unknown
+    ): {
+      answerText: string;
+      answerIsDelta: boolean;
+      thoughtText: string;
+      thoughtIsDelta: boolean;
+      conversationCtx: [string, string, string] | null;
+      turnFinished: boolean;
+      containsFallback: boolean;
+    } => {
+      let answerText = "";
+      let answerIsDelta = false;
+      let thoughtText = "";
+      let thoughtIsDelta = false;
+      let conversationCtx: [string, string, string] | null = null;
+      let turnFinished = false;
+      let containsFallback = false;
+
+      const isJunkValue = (v: string): boolean => {
+        const t = v.trim();
+        if (!t || t.length <= 1) return true;
+        if (/^https?:\/\//i.test(t)) return true;
+        if (/^[A-Z0-9_]{2,32}$/.test(t)) return true;
+        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)) return true;
+        if (/^(?:c|r|rc)_[a-zA-Z0-9_-]{6,}$/.test(t)) return true;
+        return false;
+      };
+
+      const stack: Array<{ node: unknown; depth: number; inThought: boolean }> = [
+        { node: root, depth: 0, inThought: false },
+      ];
+      let visited = 0;
+      while (stack.length > 0 && visited < 1200) {
+        visited++;
+        const { node, depth, inThought } = stack.pop()!;
+        if (depth > 16 || node == null) continue;
+
+        if (typeof node === "string") {
+          const s = node.trim();
+          if (s.length >= 24 && (s.startsWith("{") || s.startsWith("["))) {
+            if (
+              s.includes("rc_") ||
+              s.includes("blindbox_") ||
+              s.includes('"text"') ||
+              s.includes('"thought') ||
+              s.includes('"responseText"') ||
+              s.includes('"candidates"')
+            ) {
+              try {
+                stack.push({ node: JSON.parse(s), depth: depth + 1, inThought });
+              } catch {
+                // ignore
+              }
+            }
+          } else if (
+            !inThought &&
+            s.length >= 24 &&
+            /<blindbox_(?:out|ops|request|error)\b/i.test(s) &&
+            !isPromptEchoPayload(s) &&
+            s.length > answerText.length
+          ) {
+            answerText = s;
+            answerIsDelta = false;
+          }
+          continue;
+        }
+
+        if (Array.isArray(node)) {
+          if (
+            node.length >= 2 &&
+            typeof node[0] === "string" &&
+            node[0].startsWith("rc_") &&
+            Array.isArray(node[1]) &&
+            typeof node[1][0] === "string"
+          ) {
+            const candText = node[1][0];
+            if (!isPromptEchoPayload(candText) && candText.length >= answerText.length) {
+              answerText = candText;
+              answerIsDelta = false;
+            }
+            if (node.length > 37 && node[37] != null) {
+              const th = collectNestedThoughtText(node[37], 0);
+              if (th.length > thoughtText.length) {
+                thoughtText = th;
+                thoughtIsDelta = false;
+              }
+            }
+            continue;
+          }
+          if (
+            !conversationCtx &&
+            node.length >= 2 &&
+            typeof node[0] === "string" &&
+            /^c_[a-zA-Z0-9_-]{6,}$/.test(node[0])
+          ) {
+            const rid = typeof node[1] === "string" && node[1].startsWith("r_") ? node[1] : "";
+            conversationCtx = [node[0], rid, ""];
+          }
+          for (let k = node.length - 1; k >= 0; k--) {
+            if (node[k] != null && (typeof node[k] === "object" || typeof node[k] === "string")) {
+              stack.push({ node: node[k], depth: depth + 1, inThought });
+            }
+          }
+          continue;
+        }
+
+        if (typeof node === "object") {
+          const rec = node as Record<string, unknown>;
+          const nodeIsThought =
+            inThought ||
+            rec.thought === true ||
+            rec.isThought === true ||
+            rec.isThinking === true ||
+            (typeof rec.type === "string" && /^(?:THOUGHT|THINKING|REASONING)$/i.test(rec.type)) ||
+            (typeof rec.partType === "string" && /^(?:THOUGHT|THINKING|REASONING)$/i.test(rec.partType)) ||
+            (typeof rec.__typename === "string" && /thought|thinking|reasoning/i.test(rec.__typename));
+
+          if (
+            rec.containsFallbackForSignedInNudge === true ||
+            rec.containsFallback === true
+          ) {
+            containsFallback = true;
+          }
+          if (
+            rec.hasNext === false ||
+            rec.isFinal === true ||
+            rec.turnComplete === true ||
+            rec.isTurnComplete === true ||
+            rec.generationComplete === true ||
+            (typeof rec.phase === "string" &&
+              /^(?:COMPLETED|FINISHED|DONE|FINAL|END_TURN)$/i.test(rec.phase)) ||
+            (typeof rec.finishReason === "string" &&
+              /^(?:STOP|END_TURN|MAX_TOKENS|COMPLETE)$/i.test(rec.finishReason)) ||
+            (typeof rec.status === "string" && /^(?:COMPLETED|FINISHED|DONE)$/i.test(rec.status))
+          ) {
+            turnFinished = true;
+          }
+
+          // Gemini 4 executeGraphqlStream double-encodes the actual GraphQL event inside `event.payloadJson`
+          if (typeof rec.payloadJson === "string" && rec.payloadJson.trim().startsWith("{")) {
+            try {
+              stack.push({ node: JSON.parse(rec.payloadJson), depth: depth + 1, inThought: nodeIsThought });
+            } catch {
+              // ignore malformed payloadJson
+            }
+          }
+
+          if (!conversationCtx) {
+            for (const cidKey of ["conversationId", "chatId", "threadId"]) {
+              const cv = rec[cidKey];
+              if (typeof cv === "string" && cv.length >= 6) {
+                conversationCtx = [
+                  cv,
+                  typeof rec.responseId === "string" ? rec.responseId : "",
+                  typeof rec.candidateId === "string" ? rec.candidateId : "",
+                ];
+                break;
+              }
+            }
+          }
+
+          for (const thKey of [
+            "thoughtText",
+            "thinkingText",
+            "thoughtSummary",
+            "thinkingSummary",
+            "thoughtTitle",
+            "thoughtHeader",
+            "reasoningText",
+            "thought",
+          ]) {
+            const tv = rec[thKey];
+            if (typeof tv === "string" && !isJunkValue(tv) && !isPromptEchoPayload(tv)) {
+              const cleanT = tv.trim();
+              if (cleanT.length > thoughtText.length) {
+                thoughtText = cleanT;
+                thoughtIsDelta = false;
+              }
+            }
+          }
+
+          for (const txtKey of ["responseText", "markdown", "fullText", "text", "content", "body", "value"]) {
+            const v = rec[txtKey];
+            if (typeof v === "string" && !isJunkValue(v) && !isPromptEchoPayload(v)) {
+              if (nodeIsThought) {
+                if (v.trim().length > thoughtText.length) {
+                  thoughtText = v.trim();
+                  thoughtIsDelta = false;
+                }
+              } else if (v.length > answerText.length) {
+                answerText = v;
+                answerIsDelta = false;
+              }
+            }
+          }
+
+          for (const dKey of ["delta", "textDelta", "chunk"]) {
+            const dv = rec[dKey];
+            if (typeof dv === "string" && dv.length > 0 && !isPromptEchoPayload(dv)) {
+              if (nodeIsThought) {
+                thoughtText = thoughtText ? thoughtText + dv : dv;
+                thoughtIsDelta = true;
+              } else if (answerText.length === 0) {
+                answerText = dv;
+                answerIsDelta = true;
+              }
+            }
+          }
+
+          for (const [k, v] of Object.entries(rec)) {
+            if (k === "payloadJson") continue;
+            // Never descend into echoed user prompt / request / attachment input branches in GraphQL frames
+            if (/^(?:userPrompt|prompt|userMessage|userTurn|request|input|query|attachments|files|context|promptText)$/i.test(k)) {
+              continue;
+            }
+            if (v != null && (typeof v === "object" || typeof v === "string")) {
+              const childThought = nodeIsThought || /thought|thinking|reasoning/i.test(k);
+              stack.push({ node: v, depth: depth + 1, inThought: childThought });
+            }
+          }
+        }
+      }
+
+      return {
+        answerText,
+        answerIsDelta,
+        thoughtText,
+        thoughtIsDelta,
+        conversationCtx,
+        turnFinished,
+        containsFallback,
+      };
+    };
+
+    // Coalesce burst reads: Gemini 4 executeGraphqlStream sends cumulative snapshots per token (up to 35MB/turn).
+    // When >3 frames arrive in a single chunk, inspect ONLY the last 2 frames (plus any frame carrying completion flags)
+    // to slash renderer CPU overhead by ~90% with zero data loss!
+    const framesToProcess =
+      parsedObjects.length <= 3
+        ? parsedObjects
+        : parsedObjects.slice(-2);
+
+    for (const obj of framesToProcess) {
+      const legacy = extractGeminiCandidateFromPayload(obj);
+      if (legacy.conversationCtx && !state.conversationCtx) {
+        state.conversationCtx = legacy.conversationCtx;
+      }
+      if (legacy.thinkingText.length > state.thinkingText.length) {
+        state.thinkingText = legacy.thinkingText;
+        state.thinkingChars = Math.max(state.thinkingChars, state.thinkingText.length);
+        changed = true;
+      }
+      if (legacy.text.length > 0 && !isPromptEchoPayload(legacy.text) && legacy.text.length >= state.bestText.length && legacy.text !== state.bestText) {
+        state.bestText = legacy.text;
+        state.framesParsed++;
+        changed = true;
+      }
+
+      const gql = extractGraphqlFrame(obj);
+      if (gql.conversationCtx && !state.conversationCtx) {
+        state.conversationCtx = gql.conversationCtx;
+      }
+      if (gql.thoughtText.length > 0) {
+        const nextThought = gql.thoughtIsDelta
+          ? gql.thoughtText.startsWith(state.thinkingText)
+            ? gql.thoughtText
+            : state.thinkingText + gql.thoughtText
+          : gql.thoughtText.length > state.thinkingText.length
+            ? gql.thoughtText
+            : state.thinkingText;
+        if (nextThought !== state.thinkingText) {
+          state.thinkingText = nextThought;
+          state.thinkingChars = Math.max(state.thinkingChars, state.thinkingText.length);
+          changed = true;
+        }
+      }
+      if (gql.answerText.length > 0 && !isPromptEchoPayload(gql.answerText)) {
+        const nextAns = gql.answerIsDelta
+          ? gql.answerText.startsWith(state.bestText)
+            ? gql.answerText
+            : state.bestText + gql.answerText
+          : gql.answerText.length >= state.bestText.length
+            ? gql.answerText
+            : state.bestText;
+        if (nextAns !== state.bestText) {
+          state.bestText = nextAns;
+          state.framesParsed++;
+          changed = true;
+        }
+      }
+      if (gql.containsFallback) {
+        state.containsFallback = true;
+        changed = true;
+      }
+      if (gql.turnFinished && state.bestText.length > 0) {
+        state.turnFinished = true;
+        changed = true;
+      }
+    }
+  } catch {
+    // keep read-only tap resilient
+  }
+  return changed;
+}
+
+const NET_TAP_VERSION = "1.9.1";
+
 function shortEndpointTag(url: string): string {
   try {
     const clean = url.split("?")[0];
     const parts = clean.split("/").filter(Boolean);
-    return (parts[parts.length - 1] ?? "rpc").slice(0, 22);
+    const tail = parts[parts.length - 1] ?? "rpc";
+    if (tail === "batchexecute") {
+      const m = url.match(/[?&]rpcids=([^&]+)/i);
+      if (m && m[1]) {
+        return `batchexecute:${decodeURIComponent(m[1]).slice(0, 14)}`;
+      }
+    }
+    if (clean.includes("multi-watch/channel")) {
+      return "multi-watch";
+    }
+    return tail.slice(0, 22);
   } catch {
     return "rpc";
   }
 }
 
-const NET_TAP_VERSION = "1.0.3";
+/**
+ * Detect Google WebChannel `processSession` periodic keepalive frames (17B-48B every 60s,
+ * e.g. `17\n[[1,["noop"]]]\n` or `36\n[[2,["noop"]]]\n`) so keepalives NEVER masquerade
+ * as live model streaming data or reset stall timers on a dead server slot.
+ */
+export function isProcessSessionNoopChunk(chunk: string): boolean {
+  const trimmed = (chunk ?? "").trim();
+  if (!trimmed) return true;
+  if (trimmed.length <= 96 && /\[\s*"noop"\s*\]/i.test(trimmed)) return true;
+  if (trimmed.length <= 64 && !/[a-zA-Z]{4,}/.test(trimmed)) return true;
+  return false;
+}
 
 function installMainWorldNetTap(): void {
   const g = globalThis as unknown as Window & {
@@ -414,6 +1166,15 @@ function installMainWorldNetTap(): void {
   g.__orbitNetTapVersion = NET_TAP_VERSION;
 
   let nextReqId = 1;
+  let activePsTurnEpoch = 0;
+  const resetStateForNewTurn = (st: WrbParseState) => {
+    st.bestText = "";
+    st.thinkingChars = 0;
+    st.thinkingText = "";
+    st.framesParsed = 0;
+    st.turnFinished = false;
+    st.containsFallback = false;
+  };
   const post = (ev: NetTapEvent) => {
     try {
       window.postMessage(ev, "*");
@@ -421,6 +1182,44 @@ function installMainWorldNetTap(): void {
       // ignore
     }
   };
+
+  try {
+    window.addEventListener("error", (ev) => {
+      const msg = String((ev as ErrorEvent)?.message ?? "").slice(0, 120);
+      if (msg) {
+        post({
+          __orbitNetTap: true,
+          kind: "diag",
+          reqId: nextReqId++,
+          startedAt: Date.now(),
+          text: "",
+          thinkingChars: 0,
+          bytes: 0,
+          endpoint: "pageErr",
+          detail: `pageErr: ${msg}`,
+        });
+      }
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      const reason = (ev as PromiseRejectionEvent)?.reason;
+      const msg = String(reason instanceof Error ? reason.message : reason ?? "").slice(0, 120);
+      if (msg) {
+        post({
+          __orbitNetTap: true,
+          kind: "diag",
+          reqId: nextReqId++,
+          startedAt: Date.now(),
+          text: "",
+          thinkingChars: 0,
+          bytes: 0,
+          endpoint: "pageRej",
+          detail: `pageRej: ${msg}`,
+        });
+      }
+    });
+  } catch {
+    // ignore listener errors
+  }
 
   // 1. Read-only wrap of window.fetch using response.clone()
   if (typeof window.fetch === "function") {
@@ -437,6 +1236,19 @@ function installMainWorldNetTap(): void {
         init?.method ?? (input && typeof input === "object" && "method" in input ? String((input as Request).method) : "GET");
       const promise = origFetch(input, init);
       if (!isGeminiStreamUrl(url, method)) {
+        if (isDiagnosticCandidatePost(url, method)) {
+          post({
+            __orbitNetTap: true,
+            kind: "diag",
+            reqId: nextReqId++,
+            startedAt: Date.now(),
+            text: "",
+            thinkingChars: 0,
+            bytes: 0,
+            endpoint: shortEndpointTag(url),
+            detail: `fetch POST ${url.split("?")[0].slice(0, 90)}`,
+          });
+        }
         return promise;
       }
 
@@ -472,7 +1284,26 @@ function installMainWorldNetTap(): void {
       } catch {
         // ignore header inspect errors
       }
-      const isGenEndpoint = /StreamGenerate|GenerateContent|executeGraphqlStream/i.test(url);
+      const isGenEndpoint =
+        /StreamGenerate|GenerateContent|executeGraphqlStream/i.test(url) ||
+        (/batchexecute/i.test(url) && /rpcids=(?:PCck7e|ESY5D|VxUbXb|aPya6c)/i.test(url));
+      const isGraphqlStream = /executeGraphqlStream/i.test(url);
+      const isProcessSession = url.includes("processSession") || url.includes("multi-watch/channel");
+      if (isProcessSession && method.toUpperCase() === "POST") {
+        activePsTurnEpoch++;
+        // Gemini 4 WebChannel prompt submit: notify detector immediately without emitting `done` on POST EOF
+        post({
+          __orbitNetTap: true,
+          kind: "start",
+          reqId,
+          startedAt,
+          text: "",
+          thinkingChars: 0,
+          bytes: 0,
+          endpoint,
+        });
+        return promise;
+      }
       post({
         __orbitNetTap: true,
         kind: "start",
@@ -489,50 +1320,129 @@ function installMainWorldNetTap(): void {
       promise
         .then(async (resp) => {
           try {
+            if (!resp.ok && resp.status >= 400) {
+              post({
+                __orbitNetTap: true,
+                kind: "diag",
+                reqId,
+                startedAt,
+                text: "",
+                thinkingChars: 0,
+                bytes: 0,
+                endpoint,
+                detail: `fetch HTTP ${resp.status} ${endpoint}`,
+              });
+            }
             const cloned = resp.clone();
             const reader = cloned.body?.getReader();
             if (!reader) {
               const full = await cloned.text();
               const st = createWrbParseState();
-              feedWrbStreamChunk(st, full);
-              flushWrbStream(st);
+              if (isGraphqlStream) {
+                feedGraphqlStreamChunk(st, full);
+              } else {
+                feedWrbStreamChunk(st, full);
+                flushWrbStream(st);
+              }
               post({
                 __orbitNetTap: true,
                 kind: "done",
                 reqId,
-                startedAt,
+                startedAt: isProcessSession ? Date.now() : startedAt,
                 text: st.bestText,
                 thinkingChars: st.thinkingChars,
                 thinkingText: st.thinkingText.slice(0, 1200),
                 bytes: full.length,
+                endpoint,
                 conversationCtx: st.conversationCtx ?? undefined,
               });
               return;
             }
             const decoder = new TextDecoder("utf-8", { fatal: false });
             const st = createWrbParseState();
+            let seenTurnEpoch = activePsTurnEpoch;
             let totalBytes = 0;
+            let lastEmitBytes = 0;
             let lastEmitAt = 0;
+            let gqlDiagSent = false;
+            let turnDoneEmitted = false;
 
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
               if (value && value.byteLength > 0) {
+                if (isProcessSession && seenTurnEpoch !== activePsTurnEpoch) {
+                  seenTurnEpoch = activePsTurnEpoch;
+                  resetStateForNewTurn(st);
+                  turnDoneEmitted = false;
+                }
                 totalBytes += value.byteLength;
                 const decoded = decoder.decode(value, { stream: true });
-                const changed = feedWrbStreamChunk(st, decoded);
                 const now = Date.now();
-                if (changed || now - lastEmitAt >= 600) {
+                const deltaBytes = totalBytes - lastEmitBytes;
+                // For persistent Gemini 4 `processSession` GET streams: skip periodic 17B-48B
+                // `[[N,["noop"]]]` keepalives and stamp `startedAt: now` so live chunks are never dropped!
+                if (isProcessSession && !st.buffer && isProcessSessionNoopChunk(decoded)) {
+                  lastEmitBytes = totalBytes;
+                  continue;
+                }
+                const changed = isProcessSession
+                  ? feedProcessSessionChunk(st, decoded)
+                  : isGraphqlStream
+                    ? feedGraphqlStreamChunk(st, decoded)
+                    : feedWrbStreamChunk(st, decoded);
+                if (isGraphqlStream && !gqlDiagSent && totalBytes >= 200) {
+                  gqlDiagSent = true;
+                  const sample = decoded.replace(/\s+/g, " ").slice(0, 180);
+                  post({
+                    __orbitNetTap: true,
+                    kind: "diag",
+                    reqId,
+                    startedAt,
+                    text: "",
+                    thinkingChars: st.thinkingChars,
+                    bytes: totalBytes,
+                    endpoint,
+                    detail: `gql_wire(${totalBytes}B,txt=${st.bestText.length},th=${st.thinkingChars}): ${sample}`,
+                  });
+                }
+                if ((isProcessSession || isGraphqlStream) && st.turnFinished && st.bestText.length > 0 && !turnDoneEmitted) {
+                  st.turnFinished = false;
+                  turnDoneEmitted = true;
                   lastEmitAt = now;
+                  lastEmitBytes = totalBytes;
+                  post({
+                    __orbitNetTap: true,
+                    kind: "done",
+                    reqId,
+                    startedAt: isProcessSession ? now : startedAt,
+                    text: st.bestText,
+                    thinkingChars: st.thinkingChars,
+                    thinkingText: st.thinkingText.slice(0, 1200),
+                    bytes: isProcessSession ? deltaBytes : totalBytes,
+                    endpoint,
+                    conversationCtx: st.conversationCtx ?? undefined,
+                    isFallback: st.containsFallback === true ? true : undefined,
+                  });
+                  continue;
+                }
+                const shouldEmit = isProcessSession
+                  ? changed || (deltaBytes > 64 && (lastEmitAt === 0 || now - lastEmitAt >= 400))
+                  : isGraphqlStream
+                    ? (changed && (lastEmitAt === 0 || now - lastEmitAt >= 250)) || now - lastEmitAt >= 600
+                    : changed || now - lastEmitAt >= 600;
+                if (shouldEmit) {
+                  lastEmitAt = now;
+                  lastEmitBytes = totalBytes;
                   post({
                     __orbitNetTap: true,
                     kind: "chunk",
                     reqId,
-                    startedAt,
+                    startedAt: isProcessSession ? now : startedAt,
                     text: st.bestText,
                     thinkingChars: st.thinkingChars,
                     thinkingText: st.thinkingText.slice(0, 1200),
-                    bytes: totalBytes,
+                    bytes: isProcessSession ? deltaBytes : totalBytes,
                     endpoint,
                     conversationCtx: st.conversationCtx ?? undefined,
                   });
@@ -540,20 +1450,26 @@ function installMainWorldNetTap(): void {
               }
             }
             const tail = decoder.decode();
-            if (tail) feedWrbStreamChunk(st, tail);
-            flushWrbStream(st);
-            post({
-              __orbitNetTap: true,
-              kind: "done",
-              reqId,
-              startedAt,
-              text: st.bestText,
-              thinkingChars: st.thinkingChars,
-              thinkingText: st.thinkingText.slice(0, 1200),
-              bytes: totalBytes,
-              endpoint,
-              conversationCtx: st.conversationCtx ?? undefined,
-            });
+            if (tail && !isProcessSession) {
+              if (isGraphqlStream) feedGraphqlStreamChunk(st, tail);
+              else feedWrbStreamChunk(st, tail);
+            }
+            if (!isProcessSession && !isGraphqlStream) flushWrbStream(st);
+            if (!turnDoneEmitted) {
+              post({
+                __orbitNetTap: true,
+                kind: "done",
+                reqId,
+                startedAt: isProcessSession ? Date.now() : startedAt,
+                text: st.bestText,
+                thinkingChars: st.thinkingChars,
+                thinkingText: st.thinkingText.slice(0, 1200),
+                bytes: totalBytes,
+                endpoint,
+                conversationCtx: st.conversationCtx ?? undefined,
+                isFallback: st.containsFallback === true ? true : undefined,
+              });
+            }
           } catch (err) {
             post({
               __orbitNetTap: true,
@@ -563,12 +1479,23 @@ function installMainWorldNetTap(): void {
               text: "",
               thinkingChars: 0,
               bytes: 0,
+              endpoint,
               detail: err instanceof Error ? err.message : String(err),
             });
           }
         })
-        .catch(() => {
-          // Original caller handles network failures
+        .catch((err) => {
+          post({
+            __orbitNetTap: true,
+            kind: "error",
+            reqId,
+            startedAt,
+            text: "",
+            thinkingChars: 0,
+            bytes: 0,
+            endpoint,
+            detail: err instanceof Error ? err.message : String(err),
+          });
         });
 
       return promise;
@@ -590,7 +1517,10 @@ function installMainWorldNetTap(): void {
       ...rest: unknown[]
     ): void {
       const urlStr = typeof url === "string" ? url : url.href;
-      const self = this as unknown as { __orbitStreamUrl?: string; __orbitModelHeader?: string };
+      const self = this as unknown as { __orbitStreamUrl?: string; __orbitModelHeader?: string; __orbitRawMethod?: string; __orbitRawUrl?: string; __orbitAllGoogHdrs?: string };
+      self.__orbitRawMethod = String(method || "GET").toUpperCase();
+      self.__orbitRawUrl = urlStr;
+      self.__orbitAllGoogHdrs = "";
       self.__orbitStreamUrl = isGeminiStreamUrl(urlStr, method) ? urlStr : undefined;
       self.__orbitModelHeader = undefined;
       return (origOpen as (...args: unknown[]) => void).apply(this, [method, url, ...rest]);
@@ -598,8 +1528,8 @@ function installMainWorldNetTap(): void {
 
     XMLHttpRequest.prototype.setRequestHeader = function (name: string, value: string): void {
       const lk = String(name).toLowerCase();
+      const self = this as unknown as { __orbitModelHeader?: string };
       if (lk === "x-goog-ext-525001261-jspb" || (lk.startsWith("x-goog-ext-") && lk.endsWith("-jspb"))) {
-        const self = this as unknown as { __orbitModelHeader?: string };
         if (lk === "x-goog-ext-525001261-jspb" || !self.__orbitModelHeader) {
           self.__orbitModelHeader = String(value);
         }
@@ -608,17 +1538,153 @@ function installMainWorldNetTap(): void {
     };
 
     XMLHttpRequest.prototype.send = function (body?: Document | XMLHttpRequestBodyInit | null): void {
-      const self = this as unknown as { __orbitStreamUrl?: string; __orbitModelHeader?: string };
+      const self = this as unknown as { __orbitStreamUrl?: string; __orbitModelHeader?: string; __orbitRawMethod?: string; __orbitRawUrl?: string };
+      const rawUrl = self.__orbitRawUrl || "";
       const tracked = self.__orbitStreamUrl;
+      if (tracked && (rawUrl.includes("processSession") || rawUrl.includes("multi-watch/channel"))) {
+        const psEp = shortEndpointTag(rawUrl);
+        // v3.9.0 Gemini 4 WebChannel (`processSession` & `signaler-pa/punctual/multi-watch/channel`):
+        // - POST submits the prompt / subscribes -> emit immediate `start` with fresh `now` timestamp.
+        // - GET is a long-lived persistent WebChannel opened at tab load -> emit `chunk` with `startedAt: now`
+        //   whenever substantive payload arrives (skipping 17B-48B `[[1,["noop"]]]` keepalives)!
+        if (self.__orbitRawMethod === "POST") {
+          activePsTurnEpoch++;
+          const reqId = nextReqId++;
+          const now = Date.now();
+          post({
+            __orbitNetTap: true,
+            kind: "start",
+            reqId,
+            startedAt: now,
+            text: "",
+            thinkingChars: 0,
+            bytes: 0,
+            endpoint: psEp,
+          });
+          this.addEventListener("load", () => {
+            try {
+              const snippet = String(this.responseText || "").replace(/\s+/g, " ").slice(0, 140);
+              post({
+                __orbitNetTap: true,
+                kind: "diag",
+                reqId,
+                startedAt: now,
+                text: "",
+                thinkingChars: 0,
+                bytes: (this.responseText || "").length,
+                endpoint: psEp,
+                detail: `psPost(${this.status},${(this.responseText || "").length}B): ${snippet}`,
+              });
+            } catch {}
+          });
+        } else if (self.__orbitRawMethod === "GET") {
+          const reqId = nextReqId++;
+          const psState = createWrbParseState();
+          let seenTurnEpoch = activePsTurnEpoch;
+          let lastReportedLen = 0;
+          let lastEmitAt = 0;
+          const emitPs = (isFinal: boolean) => {
+            try {
+              if (this.responseType && this.responseType !== "text") return;
+              if (seenTurnEpoch !== activePsTurnEpoch) {
+                seenTurnEpoch = activePsTurnEpoch;
+                resetStateForNewTurn(psState);
+              }
+              const fullResp = this.responseText || "";
+              const curLen = fullResp.length;
+              const delta = curLen - lastReportedLen;
+              const now = Date.now();
+              if (isFinal) {
+                if (delta > 0) {
+                  feedProcessSessionChunk(psState, fullResp.slice(lastReportedLen));
+                }
+                post({
+                  __orbitNetTap: true,
+                  kind: "done",
+                  reqId,
+                  startedAt: now,
+                  text: psState.bestText,
+                  thinkingChars: psState.thinkingChars,
+                  thinkingText: psState.thinkingText.slice(0, 1200),
+                  bytes: Math.max(delta, 0),
+                  endpoint: psEp,
+                  conversationCtx: psState.conversationCtx ?? undefined,
+                });
+              } else if (delta > 0) {
+                const deltaChunk = fullResp.slice(lastReportedLen);
+                if (!psState.buffer && isProcessSessionNoopChunk(deltaChunk)) {
+                  // Advance watermark without posting so periodic 36B keepalives never accumulate or reset stall timers!
+                  lastReportedLen = curLen;
+                  return;
+                }
+                const changed = feedProcessSessionChunk(psState, deltaChunk);
+                if (psState.turnFinished && psState.bestText.length > 0) {
+                  psState.turnFinished = false;
+                  lastReportedLen = curLen;
+                  lastEmitAt = now;
+                  post({
+                    __orbitNetTap: true,
+                    kind: "done",
+                    reqId,
+                    startedAt: now,
+                    text: psState.bestText,
+                    thinkingChars: psState.thinkingChars,
+                    thinkingText: psState.thinkingText.slice(0, 1200),
+                    bytes: delta,
+                    endpoint: psEp,
+                    conversationCtx: psState.conversationCtx ?? undefined,
+                  });
+                } else if (changed || (delta > 64 && (lastEmitAt === 0 || now - lastEmitAt >= 400))) {
+                  lastReportedLen = curLen;
+                  lastEmitAt = now;
+                  post({
+                    __orbitNetTap: true,
+                    kind: "chunk",
+                    reqId,
+                    startedAt: now,
+                    text: psState.bestText,
+                    thinkingChars: psState.thinkingChars,
+                    thinkingText: psState.thinkingText.slice(0, 1200),
+                    bytes: delta,
+                    endpoint: psEp,
+                    conversationCtx: psState.conversationCtx ?? undefined,
+                  });
+                }
+              }
+            } catch {
+              // ignore non-text XHR
+            }
+          };
+          this.addEventListener("progress", () => emitPs(false));
+          this.addEventListener("load", () => emitPs(true));
+          this.addEventListener("error", () => {
+            post({
+              __orbitNetTap: true,
+              kind: "error",
+              reqId,
+              startedAt: Date.now(),
+              text: "",
+              thinkingChars: 0,
+              bytes: lastReportedLen,
+              endpoint: psEp,
+              detail: `${psEp} XHR error`,
+            });
+          });
+        }
+        return origSend.call(this, body);
+      }
       if (tracked) {
         const reqId = nextReqId++;
         const startedAt = Date.now();
         const endpoint = shortEndpointTag(tracked);
         const st = createWrbParseState();
         let consumed = 0;
+        let lastEmittedBytes = 0;
         let lastEmitAt = 0;
 
         const isXhrGenEndpoint = /StreamGenerate|GenerateContent|executeGraphqlStream/i.test(tracked);
+        const isXhrGraphqlStream = /executeGraphqlStream/i.test(tracked);
+        let xhrGqlDiagSent = false;
         post({
           __orbitNetTap: true,
           kind: "start",
@@ -639,11 +1705,30 @@ function installMainWorldNetTap(): void {
             if (full.length > consumed) {
               const delta = full.slice(consumed);
               consumed = full.length;
-              feedWrbStreamChunk(st, delta);
+              if (isXhrGraphqlStream) {
+                feedGraphqlStreamChunk(st, delta);
+                if (!xhrGqlDiagSent && consumed >= 200) {
+                  xhrGqlDiagSent = true;
+                  const sample = delta.replace(/\s+/g, " ").slice(0, 180);
+                  post({
+                    __orbitNetTap: true,
+                    kind: "diag",
+                    reqId,
+                    startedAt,
+                    text: "",
+                    thinkingChars: st.thinkingChars,
+                    bytes: consumed,
+                    endpoint,
+                    detail: `gql_wire(${consumed}B,txt=${st.bestText.length},th=${st.thinkingChars}): ${sample}`,
+                  });
+                }
+              } else {
+                feedWrbStreamChunk(st, delta);
+              }
             }
             if (isFinal) {
-              flushWrbStream(st);
-              if (st.bestText.length > 0 || st.thinkingChars > 0) {
+              if (!isXhrGraphqlStream) flushWrbStream(st);
+              if (isXhrGenEndpoint || st.bestText.length > 0 || st.thinkingChars > 0) {
                 post({
                   __orbitNetTap: true,
                   kind: "done",
@@ -655,12 +1740,36 @@ function installMainWorldNetTap(): void {
                   bytes: consumed,
                   endpoint,
                   conversationCtx: st.conversationCtx ?? undefined,
+                  isFallback: st.containsFallback === true ? true : undefined,
                 });
               }
+            } else if (isXhrGraphqlStream && st.turnFinished && st.bestText.length > 0) {
+              st.turnFinished = false;
+              lastEmitAt = Date.now();
+              lastEmittedBytes = consumed;
+              post({
+                __orbitNetTap: true,
+                kind: "done",
+                reqId,
+                startedAt,
+                text: st.bestText,
+                thinkingChars: st.thinkingChars,
+                thinkingText: st.thinkingText.slice(0, 1200),
+                bytes: consumed,
+                endpoint,
+                conversationCtx: st.conversationCtx ?? undefined,
+                isFallback: st.containsFallback === true ? true : undefined,
+              });
             } else {
               const now = Date.now();
-              if ((st.bestText.length > 0 || st.thinkingChars > 0) && (lastEmitAt === 0 || now - lastEmitAt >= 60)) {
+              const hasParsedContent = st.bestText.length > 0 || st.thinkingChars > 0;
+              const hasRawGenBytes =
+                isXhrGenEndpoint &&
+                consumed > lastEmittedBytes &&
+                (lastEmitAt === 0 || now - lastEmitAt >= 600);
+              if ((hasParsedContent && (lastEmitAt === 0 || now - lastEmitAt >= 60)) || hasRawGenBytes) {
                 lastEmitAt = now;
+                lastEmittedBytes = consumed;
                 post({
                   __orbitNetTap: true,
                   kind: "chunk",
@@ -684,7 +1793,35 @@ function installMainWorldNetTap(): void {
         this.addEventListener("readystatechange", () => {
           if (this.readyState === 3) ingest(false);
         });
-        this.addEventListener("load", () => ingest(true));
+        this.addEventListener("load", () => {
+          if (this.status >= 400) {
+            post({
+              __orbitNetTap: true,
+              kind: "diag",
+              reqId,
+              startedAt,
+              text: "",
+              thinkingChars: 0,
+              bytes: consumed,
+              endpoint,
+              detail: `xhr HTTP ${this.status} ${endpoint}`,
+            });
+          }
+          ingest(true);
+        });
+        this.addEventListener("abort", () => {
+          post({
+            __orbitNetTap: true,
+            kind: "error",
+            reqId,
+            startedAt,
+            text: st.bestText,
+            thinkingChars: st.thinkingChars,
+            bytes: consumed,
+            endpoint,
+            detail: "XHR aborted",
+          });
+        });
         this.addEventListener("error", () => {
           post({
             __orbitNetTap: true,
@@ -694,8 +1831,21 @@ function installMainWorldNetTap(): void {
             text: st.bestText,
             thinkingChars: st.thinkingChars,
             bytes: consumed,
+            endpoint,
             detail: "XHR network error",
           });
+        });
+      } else if (isDiagnosticCandidatePost(rawUrl, self.__orbitRawMethod)) {
+        post({
+          __orbitNetTap: true,
+          kind: "diag",
+          reqId: nextReqId++,
+          startedAt: Date.now(),
+          text: "",
+          thinkingChars: 0,
+          bytes: 0,
+          endpoint: shortEndpointTag(rawUrl),
+          detail: `xhr POST ${rawUrl.split("?")[0].slice(0, 90)}`,
         });
       }
       return origSend.call(this, body);

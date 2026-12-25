@@ -67,6 +67,7 @@ fn match_discovered_model<'a>(
     None
 }
 
+#[allow(dead_code)]
 fn format_catalog_entry_label(m: &DiscoveredModel, multi_provider: bool) -> String {
     let prov_prefix = if multi_provider {
         match m.provider.as_str() {
@@ -1231,6 +1232,13 @@ struct McpPresetsModalState {
     error_msg: String,
 }
 
+#[derive(Default)]
+struct SkillsModalState {
+    open: bool,
+    catalog: Option<crate::crud::SkillCatalogReport>,
+    status_msg: String,
+}
+
 fn detect_google_drive_paths() -> Vec<String> {
     let mut candidates = vec![
         r"G:\My Drive".to_string(),
@@ -1314,6 +1322,7 @@ struct RunningState {
     modal: AddProfileModalState,
     drive_modal: DriveConfigModalState,
     mcp_modal: McpPresetsModalState,
+    skills_modal: SkillsModalState,
     toast: String,
     setup_pending: HashSet<String>,
     maximized: bool,
@@ -1345,6 +1354,11 @@ impl RunningState {
             modal: AddProfileModalState::default(),
             drive_modal: DriveConfigModalState::default(),
             mcp_modal: McpPresetsModalState::default(),
+            skills_modal: SkillsModalState {
+                open: false,
+                catalog: Some(crate::crud::list_orbit_skills_catalog(None)),
+                status_msg: String::new(),
+            },
             toast,
             setup_pending: HashSet::new(),
             maximized: false,
@@ -2400,6 +2414,45 @@ impl RunningState {
                                             }
                                         });
 
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new("Account Routing (Hybrid / Drain / RR):")
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let third = ((inner_w - 8.0) / 3.0).max(58.0);
+                                            let cur_lb = self.snapshot.load_balancing_mode;
+                                            let routing_opts = [
+                                                (LoadBalancingMode::StickySession, "Sticky", "Ghim 1 acc khỏe theo từng phiên chat + tự tràn sang acc khác khi spawn song song hoặc tụt <15%"),
+                                                (LoadBalancingMode::DrainOneByOne, "Drain 1-Acc", "Đốt cạn từng tài khoản tới <=5% quota rồi mới chuyển sang tài khoản tiếp theo"),
+                                                (LoadBalancingMode::RoundRobin, "Round-Robin", "Xoay vòng chia đều tải cho cả 5 tài khoản (tối ưu hồi cửa sổ 5h song song)"),
+                                            ];
+                                            for (mode_val, lbl, tip) in routing_opts {
+                                                let active = cur_lb == mode_val
+                                                    || (mode_val == LoadBalancingMode::DrainOneByOne
+                                                        && cur_lb == LoadBalancingMode::PriorityFirst);
+                                                if ui
+                                                    .add_sized(
+                                                        [third, 24.0],
+                                                        egui::Button::new(egui::RichText::new(lbl).size(11.0))
+                                                            .fill(if active { ACCENT_PURPLE } else { BTN_IDLE }),
+                                                    )
+                                                    .on_hover_text(tip)
+                                                    .clicked()
+                                                {
+                                                    match self.svc.set_load_balancing_mode(mode_val) {
+                                                        Ok(()) => {
+                                                            self.toast = format!("Account Routing: {lbl}");
+                                                            self.reload_now();
+                                                        }
+                                                        Err(e) => self.toast = format!("Routing error: {e}"),
+                                                    }
+                                                }
+                                            }
+                                        });
+
                                         ui.add_space(2.0);
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2691,6 +2744,59 @@ impl RunningState {
                                                 }
                                                 self.mcp_modal.error_msg.clear();
                                                 self.mcp_modal.open = true;
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let half_w = ((inner_w - 6.0) / 2.0).max(80.0);
+                                            let skill_lbl = if let Some(ref cat) = self.skills_modal.catalog {
+                                                if cat.folder_count > 0 {
+                                                    format!("Skills ({}+{})", cat.builtin_count, cat.folder_count)
+                                                } else {
+                                                    format!("Agent Skills ({})", cat.total)
+                                                }
+                                            } else {
+                                                "Agent Skills".to_string()
+                                            };
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new(skill_lbl).fill(BTN_IDLE),
+                                                )
+                                                .on_hover_text(
+                                                    "Load multiple custom skills from your OrbitAgents skills folder (no restart needed)",
+                                                )
+                                                .clicked()
+                                            {
+                                                let cat = crate::crud::list_orbit_skills_catalog(None);
+                                                self.skills_modal.status_msg = format!(
+                                                    "Loaded {} skills ({} folder + {} built-in)",
+                                                    cat.total, cat.folder_count, cat.builtin_count
+                                                );
+                                                self.skills_modal.catalog = Some(cat);
+                                                self.skills_modal.open = true;
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    [half_w, 28.0],
+                                                    egui::Button::new("Open Skills Dir").fill(BTN_IDLE),
+                                                )
+                                                .on_hover_text(
+                                                    "Open the OrbitAgents skills folder in File Explorer to drop custom SKILL.md or .md files",
+                                                )
+                                                .clicked()
+                                            {
+                                                match crate::crud::open_orbit_skills_folder() {
+                                                    Ok(dir) => {
+                                                        self.toast = format!(
+                                                            "Opened skills folder -> {}",
+                                                            dir.display()
+                                                        );
+                                                    }
+                                                    Err(e) => self.toast = e,
+                                                }
                                             }
                                         });
 
@@ -3908,6 +4014,173 @@ impl RunningState {
                 });
             if !m_open {
                 self.mcp_modal.open = false;
+            }
+        }
+
+        if self.skills_modal.open {
+            let mut s_open = self.skills_modal.open;
+            let cat = self
+                .skills_modal
+                .catalog
+                .get_or_insert_with(|| crate::crud::list_orbit_skills_catalog(None))
+                .clone();
+            egui::Window::new("OrbitAgents — Custom Skills Folder")
+                .open(&mut s_open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(540.0)
+                .default_height(430.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Drop multiple skills (<name>/SKILL.md or <name>.md) into this folder, then click Load / Reload Skills. OrbitAgents loads all of them automatically alongside built-in skills.",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(CARD_ONYX)
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Skills Folder Path:")
+                                    .small()
+                                    .strong()
+                                    .color(ACCENT_LAVENDER),
+                            );
+                            ui.label(
+                                egui::RichText::new(&cat.skills_dir)
+                                    .monospace()
+                                    .small()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Open Skills Folder").strong(),
+                                        )
+                                        .fill(ACCENT_PURPLE),
+                                    )
+                                    .clicked()
+                                {
+                                    match crate::crud::open_orbit_skills_folder() {
+                                        Ok(dir) => {
+                                            self.skills_modal.status_msg =
+                                                format!("Opened {}", dir.display());
+                                        }
+                                        Err(e) => self.skills_modal.status_msg = e,
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Load / Reload Skills").strong(),
+                                        )
+                                        .fill(STATUS_OK_DARK),
+                                    )
+                                    .clicked()
+                                {
+                                    let refreshed = crate::crud::list_orbit_skills_catalog(None);
+                                    self.skills_modal.status_msg = format!(
+                                        "Reloaded {} skills ({} folder + {} built-in + {} global)",
+                                        refreshed.total,
+                                        refreshed.folder_count,
+                                        refreshed.builtin_count,
+                                        refreshed.global_count
+                                    );
+                                    self.toast = self.skills_modal.status_msg.clone();
+                                    self.skills_modal.catalog = Some(refreshed);
+                                }
+                                if ui.button("Copy Path").clicked() {
+                                    ctx.copy_text(cat.skills_dir.clone());
+                                    self.skills_modal.status_msg = "Copied skills folder path".into();
+                                }
+                            });
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Loaded: {} total  |  Folder: {}  |  Built-in: {}  |  Global: {}",
+                                cat.total, cat.folder_count, cat.builtin_count, cat.global_count
+                            ))
+                            .small()
+                            .strong()
+                            .color(ACCENT_LAVENDER),
+                        );
+                    });
+                    if !self.skills_modal.status_msg.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.skills_modal.status_msg)
+                                .small()
+                                .color(STATUS_OK),
+                        );
+                    }
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("skills_catalog_scroll")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for sk in &cat.skills {
+                                let (badge_txt, badge_col) = match sk.source.as_str() {
+                                    "folder" => ("[Folder]", STATUS_OK),
+                                    "workspace" => ("[Workspace]", ACCENT_LAVENDER),
+                                    "global" => ("[Global]", ACCENT_VIOLET_SOFT),
+                                    _ => ("[Built-in]", TEXT_MUTED),
+                                };
+                                egui::Frame::new()
+                                    .fill(CARD_ONYX)
+                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(badge_txt)
+                                                    .small()
+                                                    .strong()
+                                                    .color(badge_col),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&sk.name)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                        });
+                                        if !sk.description.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&sk.description)
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(if sk.path.is_empty() {
+                                        sk.source_label.clone()
+                                    } else {
+                                        sk.path.clone()
+                                    });
+                                ui.add_space(3.0);
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() {
+                            self.skills_modal.open = false;
+                        }
+                    });
+                });
+            if !s_open {
+                self.skills_modal.open = false;
             }
         }
     }

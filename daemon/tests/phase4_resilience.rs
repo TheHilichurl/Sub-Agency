@@ -123,7 +123,7 @@ fn launcher_enforces_shared_profile_size_and_zero_cdp() {
         &slot1,
     )
     .unwrap();
-    assert!(args.iter().any(|a| a == "--window-size=1280,720"));
+    assert!(args.iter().any(|a| a == "--window-size=1280,800"));
     assert!(args.iter().any(|a| a == "--profile-directory=Profile 1"));
     assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
 
@@ -365,6 +365,7 @@ async fn circuit_breaker_slot_alert_and_connection_drop_requeue_seamlessly() {
                     extension_version: "0.1.0".into(),
                     browser_pid: 5555,
                     initial_state: Some(SlotState::Idle),
+                    bundle_nonce: None,
                 })
                 .unwrap(),
             )
@@ -442,6 +443,7 @@ async fn circuit_breaker_slot_alert_and_connection_drop_requeue_seamlessly() {
                         executed_provider: None,
                         executed_model: None,
                         executed_lane: None,
+                        msg_id: None,
                     })
                     .unwrap();
                     write_native_frame(&mut w2, &res).await.unwrap();

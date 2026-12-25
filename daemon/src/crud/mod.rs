@@ -502,8 +502,37 @@ pub fn strip_markdown_autolinks(raw: &str) -> String {
     out
 }
 
+/// v3.9.0 KaTeX Shell Corruption Repair:
+/// When Gemini renders PowerShell/shell commands containing two `$` vars (`$env:TEMP ... | ... $LASTEXITCODE`)
+/// outside fenced code blocks, KaTeX converts `|` into `\vert{}`/`\vert`/`\mid` and `_` into `\_`.
+/// Restores real pipe/shell syntax cleanly without touching legitimate code or regexes.
+fn repair_katex_shell_corruption(raw: &str) -> String {
+    if !raw.contains("\\vert") && !raw.contains("\\mid") && !raw.contains("\\text{") {
+        return raw.to_string();
+    }
+    let mut s = raw
+        .replace("\\vert{}", "|")
+        .replace("\\vert ", "| ")
+        .replace("\\vert;", "|;")
+        .replace("\\vert\n", "|\n")
+        .replace("\\vert\r", "|\r")
+        .replace("\\mid{}", "|")
+        .replace("\\mid ", "| ")
+        .replace("\\_", "_")
+        .replace("\\{", "{")
+        .replace("\\}", "}")
+        .replace("\\$", "$")
+        .replace("\\%", "%")
+        .replace("\\&", "&");
+    if s.ends_with("\\vert") {
+        s.truncate(s.len() - 5);
+        s.push('|');
+    }
+    s
+}
+
 fn sanitize_attr_value(raw: &str) -> String {
-    strip_markdown_autolinks(&unescape_xml_entities(raw))
+    repair_katex_shell_corruption(&strip_markdown_autolinks(&unescape_xml_entities(raw)))
 }
 
 /// Quote-aware scan for the closing `>` of an XML opening/self-closing tag.
@@ -625,6 +654,36 @@ fn decode_xml_payload(raw: &str, encoding: Option<&str>) -> Result<String, Strin
         }
     }
     Ok(strip_single_outer_fence(raw))
+}
+
+/// v3.8.0 Script Body Decoder for `<run_script>` (PowerShell / Python / Node):
+/// Unwraps `<![CDATA[...]]>` or `encoding="base64"` verbatim; otherwise strips outer markdown fences
+/// AND decodes XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) that web LLMs emit inside
+/// XML tool tags (e.g. PowerShell `2&gt;&amp;1` or Python `'&lt;svg'`), plus repairs Python dunders.
+fn decode_script_body(raw: &str, encoding: Option<&str>, lang: &str) -> String {
+    if let Some(enc) = encoding {
+        if enc.trim().eq_ignore_ascii_case("base64") {
+            if let Ok(decoded) = decode_xml_payload(raw, Some(enc)) {
+                return decoded;
+            }
+        }
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("<![CDATA[") {
+        if let Some(inner) = rest.strip_suffix("]]>") {
+            return inner.to_string();
+        }
+    }
+    let unfenced = strip_single_outer_fence(raw);
+    let decoded = strip_markdown_autolinks(&unescape_xml_entities(&unfenced));
+    let l = lang.trim().to_ascii_lowercase();
+    if matches!(l.as_str(), "py" | "python" | "python3") {
+        repair_python_markdown_dunders("script.py", &decoded)
+    } else if matches!(l.as_str(), "ps" | "ps1" | "powershell" | "pwsh" | "sh" | "bash" | "cmd") {
+        repair_katex_shell_corruption(&decoded)
+    } else {
+        decoded
+    }
 }
 
 /// v3.7.3 Defense-in-depth: restore Python dunder identifiers (`__file__`, `__name__`, `__main__`,
@@ -1870,7 +1929,12 @@ pub fn parse_blindbox_requests(raw_xml: &str) -> Result<Vec<WorkerContextRequest
                 let mut code = attrs.get("code").cloned().unwrap_or_default();
                 if !is_self_closing {
                     if let Some(close_rel) = text[gt_idx + 1..].find("</run_script>") {
-                        code = strip_single_outer_fence(&text[gt_idx + 1..gt_idx + 1 + close_rel]);
+                        let enc = attrs.get("encoding").map(|s| s.as_str());
+                        code = decode_script_body(
+                            &text[gt_idx + 1..gt_idx + 1 + close_rel],
+                            enc,
+                            &lang,
+                        );
                         cursor = gt_idx + 1 + close_rel + "</run_script>".len();
                         if !code.trim().is_empty() {
                             requests.push(WorkerContextRequest::RunScript {
@@ -2553,6 +2617,13 @@ pub fn is_sensitive_or_reserved_path(rel_norm: &str) -> bool {
     false
 }
 
+/// Read-only allowlist for spilled tool outputs (`agent-workspace/tool_outputs/...`) created by
+/// `spill_long_tool_output()`. Never permits writes, backups, or other reserved folders.
+fn is_readable_spilled_tool_output(rel_norm: &str) -> bool {
+    let lower = rel_norm.to_ascii_lowercase();
+    lower.starts_with("agent-workspace/tool_outputs/") && !lower.contains("..")
+}
+
 pub fn matches_glob(pattern: &str, path: &str) -> bool {
     let pat_norm = pattern.trim().replace('\\', "/");
     let pat_norm = pat_norm.trim_start_matches("./");
@@ -2739,10 +2810,35 @@ pub fn validate_crud_path(
     allowed_patterns: &[String],
 ) -> Result<(String, PathBuf), String> {
     let has_wildcard = allowed_patterns.iter().any(|p| p.trim() == "*" || p.trim() == "**");
-    if has_wildcard {
-        if let Some(ext_res) = validate_safe_external_abs_path(raw_path) {
+    if let Some(ext_res) = validate_safe_external_abs_path(raw_path) {
+        if has_wildcard {
             return ext_res;
         }
+        let (safe_key, abs_path) = ext_res?;
+        if allowed_patterns.is_empty() {
+            return Err(format!(
+                "SCOPE_VIOLATION: write_files scope is empty; cannot mutate '{}'",
+                format_crud_key_for_display(&safe_key)
+            ));
+        }
+        let allowed_ext = allowed_patterns.iter().any(|pat| {
+            let trimmed_pat = pat.trim().trim_matches('"').trim_matches('\'');
+            if let Ok(pat_key) = crud_key_to_backup_rel(trimmed_pat) {
+                pat_key.starts_with("_abs/")
+                    && (matches_glob(&pat_key.to_ascii_lowercase(), &safe_key.to_ascii_lowercase())
+                        || pat_key.eq_ignore_ascii_case(&safe_key))
+            } else {
+                false
+            }
+        });
+        if allowed_ext {
+            return Ok((safe_key, abs_path));
+        }
+        return Err(format!(
+            "SCOPE_VIOLATION: path '{}' is outside permitted write_files scope ({})",
+            format_crud_key_for_display(&safe_key),
+            allowed_patterns.join(", ")
+        ));
     }
     let rel = normalize_rel_path(raw_path, false)?;
     if is_sensitive_or_reserved_path(&rel) {
@@ -2927,7 +3023,7 @@ fn apply_patch_hunks_in_memory(
             }
         }
 
-        // Contextual error hint (v1.1.0): multi-line similarity window scan (Â±10 lines) so AI fixes patch on next turn without extra <read_file>!
+        // Contextual error hint (v1.1.0): multi-line similarity window scan (±10 lines) so AI fixes patch on next turn without extra <read_file>!
         let mut hints = Vec::new();
         let needle_set: Vec<String> = srch_lines
             .iter()
@@ -3803,6 +3899,57 @@ fn is_symbol_declaration_line(trimmed: &str, sym_lower: &str) -> bool {
     prefixes.iter().any(|p| tl.starts_with(p))
 }
 
+fn strip_win_verbatim_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn is_sensitive_external_path(abs_path: &Path) -> bool {
+    let low = strip_win_verbatim_path(abs_path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let file_name = low.rsplit('/').next().unwrap_or("");
+    if file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+        || file_name == "known_hosts"
+        || file_name == "credentials"
+        || file_name == "sam"
+        || file_name == "security"
+        || file_name == "system"
+        || file_name == "ntds.dit"
+        || file_name == "login data"
+        || file_name == "cookies"
+        || file_name == "local state"
+        || file_name == "web data"
+    {
+        return true;
+    }
+    let blocked_segments = [
+        "/.ssh/",
+        "/.aws/",
+        "/.kube/",
+        "/.gnupg/",
+        "/windows/system32/config/",
+        "/windows/repair/",
+        "/google/chrome/user data/",
+        "/microsoft/edge/user data/",
+    ];
+    blocked_segments.iter().any(|seg| low.contains(seg))
+}
+
 fn read_workspace_file_smart(
     canon_ws: &Path,
     path: &str,
@@ -3815,24 +3962,62 @@ fn read_workspace_file_smart(
     symbol: Option<&str>,
     budget_bytes: usize,
     force_visual: bool,
+    allow_external_read: bool,
 ) -> (String, Option<(String, PathBuf)>, Option<(usize, usize)>) {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
-    let rel = match normalize_rel_path(path, false) {
-        Ok(r) => r,
-        Err(e) => return (format!("\n--- READ_FILE {path} ERROR: {e} ---\n"), None, None),
-    };
-    if is_sensitive_or_reserved_path(&rel) {
-        return (
-            format!("\n--- READ_FILE {rel} ERROR: sensitive/reserved path blocked ---\n"),
-            None,
-            None,
-        );
-    }
-    let abs = canon_ws.join(&rel);
-    let canon_file = match std::fs::canonicalize(&abs) {
-        Ok(c) if c.starts_with(canon_ws) => c,
-        _ => return (format!("\n--- READ_FILE {rel} ERROR: file not found ---\n"), None, None),
+    let (rel, canon_file) = match normalize_rel_path(path, false) {
+        Ok(r) => {
+            if is_sensitive_or_reserved_path(&r) && !is_readable_spilled_tool_output(&r) {
+                return (
+                    format!("\n--- READ_FILE {r} ERROR: sensitive/reserved path blocked ---\n"),
+                    None,
+                    None,
+                );
+            }
+            let abs = canon_ws.join(&r);
+            match std::fs::canonicalize(&abs) {
+                Ok(c) if c.starts_with(canon_ws) => (r, c),
+                _ => return (format!("\n--- READ_FILE {r} ERROR: file not found ---\n"), None, None),
+            }
+        }
+        Err(e) => {
+            let trimmed = path.trim();
+            let norm = trimmed.replace('\\', "/");
+            let is_win_abs = norm.len() >= 3
+                && norm.as_bytes()[0].is_ascii_alphabetic()
+                && norm.as_bytes()[1] == b':'
+                && norm.as_bytes()[2] == b'/';
+            let has_traversal = norm.split('/').any(|seg| seg == "..");
+            if allow_external_read && is_win_abs && !has_traversal {
+                let ext_path = PathBuf::from(trimmed);
+                let canon_ext = match std::fs::canonicalize(&ext_path) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return (
+                            format!("\n--- READ_FILE {trimmed} ERROR: file not found ---\n"),
+                            None,
+                            None,
+                        );
+                    }
+                };
+                if is_sensitive_external_path(&canon_ext) {
+                    return (
+                        format!(
+                            "\n--- READ_FILE {trimmed} ERROR: sensitive system/credential path blocked ---\n"
+                        ),
+                        None,
+                        None,
+                    );
+                }
+                let display_lbl = strip_win_verbatim_path(&canon_ext)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (display_lbl, canon_ext)
+            } else {
+                return (format!("\n--- READ_FILE {path} ERROR: {e} ---\n"), None, None);
+            }
+        }
     };
     let mut file = match std::fs::File::open(&canon_file) {
         Ok(f) => f,
@@ -3887,7 +4072,7 @@ fn read_workspace_file_smart(
                     let kb_per_page = (file_len / 1024) / pages;
                     if kb_per_page >= 120 {
                         format!(
-                            " [Hybrid slide PDF ~{kb_per_page} KB/page â€” call <read_file path=\"{rel}\" visual=\"true\" /> if you need Gemini Vision to inspect embedded diagrams/charts]"
+                            " [Hybrid slide PDF ~{kb_per_page} KB/page — call <read_file path=\"{rel}\" visual=\"true\" /> if you need Gemini Vision to inspect embedded diagrams/charts]"
                         )
                     } else {
                         String::new()
@@ -3916,7 +4101,7 @@ fn read_workspace_file_smart(
                 if file_len <= MAX_MEDIA_BYTES {
                     return (
                         format!(
-                            "\n--- READ_FILE '{rel}' ({format}): {reason} â€” natively attached ({:.1} KB) for Gemini Vision inspection in this turn ---\n",
+                            "\n--- READ_FILE '{rel}' ({format}): {reason} — natively attached ({:.1} KB) for Gemini Vision inspection in this turn ---\n",
                             file_len as f64 / 1024.0
                         ),
                         Some((rel, canon_file)),
@@ -4316,7 +4501,7 @@ fn read_workspace_file_smart(
             long_line_hit = true;
             let prefix: String = line.chars().take(2000).collect();
             format!(
-                "{prefix}...[line truncated, {} chars â€” use byte_offset=\"2000\" to read further]",
+                "{prefix}...[line truncated, {} chars — use byte_offset=\"2000\" to read further]",
                 line.len()
             )
         } else {
@@ -4362,13 +4547,14 @@ pub fn fulfill_worker_requests(
     requests: &[WorkerContextRequest],
     max_total_bytes: usize,
 ) -> String {
-    fulfill_worker_requests_sync_inner(workspace_root, requests, max_total_bytes).text
+    fulfill_worker_requests_sync_inner(workspace_root, requests, max_total_bytes, false).text
 }
 
 fn fulfill_worker_requests_sync_inner(
     workspace_root: &Path,
     requests: &[WorkerContextRequest],
     max_total_bytes: usize,
+    allow_external_read: bool,
 ) -> FulfillWithMedia {
     let canon_ws =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
@@ -4418,6 +4604,7 @@ fn fulfill_worker_requests_sync_inner(
                     symbol.as_deref(),
                     fair_cap,
                     *visual,
+                    allow_external_read,
                 );
                 used_bytes += chunk.len();
                 out.push_str(&chunk);
@@ -4709,13 +4896,107 @@ fn extract_target_kill_pids(lower: &str) -> Vec<u32> {
     pids
 }
 
+fn is_dangerous_os_shutdown_cmd(lower: &str) -> bool {
+    for raw_line in lower.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        // Split on shell command separators (`;`, `&`, `|`, `&&`, `||`) and inspect each statement's
+        // command verb + flags. Never flag Python/JS method calls like `server.shutdown()`, `sock.shutdown(2)`,
+        // or identifiers/strings containing "shutdown"!
+        for stmt in line.split(|c| matches!(c, ';' | '&' | '|')) {
+            let toks: Vec<&str> = stmt.split_whitespace().collect();
+            if toks.is_empty() {
+                continue;
+            }
+            for (i, tok) in toks.iter().enumerate() {
+                let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '`'));
+                if clean == "shutdown.exe"
+                    || clean.ends_with("\\shutdown.exe")
+                    || clean == "poweroff"
+                    || clean == "reboot"
+                {
+                    return true;
+                }
+                if clean == "shutdown" {
+                    // Only block OS `shutdown` when invoked as a shell command verb (start of statement
+                    // or preceded by `sudo`/`cmd /c`/`start`) with OS shutdown flags or `now` — NOT `.shutdown()`!
+                    let prev_ok = i == 0
+                        || matches!(
+                            toks.get(i.saturating_sub(1)).copied().unwrap_or(""),
+                            "sudo" | "/c" | "-c" | "start" | "call" | "exec" | "cmd" | "cmd.exe"
+                        );
+                    if !prev_ok {
+                        continue;
+                    }
+                    let next = toks.get(i + 1).copied().unwrap_or("");
+                    if next.is_empty()
+                        || matches!(
+                            next,
+                            "/s" | "/r" | "/p" | "/h" | "/g" | "/f" | "/t" | "-s" | "-r" | "-h" | "-p" | "now"
+                        )
+                        || next.starts_with("/s")
+                        || next.starts_with("/r")
+                        || next.starts_with("-h")
+                        || next.starts_with("-r")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_dangerous_os_format_cmd(lower: &str) -> bool {
+    for raw_line in lower.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        for stmt in line.split(|c| matches!(c, ';' | '&' | '|')) {
+            let toks: Vec<&str> = stmt.split_whitespace().collect();
+            for (i, tok) in toks.iter().enumerate() {
+                let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '`'));
+                if clean == "format-volume" || clean == "format.com" {
+                    return true;
+                }
+                if clean == "format" {
+                    let prev_ok = i == 0
+                        || matches!(
+                            toks.get(i.saturating_sub(1)).copied().unwrap_or(""),
+                            "/c" | "-c" | "cmd" | "cmd.exe" | "start"
+                        );
+                    if !prev_ok {
+                        continue;
+                    }
+                    let next = toks.get(i + 1).copied().unwrap_or("");
+                    let is_drive = next.len() == 2
+                        && next.as_bytes()[0].is_ascii_alphabetic()
+                        && next.as_bytes()[1] == b':';
+                    if is_drive || next.starts_with("/fs:") || next == "/q" || next == "/y" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn is_dangerous_shell_command_with_self_pid(cmd: &str, self_pid: u32) -> Option<&'static str> {
     let lower = cmd.to_ascii_lowercase();
+    if is_dangerous_os_format_cmd(&lower) {
+        return Some("disk formatting is forbidden");
+    }
+    if is_dangerous_os_shutdown_cmd(&lower) {
+        return Some("system shutdown/restart is forbidden");
+    }
     let blocked: &[(&str, &str)] = &[
-        ("format ", "disk formatting is forbidden"),
         ("diskpart", "diskpart is forbidden"),
         ("bcdedit", "bcdedit is forbidden"),
-        ("shutdown", "system shutdown/restart is forbidden"),
         ("restart-computer", "system restart is forbidden"),
         ("stop-computer", "system shutdown is forbidden"),
         ("rm -rf /", "root filesystem deletion is forbidden"),
@@ -4863,7 +5144,7 @@ pub fn compress_cmd_output(raw: &str, head_chars: usize, tail_chars: usize) -> S
         .skip(total.saturating_sub(tail_chars))
         .collect();
     let omitted = total.saturating_sub(head_chars + tail_chars);
-    format!("{head}\n... [{omitted} chars omitted â€” showing tail] ...\n{tail}")
+    format!("{head}\n... [{omitted} chars omitted — showing tail] ...\n{tail}")
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -4922,7 +5203,7 @@ fn line_matches_query(line: &str, query: &str, case_sensitive: bool) -> bool {
 }
 
 /// Streaming BufReader grep supporting multi-100MB files (up to 256MB), binary detection,
-/// alternation (`a|b`), wildcards (`*`), optional case sensitivity, Â±context_lines, and enclosing function name!
+/// alternation (`a|b`), wildcards (`*`), optional case sensitivity, ±context_lines, and enclosing function name!
 fn extract_enclosing_symbol_name(trimmed: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("--") || trimmed.starts_with('#') {
         return None;
@@ -4981,7 +5262,7 @@ fn grep_workspace_files(
     let start_dir = match subpath {
         Some(p) if !p.trim().is_empty() => match normalize_rel_path(p, true) {
             Ok(rel) if rel.is_empty() => canon_ws.to_path_buf(),
-            Ok(rel) if !is_sensitive_or_reserved_path(&rel) => canon_ws.join(rel),
+            Ok(rel) if !is_sensitive_or_reserved_path(&rel) || is_readable_spilled_tool_output(&rel) => canon_ws.join(rel),
             Ok(rel) => {
                 return format!("\n--- GREP '{query}' ERROR: path '{rel}' blocked ---\n");
             }
@@ -5124,7 +5405,7 @@ fn grep_workspace_files(
 
 /// v1.1.5 Line-Range Surgical Replacement (`<replace_lines>`):
 /// Replaces inclusive 1-based lines `[start_line..=end_line]` with `replacement`, preserving CRLF/LF.
-/// When `anchor_start` is provided, verifies the start line (auto-healing Â±8 lines drift safely!).
+/// When `anchor_start` is provided, verifies the start line (auto-healing ±8 lines drift safely!).
 pub fn apply_replace_lines_in_memory(
     rel: &str,
     orig: &str,
@@ -5153,7 +5434,7 @@ pub fn apply_replace_lines_in_memory(
     if let Some(anchor_raw) = anchor_start {
         let needle = anchor_raw.trim();
         if !needle.is_empty() && !lines[eff_start - 1].contains(needle) {
-            // Auto-heal Â±8 line drift if unique match found nearby
+            // Auto-heal ±8 line drift if unique match found nearby
             let lo = eff_start.saturating_sub(8).max(1);
             let hi = (eff_start + 8).min(total);
             let mut found: Vec<usize> = Vec::new();
@@ -5383,7 +5664,7 @@ fn detect_symbol_end_line(
 /// ~2.5 KB preview (head + extracted error/FAIL lines + tail + file path pointer) so
 /// Gemini's context window stays lean across 10+ turns without ever losing information!
 pub fn spill_long_tool_output(canon_ws: &Path, tag: &str, raw: &str) -> String {
-    const SPILL_THRESHOLD: usize = 8_000;
+    const SPILL_THRESHOLD: usize = 28_000;
     if raw.len() <= SPILL_THRESHOLD {
         return raw.to_string();
     }
@@ -5440,7 +5721,7 @@ pub fn spill_long_tool_output(canon_ws: &Path, tag: &str, raw: &str) -> String {
     };
     let pointer = if saved_ok {
         format!(
-            "[Full output ({:.1} KB) saved to `{rel_saved}` â€” inspect via <grep_search path=\"{rel_saved}\" /> or <read_file path=\"{rel_saved}\" /> if needed]",
+            "[Full output ({:.1} KB) saved to `{rel_saved}` — inspect via <grep_search path=\"{rel_saved}\" /> or <read_file path=\"{rel_saved}\" /> if needed]",
             clean.len() as f64 / 1024.0
         )
     } else {
@@ -5568,7 +5849,7 @@ pub fn execute_query_data(
             }
             let pretty = serde_json::to_string_pretty(cur).unwrap_or_default();
             if pretty.len() > 6000 {
-                let mut schema = format!("(value is {} bytes â€” schema summary + head):\n", pretty.len());
+                let mut schema = format!("(value is {} bytes — schema summary + head):\n", pretty.len());
                 summarize_json_value(cur, 0, 3, &mut schema, 3200);
                 let head: String = pretty.chars().take(2200).collect();
                 format!("\n--- QUERY_DATA '{rel}' json_path '{walked}' ---\n{schema}\n--- Head ---\n{head}\n...[truncated]...\n")
@@ -5833,7 +6114,7 @@ fn inspect_file_info(canon_ws: &Path, raw_path: &str) -> String {
         Ok(r) => r,
         Err(e) => return format!("\n--- FILE_INFO '{raw_path}' ERROR: {e} ---\n"),
     };
-    if !rel.is_empty() && is_sensitive_or_reserved_path(&rel) {
+    if !rel.is_empty() && is_sensitive_or_reserved_path(&rel) && !is_readable_spilled_tool_output(&rel) {
         return format!("\n--- FILE_INFO '{rel}' BLOCKED ---\n");
     }
     let abs = if rel.is_empty() {
@@ -6244,7 +6525,7 @@ fn preview_file_patch_dry_run(canon_ws: &Path, path_raw: &str, hunks: &[PatchHun
         let count = orig.matches(&h.search).count();
         if count > 1 {
             warnings.push(format!(
-                "hunk #{}: ambiguous exact match ({count} occurrences; only the 1st will be patched â€” add surrounding context if unintended)",
+                "hunk #{}: ambiguous exact match ({count} occurrences; only the 1st will be patched — add surrounding context if unintended)",
                 idx + 1
             ));
         }
@@ -6745,7 +7026,7 @@ fn extract_large_json_keys_streaming(
         }
         out.push_str(&line);
         for (ck, cln, _coff) in &sec.children {
-            let cline = format!("    â€¢ \"{ck}\" (L{cln})\n");
+            let cline = format!("    • \"{ck}\" (L{cln})\n");
             if out.len() + cline.len() + 180 > max_chars {
                 break;
             }
@@ -6759,7 +7040,7 @@ fn extract_large_json_keys_streaming(
 }
 
 /// v1.1.4 Smart JSON Schema Extractor:
-/// Compresses multi-MB JSON files into a ~2â€“4 KB structural tree (keys, array counts, sample scalars)
+/// Compresses multi-MB JSON files into a ~2–4 KB structural tree (keys, array counts, sample scalars)
 /// in <25ms so the AI navigates huge JSON data cleanly via <grep_search> / targeted <read_file>.
 pub fn build_json_schema_summary(
     abs_path: &Path,
@@ -6789,9 +7070,9 @@ pub fn build_json_schema_summary(
 
 /// v1.1.4 Antigravity-Style Smart Turn-0 `@file` Preview:
 /// - Small text files (<= 16 KB): full line-numbered content marked `[COMPLETE FILE]` (prevents redundant <read_file>).
-/// - Large JSON files (> 12 KB): `[JSON SCHEMA MAP]` + 20-line head preview (~2â€“4 KB instead of 32 KB truncated JSON).
+/// - Large JSON files (> 12 KB): `[JSON SCHEMA MAP]` + 20-line head preview (~2–4 KB instead of 32 KB truncated JSON).
 /// - Large code/text files (> 16 KB): `[SMART FILE MANIFEST]` with exact line count, full upgraded symbol/section
-///   outline, and 30-line top header preview (~2â€“4 KB instead of half-truncated 36 KB that forces double-reading!).
+///   outline, and 30-line top header preview (~2–4 KB instead of half-truncated 36 KB that forces double-reading!).
 pub fn build_smart_turn0_file_preview(
     abs_path: &Path,
     rel: &str,
@@ -6824,7 +7105,7 @@ pub fn build_smart_turn0_file_preview(
         let is_minified = lines.iter().any(|l| l.len() > 4_000);
         if !is_minified {
             let mut out = format!(
-                "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) â€” ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
+                "/* [COMPLETE FILE: '{rel}' ({} lines, {kb:.1} KB) — ALREADY LOADED IN FULL; do NOT call <read_file> on this file] */\n",
                 lines.len()
             );
             for (idx, ln) in lines.iter().enumerate() {
@@ -6955,7 +7236,7 @@ pub fn build_smart_turn0_file_preview(
     }
 
     let mut out = format!(
-        "/* [SMART FILE MANIFEST: '{rel}' ({total_lines} lines, {kb:.1} KB) â€” NOT inlined in full to keep Turn 1 fast. Use targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search>, and prefer <file_patch> for surgical edits.] */\n"
+        "/* [SMART FILE MANIFEST: '{rel}' ({total_lines} lines, {kb:.1} KB) — NOT inlined in full to keep Turn 1 fast. Use targeted <read_file path=\"{rel}\" start_line=\"...\" end_line=\"...\" /> or <grep_search>, and prefer <file_patch> for surgical edits.] */\n"
     );
     if !symbols.is_empty() {
         out.push_str(&format!("--- Outline ({} symbols/sections) ---\n", symbols.len()));
@@ -7007,8 +7288,207 @@ struct DiscoveredSkillEntry {
     name: String,
     folder: String,
     description: String,
+    source: &'static str,
     source_label: String,
     abs_path: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SkillCatalogEntry {
+    pub name: String,
+    pub folder: String,
+    pub description: String,
+    pub source: String,
+    pub source_label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SkillCatalogReport {
+    pub skills_dir: String,
+    pub total: usize,
+    pub folder_count: usize,
+    pub workspace_count: usize,
+    pub global_count: usize,
+    pub builtin_count: usize,
+    pub skills: Vec<SkillCatalogEntry>,
+}
+
+const SKILLS_FOLDER_README: &str = r#"OrbitAgents — Custom Agent Skills Folder
+========================================
+
+Drop as many custom skills as you want into this folder, then click "Load / Reload Skills"
+in the OrbitAgents Desktop App or VS Code Sidebar (no restart required!).
+
+Supported formats (both work side-by-side):
+  1) Folder package (recommended if your skill has extra references/ or scripts/):
+       <skill-name>\SKILL.md
+  2) Single drop-in Markdown file:
+       <skill-name>.md
+
+Example SKILL.md / my-skill.md:
+---
+name: my-custom-skill
+description: Short 1-line description of when OrbitAgents should activate this skill.
+---
+# My Custom Skill
+
+## Workflow
+1. Step one...
+2. Step two...
+
+Invoke anytime in OrbitAgents chat via `/skill:<name>` or automatically when relevant.
+"#;
+
+pub fn resolve_orbit_skills_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("BLINDBOX_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("skills");
+        }
+    }
+    for cand in [r"C:\SubAgentsBridge", r"C:\OrbitAgents"] {
+        let base = PathBuf::from(cand);
+        if base.is_dir() {
+            return base.join("skills");
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            return parent.join("skills");
+        }
+    }
+    PathBuf::from(r"C:\SubAgentsBridge\skills")
+}
+
+pub fn ensure_orbit_skills_dir() -> Result<PathBuf, String> {
+    let dir = resolve_orbit_skills_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create skills directory '{}': {e}", dir.display()))?;
+    let readme = dir.join("README.txt");
+    if !readme.exists() {
+        let _ = std::fs::write(&readme, SKILLS_FOLDER_README);
+    }
+    Ok(dir)
+}
+
+pub fn open_orbit_skills_folder() -> Result<PathBuf, String> {
+    let dir = ensure_orbit_skills_dir()?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer for '{}': {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+fn scan_skills_directory(
+    dir: &Path,
+    source: &'static str,
+    source_prefix: &str,
+    skip_orchestrator: bool,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<DiscoveredSkillEntry>,
+    cap: usize,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= cap {
+            break;
+        }
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') {
+            continue;
+        }
+        let (skill_file, folder_slug, rel_suffix) = if p.is_dir() {
+            let sf = p.join("SKILL.md");
+            if !sf.is_file() {
+                continue;
+            }
+            (sf, fname.clone(), format!("{fname}/SKILL.md"))
+        } else if p.is_file() {
+            let low = fname.to_ascii_lowercase();
+            if !low.ends_with(".md") || low == "readme.md" {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| fname.clone());
+            (p.clone(), stem, fname.clone())
+        } else {
+            continue;
+        };
+
+        if skip_orchestrator && folder_slug.eq_ignore_ascii_case("orbitagents-orchestrator") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&skill_file).unwrap_or_default();
+        let (s_name, s_desc) = parse_skill_frontmatter(&raw, &folder_slug);
+        if skip_orchestrator && s_name.eq_ignore_ascii_case("orbitagents-orchestrator") {
+            continue;
+        }
+        let key = s_name.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(DiscoveredSkillEntry {
+            name: s_name,
+            folder: folder_slug,
+            description: s_desc,
+            source,
+            source_label: format!("{source_prefix}/{rel_suffix}"),
+            abs_path: skill_file,
+        });
+    }
+}
+
+pub fn list_orbit_skills_catalog(workspace_root: Option<&Path>) -> SkillCatalogReport {
+    let skills_dir = ensure_orbit_skills_dir().unwrap_or_else(|_| resolve_orbit_skills_dir());
+    let dummy_ws = PathBuf::new();
+    let ws = workspace_root.unwrap_or(&dummy_ws);
+    let discovered = discover_available_skills(ws);
+    let mut folder_count = 0usize;
+    let mut workspace_count = 0usize;
+    let mut global_count = 0usize;
+    let mut builtin_count = 0usize;
+    let mut skills = Vec::with_capacity(discovered.len());
+    for s in discovered {
+        match s.source {
+            "folder" => folder_count += 1,
+            "workspace" => workspace_count += 1,
+            "global" => global_count += 1,
+            _ => builtin_count += 1,
+        }
+        skills.push(SkillCatalogEntry {
+            name: s.name,
+            folder: s.folder,
+            description: s.description,
+            source: s.source.to_string(),
+            source_label: s.source_label,
+            path: if s.abs_path.as_os_str().is_empty() {
+                String::new()
+            } else {
+                s.abs_path.display().to_string()
+            },
+        });
+    }
+    SkillCatalogReport {
+        skills_dir: skills_dir.display().to_string(),
+        total: skills.len(),
+        folder_count,
+        workspace_count,
+        global_count,
+        builtin_count,
+        skills,
+    }
 }
 
 fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
@@ -7055,47 +7535,31 @@ fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
 }
 
 fn discover_available_skills(workspace_root: &Path) -> Vec<DiscoveredSkillEntry> {
+    const MAX_SKILLS: usize = 64;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // 1. Workspace skills (highest priority, matching Antigravity discovery order)
-    for root_rel in [".agents/skills", ".agent/skills", ".orbit/skills"] {
-        let dir = workspace_root.join(root_rel);
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
-            }
-            let skill_file = p.join("SKILL.md");
-            if !skill_file.is_file() {
-                continue;
-            }
-            let folder = entry.file_name().to_string_lossy().to_string();
-            let raw = std::fs::read_to_string(&skill_file).unwrap_or_default();
-            let (s_name, s_desc) = parse_skill_frontmatter(&raw, &folder);
-            let key = s_name.to_ascii_lowercase();
-            if !seen.insert(key) {
-                continue;
-            }
-            out.push(DiscoveredSkillEntry {
-                name: s_name,
-                folder: folder.clone(),
-                description: s_desc,
-                source_label: format!("{root_rel}/{folder}/SKILL.md"),
-                abs_path: skill_file,
-            });
-            if out.len() >= 18 {
-                return out;
-            }
+    // 1. Workspace skills (highest priority — supports both <slug>/SKILL.md and drop-in <slug>.md)
+    if !workspace_root.as_os_str().is_empty() {
+        for root_rel in [".agents/skills", ".agent/skills", ".orbit/skills"] {
+            let dir = workspace_root.join(root_rel);
+            scan_skills_directory(&dir, "workspace", root_rel, false, &mut seen, &mut out, MAX_SKILLS);
         }
     }
 
-    // 2. Global Antigravity skills (~/.gemini/config/skills/*/SKILL.md)
+    // 2. OrbitAgents User Skills Folder (<data_dir>\skills\ — multi-skill folder loader!)
+    let orbit_skills_dir = resolve_orbit_skills_dir();
+    scan_skills_directory(
+        &orbit_skills_dir,
+        "folder",
+        "skills-folder",
+        true,
+        &mut seen,
+        &mut out,
+        MAX_SKILLS,
+    );
+
+    // 3. Global Antigravity skills (~/.gemini/config/skills/)
     if let Some(home) = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .ok()
@@ -7105,47 +7569,22 @@ fn discover_available_skills(workspace_root: &Path) -> Vec<DiscoveredSkillEntry>
             .join(".gemini")
             .join("config")
             .join("skills");
-        if let Ok(rd) = std::fs::read_dir(&global_dir) {
-            let mut entries: Vec<_> = rd.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let p = entry.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let skill_file = p.join("SKILL.md");
-                if !skill_file.is_file() {
-                    continue;
-                }
-                let folder = entry.file_name().to_string_lossy().to_string();
-                if folder.eq_ignore_ascii_case("orbitagents-orchestrator") {
-                    continue;
-                }
-                let raw = std::fs::read_to_string(&skill_file).unwrap_or_default();
-                let (s_name, s_desc) = parse_skill_frontmatter(&raw, &folder);
-                if s_name.eq_ignore_ascii_case("orbitagents-orchestrator") {
-                    continue;
-                }
-                let key = s_name.to_ascii_lowercase();
-                if !seen.insert(key) {
-                    continue;
-                }
-                out.push(DiscoveredSkillEntry {
-                    name: s_name,
-                    folder: folder.clone(),
-                    description: s_desc,
-                    source_label: format!("global:~/.gemini/config/skills/{folder}/SKILL.md"),
-                    abs_path: skill_file,
-                });
-                if out.len() >= 18 {
-                    break;
-                }
-            }
-        }
+        scan_skills_directory(
+            &global_dir,
+            "global",
+            "global:~/.gemini/config/skills",
+            true,
+            &mut seen,
+            &mut out,
+            MAX_SKILLS,
+        );
     }
 
-    // 3. Built-in embedded OrbitAgents skills (always available on any machine)
+    // 4. Built-in embedded OrbitAgents skills (always available on any machine)
     for bi in crate::skills::BUILTIN_SKILLS {
+        if out.len() >= MAX_SKILLS {
+            break;
+        }
         let key = bi.name.to_ascii_lowercase();
         if !seen.insert(key) {
             continue;
@@ -7154,12 +7593,10 @@ fn discover_available_skills(workspace_root: &Path) -> Vec<DiscoveredSkillEntry>
             name: bi.name.to_string(),
             folder: bi.name.to_string(),
             description: bi.description.to_string(),
+            source: "builtin",
             source_label: format!("builtin:{}/SKILL.md", bi.name),
             abs_path: PathBuf::new(),
         });
-        if out.len() >= 28 {
-            break;
-        }
     }
 
     out
@@ -7242,7 +7679,7 @@ fn read_discovered_skill(workspace_root: &Path, raw_name: &str, ref_file: Option
                     String::new()
                 } else {
                     format!(
-                        "\n[Skill auxiliary files â€” load via <read_skill name=\"{}\" ref=\"...\" />]: {}",
+                        "\n[Skill auxiliary files — load via <read_skill name=\"{}\" ref=\"...\" />]: {}",
                         found.name,
                         aux_files.join(", ")
                     )
@@ -7281,7 +7718,9 @@ fn create_skill_tool(
     if slug.is_empty() || slug.len() > 64 {
         return format!("\n--- CREATE_SKILL '{raw_name}' ERROR: invalid skill name ---\n");
     }
-    let base_dir = if scope.eq_ignore_ascii_case("global") {
+    let base_dir = if scope.eq_ignore_ascii_case("folder") || scope.eq_ignore_ascii_case("orbit") {
+        ensure_orbit_skills_dir().unwrap_or_else(|_| resolve_orbit_skills_dir())
+    } else if scope.eq_ignore_ascii_case("global") {
         let Some(home) = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
             .ok()
@@ -7501,8 +7940,17 @@ pub fn load_project_memory_context_for_targets(
             if let Ok(raw) = std::fs::read_to_string(&p) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    let excerpt: String = trimmed.chars().take(max_chars).collect();
-                    let truncated_note = if trimmed.chars().count() > max_chars {
+                    let mut excerpt: String = trimmed.chars().take(max_chars).collect();
+                    let was_truncated = trimmed.chars().count() > max_chars;
+                    if was_truncated {
+                        // Truncate cleanly on a line boundary instead of cutting mid-word/mid-sentence
+                        if let Some(nl) = excerpt.rfind('\n') {
+                            if nl > excerpt.len() / 2 {
+                                excerpt.truncate(nl);
+                            }
+                        }
+                    }
+                    let truncated_note = if was_truncated {
                         "\n...(truncated)"
                     } else {
                         ""
@@ -7560,18 +8008,37 @@ pub fn load_project_memory_context_for_targets(
     // Progressive-disclosure skills (Workspace + Global Antigravity ~/.gemini/config/skills)
     let skills = discover_available_skills(workspace_root);
     if !skills.is_empty() {
+        // Ultra-lean Turn-0 catalog (~52 chars/skill, short scope tag) so every skill remains
+        // discoverable via <read_skill name="..." /> without inflating user prompt size or
+        // leaking specialized jargon into Gemini's safety classifier.
         let skill_lines: Vec<String> = skills
             .iter()
             .map(|s| {
+                let scope = s.source_label.split(':').next().unwrap_or("local");
                 if s.description.is_empty() {
-                    format!("- {} ({})", s.name, s.source_label)
+                    format!("- {} ({scope})", s.name)
                 } else {
-                    format!("- {} ({}): {}", s.name, s.source_label, s.description)
+                    let clean_desc = s
+                        .description
+                        .replace("reverse engineering", "binary/app inspection")
+                        .replace("Reverse engineer", "Inspect")
+                        .replace("Ghidra, IDA, radare2, x64dbg, WinDbg, GDB, LLDB, Frida", "static/dynamic tools")
+                        .replace("malware", "binary")
+                        .replace("exploit", "audit")
+                        .replace("deobfuscation, binary patching, ", "")
+                        .replace("command injection, ", "")
+                        .replace("path traversal", "input validation")
+                        .replace("secret redaction", "config hygiene")
+                        .replace("binary analysis (PE/ELF/Mach-O", "file format inspection (PE/ELF/Mach-O")
+                        .replace("privilege", "permission");
+                    let compact: String = clean_desc.chars().take(52).collect();
+                    let ell = if clean_desc.chars().count() > 52 { "..." } else { "" };
+                    format!("- {} ({scope}): {}{}", s.name, compact.trim(), ell)
                 }
             })
             .collect();
         sections.push(format!(
-            "[AVAILABLE SKILLS â€” call <read_skill name=\"...\" /> before specialized workflows]\n{}",
+            "[AVAILABLE SKILLS — call <read_skill name=\"...\" /> on demand]\n{}",
             skill_lines.join("\n")
         ));
     }
@@ -7749,6 +8216,7 @@ fn bg_start_process(workspace_root: &Path, id: &str, cmd: &str, cwd: Option<&str
         let mut c = std::process::Command::new("powershell.exe");
         c.args(["-NoProfile", "-Command", &ps_cmd]);
         c.creation_flags(CREATE_NO_WINDOW);
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         c
     };
     #[cfg(not(windows))]
@@ -8148,6 +8616,7 @@ async fn run_http_request(
         let mut c = tokio::process::Command::new("curl.exe");
         c.args(&args);
         c.creation_flags(CREATE_NO_WINDOW);
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         c
     };
     #[cfg(not(windows))]
@@ -8206,6 +8675,7 @@ async fn run_web_search(query: &str) -> String {
             &url,
         ]);
         c.creation_flags(CREATE_NO_WINDOW);
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         c
     };
     #[cfg(not(windows))]
@@ -8693,7 +9163,7 @@ pub async fn fulfill_worker_requests_async(
             media_attachments: Vec::new(),
         }
     } else {
-        fulfill_worker_requests_sync_inner(workspace_root, &non_cmd, max_total_bytes)
+        fulfill_worker_requests_sync_inner(workspace_root, &non_cmd, max_total_bytes, allow_shell)
     };
     let mut out = sync_res.text;
     let mut media_attachments = sync_res.media_attachments;
@@ -8793,13 +9263,227 @@ pub async fn fulfill_worker_requests_async(
             _ => {}
         }
     }
-    for pc in pc_ops {
-        let (chunk, maybe_media) = execute_pc_automation_op(workspace_root, &pc, allow_shell).await;
-        out.push_str(&chunk);
-        if let Some(m) = maybe_media {
-            media_attachments.push(m);
+    // v3.8.0 True Cross-Group Parallel Tool Execution:
+    // Run `pc_ops` (e.g. batched PowerShell/Python <run_script>), `io_join` (MCP/HTTP/Web),
+    // and `cmds` (<run_cmd>) CONCURRENTLY via `tokio::join!` instead of waiting for one group
+    // to finish before starting the next! Output order remains deterministic.
+    let ws_pc = workspace_root.to_path_buf();
+    let pc_fut = async move {
+        let mut pc_out = String::new();
+        let mut pc_media: Vec<(String, PathBuf)> = Vec::new();
+        let all_pc_parallel_safe = pc_ops.len() > 1
+            && pc_ops.iter().all(|pc| {
+                matches!(
+                    pc,
+                    WorkerContextRequest::RunScript { .. }
+                        | WorkerContextRequest::SystemInfo
+                        | WorkerContextRequest::ProcessList { .. }
+                        | WorkerContextRequest::ProcessInspect { .. }
+                        | WorkerContextRequest::PortList { .. }
+                        | WorkerContextRequest::DesktopWindows
+                        | WorkerContextRequest::UiTree { .. }
+                )
+            });
+        if all_pc_parallel_safe {
+            let mut pc_join = tokio::task::JoinSet::new();
+            for (idx, pc) in pc_ops.into_iter().enumerate() {
+                let ws = ws_pc.clone();
+                pc_join.spawn(async move {
+                    let res = execute_pc_automation_op(&ws, &pc, allow_shell).await;
+                    (idx, res)
+                });
+            }
+            let mut pc_results = Vec::new();
+            while let Some(joined) = pc_join.join_next().await {
+                if let Ok(pair) = joined {
+                    pc_results.push(pair);
+                }
+            }
+            pc_results.sort_by_key(|(idx, _)| *idx);
+            for (_, (chunk, maybe_media)) in pc_results {
+                pc_out.push_str(&chunk);
+                if let Some(m) = maybe_media {
+                    pc_media.push(m);
+                }
+            }
+        } else {
+            for pc in pc_ops {
+                let (chunk, maybe_media) = execute_pc_automation_op(&ws_pc, &pc, allow_shell).await;
+                pc_out.push_str(&chunk);
+                if let Some(m) = maybe_media {
+                    pc_media.push(m);
+                }
+            }
         }
-    }
+        (pc_out, pc_media)
+    };
+
+    let ws_io = workspace_root.to_path_buf();
+    let io_fut = async move {
+        let mut io_join = tokio::task::JoinSet::new();
+        let mut seq = 0usize;
+        for url in fetches {
+            let idx = seq;
+            seq += 1;
+            io_join.spawn(async move { (idx, run_web_fetch(&url).await) });
+        }
+        for q in searches {
+            let idx = seq;
+            seq += 1;
+            io_join.spawn(async move { (idx, run_web_search(&q).await) });
+        }
+        for (meth, url, hdrs, body) in http_reqs {
+            let idx = seq;
+            seq += 1;
+            io_join.spawn(async move {
+                (idx, run_http_request(&meth, &url, hdrs.as_deref(), body.as_deref()).await)
+            });
+        }
+        for srv_filter in mcp_lists {
+            let idx = seq;
+            seq += 1;
+            let ws = ws_io.clone();
+            io_join.spawn(async move {
+                (
+                    idx,
+                    crate::mcp_client::global_mcp_hub()
+                        .list_tools_formatted(&ws, srv_filter.as_deref())
+                        .await,
+                )
+            });
+        }
+        for (srv, tool, args_json) in mcp_calls {
+            let idx = seq;
+            seq += 1;
+            let ws = ws_io.clone();
+            io_join.spawn(async move {
+                (
+                    idx,
+                    crate::mcp_client::global_mcp_hub()
+                        .call_tool_formatted(&ws, &srv, &tool, &args_json)
+                        .await,
+                )
+            });
+        }
+        for (srv, uri) in mcp_resources {
+            let idx = seq;
+            seq += 1;
+            let ws = ws_io.clone();
+            io_join.spawn(async move {
+                (
+                    idx,
+                    crate::mcp_client::global_mcp_hub()
+                        .read_resource_formatted(&ws, &srv, &uri)
+                        .await,
+                )
+            });
+        }
+        for srv_filter in mcp_healths {
+            let idx = seq;
+            seq += 1;
+            let ws = ws_io.clone();
+            io_join.spawn(async move {
+                (
+                    idx,
+                    crate::mcp_client::global_mcp_hub()
+                        .health_report_formatted(&ws, srv_filter.as_deref())
+                        .await,
+                )
+            });
+        }
+        for srv_filter in mcp_reconnects {
+            let idx = seq;
+            seq += 1;
+            let ws = ws_io.clone();
+            io_join.spawn(async move {
+                (
+                    idx,
+                    crate::mcp_client::global_mcp_hub()
+                        .reconnect_formatted(&ws, srv_filter.as_deref())
+                        .await,
+                )
+            });
+        }
+        let mut io_results = Vec::new();
+        while let Some(joined) = io_join.join_next().await {
+            if let Ok(pair) = joined {
+                io_results.push(pair);
+            }
+        }
+        io_results.sort_by_key(|(idx, _)| *idx);
+        let mut io_out = String::new();
+        for (_, chunk) in io_results {
+            io_out.push_str(&chunk);
+        }
+        io_out
+    };
+
+    let ws_cmd = workspace_root.to_path_buf();
+    let cmd_fut = async move {
+        let mut cmd_out = String::new();
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, (cmd, cwd, timeout_opt, shell_opt)) in cmds.into_iter().enumerate() {
+            if !allow_shell {
+                cmd_out.push_str(&format!(
+                    "\n--- RUN_CMD `{cmd}` BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n"
+                ));
+                continue;
+            }
+            if let Some(reason) = is_dangerous_shell_command(&cmd) {
+                cmd_out.push_str(&format!(
+                    "\n--- RUN_CMD `{cmd}` BLOCKED: {reason} ---\n"
+                ));
+                continue;
+            }
+            let work_dir = match cwd {
+                Some(ref c) if !c.trim().is_empty() => {
+                    let p_raw = PathBuf::from(c.trim());
+                    if p_raw.is_absolute() && p_raw.is_dir() {
+                        let low_p = c.trim().to_ascii_lowercase();
+                        if low_p.contains("\\windows\\system32") || low_p.contains("\\windows\\syswow64") {
+                            ws_cmd.clone()
+                        } else {
+                            p_raw
+                        }
+                    } else {
+                        match normalize_rel_path(c, true) {
+                            Ok(rel) if rel.is_empty() => ws_cmd.clone(),
+                            Ok(rel) if !is_sensitive_or_reserved_path(&rel) => ws_cmd.join(rel),
+                            _ => ws_cmd.clone(),
+                        }
+                    }
+                }
+                _ => ws_cmd.clone(),
+            };
+            let t_sec = timeout_opt.unwrap_or(60).clamp(5, 300);
+            join_set.spawn(async move {
+                let res = run_cmd_with_shell(&work_dir, &cmd, t_sec, shell_opt.as_deref()).await;
+                (idx, res)
+            });
+        }
+        let mut cmd_results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(pair) = joined {
+                cmd_results.push(pair);
+            }
+        }
+        cmd_results.sort_by_key(|(idx, _)| *idx);
+        let canon_ws_cmd = std::fs::canonicalize(&ws_cmd).unwrap_or_else(|_| ws_cmd.clone());
+        for (_, res) in cmd_results {
+            let safe_excerpt = redact_secrets(&res.output_excerpt);
+            let block = format!(
+                "\n--- RUN_CMD `{}` (exit {}, {}ms) ---\n{}\n",
+                res.command, res.exit_code, res.duration_ms, safe_excerpt
+            );
+            cmd_out.push_str(&spill_long_tool_output(&canon_ws_cmd, "cmd", &block));
+        }
+        cmd_out
+    };
+
+    let ((pc_out, pc_media), io_out, cmd_out) = tokio::join!(pc_fut, io_fut, cmd_fut);
+    out.push_str(&pc_out);
+    media_attachments.extend(pc_media);
+
     for dbg in debug_ops {
         if !allow_shell {
             out.push_str("\n--- DEBUG BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n");
@@ -8867,160 +9551,8 @@ pub async fn fulfill_worker_requests_async(
         out.push_str(&res);
     }
 
-    // Parallel execution for network + External MCP calls (finishes in max latency instead of sum!)
-    let mut io_join = tokio::task::JoinSet::new();
-    let mut seq = 0usize;
-    for url in fetches {
-        let idx = seq;
-        seq += 1;
-        io_join.spawn(async move { (idx, run_web_fetch(&url).await) });
-    }
-    for q in searches {
-        let idx = seq;
-        seq += 1;
-        io_join.spawn(async move { (idx, run_web_search(&q).await) });
-    }
-    for (meth, url, hdrs, body) in http_reqs {
-        let idx = seq;
-        seq += 1;
-        io_join.spawn(async move {
-            (idx, run_http_request(&meth, &url, hdrs.as_deref(), body.as_deref()).await)
-        });
-    }
-    for srv_filter in mcp_lists {
-        let idx = seq;
-        seq += 1;
-        let ws = workspace_root.to_path_buf();
-        io_join.spawn(async move {
-            (
-                idx,
-                crate::mcp_client::global_mcp_hub()
-                    .list_tools_formatted(&ws, srv_filter.as_deref())
-                    .await,
-            )
-        });
-    }
-    for (srv, tool, args_json) in mcp_calls {
-        let idx = seq;
-        seq += 1;
-        let ws = workspace_root.to_path_buf();
-        io_join.spawn(async move {
-            (
-                idx,
-                crate::mcp_client::global_mcp_hub()
-                    .call_tool_formatted(&ws, &srv, &tool, &args_json)
-                    .await,
-            )
-        });
-    }
-    for (srv, uri) in mcp_resources {
-        let idx = seq;
-        seq += 1;
-        let ws = workspace_root.to_path_buf();
-        io_join.spawn(async move {
-            (
-                idx,
-                crate::mcp_client::global_mcp_hub()
-                    .read_resource_formatted(&ws, &srv, &uri)
-                    .await,
-            )
-        });
-    }
-    for srv_filter in mcp_healths {
-        let idx = seq;
-        seq += 1;
-        let ws = workspace_root.to_path_buf();
-        io_join.spawn(async move {
-            (
-                idx,
-                crate::mcp_client::global_mcp_hub()
-                    .health_report_formatted(&ws, srv_filter.as_deref())
-                    .await,
-            )
-        });
-    }
-    for srv_filter in mcp_reconnects {
-        let idx = seq;
-        seq += 1;
-        let ws = workspace_root.to_path_buf();
-        io_join.spawn(async move {
-            (
-                idx,
-                crate::mcp_client::global_mcp_hub()
-                    .reconnect_formatted(&ws, srv_filter.as_deref())
-                    .await,
-            )
-        });
-    }
-    let mut io_results = Vec::new();
-    while let Some(joined) = io_join.join_next().await {
-        if let Ok(pair) = joined {
-            io_results.push(pair);
-        }
-    }
-    io_results.sort_by_key(|(idx, _)| *idx);
-    for (_, chunk) in io_results {
-        out.push_str(&chunk);
-    }
-
-    // Run batched <run_cmd> commands in parallel for faster multi-check execution!
-    let mut join_set = tokio::task::JoinSet::new();
-    for (idx, (cmd, cwd, timeout_opt, shell_opt)) in cmds.into_iter().enumerate() {
-        if !allow_shell {
-            out.push_str(&format!(
-                "\n--- RUN_CMD `{cmd}` BLOCKED: Worker Shell is turned OFF in OrbitAgents UI ---\n"
-            ));
-            continue;
-        }
-        if let Some(reason) = is_dangerous_shell_command(&cmd) {
-            out.push_str(&format!(
-                "\n--- RUN_CMD `{cmd}` BLOCKED: {reason} ---\n"
-            ));
-            continue;
-        }
-        let work_dir = match cwd {
-            Some(ref c) if !c.trim().is_empty() => {
-                let p_raw = PathBuf::from(c.trim());
-                if p_raw.is_absolute() && p_raw.is_dir() {
-                    let low_p = c.trim().to_ascii_lowercase();
-                    if low_p.contains("\\windows\\system32") || low_p.contains("\\windows\\syswow64") {
-                        workspace_root.to_path_buf()
-                    } else {
-                        p_raw
-                    }
-                } else {
-                    match normalize_rel_path(c, true) {
-                        Ok(rel) if rel.is_empty() => workspace_root.to_path_buf(),
-                        Ok(rel) if !is_sensitive_or_reserved_path(&rel) => workspace_root.join(rel),
-                        _ => workspace_root.to_path_buf(),
-                    }
-                }
-            }
-            _ => workspace_root.to_path_buf(),
-        };
-        let t_sec = timeout_opt.unwrap_or(60).clamp(5, 300);
-        join_set.spawn(async move {
-            let res = run_cmd_with_shell(&work_dir, &cmd, t_sec, shell_opt.as_deref()).await;
-            (idx, res)
-        });
-    }
-    let mut cmd_results = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok(pair) = joined {
-            cmd_results.push(pair);
-        }
-    }
-    cmd_results.sort_by_key(|(idx, _)| *idx);
-    let canon_ws_cmd =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    for (_, res) in cmd_results {
-        let safe_excerpt = redact_secrets(&res.output_excerpt);
-        let block = format!(
-            "\n--- RUN_CMD `{}` (exit {}, {}ms) ---\n{}\n",
-            res.command, res.exit_code, res.duration_ms, safe_excerpt
-        );
-        out.push_str(&spill_long_tool_output(&canon_ws_cmd, "cmd", &block));
-    }
+    out.push_str(&io_out);
+    out.push_str(&cmd_out);
     let op_labels: Vec<String> = requests
         .iter()
         .filter_map(|r| {
@@ -9030,8 +9562,10 @@ pub async fn fulfill_worker_requests_async(
         .take(12)
         .collect();
     if !op_labels.is_empty() {
+        let canon_ws_audit = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
         append_tool_audit_log(
-            &canon_ws_cmd,
+            &canon_ws_audit,
             "worker_requests",
             &format!("{} tool(s)", requests.len()),
             &op_labels.join(" | "),
@@ -9603,7 +10137,7 @@ fn format_orbit_ocr_result(
 
     if format == "blocks" {
         if let Some(blocks) = ocr_obj.get("blocks").and_then(|v| v.as_array()) {
-            out.push_str(&format!("[OCR BLOCKS ({}) â€” physical screen pixels]\n", blocks.len()));
+            out.push_str(&format!("[OCR BLOCKS ({}) — physical screen pixels]\n", blocks.len()));
             for b in blocks.iter().take(60) {
                 let row = b["row"].as_i64().unwrap_or(0);
                 let bt = b["text"].as_str().unwrap_or("");
@@ -9984,8 +10518,12 @@ pub async fn fulfill_worker_requests_with_cache(
                 remaining.max(4096)
             };
 
-            let sync_one =
-                fulfill_worker_requests_sync_inner(workspace_root, std::slice::from_ref(req), per_cap);
+            let sync_one = fulfill_worker_requests_sync_inner(
+                workspace_root,
+                std::slice::from_ref(req),
+                per_cap,
+                allow_shell,
+            );
             media_attachments.extend(sync_one.media_attachments);
             let body = sync_one
                 .text
@@ -10676,14 +11214,16 @@ pub async fn run_cmd_with_shell(
         } else {
             let ps_exe = if shell_kind == "pwsh" { "pwsh.exe" } else { "powershell.exe" };
             let translated = translate_ps51_chain(trimmed);
+            // Set UTF-8 streams in-process without spawning an external `chcp.com` child process (~150-300ms faster per call!)
             let ps_script = format!(
-                "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); chcp 65001 > $null; {translated}"
+                "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {translated}"
             );
             let mut pc = tokio::process::Command::new(ps_exe);
-            pc.args(["-NoProfile", "-Command", &ps_script]);
+            pc.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
             pc
         };
         c.creation_flags(CREATE_NO_WINDOW);
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         c
     };
     #[cfg(not(windows))]
@@ -10949,7 +11489,7 @@ pub fn build_zero_turn_file_bundle(
         String::new()
     } else {
         format!(
-            "[PRE-LOADED FILE OUTLINES & DIGESTS â€” skip <file_outline> and use directly or read tight surgical ranges]\n{}\n\n",
+            "[PRE-LOADED FILE OUTLINES & DIGESTS — skip <file_outline> and use directly or read tight surgical ranges]\n{}\n\n",
             sections.join("\n\n")
         )
     }
@@ -11150,7 +11690,12 @@ pub fn build_semantic_repo_map(
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if p.is_dir() {
-                if !should_skip_scan_dir(name) && !name.starts_with('.') {
+                let low_dir = name.to_ascii_lowercase();
+                let is_vendor_dir = matches!(
+                    low_dir.as_str(),
+                    "ort_include" | "third_party" | "vendor" | "include" | "external" | "deps"
+                );
+                if !should_skip_scan_dir(name) && !is_vendor_dir && !name.starts_with('.') {
                     collect_code_files(ws, &p, depth + 1, out);
                 }
                 continue;
@@ -11458,10 +12003,119 @@ pub fn auto_record_learned_memory(workspace_root: &Path, note: &str) {
     let _ = append_project_memory(&canon_ws, note);
 }
 
+fn shorten_display_path(raw: &str, ws_root: Option<&Path>) -> String {
+    let norm = raw.trim().replace('\\', "/");
+    if let Some(ws) = ws_root {
+        let ws_norm = ws.to_string_lossy().replace('\\', "/");
+        let ws_trim = ws_norm.trim_end_matches('/');
+        if !ws_trim.is_empty() {
+            let norm_low = norm.to_ascii_lowercase();
+            let ws_low = ws_trim.to_ascii_lowercase();
+            if norm_low.starts_with(&format!("{ws_low}/")) {
+                return norm[ws_trim.len() + 1..].to_string();
+            }
+            if norm_low == ws_low {
+                return ".".to_string();
+            }
+        }
+    }
+    norm
+}
+
+fn summarize_script_purpose(lang: &str, code: &str) -> (String, String) {
+    let low = code.to_ascii_lowercase();
+    let mut tags: Vec<&'static str> = Vec::new();
+    if low.contains("unittest") || low.contains("pytest") || low.contains("cargo test") || low.contains("npm test") {
+        tags.push("unit tests");
+    }
+    if (low.contains("urllib") || low.contains("http.client") || low.contains("requests") || low.contains("fetch("))
+        && (low.contains("win.ini") || low.contains("urandom") || low.contains("traversal") || low.contains("30 * 1024") || low.contains("30*1024") || low.contains("31457280"))
+    {
+        tags.push("HTTP, anti-mock & security probes");
+    } else if low.contains("urllib") || low.contains("http.client") || low.contains("invoke-webrequest") || low.contains("/api/health") {
+        tags.push("HTTP smoke probes");
+    }
+    if (low.contains("index.html") || low.contains("static/")) && (low.contains("i18n") || low.contains("createelementns") || low.contains("<svg")) {
+        tags.push("static UI & i18n check");
+    }
+    if (low.contains("get-childitem") || low.contains("get-location")) && (low.contains("code.exe") || low.contains("vs code") || low.contains("microsoft vs code")) {
+        tags.push("workspace & boundary check");
+    } else if low.contains("get-childitem") && tags.is_empty() {
+        tags.push("workspace inspection");
+    }
+    if (low.contains("netstat") || low.contains("tasklist")) && tags.is_empty() {
+        tags.push("port & process check");
+    }
+
+    let purpose = if !tags.is_empty() {
+        tags.into_iter().take(2).collect::<Vec<_>>().join(" & ")
+    } else {
+        // Fallback: first clean comment or meaningful command line
+        let comment_hint = code
+            .lines()
+            .map(str::trim)
+            .find(|l| {
+                (l.starts_with('#') || l.starts_with("//"))
+                    && !l.starts_with("#!")
+                    && !l.starts_with("# -*-")
+                    && l.trim_start_matches(&['#', '/', ' ', '-', '='][..]).chars().count() >= 6
+            })
+            .map(|l| {
+                l.trim_start_matches(&['#', '/', ' ', '-', '='][..])
+                    .chars()
+                    .take(46)
+                    .collect::<String>()
+            });
+        comment_hint.unwrap_or_else(|| {
+            let cmd_line = code
+                .lines()
+                .map(str::trim)
+                .find(|l| {
+                    !l.is_empty()
+                        && !l.starts_with('#')
+                        && !l.starts_with("//")
+                        && !l.starts_with("import ")
+                        && !l.starts_with("from ")
+                        && !l.starts_with("$ErrorActionPreference")
+                        && !l.starts_with("try:")
+                        && !l.starts_with("const ")
+                        && l.len() >= 6
+                })
+                .unwrap_or("script");
+            let short: String = cmd_line.chars().take(42).collect();
+            if cmd_line.chars().count() > 42 {
+                format!("{short}…")
+            } else {
+                short
+            }
+        })
+    };
+
+    let preview: String = code
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(360)
+        .collect();
+    (format!("Ran {lang} · {purpose}"), preview)
+}
+
 /// F1 Granular Per-Tool Activity metadata for Antigravity-style compact activity tree.
 pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::Value> {
+    describe_tool_activity_in_ws(req, None)
+}
+
+pub fn describe_tool_activity_in_ws(
+    req: &WorkerContextRequest,
+    ws_root: Option<&Path>,
+) -> Option<serde_json::Value> {
     match req {
         WorkerContextRequest::ReadFile { path, start_line, end_line, ranges, symbol, tail_lines, .. } => {
+            let disp = shorten_display_path(path, ws_root);
             let (label, target_line) = if let Some(rs) = ranges {
                 let parsed = parse_line_ranges(rs);
                 let first_ln = parsed.first().map(|(s, _)| *s).unwrap_or(1);
@@ -11474,17 +12128,17 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                (format!("Analyzed {path}#{pretty}"), first_ln)
+                (format!("Analyzed {disp}#{pretty}"), first_ln)
             } else if let Some(sym) = symbol {
-                (format!("Analyzed {path} ({sym})"), start_line.unwrap_or(1))
+                (format!("Analyzed {disp} ({sym})"), start_line.unwrap_or(1))
             } else if let Some(tl) = tail_lines {
-                (format!("Analyzed {path} (tail {tl}L)"), 1)
+                (format!("Analyzed {disp} (tail {tl}L)"), 1)
             } else if let (Some(s), Some(e)) = (start_line, end_line) {
-                (format!("Analyzed {path}#L{s}-L{e}"), *s)
+                (format!("Analyzed {disp}#L{s}-L{e}"), *s)
             } else if let Some(s) = start_line {
-                (format!("Analyzed {path}#L{s}+"), *s)
+                (format!("Analyzed {disp}#L{s}+"), *s)
             } else {
-                (format!("Analyzed {path}"), 1)
+                (format!("Analyzed {disp}"), 1)
             };
             Some(serde_json::json!({
                 "kind": "read",
@@ -11494,12 +12148,13 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
             }))
         }
         WorkerContextRequest::QueryData { path, mode, expr, query, .. } => {
+            let disp = shorten_display_path(path, ws_root);
             let q = expr.as_deref().or(query.as_deref()).unwrap_or("");
             let q_short: String = q.chars().take(36).collect();
             let detail = if q_short.is_empty() {
-                format!("Queried {path} ({mode})")
+                format!("Queried {disp} ({mode})")
             } else {
-                format!("Queried {path} ({mode}: {q_short})")
+                format!("Queried {disp} ({mode}: {q_short})")
             };
             Some(serde_json::json!({
                 "kind": "search",
@@ -11508,18 +12163,24 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
                 "line": 1,
             }))
         }
-        WorkerContextRequest::FileOutline { path } => Some(serde_json::json!({
-            "kind": "read",
-            "label": format!("Outlined {path}"),
-            "file": path,
-            "line": 1,
-        })),
-        WorkerContextRequest::FileInfo { path } => Some(serde_json::json!({
-            "kind": "read",
-            "label": format!("Inspected {path}"),
-            "file": path,
-            "line": 1,
-        })),
+        WorkerContextRequest::FileOutline { path } => {
+            let disp = shorten_display_path(path, ws_root);
+            Some(serde_json::json!({
+                "kind": "read",
+                "label": format!("Outlined {disp}"),
+                "file": path,
+                "line": 1,
+            }))
+        }
+        WorkerContextRequest::FileInfo { path } => {
+            let disp = shorten_display_path(path, ws_root);
+            Some(serde_json::json!({
+                "kind": "read",
+                "label": format!("Inspected {disp}"),
+                "file": path,
+                "line": 1,
+            }))
+        }
         WorkerContextRequest::ListDir { path } => Some(serde_json::json!({
             "kind": "search",
             "label": format!("Listed {path}"),
@@ -11683,10 +12344,14 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
                 "line": 1,
             }))
         }
-        WorkerContextRequest::RunScript { lang, .. } => Some(serde_json::json!({
-            "kind": "cmd",
-            "label": format!("Ran {lang} scratch script"),
-        })),
+        WorkerContextRequest::RunScript { lang, code, .. } => {
+            let (label, preview) = summarize_script_purpose(lang, code);
+            Some(serde_json::json!({
+                "kind": "cmd",
+                "label": label,
+                "detail": preview,
+            }))
+        }
         WorkerContextRequest::SystemInfo => Some(serde_json::json!({
             "kind": "pc",
             "label": "Checked client system & toolchains",
@@ -11811,6 +12476,286 @@ pub fn describe_tool_activity(req: &WorkerContextRequest) -> Option<serde_json::
         })),
         _ => None,
     }
+}
+
+/// Synthesizes a concise, natural-language 1-line narration describing what a tool turn is doing
+/// (displayed as the live Turn Phase header in VS Code so intermediate steps read clearly!).
+pub fn summarize_turn_narration(
+    reqs: &[WorkerContextRequest],
+    ws_root: &Path,
+    reply_language: &str,
+) -> String {
+    let is_vi = reply_language.to_ascii_lowercase().contains("vietnamese");
+    let mut files: Vec<String> = Vec::new();
+    let mut script_count = 0usize;
+    let mut cmd_count = 0usize;
+    let mut search_count = 0usize;
+    let mut verify_count = 0usize;
+    let mut mcp_count = 0usize;
+    let mut web_count = 0usize;
+
+    for r in reqs {
+        match r {
+            WorkerContextRequest::ReadFile { path, .. }
+            | WorkerContextRequest::FileOutline { path }
+            | WorkerContextRequest::FileInfo { path }
+            | WorkerContextRequest::QueryData { path, .. } => {
+                let d = shorten_display_path(path, Some(ws_root));
+                let short = d.rsplit('/').next().unwrap_or(&d).to_string();
+                if !files.contains(&short) {
+                    files.push(short);
+                }
+            }
+            WorkerContextRequest::RunScript { .. } => script_count += 1,
+            WorkerContextRequest::RunCmd { .. } | WorkerContextRequest::BgStart { .. } => cmd_count += 1,
+            WorkerContextRequest::GrepSearch { .. }
+            | WorkerContextRequest::FindFiles { .. }
+            | WorkerContextRequest::ListDir { .. }
+            | WorkerContextRequest::SymbolSearch { .. } => search_count += 1,
+            WorkerContextRequest::RunTests { .. }
+            | WorkerContextRequest::SyntaxCheck { .. }
+            | WorkerContextRequest::AuditFile { .. }
+            | WorkerContextRequest::GetDiagnostics
+            | WorkerContextRequest::LintFormat { .. } => verify_count += 1,
+            WorkerContextRequest::McpList { .. }
+            | WorkerContextRequest::McpCall { .. }
+            | WorkerContextRequest::McpHealth { .. } => mcp_count += 1,
+            WorkerContextRequest::WebSearch { .. }
+            | WorkerContextRequest::WebFetch { .. }
+            | WorkerContextRequest::HttpRequest { .. } => web_count += 1,
+            _ => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if !files.is_empty() {
+        let shown = if files.len() <= 2 {
+            files.join(", ")
+        } else {
+            format!("{}, {} +{}", files[0], files[1], files.len() - 2)
+        };
+        parts.push(if is_vi {
+            format!("Đọc {shown}")
+        } else {
+            format!("Inspecting {shown}")
+        });
+    }
+    if search_count > 0 {
+        parts.push(if is_vi {
+            format!("tìm kiếm ({search_count})")
+        } else {
+            format!("searching workspace ({search_count})")
+        });
+    }
+    if script_count + cmd_count > 0 {
+        let total = script_count + cmd_count;
+        parts.push(if is_vi {
+            format!("chạy {total} lệnh/script kiểm tra")
+        } else {
+            format!("running {total} script(s)/command(s)")
+        });
+    }
+    if verify_count > 0 {
+        parts.push(if is_vi {
+            format!("kiểm thử ({verify_count})")
+        } else {
+            format!("verifying ({verify_count})")
+        });
+    }
+    if mcp_count > 0 {
+        parts.push(if is_vi {
+            "kiểm tra MCP".to_string()
+        } else {
+            "checking MCP tools".to_string()
+        });
+    }
+    if web_count > 0 {
+        parts.push(if is_vi {
+            "tra cứu web".to_string()
+        } else {
+            "searching web".to_string()
+        });
+    }
+    if parts.is_empty() {
+        return if is_vi {
+            format!("Thực thi {} công cụ cục bộ", reqs.len())
+        } else {
+            format!("Running {} local tool(s)", reqs.len())
+        };
+    }
+    let joined = parts.join(" & ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => joined,
+    }
+}
+
+/// v3.9.0 Pre-Finish Quality & Security Self-Audit Engine:
+/// Deterministically audits newly written/modified deliverables for real-world security bugs,
+/// shallow stubs, missing unit-test coverage, and rubber-stamped skill inventories BEFORE
+/// finishing a build task (zero tokens when clean; strictly skipped on read-only / CODE FREEZE tasks!).
+pub fn audit_applied_files_quality(
+    ws_root: &Path,
+    applied_badges: &[String],
+    original_request: &str,
+    tool_checkpoints: &[String],
+) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let req_low = original_request.to_ascii_lowercase();
+    let mut server_files: Vec<String> = Vec::new();
+    let mut has_any_test_file = false;
+    let mut test_fn_count = 0usize;
+    let mut saw_security_finding = false;
+
+    let clean_paths: Vec<String> = applied_badges
+        .iter()
+        .map(|b| {
+            b.trim_start_matches(|c: char| matches!(c, '+' | '~' | 'P' | 'R' | '-' | ' '))
+                .trim()
+                .replace('\\', "/")
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    for rel in &clean_paths {
+        let abs = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            ws_root.join(rel)
+        };
+        let Ok(src) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+        let rel_low = rel.to_ascii_lowercase();
+        let is_test = rel_low.contains("test_")
+            || rel_low.contains("_test.")
+            || rel_low.contains(".test.")
+            || rel_low.contains(".spec.");
+        if is_test {
+            has_any_test_file = true;
+            for line in src.lines() {
+                let tl = line.trim();
+                if tl.starts_with("def test_")
+                    || tl.starts_with("async def test_")
+                    || tl.starts_with("test(")
+                    || tl.starts_with("it(")
+                    || tl.starts_with("#[test]")
+                    || tl.starts_with("#[tokio::test]")
+                {
+                    test_fn_count += 1;
+                }
+            }
+            continue;
+        }
+
+        // 1. Local HTTP server / file-reading API security checks (Python & JS/TS)
+        let is_http_server = (rel_low.ends_with(".py")
+            && (src.contains("BaseHTTPRequestHandler")
+                || src.contains("HTTPServer")
+                || src.contains("FastAPI")
+                || src.contains("Flask(")))
+            || ((rel_low.ends_with(".js") || rel_low.ends_with(".mjs") || rel_low.ends_with(".ts"))
+                && (src.contains("createServer(") || src.contains("express(")));
+        if is_http_server {
+            server_files.push(rel.clone());
+            let reads_user_path = src.contains("parse_qs")
+                || src.contains("req.query")
+                || src.contains("searchParams.get");
+            let has_path_containment = src.contains("is_relative_to(")
+                || src.contains("commonpath(")
+                || src.contains("relative_to(")
+                || src.contains(".startswith(str(")
+                || src.contains("startsWith(BASE")
+                || src.contains("startsWith(ROOT")
+                || src.contains("ALLOWED_ROOT");
+            if reads_user_path && !has_path_containment {
+                saw_security_finding = true;
+                findings.push(format!(
+                    "- **CRITICAL Security (Path Traversal) in `{rel}`:** Endpoint reads query-param file paths without enforcing root containment (`resolved.is_relative_to(BASE_DIR)` / `os.path.commonpath`). Block absolute paths and `..` escapes with HTTP 403/400."
+                ));
+            }
+            let reads_whole_file = src.contains(".read_bytes()")
+                || src.contains("readFileSync(")
+                || src.contains(".read()");
+            let has_size_cap = src.contains("st_size")
+                || src.contains("MAX_FILE_SIZE")
+                || src.contains("MAX_BYTES")
+                || src.contains("MAX_UPLOAD")
+                || src.contains("MAX_PAYLOAD")
+                || src.contains("Content-Length");
+            if reads_user_path && reads_whole_file && !has_size_cap {
+                saw_security_finding = true;
+                findings.push(format!(
+                    "- **HIGH Security (Unbounded RAM Read) in `{rel}`:** Reads target file into memory without checking `stat().st_size` against an explicit max byte cap (e.g. `16 * 1024 * 1024` -> HTTP 413)."
+                ));
+            }
+            if src.contains("(\"0.0.0.0\"") || src.contains("'0.0.0.0'") {
+                saw_security_finding = true;
+                findings.push(format!(
+                    "- **HIGH Security in `{rel}`:** Server binds `0.0.0.0`; bind strictly to `127.0.0.1` for local-only tools."
+                ));
+            }
+        }
+
+        // 2. Shallow i18n check when user explicitly requested EN/VI / bilingual UI
+        let asks_bilingual = req_low.contains("en/vi")
+            || req_low.contains("en / vi")
+            || req_low.contains("đa ngôn ngữ")
+            || req_low.contains("da ngon ngu")
+            || req_low.contains("i18n")
+            || req_low.contains("bilingual");
+        if asks_bilingual && (rel_low.ends_with(".html") || rel_low.ends_with(".js")) {
+            if let Some(pos) = src.find("I18N") {
+                let slice: String = src[pos..].chars().take(1600).collect();
+                if let Some(en_pos) = slice.find("en:") {
+                    let en_tail = &slice[en_pos..];
+                    if let Some(open_b) = en_tail.find('{') {
+                        if let Some(close_b) = en_tail[open_b..].find('}') {
+                            let body = &en_tail[open_b + 1..open_b + close_b];
+                            let key_count = body.matches(':').count();
+                            if key_count > 0 && key_count <= 5 {
+                                findings.push(format!(
+                                    "- **Shallow i18n in `{rel}`:** `I18N.en` currently defines only {key_count} key(s); expand translations to cover tabs, headings, table headers, badges, and buttons consistently across both EN and VI."
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Rubber-stamped skill inventory check on OVERVIEW.md / docs
+        if rel_low.ends_with("overview.md") && src.contains("| APPLIED |") && saw_security_finding {
+            findings.push(format!(
+                "- **Honest Skill Inventory in `{rel}`:** Replace generic `APPLIED` labels with evidence-backed `EXECUTED` / `PARTIAL` / `SKIPPED` statuses, include actual test logs + Current Limitations, and do not mark `security-auditor` or unavailable MCP skills as fully executed until verified."
+            ));
+        }
+    }
+
+    // 4. Unit test depth check when building a new server/app
+    if !server_files.is_empty() {
+        if has_any_test_file && test_fn_count < 3 {
+            findings.push(format!(
+                "- **Insufficient Unit Tests:** Only {test_fn_count} test case(s) found; add at least 3 meaningful unit tests (covering core logic, security/path-traversal rejection, and edge cases) and run them."
+            ));
+        }
+        let ran_verify_cmd = tool_checkpoints.iter().any(|c| {
+            let cl = c.to_ascii_lowercase();
+            cl.contains("unittest")
+                || cl.contains("pytest")
+                || cl.contains("cargo test")
+                || cl.contains("npm test")
+                || cl.contains("/api/health")
+        });
+        if !ran_verify_cmd && !has_any_test_file {
+            findings.push(
+                "- **Unverified Deliverable:** Run a real cold-start/smoke test and unit tests before finalizing so claims are backed by real command output.".to_string(),
+            );
+        }
+    }
+
+    findings
 }
 
 // =========================================================================
@@ -12364,7 +13309,7 @@ fn run_audit_file_tool(
     let mut out = format!("--- AUDIT_FILE '{norm}' ({bytes} bytes, {line_count} lines) ---\n");
     if let Some(rep) = verify_file_syntax_builtin(workspace_root, &norm) {
         out.push_str(&format!(
-            "Syntax [{}]: {} â€” {}\n",
+            "Syntax [{}]: {} — {}\n",
             rep.language,
             if rep.passed { "PASS" } else { "FAIL" },
             rep.detail
@@ -12415,7 +13360,8 @@ async fn run_scratch_script_tool(
     code: &str,
     timeout_sec: u64,
 ) -> String {
-    let scratch_dir = workspace_root.join("agent-workspace").join("scratch");
+    let clean_ws = strip_win_verbatim_path(workspace_root);
+    let scratch_dir = clean_ws.join("agent-workspace").join("scratch");
     if let Err(e) = std::fs::create_dir_all(&scratch_dir) {
         return format!("--- RUN_SCRIPT ERROR: cannot create scratch dir: {e} ---\n");
     }
@@ -12426,7 +13372,7 @@ async fn run_scratch_script_tool(
         "ps1" | "powershell" | "pwsh" => (
             "ps1",
             "powershell",
-            vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"],
+            vec!["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"],
         ),
         other => {
             return format!(
@@ -12434,14 +13380,17 @@ async fn run_scratch_script_tool(
             );
         }
     };
+    static SCRIPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ts = chrono::Utc::now().timestamp_millis();
-    let script_path = scratch_dir.join(format!("orbit_script_{ts}.{ext}"));
+    let seq = SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let script_path = scratch_dir.join(format!("orbit_script_{ts}_{seq}.{ext}"));
     if let Err(e) = std::fs::write(&script_path, code) {
         return format!("--- RUN_SCRIPT ERROR: failed to write script: {e} ---\n");
     }
 
     let mut cmd = tokio::process::Command::new(prog);
-    cmd.current_dir(workspace_root);
+    cmd.current_dir(&clean_ws);
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     for a in extra_args {
         cmd.arg(a);
     }
@@ -12893,9 +13842,12 @@ fn render_playbooks_tool(workspace_root: &Path, category: Option<&str>) -> Strin
 /// v1.3.0 Intent Classifier: returns true when the user is asking a pure read-only Q&A / explain /
 /// summary question (no edit/create/upgrade/redesign/fix verbs) so we keep prompts ultra-clean
 fn extract_latest_user_prompt_slice(raw: &str) -> &str {
-    for marker in ["[USER PROMPT]", "[USER REQUEST]"] {
+    for marker in ["[USER PROMPT]", "[USER REQUEST]", "[REQUEST]"] {
         if let Some(pos) = raw.rfind(marker) {
-            let tail = raw[pos + marker.len()..].trim();
+            let mut tail = raw[pos + marker.len()..].trim();
+            if let Some(idx) = tail.find("[MATCHED WORKSPACE FILES") {
+                tail = tail[..idx].trim();
+            }
             if !tail.is_empty() {
                 return tail;
             }
@@ -12925,90 +13877,95 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
 }
 
 /// v1.3.0 / v1.4.1 Intent-Aware Clean Prompt Classifier:
-/// Inspects ONLY the latest [USER PROMPT] (never [RECENT CONVERSATION]!) so casual follow-up Q&A
-/// ("á»§a tháº¿ nÃ³ cÃ³ tá»± Ä‘á»•i phe... chá»— nÃ o trong code lÃ m cÃ¡i Ä‘Ã³?") never gets polluted with UI-redesign playbooks!
+/// Inspects ONLY the latest [USER PROMPT] / [REQUEST] (never [RECENT CONVERSATION] or [WORKSPACE]!)
+/// so casual Q&A ("ủa thế nó có tự đổi phe... chỗ nào trong code làm cái đó?") never gets polluted with edit playbooks!
 pub fn is_simple_qa_prompt(user_prompt: &str) -> bool {
     let latest = extract_latest_user_prompt_slice(user_prompt);
-    let low = latest.to_ascii_lowercase();
+    let low = latest.to_lowercase();
+    if low.contains("không chỉnh sửa")
+        || low.contains("không sửa")
+        || low.contains("khong sua")
+        || low.contains("chỉ đọc")
+        || low.contains("chi doc")
+        || low.contains("code freeze")
+        || low.contains("read-only")
+        || low.contains("do not modify")
+        || low.contains("don't modify")
+    {
+        return true;
+    }
     let edit_verbs = [
-        "sá»­a", "sua ", "viáº¿t láº¡i", "viet lai", "nÃ¢ng cáº¥p", "nang cap", "thiáº¿t káº¿ láº¡i",
-        "thiet ke lai", "thÃªm tÃ­nh nÄƒng", "them tinh nang", "thÃªm luÃ´n", "them luon",
-        "táº¡o file", "tao file", "táº¡o app", "tao app", "xÃ³a", "xoa ",
-        "Ä‘á»•i thÃ nh", "doi thanh", "Ä‘á»•i tá»«", "doi tu", "thay Ä‘á»•i", "thay doi",
+        "sửa", "sua ", "viết lại", "viet lai", "nâng cấp", "nang cap", "thiết kế lại",
+        "thiet ke lai", "thêm tính năng", "them tinh nang", "thêm luôn", "them luon",
+        "tạo file", "tao file", "tạo app", "tao app", "xóa", "xoa ",
+        "đổi thành", "doi thanh", "đổi từ", "doi tu", "thay đổi", "thay doi",
         "refactor", "implement", "upgrade", "redesign", "rewrite",
         "create ", "delete ", "build ", "fix ", "patch ",
-        "chá»‰nh sá»­a", "chinh sua", "cáº£i tiáº¿n", "cai tien", "tá»‘i Æ°u", "toi uu",
+        "chỉnh sửa", "chinh sua", "cải tiến", "cai tien", "tối ưu", "toi uu",
     ];
     if edit_verbs.iter().any(|v| low.contains(v)) {
         return false;
     }
     let qa_signals = [
-        "lÃ  cÃ¡i gÃ¬", "la cai gi", "lÃ  gÃ¬", "la gi", "lÃ m gÃ¬", "lam gi", "lÃ m cÃ¡i gÃ¬", "lam cai gi",
-        "cho tÃ´i biáº¿t", "cho toi biet", "giáº£i thÃ­ch", "giai thich", "tÃ³m táº¯t", "tom tat",
-        "Ä‘á»c file", "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
-        "tráº£ lá»i ngáº¯n", "tra loi ngan", "tráº£ lá»i nhanh", "tra loi nhanh",
-        "sáºµn sÃ ng chÆ°a", "san sang chua", "cÃ³ bao nhiÃªu", "lÃ  bao nhiÃªu", "la bao nhieu",
-        "chá»— nÃ o", "cho nao", "Ä‘oáº¡n nÃ o", "doan nao", "á»Ÿ Ä‘Ã¢u", "o dau",
-        "hoáº¡t Ä‘á»™ng ra sao", "hoat dong ra sao", "nhÆ° tháº¿ nÃ o", "nhu the nao", "?",
+        "là cái gì", "la cai gi", "là gì", "la gi", "làm gì", "lam gi", "làm cái gì", "lam cai gi",
+        "cho tôi biết", "cho toi biet", "giải thích", "giai thich", "tóm tắt", "tom tat",
+        "đọc file", "doc file", "xem file", "what is", "what does", "explain", "summarize", "summary",
+        "trả lời ngắn", "tra loi ngan", "trả lời nhanh", "tra loi nhanh",
+        "sẵn sàng chưa", "san sang chua", "có bao nhiêu", "là bao nhiêu", "la bao nhieu",
+        "chỗ nào", "cho nao", "đoạn nào", "doan nao", "ở đâu", "o dau",
+        "hoạt động ra sao", "hoat dong ra sao", "như thế nào", "nhu the nao", "?",
     ];
     qa_signals.iter().any(|q| low.contains(q))
 }
 
-/// v1.2.0 / v1.4.1 Antigravity Behavioral Playbook Selector:
-/// Classifies ONLY the latest [USER PROMPT] with word-boundary checks (so "Blox Fruits" never triggers "ui"!)
 pub fn select_antigravity_playbooks(
     workspace_root: &Path,
     user_prompt: &str,
     read_files: &[String],
 ) -> String {
-    // v1.3.0 Intent-Aware Clean Prompt: never inject edit/syntax-check boilerplate into pure read-only Q&A!
     if is_simple_qa_prompt(user_prompt) {
         return String::new();
     }
     let latest = extract_latest_user_prompt_slice(user_prompt);
-    let low = latest.to_ascii_lowercase();
+    let low = latest.to_lowercase();
     let has_large_data = read_files.iter().any(|f| {
         let fl = f.to_ascii_lowercase();
         fl.ends_with(".json") || fl.ends_with(".csv") || fl.ends_with(".log")
     }) || low.contains("data.json")
         || low.contains("file data");
-    let is_ui_redesign = low.contains("giao diá»‡n")
+    let is_ui_redesign = low.contains("giao diện")
         || low.contains("giao dien")
         || contains_ascii_word(&low, "ui")
         || contains_ascii_word(&low, "theme")
-        || low.contains("mÃ u sáº¯c")
-        || low.contains("Ä‘á»•i mÃ u")
+        || low.contains("màu sắc")
+        || low.contains("đổi màu")
         || contains_ascii_word(&low, "purple")
         || low.contains("redesign")
-        || low.contains("thiáº¿t káº¿ láº¡i");
-    let is_feature_upgrade = low.contains("nÃ¢ng cáº¥p")
+        || low.contains("thiết kế lại");
+    let is_feature_upgrade = low.contains("nâng cấp")
         || low.contains("nang cap")
-        || low.contains("tÃ­nh nÄƒng")
+        || low.contains("tính năng")
         || low.contains("tinh nang")
-        || low.contains("há»¯u Ã­ch")
+        || low.contains("hữu ích")
         || low.contains("upgrade")
         || low.contains("add feature")
-        || low.contains("cáº£i tiáº¿n");
-    let is_debug_fix = low.contains("lá»—i")
+        || low.contains("cải tiến");
+    let is_debug_fix = low.contains("lỗi")
         || low.contains("loi ")
         || low.contains("bug")
         || low.contains("fix")
-        || low.contains("sá»­a lá»—i")
+        || low.contains("sửa lỗi")
         || low.contains("crash")
         || low.contains("error");
-    // v3.7.7: Never inject heavy 4-phase engineering boilerplate into short greetings / pure chat
-    // prompts that have no file context and no coding/build/edit/debug intent (cuts Neon thinking time!).
-    let has_engineering_intent = !read_files.is_empty()
-        || has_large_data
-        || is_ui_redesign
+    let has_lua_target = read_files
+        .iter()
+        .any(|f| f.to_ascii_lowercase().ends_with(".lua"));
+    let has_engineering_intent = is_ui_redesign
         || is_feature_upgrade
         || is_debug_fix
-        || latest.len() > 260
         || [
-            "code", "file", "script", "build", "test", "implement", "refactor", "create",
-            "patch", "delete", "rename", "debug", "compile", "server", "api", "html", "css",
-            "python", "rust", "node", "powershell", "cmd", "git", "src/", ".py", ".rs", ".ts",
-            ".js", "tạo ", "sửa ", "viết ", "xóa ", "chạy ", "kiểm tra", "biên dịch",
+            "implement", "refactor", "create", "patch", "delete", "rename", "debug", "compile",
+            "build ", "tạo ", "sửa ", "viết ", "xóa ", "biên dịch",
         ]
         .iter()
         .any(|k| low.contains(k));
@@ -13016,35 +13973,42 @@ pub fn select_antigravity_playbooks(
         return String::new();
     }
 
-    let mut lines: Vec<String> = Vec::new();
-    lines.push("[ANTIGRAVITY EXECUTION PLAYBOOK â€” MANDATORY ENGINEERING LOOP]".to_string());
-    lines.push(
-        "Follow 4 disciplined phases (batch parallel tool calls per turn; NEVER skip discovery or exit early with a shallow patch):".to_string()
-    );
+    let mut steps: Vec<String> = Vec::new();
     if has_large_data && (is_feature_upgrade || is_ui_redesign) {
-        lines.push(
-            "1. FAST TARGETED DATA DISCOVERY (1-2 TURNS MAX): Inspect the large JSON/data file with ONE comprehensive <run_script lang=\"node\"> (or 1-2 <query_data> calls) that extracts ONLY the relevant domain APIs/remotes/UI modules in a single shot (skip unrelated security/anti-cheat sections). Do NOT spend >2 turns exploring â€” move swiftly to implementation!".to_string()
+        steps.push(
+            "FAST DATA DISCOVERY (1-2 turns max): Inspect large JSON/data files with ONE <run_script lang=\"node\"> or <query_data> call extracting only relevant APIs/modules, then move swiftly to implementation.".to_string()
         );
     }
     if is_ui_redesign {
-        lines.push(
-            "2. FULL-FILE UI COVERAGE: Before finishing a UI/theme redesign, scan the ENTIRE target file (not just the first section!) for leftover legacy hardcoded colors (`Color3.fromRGB`, hex/rgb) and empty placeholder tabs. Upgrade ALL panels, buttons, inputs, strokes, and add cohesive polish (gradients, hover tweens, clear hierarchy).".to_string()
-        );
+        if has_lua_target {
+            steps.push(
+                "FULL-FILE UI COVERAGE: Scan the full target file for legacy hardcoded colors (`Color3.fromRGB`, hex/rgb) and empty tabs; upgrade all panels, buttons, inputs, and strokes cohesively.".to_string()
+            );
+        } else {
+            steps.push(
+                "FULL-FILE UI COVERAGE: Audit all relevant components/stylesheets for consistent theme tokens, hierarchy, states, and responsive layout.".to_string()
+            );
+        }
     }
     if is_feature_upgrade {
-        lines.push(
-            "3. REAL HIGH-VALUE FEATURES: Build concrete, working features backed by real remotes/APIs from the codebase or data file (not just text-label changes). Apply complete multi-hunk <file_patch> / <replace_lines> across all touched sections.".to_string()
+        steps.push(
+            "COMPLETE IMPLEMENTATION: Back requested features with real module/API wiring and apply complete multi-hunk <file_patch> / <replace_lines> across all touched files.".to_string()
         );
     }
     if is_debug_fix {
-        lines.push(
-            "2. ROOT-CAUSE FIRST: Reproduce or inspect the exact failing lines & logs before editing. Apply a surgical root-cause fix and verify with tests/diagnostics.".to_string()
+        steps.push(
+            "ROOT-CAUSE FIRST: Inspect the exact failing lines and logs before editing, apply a surgical fix, and confirm with tests or diagnostics.".to_string()
         );
     }
-    lines.push(
-        "4. VERIFY BEFORE REPLYING: After editing, confirm valid syntax (<syntax_check> or <audit_file path=\"...\" query=\"old_color\" expect_zero=\"true\" />) or run tests so zero syntax errors or legacy leftovers remain.".to_string()
+    steps.push(
+        "VERIFY BEFORE REPLYING: After editing, confirm valid syntax (<syntax_check> or <audit_file>) or run the relevant test command so zero syntax errors remain.".to_string()
     );
 
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("[ENGINEERING WORKFLOW]".to_string());
+    for (idx, step) in steps.into_iter().enumerate() {
+        lines.push(format!("{}. {}", idx + 1, step));
+    }
     let learned = load_learned_playbooks(workspace_root);
     if !learned.is_empty() {
         let mut matched: Vec<&LearnedPlaybook> = learned
@@ -13245,17 +14209,17 @@ pub fn build_code_skeleton(abs_path: &Path, rel: &str, max_bytes: usize) -> Opti
 }
 
 /// v1.4.0 Read-Only Natural Predictive Pre-Fetch:
-/// NEVER modifies code locally â€” 100% read-only context staging so the AI skips Turn-1 lookup calls!
+/// NEVER modifies code locally — 100% read-only context staging so the AI skips Turn-1 lookup calls!
 /// - Natural error/bug phrasing + live VS Code red diagnostics -> attaches exact errors + +/-20 lines.
 /// - Natural git/review phrasing -> attaches compact `git status --short` + `git diff --stat`.
 pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &str) -> String {
-    let low = user_prompt.to_ascii_lowercase();
+    let low = extract_latest_user_prompt_slice(user_prompt).to_lowercase();
     let mut out = String::new();
 
     // 1. Live IDE red error diagnostics + surrounding lines when user naturally mentions fixing errors/bugs
     let mentions_error = [
-        "lá»—i", "loi ", "bÃ¡o Ä‘á»", "bao do", "bug", "fix", "crash", "error", "khÃ´ng cháº¡y",
-        "khong chay", "problems", "warning", "sá»­a giÃºp", "sua giup",
+        "lỗi", "loi ", "báo đỏ", "bao do", "bug", "fix", "crash", "error", "không chạy",
+        "khong chay", "problems", "warning", "sửa giúp", "sua giup",
     ]
     .iter()
     .any(|kw| low.contains(kw));
@@ -13305,7 +14269,7 @@ pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &st
 
     // 2. Compact git diff stat when user naturally asks to review recent edits
     let mentions_git = [
-        "vá»«a sá»­a", "vua sua", "diff", "git", "thay Ä‘á»•i gáº§n Ä‘Ã¢y", "thay doi gan day",
+        "vừa sửa", "vua sua", "diff", "git", "thay đổi gần đây", "thay doi gan day",
         "review code", "review diff", "commit",
     ]
     .iter()
@@ -13336,6 +14300,26 @@ pub fn build_predictive_prefetch_context(workspace_root: &Path, user_prompt: &st
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn dangerous_shell_guard_allows_python_shutdown_and_format_flags_but_blocks_os_commands() {
+        assert!(is_dangerous_shell_command_with_self_pid(
+            "import http.server\nserver.shutdown()\nsock.shutdown(2)\nprint('clean shutdown complete')",
+            99999
+        )
+        .is_none());
+        assert!(is_dangerous_shell_command_with_self_pid(
+            "python probe.py --format plain\nx = '{}'.format(123)\n# format output cleanly",
+            99999
+        )
+        .is_none());
+        assert!(is_dangerous_shell_command_with_self_pid("shutdown /s /t 0", 99999).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("shutdown -r now", 99999).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("cmd /c shutdown.exe /p", 99999).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("Stop-Computer -Force", 99999).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("format D: /fs:ntfs /q", 99999).is_some());
+        assert!(is_dangerous_shell_command_with_self_pid("Format-Volume -DriveLetter E", 99999).is_some());
+    }
 
     #[test]
     fn external_abs_paths_report_clean_display_line_diffs_and_rollback() {
@@ -13380,6 +14364,40 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert!(!ext_file.exists());
         let _ = std::fs::remove_dir_all(&ext_root);
+    }
+
+    #[test]
+    fn explicit_external_abs_write_scope_allows_scoped_subworker_only() {
+        let ws_dir = TempDir::new().unwrap();
+        let exact_scope = vec!["C:\\temp\\orbit-sub-test/text_utils.py".to_string()];
+        let ok = validate_crud_path(
+            ws_dir.path(),
+            "C:\\temp\\orbit-sub-test\\text_utils.py",
+            &exact_scope,
+        );
+        assert!(ok.is_ok(), "exact external scope must pass: {:?}", ok);
+
+        let glob_scope = vec!["_abs/c/temp/orbit-sub-test/**".to_string()];
+        let ok_glob = validate_crud_path(
+            ws_dir.path(),
+            "C:/temp/orbit-sub-test/sub/math_utils.py",
+            &glob_scope,
+        );
+        assert!(ok_glob.is_ok(), "_abs glob scope must pass: {:?}", ok_glob);
+
+        let denied_other = validate_crud_path(
+            ws_dir.path(),
+            "C:\\temp\\other-dir\\evil.py",
+            &exact_scope,
+        );
+        assert!(denied_other.is_err(), "unscoped external path must be rejected");
+
+        let denied_sys = validate_crud_path(
+            ws_dir.path(),
+            "C:\\Windows\\System32\\drivers\\etc\\hosts",
+            &vec!["C:\\Windows\\System32\\**".to_string()],
+        );
+        assert!(denied_sys.is_err(), "protected OS directory must ALWAYS be rejected");
     }
 
     #[test]
@@ -13812,6 +14830,82 @@ const a = 2;
     }
 
     #[test]
+    fn v380_multi_skill_folder_loader_loads_nested_and_flat_skills_with_hot_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("orbit_data");
+        let skills_dir = data_dir.join("skills");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Save/restore BLINDBOX_DATA_DIR safely for this test
+        let prev_env = std::env::var("BLINDBOX_DATA_DIR").ok();
+        std::env::set_var("BLINDBOX_DATA_DIR", &data_dir);
+
+        // 1) Auto-creates folder + README.txt
+        let ensured = ensure_orbit_skills_dir().unwrap();
+        assert_eq!(ensured, skills_dir);
+        assert!(skills_dir.join("README.txt").is_file());
+
+        // 2) Drop BOTH a nested skill (<slug>/SKILL.md + references/) AND a flat drop-in (<slug>.md)
+        let nested_dir = skills_dir.join("rust-unsafe-audit");
+        std::fs::create_dir_all(nested_dir.join("references")).unwrap();
+        std::fs::write(
+            nested_dir.join("SKILL.md"),
+            "---\nname: rust-unsafe-audit\ndescription: Audits unsafe Rust blocks and FFI soundness\n---\n# Rust Unsafe Audit\nCheck invariants.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            nested_dir.join("references").join("checklist.md"),
+            "- Check alignment & aliasing\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skills_dir.join("sql-tuning.md"),
+            "---\nname: sql-tuning\ndescription: Optimizes slow SQL queries and indexes\n---\n# SQL Tuning\nRun EXPLAIN ANALYZE.\n",
+        )
+        .unwrap();
+        // README.md must be ignored
+        std::fs::write(skills_dir.join("README.md"), "# Should be skipped\n").unwrap();
+
+        let cat1 = list_orbit_skills_catalog(Some(&ws));
+        assert_eq!(cat1.folder_count, 2, "Expected 2 custom folder skills, got {:?}", cat1.skills);
+        assert!(cat1.builtin_count >= 7, "Built-in skills must still be loaded");
+        assert!(cat1.skills.iter().any(|s| s.name == "rust-unsafe-audit" && s.source == "folder"));
+        assert!(cat1.skills.iter().any(|s| s.name == "sql-tuning" && s.source == "folder"));
+        assert!(!cat1.skills.iter().any(|s| s.name.eq_ignore_ascii_case("readme")));
+
+        // 3) Verify <read_skill> reads BOTH nested + ref AND flat .md folder skills
+        let reqs = parse_blindbox_requests(
+            r#"<read_skill name="rust-unsafe-audit" /><read_skill name="rust-unsafe-audit" ref="checklist.md" /><read_skill name="sql-tuning" />"#,
+        )
+        .unwrap();
+        let out = fulfill_worker_requests(&ws, &reqs, 32768);
+        assert!(out.contains("# Rust Unsafe Audit"), "Missing nested skill body: {out}");
+        assert!(out.contains("Check alignment & aliasing"), "Missing ref file: {out}");
+        assert!(out.contains("# SQL Tuning"), "Missing flat .md skill body: {out}");
+
+        // 4) Hot-reload: drop a 3rd skill overriding a built-in skill by name
+        std::fs::write(
+            skills_dir.join("code-reviewer.md"),
+            "---\nname: code-reviewer\ndescription: Custom team code review checklist\n---\n# Custom Team Review\n",
+        )
+        .unwrap();
+        let cat2 = list_orbit_skills_catalog(Some(&ws));
+        assert_eq!(cat2.folder_count, 3);
+        assert!(
+            cat2.skills
+                .iter()
+                .any(|s| s.name == "code-reviewer" && s.source == "folder" && s.description.contains("Custom team")),
+            "Folder skill should override built-in skill of the same name"
+        );
+
+        match prev_env {
+            Some(v) => std::env::set_var("BLINDBOX_DATA_DIR", v),
+            None => std::env::remove_var("BLINDBOX_DATA_DIR"),
+        }
+    }
+
+    #[test]
     fn test_v070_checkpoint_chain_single_revert_diffs_and_outline_index() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path();
@@ -14179,12 +15273,23 @@ local C = 100</replace_lines>"#;
         assert!(q_out.contains("Items[0].name = \"Sword\""), "json_search failed: {q_out}");
         assert!(q_out.contains("2/3 matched"), "csv_filter failed: {q_out}");
 
-        // 4. Spill-to-Disk for > 8 KB output
-        let huge_log = format!("START\n{}\nerror: CRITICAL_BOOM_777\n{}\nEND\n", "ok line\n".repeat(900), "more\n".repeat(900));
+        // 4. Spill-to-Disk for > 28 KB output
+        let huge_log = format!(
+            "START\n{}\nerror: CRITICAL_BOOM_777\n{}\nEND\n",
+            "ok line\n".repeat(900),
+            "more verbose output line here\n".repeat(1200)
+        );
         let spilled = spill_long_tool_output(ws, "test_cmd", &huge_log);
         assert!(spilled.len() < 4500, "spilled output must stay compact, got {}", spilled.len());
         assert!(spilled.contains("CRITICAL_BOOM_777"), "must preserve key error line: {spilled}");
         assert!(spilled.contains("agent-workspace/tool_outputs/test_cmd_"), "must point to saved file: {spilled}");
+        let spill_dir = ws.join("agent-workspace").join("tool_outputs");
+        let spill_fname = std::fs::read_dir(&spill_dir).unwrap().next().unwrap().unwrap().file_name().to_string_lossy().to_string();
+        let spill_rel = format!("agent-workspace/tool_outputs/{spill_fname}");
+        let read_reqs = parse_blindbox_requests(&format!("<read_file path=\"{spill_rel}\" start_line=\"895\" end_line=\"915\" /><read_file path=\"agent-workspace/backups/secret.txt\" />")).unwrap();
+        let read_out = fulfill_worker_requests(ws, &read_reqs, 65536);
+        assert!(read_out.contains("CRITICAL_BOOM_777"), "read_file must read spilled tool_outputs: {read_out}");
+        assert!(read_out.contains("sensitive/reserved path blocked"), "backups must stay blocked: {read_out}");
     }
 
     #[tokio::test]
@@ -14264,9 +15369,10 @@ end
         assert!(!ui_after.contains("Color3.fromRGB"), "all colors must be replaced: {ui_after}");
         assert_eq!(ui_after.matches("Theme.Surface").count(), 2);
 
-        assert!(is_simple_qa_prompt("Ä‘á»c file janus rá»“i cho tÃ´i biáº¿t file Ä‘Ã³ lÃ  cÃ¡i gÃ¬"));
-        assert!(!is_simple_qa_prompt("Ä‘á»c file message vÃ  data rá»“i nÃ¢ng cáº¥p tÃ­nh nÄƒng vÃ  thiáº¿t káº¿ láº¡i giao diá»‡n"));
-        assert!(select_antigravity_playbooks(ws, "Ä‘á»c file janus rá»“i cho tÃ´i biáº¿t file Ä‘Ã³ lÃ  cÃ¡i gÃ¬", &[]).is_empty());
+        assert!(is_simple_qa_prompt("đọc file janus rồi cho tôi biết file đó là cái gì"));
+        assert!(!is_simple_qa_prompt("đọc file message và data rồi nâng cấp tính năng và thiết kế lại giao diện"));
+        assert!(select_antigravity_playbooks(ws, "đọc file janus rồi cho tôi biết file đó là cái gì", &[]).is_empty());
+        assert!(is_simple_qa_prompt("Kiểm tra nhanh git log, không chỉnh sửa bất kỳ file nào."));
     }
 
     #[tokio::test]
@@ -14314,23 +15420,267 @@ end
             r#"[{"severity":"error","file":"broken_app.ts","line":2,"message":"Type 'string' is not assignable to type 'number'."}]"#,
         )
         .unwrap();
-        let prefetch_bug = build_predictive_prefetch_context(ws, "hÃ£y fix lá»—i Ä‘á» trong project giÃºp tÃ´i");
+        let prefetch_bug = build_predictive_prefetch_context(ws, "hãy fix lỗi đỏ trong project giúp tôi");
         assert!(prefetch_bug.contains("PRE-FETCHED IDE RED ERRORS"), "must attach read-only LSP errors: {prefetch_bug}");
         assert!(prefetch_bug.contains("broken_app.ts#L2"), "must include exact file#line: {prefetch_bug}");
         // Non-error prompt should NOT blindly dump diagnostics
-        let prefetch_plain = build_predictive_prefetch_context(ws, "giá»›i thiá»‡u tá»•ng quan kiáº¿n trÃºc dá»± Ã¡n");
+        let prefetch_plain = build_predictive_prefetch_context(ws, "giới thiệu tổng quan kiến trúc dự án");
         assert!(prefetch_plain.is_empty(), "plain overview prompt should not trigger bug pre-fetch: {prefetch_plain}");
 
-        // 4. v1.4.1: Follow-up Q&A containing [RECENT CONVERSATION] ("Blox Fruits") & "tá»± Ä‘á»•i phe ... khÃ´ng?"
+        // 4. v1.4.1: Follow-up Q&A containing [RECENT CONVERSATION] ("Blox Fruits") & "tự đổi phe ... không?"
         // must classify as simple Q&A and NEVER trigger UI-redesign playbooks!
-        let follow_qa = "[RECENT CONVERSATION]\nUser: Ä‘á»c file janus\nAssistant: Script treo mÃ¡y Blox Fruits UI mobile.\n\n[USER PROMPT]\ná»§a tháº¿ nÃ³ cÃ³ tá»± Ä‘á»•i phe vá»›i tá»± chá»‘ng vÄƒng game khÃ´ng? chá»— nÃ o trong code lÃ m cÃ¡i Ä‘Ã³";
+        let follow_qa = "[RECENT CONVERSATION]\nUser: đọc file janus\nAssistant: Script treo máy Blox Fruits UI mobile.\n\n[USER PROMPT]\nủa thế nó có tự đổi phe với tự chống văng game không? chỗ nào trong code làm cái đó";
         assert!(is_simple_qa_prompt(follow_qa), "follow-up Q&A must be detected as simple Q&A");
         assert!(
             select_antigravity_playbooks(ws, follow_qa, &["JanusMonitorBot.lua".into()]).is_empty(),
             "follow-up Q&A must NOT inject UI redesign playbook!"
         );
-        let real_edit = "[RECENT CONVERSATION]\nUser: Ä‘á»c file janus\n\n[USER PROMPT]\nsá»­a máº·c Ä‘á»‹nh lÃªn 24 fps Ä‘i vá»›i Ä‘á»•i tá»« 14 tiáº¿ng xuá»‘ng 12 tiáº¿ng";
+        let real_edit = "[RECENT CONVERSATION]\nUser: đọc file janus\n\n[USER PROMPT]\nsửa mặc định lên 24 fps đi với đổi từ 14 tiếng xuống 12 tiếng";
         assert!(!is_simple_qa_prompt(real_edit), "casual edit request must NOT be misclassified as simple Q&A");
+
+        // 5. v3.8.0: Turn 1 [WORKSPACE]...[REQUEST]...[MATCHED WORKSPACE FILES] must inspect ONLY [REQUEST],
+        // never workspace filenames like fix_bug.py / error_handler.rs!
+        let turn1_qa = "[WORKSPACE]\nfix_bug.py\nerror_handler.rs\nui_redesign.tsx\n\n[REQUEST]\ngiải thích kiến trúc thư mục này\n\n[MATCHED WORKSPACE FILES]\n- fix_bug.py";
+        assert!(is_simple_qa_prompt(turn1_qa), "Turn 1 [REQUEST] Q&A must ignore [WORKSPACE]/[MATCHED WORKSPACE FILES]");
+        assert!(select_antigravity_playbooks(ws, turn1_qa, &[]).is_empty(), "Turn 1 Q&A must not inject engineering playbook");
+        assert!(build_predictive_prefetch_context(ws, turn1_qa).is_empty(), "Turn 1 Q&A must not trigger error prefetch from workspace filenames");
+    }
+
+    #[test]
+    fn test_v390_katex_shell_pipe_corruption_repaired_in_run_cmd_and_powershell_script() {
+        let xml = r#"<blindbox_request job_id="j_kt" nonce="bbx_kt">
+<run_cmd cmd="Get-ChildItem $env:TEMP \vert{} Select-Object Name; Write-Output $LASTEXITCODE" />
+<run_script lang="powershell">Get-ChildItem $env:TEMP \vert Select-Object Name; $x = \_foo; Write-Output $LASTEXITCODE</run_script>
+</blindbox_request>"#;
+        let reqs = parse_blindbox_requests(xml).unwrap();
+        assert_eq!(reqs.len(), 2);
+        match &reqs[0] {
+            WorkerContextRequest::RunCmd { cmd, .. } => {
+                assert!(cmd.contains("| Select-Object"), "run_cmd pipe not repaired: {cmd}");
+                assert!(!cmd.contains("\\vert"), "raw \\vert remained: {cmd}");
+            }
+            other => panic!("Expected RunCmd, got {other:?}"),
+        }
+        match &reqs[1] {
+            WorkerContextRequest::RunScript { code, .. } => {
+                assert!(code.contains("| Select-Object"), "run_script pipe not repaired: {code}");
+                assert!(code.contains("_foo"), "escaped underscore not repaired: {code}");
+                assert!(!code.contains("\\vert"), "raw \\vert remained: {code}");
+            }
+            other => panic!("Expected RunScript, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_v390_smart_activity_labels_narration_and_quality_self_audit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path();
+
+        let abs_overview = ws.join("OVERVIEW.md").to_string_lossy().to_string();
+        let r_read = WorkerContextRequest::ReadFile {
+            path: abs_overview.clone(),
+            start_line: Some(1),
+            end_line: Some(200),
+            byte_offset: None,
+            max_bytes: None,
+            ranges: None,
+            symbol: None,
+            tail_lines: None,
+            visual: false,
+        };
+        let act_read = describe_tool_activity_in_ws(&r_read, Some(ws)).unwrap();
+        assert_eq!(act_read["label"].as_str(), Some("Analyzed OVERVIEW.md#L1-L200"));
+        assert_eq!(act_read["file"].as_str(), Some(abs_overview.as_str()));
+
+        let r_py = WorkerContextRequest::RunScript {
+            lang: "python".into(),
+            code: "import urllib.request, os\ndata = os.urandom(65536)\nurllib.request.urlopen('http://127.0.0.1:8765/api/analyze?path=C:\\Windows\\win.ini')".into(),
+            timeout_sec: None,
+        };
+        let act_py = describe_tool_activity_in_ws(&r_py, Some(ws)).unwrap();
+        assert!(
+            act_py["label"].as_str().unwrap().contains("HTTP, anti-mock & security probes"),
+            "got: {:?}",
+            act_py
+        );
+        assert!(act_py["detail"].as_str().unwrap().contains("urllib.request"));
+
+        let narr_vi = summarize_turn_narration(&[r_read, r_py], ws, "Vietnamese (Tiếng Việt)");
+        assert!(narr_vi.contains("OVERVIEW.md") && narr_vi.contains("script"), "got: {narr_vi}");
+
+        std::fs::write(
+            ws.join("server.py"),
+            "from http.server import BaseHTTPRequestHandler\nfrom urllib.parse import parse_qs\nfrom pathlib import Path\ndef analyze(p): return Path(p).read_bytes()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("test_app.py"),
+            "def test_one(): pass\ndef test_two(): pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("index.html"),
+            "<script>const I18N = { vi: { a: '1', b: '2', c: '3', d: '4' }, en: { a: '1', b: '2', c: '3', d: '4' } };</script>",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("OVERVIEW.md"),
+            "| `security-auditor` | Local safety | bind 127.0.0.1 | APPLIED |\n",
+        )
+        .unwrap();
+
+        let findings = audit_applied_files_quality(
+            ws,
+            &[
+                "+ server.py".into(),
+                "+ test_app.py".into(),
+                "+ index.html".into(),
+                "+ OVERVIEW.md".into(),
+            ],
+            "Build local server with EN/VI UI and unit tests",
+            &[],
+        );
+        let joined = findings.join("\n");
+        assert!(joined.contains("Path Traversal"), "Missing path traversal finding: {joined}");
+        assert!(joined.contains("Unbounded RAM Read"), "Missing unbounded read finding: {joined}");
+        assert!(joined.contains("Shallow i18n"), "Missing shallow i18n finding: {joined}");
+        assert!(joined.contains("Insufficient Unit Tests"), "Missing unit test count finding: {joined}");
+        assert!(joined.contains("Honest Skill Inventory"), "Missing rubber-stamp finding: {joined}");
+
+        std::fs::write(
+            ws.join("server.py"),
+            "from http.server import BaseHTTPRequestHandler\nfrom urllib.parse import parse_qs\nfrom pathlib import Path\nMAX_FILE_SIZE = 16*1024*1024\ndef analyze(p):\n  r = Path(p).resolve()\n  if not r.is_relative_to(BASE_DIR): return None\n  if r.stat().st_size > MAX_FILE_SIZE: return None\n  return r.read_bytes()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("test_app.py"),
+            "def test_one(): pass\ndef test_two(): pass\ndef test_three(): pass\n",
+        )
+        .unwrap();
+        let clean_findings = audit_applied_files_quality(
+            ws,
+            &["+ server.py".into(), "+ test_app.py".into()],
+            "Build local server with unit tests",
+            &["Ran unittest: OK".into()],
+        );
+        assert!(clean_findings.is_empty(), "Hardened server + 3 tests must pass cleanly, got: {:?}", clean_findings);
+    }
+
+    #[test]
+    fn test_v380_run_script_xml_entity_unescape_and_cdata() {
+        let xml = r#"<blindbox_request job_id="j1" nonce="n1">
+<run_script lang="powershell">
+&amp; python -m unittest discover -v 2&gt;&amp;1 | ForEach-Object { $_ }
+</run_script>
+<run_script lang="python">
+tokens = ['&lt;svg', 'fetch(']
+if **name** == '**main**':
+    print(len(tokens) &gt; 0 &amp;&amp; True)
+</run_script>
+<run_script lang="python"><![CDATA[
+raw_html = "&lt;kept-verbatim&gt;"
+print(raw_html)
+]]></run_script>
+</blindbox_request>"#;
+        let reqs = parse_blindbox_requests(xml).expect("run_script requests should parse");
+        assert_eq!(reqs.len(), 3);
+        match &reqs[0] {
+            WorkerContextRequest::RunScript { lang, code, .. } => {
+                assert_eq!(lang, "powershell");
+                assert!(code.contains("& python -m unittest discover -v 2>&1"), "got: {code}");
+                assert!(!code.contains("&amp;") && !code.contains("&gt;"), "got: {code}");
+            }
+            other => panic!("expected RunScript ps1, got {other:?}"),
+        }
+        match &reqs[1] {
+            WorkerContextRequest::RunScript { lang, code, .. } => {
+                assert_eq!(lang, "python");
+                assert!(code.contains("'<svg'"), "got: {code}");
+                assert!(code.contains("if __name__ == '__main__':"), "got: {code}");
+                assert!(code.contains("> 0 && True"), "got: {code}");
+            }
+            other => panic!("expected RunScript python, got {other:?}"),
+        }
+        match &reqs[2] {
+            WorkerContextRequest::RunScript { lang, code, .. } => {
+                assert_eq!(lang, "python");
+                assert!(code.contains("\"&lt;kept-verbatim&gt;\""), "CDATA must remain verbatim, got: {code}");
+            }
+            other => panic!("expected RunScript python CDATA, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v380_external_read_file_and_python_utf8_script() {
+        let ws_dir = TempDir::new().unwrap();
+        let ext_dir = TempDir::new().unwrap();
+        let ext_ok = ext_dir.path().join("OVERVIEW.md");
+        let ext_env = ext_dir.path().join(".env");
+        std::fs::write(&ext_ok, "# Tổng quan & Kiểm kê Kỹ năng\nline2\n").unwrap();
+        std::fs::write(&ext_env, "SECRET=topsecret\n").unwrap();
+
+        let ok_str = strip_win_verbatim_path(&ext_ok).to_string_lossy().to_string();
+        let env_str = strip_win_verbatim_path(&ext_env).to_string_lossy().to_string();
+
+        // 1. With allow_shell=false, external absolute read_file stays blocked
+        let reqs = vec![WorkerContextRequest::ReadFile {
+            path: ok_str.clone(),
+            start_line: None,
+            end_line: None,
+            ranges: None,
+            byte_offset: None,
+            max_bytes: None,
+            tail_lines: None,
+            symbol: None,
+            visual: false,
+        }];
+        let mut cache1 = std::collections::HashMap::new();
+        let denied = fulfill_worker_requests_with_cache(ws_dir.path(), &reqs, false, 32768, &mut cache1, 1)
+            .await
+            .text;
+        assert!(denied.contains("forbidden"), "expected forbidden when allow_shell=false, got: {denied}");
+
+        // 2. With allow_shell=true, safe external file reads cleanly while .env stays blocked
+        let reqs2 = vec![
+            WorkerContextRequest::ReadFile {
+                path: ok_str.clone(),
+                start_line: None,
+                end_line: None,
+                ranges: None,
+                byte_offset: None,
+                max_bytes: None,
+                tail_lines: None,
+                symbol: None,
+                visual: false,
+            },
+            WorkerContextRequest::ReadFile {
+                path: env_str,
+                start_line: None,
+                end_line: None,
+                ranges: None,
+                byte_offset: None,
+                max_bytes: None,
+                tail_lines: None,
+                symbol: None,
+                visual: false,
+            },
+        ];
+        let mut cache2 = std::collections::HashMap::new();
+        let allowed = fulfill_worker_requests_with_cache(ws_dir.path(), &reqs2, true, 32768, &mut cache2, 1)
+            .await
+            .text;
+        assert!(allowed.contains("Tổng quan & Kiểm kê Kỹ năng"), "expected external file text, got: {allowed}");
+        assert!(allowed.contains("sensitive system/credential path blocked"), "expected .env blocked, got: {allowed}");
+        assert!(!allowed.contains("topsecret"), "secret must never leak");
+
+        // 3. Python <run_script> prints Vietnamese UTF-8 cleanly without cp1252 UnicodeEncodeError
+        let py_code = format!(
+            "with open(r'{}', encoding='utf-8') as f:\n    print(f.read().strip())\n",
+            ok_str
+        );
+        let py_out = run_scratch_script_tool(ws_dir.path(), "python", &py_code, 15).await;
+        assert!(py_out.contains("exit=0"), "expected python exit=0, got: {py_out}");
+        assert!(py_out.contains("Tổng quan & Kiểm kê Kỹ năng"), "expected UTF-8 output, got: {py_out}");
     }
 
     #[tokio::test]

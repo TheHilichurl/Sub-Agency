@@ -77,7 +77,11 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     'button[aria-label*="Stop" i]',
     'button[aria-label*="Dừng phản hồi" i]',
     'button[aria-label*="Ngừng tạo" i]',
+    'button[aria-label*="Ngừng" i]',
+    'button[aria-label*="Dừng" i]',
     '[role="button"][aria-label*="Stop" i]',
+    '[role="button"][aria-label*="Ngừng" i]',
+    '[role="button"][aria-label*="Dừng" i]',
     '[data-testid="stop-button"]',
     'mat-icon[fonticon="stop"]',
     '[data-blindbox-streaming="true"]',
@@ -132,6 +136,7 @@ export const DEFAULT_EXTERNAL_SELECTORS: ExternalSelectorConfig = {
     '[role="alert"]',
     '[role="dialog"]',
     ".cdk-overlay-container",
+    ".mat-mdc-snack-bar-container",
     "[data-blindbox-alert]",
   ],
   quotaBannerSelectors: [
@@ -440,10 +445,10 @@ export function extractCatalogFromMenuItems(
       continue;
     }
     if (
-      /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos|thinking level|mức độ)/i.test(
+      /(tải tệp|thêm từ drive|add from drive|upload file|google drive|nhập mã|import code|google photos|thinking level|mức độ|modify response|sửa đổi câu trả lời|without personalization|không cá nhân ho[áa])/i.test(
         low
       ) ||
-      /^(?:nâng cấp|để sau|hủy|đóng|tìm hiểu thêm|upgrade|not now|maybe later|dismiss|cancel|close|learn more|no thanks|got it)$/i.test(
+      /^(?:nâng cấp|để sau|hủy|đóng|tìm hiểu thêm|upgrade|not now|maybe later|dismiss|cancel|close|learn more|no thanks|got it|thử lại|ngắn hơn|dài hơn|đơn giản hơn|bình thường hơn|chuyên nghiệp hơn|try again|redo|regenerate|shorter|longer|simpler|more casual|more professional|report legal issue|báo cáo vấn đề pháp lý)$/i.test(
         low
       )
     ) {
@@ -639,38 +644,37 @@ export function findModelPickerElement(
     Boolean((el as HTMLButtonElement).disabled) ||
     el.getAttribute("aria-disabled") === "true";
 
+  const docHasRealLayout = (() => {
+    try {
+      const b = doc.body?.getBoundingClientRect();
+      return Boolean(b && (b.width > 0 || b.height > 0));
+    } catch {
+      return false;
+    }
+  })();
+
+  const isVisibleBox = (el: HTMLElement): boolean => {
+    try {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch {
+      return false;
+    }
+  };
+
   const pickBestMatch = (matches: HTMLElement[]): HTMLElement | null => {
     if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
-    const hasVisibleBox = matches.some((el) => {
-      try {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      } catch {
-        return false;
-      }
-    });
+    const hasVisibleBox = docHasRealLayout || matches.some(isVisibleBox);
     if (hasVisibleBox) {
-      const visEnabled = matches.find((el) => {
-        if (isDisabledEl(el)) return false;
-        try {
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        } catch {
-          return false;
-        }
-      });
+      const visEnabled = matches.find((el) => !isDisabledEl(el) && isVisibleBox(el));
       if (visEnabled) return visEnabled;
-      const vis = matches.find((el) => {
-        try {
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        } catch {
-          return false;
-        }
-      });
+      const vis = matches.find(isVisibleBox);
       if (vis) return vis;
+      // In real browsers with layout, DO NOT return a hidden 0x0 bottom composer pill when
+      // a narrow window moved the active picker into the top header ("Gemini Heli" / "Gemini Neon High")!
+      if (docHasRealLayout) return null;
     }
+    if (matches.length === 1) return matches[0];
     return matches.find((el) => !isDisabledEl(el)) ?? matches[0];
   };
 
@@ -686,17 +690,19 @@ export function findModelPickerElement(
     }
   }
 
-  // Fallback: scan visible Gemini / Claude / DeepSeek mode/model pill buttons near composer or header
+  // Fallback: scan visible Gemini / Claude / DeepSeek mode/model pill buttons near composer or top header
+  // (covers narrow/responsive Gemini 4 header pills like "Gemini Heli", "Gemini Neon High", "Gemini Tự động"!)
   const candidates = doc.querySelectorAll<HTMLElement>(
     'button[aria-haspopup="menu"], bard-mode-switcher button, .input-area-container button, header button, fieldset button, form button'
   );
   for (const btn of candidates) {
+    if (docHasRealLayout && !isVisibleBox(btn)) continue;
     const txt = extractCleanButtonText(btn);
     if (
       txt.length > 0 &&
       txt.length <= 64 &&
       !/^gemini$/i.test(txt) &&
-      /^(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*helium|4?\s*hydrogen|4?\s*neon|4?\s*carbon|helium|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5|claude|sonnet|opus|haiku|deepseek)/i.test(
+      /^(?:gemini\s+)?(auto|tự động|everyday help|trợ giúp|hỗ trợ|deeper analysis|phân tích|code\s*&\s*complex|4?\s*helium|4?\s*heli\b|4?\s*hydrogen|4?\s*neon|4?\s*carbon|helium|heli\b|hydrogen|neon|carbon|fast|nhanh|pro|thinking|suy luận|2\.5|claude|sonnet|opus|haiku|deepseek)/i.test(
         txt
       )
     ) {
@@ -715,6 +721,8 @@ export interface WorkerDomAdapter {
   isStreaming(): boolean;
   getLatestResponseText(expectedNonce?: string): string;
   clickNewChat(): boolean;
+  clickRegenerateButton?(): boolean | Promise<boolean>;
+  clickStopButton?(): boolean;
   detectAlertCondition(): AlertCondition | null;
   checkDomHealth(): DomHealthReport;
   getActiveModelName(): string | null;
@@ -724,18 +732,90 @@ export interface WorkerDomAdapter {
   selectSessionMode?(mode: "chat" | "task"): Promise<boolean>;
   tryAutoApproveTaskPrompt?(): boolean;
   tryDismissOnboardingOrConsentDialog?(): boolean;
+  getMainDomDiag?(): string;
+  setLastSentPrompt?(promptText: string): void;
+  getLastSentPromptNorm?(): string;
   updateProfile(cfg: ExternalSelectorConfig): void;
 }
 
+const GEMINI_MATERIAL_LIGATURE_STRONG_RE =
+  /(?:^|\n)\s*(?:prompt_suggestion|attach_file|add_photo_alternate|edit_square|auto_awesome|keyboard_arrow_down|keyboard_arrow_up|arrow_downward|arrow_upward|content_copy|thumb_up|thumb_down|smart_toy|dock_to_right)\s*(?:\n|$)/i;
+
+const GEMINI_MATERIAL_LIGATURE_COMMON_RE =
+  /^(?:code|chat|task|search|menu|history|settings|mic|tune|send|stop|add|plus|close|share|more_vert|refresh|expand_more|expand_less|check|edit|delete|help|info|explore|lightbulb|description|image|folder|terminal|play_arrow)$/i;
+
+const GEMINI_WELCOME_SUGGESTION_RE =
+  /(?:plan a day trip for me|build a weekly checklist from my routine|where should we start|what can i help you with|meet gemini|hôm nay tôi có thể giúp gì|bắt đầu từ đâu|tôi có thể giúp gì cho bạn)/i;
+
+/**
+ * Rejects Gemini 4 welcome-page prompt-suggestion cards, Chat/Task mode switchers,
+ * sidebar conversation titles, and Material icon ligature dumps (`prompt_suggestion`,
+ * `attach_file`, `code`) so they can NEVER be mistaken for an assistant reply or leaked
+ * into VS Code's live stream preview bubble!
+ */
+export function isGeminiWelcomeOrNavigationChrome(raw: string): boolean {
+  const s = (raw ?? "").trim();
+  if (!s || s.length > 2400) return false;
+  if (/<blindbox_(?:out|ops|request|error|summary)\b|<file_(?:write|patch|delete|rename)\b/i.test(s)) {
+    return false;
+  }
+  if (GEMINI_MATERIAL_LIGATURE_STRONG_RE.test(s)) {
+    return true;
+  }
+  const lines = s
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length >= 2) {
+    const hasChatPill = lines.some((l) => /^(?:chat|trò chuyện)$/i.test(l));
+    const hasTaskPill = lines.some((l) => /^(?:task|nhiệm vụ|tác vụ)$/i.test(l));
+    if (hasChatPill && hasTaskPill && lines.length <= 24) {
+      return true;
+    }
+    let ligatureLines = 0;
+    for (const l of lines) {
+      if (GEMINI_MATERIAL_LIGATURE_COMMON_RE.test(l)) {
+        ligatureLines++;
+      }
+    }
+    if (ligatureLines >= 2 && lines.length <= 20) {
+      return true;
+    }
+  }
+  if (lines.length <= 16 && s.length <= 600 && GEMINI_WELCOME_SUGGESTION_RE.test(s)) {
+    return true;
+  }
+  return false;
+}
+
 export function isUiStatusChromeText(raw: string): boolean {
+  if (isGeminiWelcomeOrNavigationChrome(raw)) {
+    return true;
+  }
   const s = (raw ?? "")
     .replace(/\s+/g, " ")
     .trim();
-  if (!s || s.length > 96 || /<blindbox_/i.test(s)) {
+  if (!s || s.length > 160 || /<blindbox_/i.test(s)) {
     return false;
   }
   const clean = s.replace(/[.…!?:]+$/g, "").trim().toLowerCase();
   if (!clean) return false;
+  if (
+    clean.includes("gemini is ai and can make mistakes") ||
+    clean.includes("gemini can make mistakes") ||
+    clean.includes("gemini là ai và có thể mắc lỗi") ||
+    clean.includes("gemini có thể mắc lỗi") ||
+    clean.includes("double-check responses") ||
+    clean.includes("kiểm tra lại câu trả lời") ||
+    /^(?:(?:gemini\s+)?(?:neon|helium|heli|hydrogen|carbon|auto|tự động|pro|fast)(?:\s+(?:low|medium|high|thấp|trung bình|cao))?\s+(?:selected|đã chọn))(?:\s+gemini\b.*)?$/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  if (s.length > 96) {
+    return false;
+  }
   if (
     clean === "hoàn thành" ||
     clean === "đã hoàn thành" ||
@@ -756,7 +836,12 @@ export function isUiStatusChromeText(raw: string): boolean {
     clean === "processing" ||
     clean === "loading" ||
     clean === "show thinking" ||
-    clean === "hide thinking"
+    clean === "hide thinking" ||
+    clean === "gemini said" ||
+    clean === "gemini đã nói" ||
+    clean === "claude responded" ||
+    clean === "answer now" ||
+    clean === "trả lời ngay"
   ) {
     return true;
   }
@@ -765,6 +850,20 @@ export function isUiStatusChromeText(raw: string): boolean {
 
 export class DefaultDomAdapter implements WorkerDomAdapter {
   private profile: DomSelectorProfile;
+  private cachedLastUserTurn: { nonce: string; el: HTMLElement | null } = {
+    nonce: "",
+    el: null,
+  };
+  private lastSentPromptNorm = "";
+
+  public setLastSentPrompt(promptText: string): void {
+    this.lastSentPromptNorm = (promptText ?? "").replace(/\s+/g, " ").trim();
+    this.cachedLastUserTurn = { nonce: "", el: null };
+  }
+
+  public getLastSentPromptNorm(): string {
+    return this.lastSentPromptNorm;
+  }
 
   constructor(
     private readonly doc: Document = document,
@@ -1018,7 +1117,7 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         " " +
         (btn.className ?? "")
       ).toLowerCase();
-      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|screenshot|capture|connector|integration|style|preference|switch model|đổi mô hình|bard-mode-menu|model-selector|sonnet|opus|haiku|fable|effort|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|\br1\b|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|sao chép|more options|more actions|tùy chọn khác|lựa chọn khác|thao tác khác|thêm tùy chọn|thêm lựa chọn|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
+      return /(microphone|micro|voice|dictate|đọc chính tả|nhập bằng giọng nói|upload|add file|add from drive|thêm tệp|thêm từ drive|google drive|\bdrive\b|đính kèm|attach|tải tệp|tải lên|chọn tệp|nhập mã|import code|screenshot|capture|connector|integration|style|preference|switch model|đổi mô hình|bard-mode-menu|model-selector|sonnet|opus|haiku|fable|effort|expand|collapse|mở rộng|new chat|stop|dừng|ngừng|feedback|phản hồi|report|báo cáo|settings|cài đặt|help|trợ giúp|sổ ghi chú|notebook|canvas|deep research|deepthink|\br1\b|tìm kiếm|\bsearch\b|suy nghĩ sâu|tạo hình ảnh|create image|công cụ|\btools\b|google photos|copy prompt|copy code|sao chép mã|copied|đã sao chép|sao chép|more options|more actions|tùy chọn khác|lựa chọn khác|thao tác khác|thêm tùy chọn|thêm lựa chọn|avatar|google account|tài khoản google|\baccount\b|\bprofile\b|good response|bad response|thumbs|listen|nghe|share|chia sẻ|export|xuất|pin|ghim|delete|xóa|close|đóng|dismiss|cancel|hủy)/i.test(
         meta + " " + extractCleanButtonText(btn).toLowerCase()
       );
     };
@@ -1056,12 +1155,37 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
 
     // 2. Smart Positional Fallback: locate the rightmost visible enabled action button inside/near the prompt box
     //    (reliably finds Gemini 4 / DeepSeek round ↑ `<div role="button">` / Claude icon send buttons regardless of label!)
+    //    Guard against Gemini 4 React/StyleX unlabeled wrapper `<div role="button" class="x9f619 ...">` that are NOT real send buttons!
     if (composerRoot) {
+      const isPlausibleSendFallback = (b: HTMLButtonElement): boolean => {
+        const tag = b.tagName?.toUpperCase() ?? "";
+        if (tag === "BUTTON") return true;
+        // Non-<button> [role="button"]: reject wrappers containing nested buttons or empty non-icon StyleX divs
+        if (b.querySelector("button")) return false;
+        const lbl = (
+          (b.getAttribute("aria-label") ?? "") +
+          (b.getAttribute("title") ?? "") +
+          (b.getAttribute("data-testid") ?? "") +
+          (b.getAttribute("data-test-id") ?? "") +
+          (b.textContent ?? "")
+        ).trim();
+        if (lbl.length > 0) return true;
+        // Allow icon-only [role="button"] (e.g. DeepSeek round ↑ div) ONLY if it directly holds a compact send SVG
+        const svg = b.querySelector("svg");
+        if (!svg) return false;
+        if (hasLayout) {
+          const r = b.getBoundingClientRect();
+          if (r.width < 22 || r.width > 64 || r.height < 22 || r.height > 64) return false;
+        }
+        return Boolean(svg.querySelector("path, polygon, polyline"));
+      };
       const allBtns = Array.from(composerRoot.querySelectorAll<HTMLButtonElement>('button, [role="button"]')).filter(
-        (b) => !isExcludedAction(b) && isVisible(b)
+        (b) => !isExcludedAction(b) && isVisible(b) && isPlausibleSendFallback(b)
       );
-      const enabledBtns = allBtns.filter((b) => !isDisabled(b));
-      const pool = enabledBtns.length > 0 ? enabledBtns : allBtns;
+      const realButtons = allBtns.filter((b) => b.tagName?.toUpperCase() === "BUTTON");
+      const preferredBtns = realButtons.length > 0 ? realButtons : allBtns;
+      const enabledBtns = preferredBtns.filter((b) => !isDisabled(b));
+      const pool = enabledBtns.length > 0 ? enabledBtns : preferredBtns;
       if (pool.length > 0) {
         if (hasLayout) {
           pool.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
@@ -1143,7 +1267,11 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       try {
         const nodes = this.doc.querySelectorAll<HTMLElement>(sel);
         for (const el of Array.from(nodes)) {
-          if (el.closest("header, nav, mat-sidenav, bard-sidenav")) continue;
+          if (el.closest("header, nav, mat-sidenav, bard-sidenav, tts-control, message-actions")) continue;
+          const aria = (el.getAttribute("aria-label") ?? "").toLowerCase();
+          if (/\b(?:stop listening|stop reading|stop speaking|stop audio|dừng đọc|ngừng đọc)\b/i.test(aria)) {
+            continue;
+          }
           if (!hasLayout) return true;
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) return true;
@@ -1172,12 +1300,41 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             " " +
             (el.className ?? "")
           ).toLowerCase();
-          if (/\b(stop|dừng|ngừng|abort)\b/i.test(meta)) return true;
-          // DeepSeek renders an unlabeled square <rect> inside <div role="button"> while streaming
-          const svg = el.querySelector("svg");
-          if (svg && (el.textContent ?? "").trim() === "" && svg.querySelector("rect") && !svg.querySelector("circle")) {
+          if (
+            /\b(stop|dừng|ngừng|abort)\b/i.test(meta) &&
+            !/\b(?:stop listening|stop reading|stop speaking|stop audio|dừng đọc|ngừng đọc)\b/i.test(meta)
+          ) {
             return true;
           }
+          // DeepSeek renders an unlabeled square <rect> inside <div role="button"> while streaming;
+          // scope strictly to DeepSeek so Gemini 4 / Claude icon buttons with <rect> never cause false stream=true!
+          if (detectProviderFromUrl(this.doc.location?.href) === "deepseek") {
+            const svg = el.querySelector("svg");
+            if (svg && (el.textContent ?? "").trim() === "" && svg.querySelector("rect") && !svg.querySelector("circle")) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    // Gemini 4 React/StyleX live thinking pill ("Answer now" / "Trả lời ngay" / "Skip thinking"):
+    // When Neon/Helium High is actively thinking on Gemini 4 React UI without an Angular stop button,
+    // the visible "Answer now" pill inside <main> proves the model is still streaming/thinking!
+    const mainEl = this.doc.querySelector("main");
+    if (mainEl) {
+      const mainBtns = mainEl.querySelectorAll<HTMLElement>("button");
+      for (let i = mainBtns.length - 1; i >= 0; i--) {
+        const b = mainBtns[i];
+        if (b.closest('header, nav, footer, [role="menu"], [role="dialog"], .input-area-container')) {
+          continue;
+        }
+        if (hasLayout) {
+          const r = b.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+        }
+        const bTxt = (b.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (/^(?:answer now|trả lời ngay|skip thinking|bỏ qua tư duy)$/i.test(bTxt)) {
+          return true;
         }
       }
     }
@@ -1188,7 +1345,8 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const userTurns = this.doc.querySelectorAll<HTMLElement>(
       'user-query, [data-turn-role="user"], [data-message-author-role="user"], [data-testid="user-message"]'
     );
-    const lastUserTurn = userTurns.length > 0 ? userTurns[userTurns.length - 1] : null;
+    let lastUserTurn: HTMLElement | null =
+      userTurns.length > 0 ? userTurns[userTurns.length - 1] : null;
     const isBeforeLastUserTurn = (el: HTMLElement): boolean => {
       if (!lastUserTurn || el === lastUserTurn) return false;
       try {
@@ -1221,60 +1379,285 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       this.doc.body;
     if (!root) return "";
 
-    const isPromptBubbleOrEditor = (el: HTMLElement, txt: string): boolean => {
-      if (
-        el.closest(
-          'rich-textarea, .ql-editor, [contenteditable="true"], textarea, user-query, [data-message-author-role="user"], [data-turn-role="user"], header, nav, mat-sidenav, bard-sidenav'
-        )
-      ) {
-        return true;
-      }
-      // Exclude any container that wraps our own injected system/user/followup prompt text
-      if (
-        txt.includes("You are OrbitAgents,") ||
-        txt.includes("OrbitAgents IDE Assistant (") ||
-        txt.includes("Protocol (job_id=") ||
-        txt.includes("Output format (job_id=") ||
-        txt.includes("[ORBITAGENTS") ||
-        txt.includes("[SYSTEM EXECUTION CONTRACT") ||
-        txt.includes("[TASK INSTRUCTION]") ||
-        txt.includes("[USER REQUEST]") ||
-        txt.includes("[LOCAL TOOL RESULTS") ||
-        txt.includes("[REQUESTED CONTEXT]") ||
-        txt.includes("[PRE-LOADED FILE OUTLINES") ||
-        txt.includes("[REPO SYMBOL MAP]") ||
-        txt.includes("[FOLLOW-UP TURN") ||
-        txt.includes("[TURN ") ||
-        /\[T\d+\/\d+\s+job_id="/.test(txt) ||
-        txt.includes("[NEW USER MESSAGE") ||
-        txt.includes("[CRUD APPLY ERROR]") ||
-        txt.includes("[AUTO-FIX ATTEMPT") ||
-        txt.includes("[AUTO-VERIFY FAILED") ||
-        txt.includes("[SELF-HEAL ") ||
-        txt.includes('question="..." options="Opt A|Opt B"') ||
-        txt.includes('options="Choice 1 (Recommended)|Choice 2"') ||
-        txt.includes("Workflow (Antigravity Step-by-Step Protocol):") ||
-        txt.includes("MANDATORY OUTPUT TAGS for this turn:") ||
-        txt.includes("Tiếp tục hoàn thành tác vụ với job_id=")
-      ) {
-        return true;
+    const hasPromptHeaderMarker = (txt: string): boolean =>
+      txt.includes("You are OrbitAgents,") ||
+      txt.includes("OrbitAgents IDE Assistant (") ||
+      txt.includes("Protocol (job_id=") ||
+      txt.includes("Output format (job_id=") ||
+      txt.includes("[ORBITAGENTS") ||
+      txt.includes("[SYSTEM EXECUTION CONTRACT") ||
+      txt.includes("[PROJECT RULES & PERSISTENT MEMORY]") ||
+      txt.includes("[AVAILABLE SKILLS ") ||
+      txt.includes("[POOL CAPACITY]:") ||
+      txt.includes("[ENV]: cwd=") ||
+      txt.includes("[TASK INSTRUCTION]") ||
+      txt.includes("[USER REQUEST]") ||
+      txt.includes("[LOCAL TOOL RESULTS") ||
+      txt.includes("Full tool results for Turn ") ||
+      txt.includes("[REQUESTED CONTEXT]") ||
+      txt.includes("## Workspace Tool Results (Turn ") ||
+      txt.includes("## Follow-up Request") ||
+      txt.includes("[PRE-LOADED FILE OUTLINES") ||
+      txt.includes("[REPO SYMBOL MAP]") ||
+      txt.includes("[FOLLOW-UP TURN") ||
+      txt.includes("[TURN ") ||
+      /\[T\d+\/\d+\s+job_id="/.test(txt) ||
+      txt.includes("[NEW USER MESSAGE") ||
+      txt.includes("[CRUD APPLY ERROR]") ||
+      txt.includes("[AUTO-FIX ATTEMPT") ||
+      txt.includes("[AUTO-VERIFY FAILED") ||
+      txt.includes("[SELF-HEAL ") ||
+      txt.includes("[SELF-HEAL RETRY]") ||
+      txt.includes("Please complete the task requested above directly and wrap your response") ||
+      txt.includes("Please answer directly using the tool results already provided above") ||
+      txt.includes("Read the attached prompt file and respond now using job_id=") ||
+      txt.includes("Read the full task prompt & context attached in ") ||
+      txt.includes('question="..." options="Opt A|Opt B"') ||
+      txt.includes('options="Choice 1 (Recommended)|Choice 2"') ||
+      txt.includes("Workflow (Antigravity Step-by-Step Protocol):") ||
+      txt.includes("MANDATORY OUTPUT TAGS for this turn:") ||
+      txt.includes("Tiếp tục hoàn thành tác vụ với job_id=") ||
+      /^[1-4]\)\s*(?:Tools|Edits|Final Answer|Missing context)\b/i.test(txt.trim()) ||
+      />\s*\.\.\.\s*<\/blindbox_(?:out|ops|request|error)>/i.test(txt);
+
+    const hasRealNonPlaceholderProtocolTag = (raw: string): boolean => {
+      const m = raw.match(
+        /<blindbox_(?:out|ops|request|error)\b[^>]*>([\s\S]*?)<\/blindbox_(?:out|ops|request|error)>/gi
+      );
+      if (!m) return false;
+      for (const block of m) {
+        const inner = block
+          .replace(/^<blindbox_(?:out|ops|request|error)\b[^>]*>/i, "")
+          .replace(/<\/blindbox_(?:out|ops|request|error)>$/i, "")
+          .trim();
+        if (inner.length > 0 && inner !== "..." && !/^\[(?:Nội dung|TASK|SYSTEM)/i.test(inner)) {
+          return true;
+        }
       }
       return false;
     };
 
-    const candidates = Array.from(
-      root.querySelectorAll<HTMLElement>(
-        'article, section, [role="article"], [data-message-id], [data-turn-role="model"], [class*="markdown"], [class*="response"], div'
-      )
-    );
+    const containsAssistantControls = (el: HTMLElement): boolean =>
+      Boolean(
+        el.querySelector(
+          'model-response, message-content, message-actions, tts-control, button[aria-label*="Copy" i], button[aria-label*="Sao chép" i], button[aria-label*="Redo" i], button[aria-label*="Try again" i], button[aria-label*="Thử lại" i], button[aria-label*="Good response" i], button[aria-label*="Bad response" i]'
+        )
+      );
+
+    // Walk up from a Markdown flow node (<p>/<li>/<ol>/<ul>/<h3>/etc.) to detect if it lives
+    // INSIDE our own multi-paragraph user prompt bubble (e.g. AGENTS.md rule paragraphs) without
+    // falsely flagging a sibling assistant-reply <div> inside a shared turn wrapper!
+    const isInsideMultiParagraphUserBubble = (el: HTMLElement): boolean => {
+      let branch: HTMLElement = el;
+      let par: HTMLElement | null = el.parentElement;
+      let hops = 0;
+      while (par && hops < 5 && par !== root && par.tagName !== "BODY" && par.tagName !== "MAIN") {
+        hops++;
+        if (containsAssistantControls(par)) return false;
+        const bTag = branch.tagName?.toUpperCase() ?? "";
+        if (bTag === "DIV" || bTag === "ARTICLE" || bTag === "SECTION") {
+          // If `branch` is a block bubble sitting next to a sibling block bubble that ALREADY holds
+          // our prompt markers, `branch` is the assistant's sibling reply — NOT inside the user bubble!
+          for (const sib of Array.from(par.children)) {
+            if (sib === branch) continue;
+            const sTag = sib.tagName?.toUpperCase() ?? "";
+            if (sTag === "DIV" || sTag === "ARTICLE" || sTag === "SECTION") {
+              const sTxt = sib.textContent ?? "";
+              if (sTxt.length >= 20 && hasPromptHeaderMarker(sTxt)) {
+                return false;
+              }
+            }
+          }
+        }
+        const parTxt = par.textContent ?? "";
+        if (parTxt.length > 250_000) return false;
+        if (hasPromptHeaderMarker(parTxt)) {
+          // Confirm `par` is a pure user-prompt container (doesn't wrap a separate assistant reply)
+          if (hasRealNonPlaceholderProtocolTag(parTxt)) return false;
+          if (/(?:seem to be encountering an error|encountered an error doing what you asked|having a hard time fulfilling|something went wrong)/i.test(parTxt)) {
+            return false;
+          }
+          return true;
+        }
+        branch = par;
+        par = par.parentElement;
+      }
+      return false;
+    };
+
+    const isPromptBubbleOrEditor = (el: HTMLElement, txt: string): boolean => {
+      if (
+        el.closest(
+          'rich-textarea, .ql-editor, .input-area-container, form, [contenteditable="true"], textarea, user-query, [data-message-author-role="user"], [data-turn-role="user"], header, nav, footer, mat-sidenav, bard-sidenav'
+        )
+      ) {
+        return true;
+      }
+      if (hasPromptHeaderMarker(txt)) {
+        return true;
+      }
+      if (this.lastSentPromptNorm.length >= 40) {
+        const normTxt = txt.replace(/\s+/g, " ").trim();
+        if (normTxt.length >= 24 && !hasRealNonPlaceholderProtocolTag(txt)) {
+          const probe = normTxt.slice(0, Math.min(normTxt.length, 96));
+          if (this.lastSentPromptNorm.includes(probe)) {
+            return true;
+          }
+        }
+      }
+      return isInsideMultiParagraphUserBubble(el);
+    };
+
+    // v3.9.0 Gemini 4 React/StyleX Multi-Turn Anchor (MUST run BEFORE the O(1) leaf fast-path
+    // so multi-turn follow-ups never absorb prior turns' `<pre>`/`<p>` blocks!):
+    // Never reuse a cached anchor once streaming ends or if it contains assistant reply controls/siblings!
+    const isStreamingNow = this.isStreaming();
+    const hasNonPromptBlockSibling = (parent: HTMLElement, childToKeep: HTMLElement): boolean => {
+      for (const sib of Array.from(parent.children)) {
+        if (sib === childToKeep) continue;
+        const tag = sib.tagName?.toUpperCase() ?? "";
+        if (
+          tag === "DIV" ||
+          tag === "ARTICLE" ||
+          tag === "SECTION" ||
+          tag === "MODEL-RESPONSE" ||
+          tag === "MESSAGE-CONTENT"
+        ) {
+          const sibTxt = (sib.textContent ?? "").trim();
+          if (sibTxt.length >= 16 && !isPromptBubbleOrEditor(sib as HTMLElement, sibTxt)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    if (!lastUserTurn) {
+      const wantNonce = expectedNonce?.trim() || "";
+      const cacheValid =
+        isStreamingNow &&
+        this.cachedLastUserTurn.el &&
+        this.cachedLastUserTurn.el.isConnected &&
+        this.cachedLastUserTurn.nonce === wantNonce &&
+        root.contains(this.cachedLastUserTurn.el) &&
+        !containsAssistantControls(this.cachedLastUserTurn.el);
+      if (cacheValid) {
+        lastUserTurn = this.cachedLastUserTurn.el;
+      } else {
+        if (!isStreamingNow) {
+          this.cachedLastUserTurn = { nonce: "", el: null };
+        }
+        const promptNodes = Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'article, section, [role="article"], [data-message-id], [class*="query"], [class*="prompt"], div, p, pre'
+          )
+        );
+        for (let i = promptNodes.length - 1; i >= 0; i--) {
+          const el = promptNodes[i];
+          if (el === root || el.tagName === "BODY" || el.tagName === "MAIN") continue;
+          if (el.childElementCount > 450) continue;
+          if (
+            el.closest(
+              'rich-textarea, .ql-editor, .input-area-container, form, [contenteditable="true"], textarea, header, nav, mat-sidenav, bard-sidenav'
+            ) ||
+            el.querySelector('rich-textarea, .ql-editor, [contenteditable="true"], textarea') !== null
+          ) {
+            continue;
+          }
+          const rawTxt = el.textContent ?? "";
+          if (rawTxt.length < 20 || rawTxt.length > 200_000) continue;
+          if (!isPromptBubbleOrEditor(el, rawTxt)) continue;
+          if (wantNonce && !rawTxt.includes(wantNonce)) continue;
+          if (containsAssistantControls(el)) continue;
+          // If we matched an inner <p>/<pre> line inside a multi-paragraph React/StyleX user bubble,
+          // promote ONLY while every sibling inside `par` is also part of the user bubble — NEVER
+          // climb into a shared turn wrapper containing the assistant's reply or Gemini server error!
+          let anchor: HTMLElement = el;
+          if (el.tagName === "P" || el.tagName === "PRE") {
+            let par = el.parentElement;
+            let hops = 0;
+            while (par && hops < 3 && par !== root && par.tagName !== "BODY" && par.tagName !== "MAIN") {
+              hops++;
+              if (par.querySelector('rich-textarea, .ql-editor, [contenteditable="true"], textarea')) break;
+              if (containsAssistantControls(par)) break;
+              if (hasNonPromptBlockSibling(par, anchor)) break;
+              const parTxt = par.textContent ?? "";
+              if (parTxt.length > 250_000 || !isPromptBubbleOrEditor(par, parTxt)) break;
+              if (hasRealNonPlaceholderProtocolTag(parTxt)) break;
+              if (/(?:seem to be encountering an error|encountered an error doing what you asked|having a hard time fulfilling|something went wrong)/i.test(parTxt)) {
+                break;
+              }
+              anchor = par;
+              par = par.parentElement;
+            }
+          }
+          lastUserTurn = anchor;
+          this.cachedLastUserTurn = { nonce: wantNonce, el: anchor };
+          break;
+        }
+      }
+    }
+
+    // O(1) Fast-Path for Gemini 4 React/StyleX & fenced/paragraph XML responses:
+    // Check `<pre>` and `<p>` elements strictly after `lastUserTurn` BEFORE scanning all `<div>`s in `<main>`.
+    // Handles both fenced tool calls (`<pre>`) and direct React `<p>&lt;blindbox_out...&gt;</p>` turns
+    // even if no intermediate wrapper <div> separates the assistant reply from the user prompt bubble!
+    if (expectedNonce && expectedNonce.trim().length > 0) {
+      const needle = expectedNonce.trim();
+      const leafNodes = Array.from(root.querySelectorAll<HTMLElement>("pre, p"));
+      for (let i = leafNodes.length - 1; i >= 0; i--) {
+        const leaf = leafNodes[i];
+        if (isBeforeLastUserTurn(leaf)) break;
+        if (lastUserTurn && (leaf === lastUserTurn || leaf.contains(lastUserTurn) || lastUserTurn.contains(leaf))) continue;
+        const rawLeaf = leaf.textContent ?? "";
+        if (!rawLeaf.includes(needle)) continue;
+        if (!/<blindbox_(?:out|ops|request|error)\b/i.test(rawLeaf)) continue;
+        if (isPromptBubbleOrEditor(leaf, rawLeaf)) continue;
+        // Walk up to the smallest enclosing assistant turn container that includes sibling <blindbox_summary>
+        // without absorbing the user's prompt bubble or <main>.
+        let bestRoot: HTMLElement = leaf;
+        let p = leaf.parentElement;
+        while (p && p !== root && p.tagName !== "BODY" && p.tagName !== "MAIN") {
+          const pTxt = p.textContent ?? "";
+          if (pTxt.length > 600_000 || isPromptBubbleOrEditor(p, pTxt)) break;
+          if (lastUserTurn && (p === lastUserTurn || p.contains(lastUserTurn))) break;
+          bestRoot = p;
+          if (
+            /<\/blindbox_summary>/i.test(pTxt) ||
+            /<\/blindbox_request>/i.test(pTxt) ||
+            /<\/blindbox_error>/i.test(pTxt)
+          ) {
+            break;
+          }
+          p = p.parentElement;
+        }
+        return extractResponsePreservingCode(bestRoot);
+      }
+    }
+
+    // Lazy candidate collection: avoid full-<main> <div> walk when earlier fast-paths already resolved!
+    let cachedCandidates: HTMLElement[] | null = null;
+    const getCandidates = (): HTMLElement[] => {
+      if (!cachedCandidates) {
+        cachedCandidates = Array.from(
+          root.querySelectorAll<HTMLElement>(
+            'article, section, [role="article"], [data-message-id], [data-turn-role="model"], [class*="markdown"], [class*="response"], div, p, pre'
+          )
+        );
+      }
+      return cachedCandidates;
+    };
 
     const findBestTurn = (requireNonce: string | null): HTMLElement | null => {
+      const candidates = getCandidates();
       let bestTier3: HTMLElement | null = null;
       let bestTier2: HTMLElement | null = null;
       let bestTier1: HTMLElement | null = null;
       for (let i = candidates.length - 1; i >= 0; i--) {
         const el = candidates[i];
         if (el === root || el.tagName === "BODY" || el.tagName === "MAIN") continue;
+        if (el.childElementCount > 350) continue;
+        if (isBeforeLastUserTurn(el)) continue;
+        if (lastUserTurn && (el === lastUserTurn || el.contains(lastUserTurn) || lastUserTurn.contains(el))) continue;
         const rawTxt = el.textContent ?? "";
         if (rawTxt.length < 20 || rawTxt.length > 600_000) continue;
         if (requireNonce && !rawTxt.includes(requireNonce)) continue;
@@ -1292,7 +1675,11 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           bestTier3 = el;
           break;
         }
-        if (!bestTier2 && /<\/(?:blindbox_(?:out|ops)|file_write|file_patch)>/i.test(rawTxt)) {
+        if (
+          !bestTier2 &&
+          (/<\/blindbox_(?:out|ops)>/i.test(rawTxt) ||
+            (!/<blindbox_ops\b/i.test(rawTxt) && /<\/(?:file_write|file_patch)>/i.test(rawTxt)))
+        ) {
           bestTier2 = el;
         } else if (!bestTier1) {
           bestTier1 = el;
@@ -1346,42 +1733,158 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       if (bestPlain) return bestPlain;
     }
 
-    if (expectedNonce && expectedNonce.trim().length > 0) {
-      return "";
-    }
-
-    // Pass 2 (Generic / Turn 1 / pre-turn snapshot): match latest assistant turn with blindbox tags
-    const latestTurn = findBestTurn(null);
-    if (latestTurn) {
-      return extractResponsePreservingCode(latestTurn);
+    // Pass 2 (Generic / Turn 1 / Turn 2+ nonce-drift rescue strictly after lastUserTurn):
+    // Matches latest assistant turn with blindbox tags even if Turn 2 reused Turn 1's nonce!
+    if (!expectedNonce || expectedNonce.trim().length === 0 || lastUserTurn !== null) {
+      const latestTurn = findBestTurn(null);
+      if (latestTurn) {
+        return extractResponsePreservingCode(latestTurn);
+      }
     }
 
     // Pass 3 (Plain-text/Markdown assistant turn rescue on any Gemini/Claude/DeepSeek layout):
-    // Even if response has zero XML tags and responseItemSelector missed custom container names, extract
-    // the longest non-status assistant bubble after the last user query.
-    const fallbackTurns = Array.from(
-      root.querySelectorAll<HTMLElement>(
-        'model-response, [data-turn-role="model"], [data-message-author-role="assistant"], [data-testid="assistant-message"], .font-claude-response, .font-claude-message, .ds-markdown, .markdown-main-panel, message-content'
-      )
-    );
-    let bestFallback = "";
-    for (let i = fallbackTurns.length - 1; i >= 0; i--) {
-      const el = fallbackTurns[i];
-      if (isBeforeLastUserTurn(el)) break;
-      const raw = el.textContent ?? "";
-      if (raw.trim().length === 0 || isPromptBubbleOrEditor(el, raw)) continue;
-      if (el.closest("model-thoughts, thoughts-container, response-thoughts")) continue;
-      const extracted = extractResponsePreservingCode(el);
-      const trimmed = extracted.trim();
-      if (trimmed.length > 0 && !isUiStatusChromeText(trimmed) && trimmed.length > bestFallback.trim().length) {
-        bestFallback = extracted;
+    // Even if response has zero XML tags (e.g. Gemini 4 transient server error or plain-text answer)
+    // and responseItemSelector missed custom container names, extract the longest non-status assistant
+    // bubble strictly AFTER the last user query (multi-turn safe when lastUserTurn is present).
+    // Strictly avoid generic `[class*="response"]`/`[class*="markdown"]` selectors that can match
+    // tiny UI chips like "SVG" while Gemini is still thinking!
+    if (!(expectedNonce && expectedNonce.trim().length > 0 && !lastUserTurn)) {
+      const fallbackTurns = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'model-response, [data-turn-role="model"], [data-message-author-role="assistant"], [data-testid="assistant-message"], .font-claude-response, .font-claude-message, .ds-markdown, .markdown-main-panel, message-content'
+        )
+      );
+      let bestFallback = "";
+      for (let i = fallbackTurns.length - 1; i >= 0; i--) {
+        const el = fallbackTurns[i];
+        if (el === root || el === lastUserTurn || isBeforeLastUserTurn(el)) continue;
+        if (lastUserTurn && (el.contains(lastUserTurn) || lastUserTurn.contains(el))) continue;
+        const raw = el.textContent ?? "";
+        if (raw.trim().length === 0 || isPromptBubbleOrEditor(el, raw)) continue;
+        if (el.closest("model-thoughts, thoughts-container, response-thoughts")) continue;
+        const extracted = extractResponsePreservingCode(el);
+        const trimmed = extracted.trim();
+        if (expectedNonce && expectedNonce.trim().length > 0 && trimmed.length < 25 && !/\s/.test(trimmed)) {
+          continue;
+        }
+        if (trimmed.length > 0 && !isUiStatusChromeText(trimmed) && trimmed.length > bestFallback.trim().length) {
+          bestFallback = extracted;
+        }
+      }
+      if (bestFallback) {
+        return bestFallback;
       }
     }
-    if (bestFallback) {
-      return bestFallback;
+
+    // Pass 3b (Gemini 4 React/StyleX post-stream fallback when `mr=0/0; mc=0` custom elements
+    // do not exist): ONLY runs once streaming has finished (`!isStreamingNow`) so live thought
+    // headlines can never leak as response text while Neon High is thinking. Runs even when
+    // `lastUserTurn === null` (e.g. collapsed/file-attached prompt bubbles) while strictly rejecting
+    // prompt bubbles, composer/nav/overlay chrome, and thought panels!
+    if (!isStreamingNow) {
+      const candidates = getCandidates();
+      let bestReactFallback = "";
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const el = candidates[i];
+        if (el === root || el.tagName === "BODY" || el.tagName === "MAIN") continue;
+        if (el.childElementCount > 300) continue;
+        if (lastUserTurn) {
+          if (el === lastUserTurn || isBeforeLastUserTurn(el)) continue;
+          if (el.contains(lastUserTurn) || lastUserTurn.contains(el)) continue;
+        }
+        if (
+          el.closest(
+            'rich-textarea, .ql-editor, .input-area-container, form, header, nav, footer, aside, [role="navigation"], [role="complementary"], [role="tablist"], [role="listbox"], [role="toolbar"], [role="menu"], [role="dialog"], [role="status"], [aria-live], .mat-mdc-snack-bar-container, .cdk-live-announcer, .cdk-overlay-container, model-thoughts, thoughts-container, response-thoughts, thoughts-header, thought-summary, [data-test-id*="thought" i], [class*="thought" i], [data-test-id*="suggestion" i], [class*="suggestion" i], [class*="welcome" i], [class*="zero-state" i], [class*="greeting" i]'
+          )
+        ) {
+          continue;
+        }
+        const raw = el.textContent ?? "";
+        if (raw.trim().length < 18 || raw.length > 250_000) continue;
+        if (isPromptBubbleOrEditor(el, raw)) continue;
+        if (expectedNonce && expectedNonce.trim().length > 0 && !lastUserTurn) {
+          const wantN = expectedNonce.trim();
+          const parentTxt = el.parentElement && el.parentElement !== root ? (el.parentElement.textContent ?? "") : "";
+          const scopeTxt = raw.includes("nonce=") ? raw : parentTxt || raw;
+          const hasDifferentTurnNonce =
+            /\bnonce="(bbx_[a-zA-Z0-9_-]{2,})"/i.test(scopeTxt) && !scopeTxt.includes(wantN);
+          if (hasDifferentTurnNonce) continue;
+        }
+        const extracted = extractResponsePreservingCode(el);
+        const trimmed = extracted.trim();
+        if (
+          trimmed.length < 18 ||
+          isUiStatusChromeText(trimmed) ||
+          isGeminiWelcomeOrNavigationChrome(trimmed)
+        ) {
+          continue;
+        }
+        if (trimmed.length < 40 && !/\s/.test(trimmed)) continue;
+        if (trimmed.length > bestReactFallback.trim().length) {
+          bestReactFallback = extracted;
+        }
+      }
+      if (bestReactFallback) {
+        return bestReactFallback;
+      }
     }
 
     return "";
+  }
+
+  public getMainDomDiag(): string {
+    try {
+      const main = this.doc.querySelector<HTMLElement>("main") ?? this.doc.body;
+      if (!main) return "main=null";
+      const mainTxt = (main.textContent ?? "").replace(/\s+/g, " ").trim();
+      const mr = main.querySelectorAll("model-response").length;
+      const mc = main.querySelectorAll("message-content").length;
+      const psList = main.querySelectorAll("p");
+      const ps = psList.length;
+      const firstP = ps > 0 ? psList[0] : null;
+      const p0El = firstP?.parentElement;
+      const p0Par = p0El
+        ? `${p0El.tagName.toLowerCase()}.${String(p0El.className ?? "").trim().replace(/\s+/g, ".").slice(0, 28)}`
+        : "none";
+      const pres = main.querySelectorAll("pre").length;
+      const lu = this.cachedLastUserTurn.el;
+      const luTag = lu
+        ? `${lu.tagName.toLowerCase()}(c=${lu.childElementCount},l=${(lu.textContent ?? "").length})`
+        : "null";
+      let resTag = "";
+      try {
+        const perf = this.doc.defaultView?.performance;
+        if (perf && typeof perf.getEntriesByType === "function") {
+          const entries = perf.getEntriesByType("resource") as Array<{ name?: string; responseStatus?: number; initiatorType?: string }>;
+          const interesting = entries
+            .filter((e) => {
+              const n = e?.name ?? "";
+              return (
+                n &&
+                !/\.(?:js|css|png|jpg|svg|woff2?|ico)(?:\?|$)/i.test(n) &&
+                !/(?:play\.google\.com\/log|logimpressions|generate_204|gstatic\.com\/_|fonts\.g)/i.test(n)
+              );
+            })
+            .slice(-8)
+            .map((e) => {
+              const clean = (e.name ?? "").split("?")[0];
+              const rpcM = (e.name ?? "").match(/[?&]rpcids=([^&]+)/i);
+              const it = (e.initiatorType ?? "").replace("xmlhttprequest", "xhr");
+              const tail = rpcM ? `b:${rpcM[1].slice(0, 10)}` : clean.slice(-32);
+              return `${it}:${tail}:${e.responseStatus ?? 0}`;
+            });
+          if (interesting.length > 0) {
+            resTag = `;res=[${interesting.join("|")}]`;
+          }
+        }
+      } catch {
+        // ignore performance API error
+      }
+      const tail = mainTxt.slice(-70);
+      return `mainL=${mainTxt.length};mr=${mr};mc=${mc};p=${ps}(${p0Par});lu=${luTag}${resTag};tail=${JSON.stringify(tail)}`;
+    } catch {
+      return "mainDiagErr";
+    }
   }
 
   public clickNewChat(): boolean {
@@ -1389,6 +1892,131 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     if (!btn) return false;
     btn.click();
     return true;
+  }
+
+  public clickStopButton(): boolean {
+    const stopSelectors = [
+      "button.send-button.stop",
+      "button.stop",
+      'button[aria-label*="Stop response" i]',
+      'button[aria-label*="Stop generating" i]',
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="Dừng phản hồi" i]',
+      'button[aria-label*="Ngừng tạo" i]',
+      'button[aria-label*="Ngừng" i]',
+      'button[aria-label*="Dừng" i]',
+      '[role="button"][aria-label*="Stop" i]',
+      '[data-testid="stop-button"]',
+    ];
+    for (const sel of stopSelectors) {
+      try {
+        const nodes = this.doc.querySelectorAll<HTMLElement>(sel);
+        for (const el of Array.from(nodes)) {
+          if (el.closest("header, nav, aside, mat-sidenav, bard-sidenav")) continue;
+          el.click();
+          return true;
+        }
+      } catch {
+        // ignore invalid selector
+      }
+    }
+    return false;
+  }
+
+  public async clickRegenerateButton(): Promise<boolean> {
+    const userTurns = this.doc.querySelectorAll<HTMLElement>(
+      'user-query, [data-turn-role="user"], [data-message-author-role="user"], [data-testid="user-message"]'
+    );
+    const lastUserTurn =
+      userTurns.length > 0
+        ? userTurns[userTurns.length - 1]
+        : this.cachedLastUserTurn.el && this.cachedLastUserTurn.el.isConnected
+          ? this.cachedLastUserTurn.el
+          : null;
+    const isBeforeLastUser = (el: HTMLElement): boolean => {
+      if (!lastUserTurn || el === lastUserTurn) return false;
+      try {
+        return Boolean(lastUserTurn.compareDocumentPosition(el) & 2);
+      } catch {
+        return false;
+      }
+    };
+    const regenSelectors = [
+      'button[aria-label*="Redo" i]',
+      'button[aria-label*="Regenerate" i]',
+      'button[aria-label*="Try again" i]',
+      'button[aria-label*="Retry" i]',
+      'button[aria-label*="Tạo lại" i]',
+      'button[aria-label*="Thử lại" i]',
+      'button[mattooltip*="Redo" i]',
+      'button[mattooltip*="Regenerate" i]',
+      'button[mattooltip*="Try again" i]',
+      'button[mattooltip*="Tạo lại" i]',
+      'button[mattooltip*="Thử lại" i]',
+      'button[data-test-id*="regenerate" i]',
+      'button[data-testid*="regenerate" i]',
+      'button[data-testid*="retry" i]',
+      'button:has(mat-icon[fonticon="refresh"])',
+      'button:has(mat-icon[data-mat-icon-name="refresh"])',
+      'button:has(mat-icon[fonticon="replay"])',
+      'button:has(mat-icon[data-mat-icon-name="replay"])',
+    ];
+    const root = this.doc.querySelector("main") ?? this.doc.body;
+    const existingOverlayCount = this.doc.querySelectorAll(
+      '[role="menu"], .mat-mdc-menu-panel, .cdk-overlay-pane [role="menuitem"]'
+    ).length;
+    for (const sel of regenSelectors) {
+      try {
+        const nodes = root.querySelectorAll<HTMLElement>(sel);
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const el = nodes[i];
+          if (el.closest("header, nav, aside, mat-sidenav, bard-sidenav, form, rich-textarea, .input-area-container")) {
+            continue;
+          }
+          if (isBeforeLastUser(el)) continue;
+          if ((el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true") {
+            continue;
+          }
+          const opensMenu =
+            el.getAttribute("aria-haspopup") === "menu" ||
+            el.getAttribute("aria-haspopup") === "true";
+          this.triggerUserClick(el);
+          // On Gemini Web, clicking the Redo/Refresh button often opens a dropdown menu
+          // ("Try again" / "Thử lại" / "Shorter" / "Dài hơn"). Confirm inside the menu so we never
+          // leave an open overlay blocking clicks or polluting discoverAvailableModels()!
+          const pollMs = opensMenu ? 360 : 180;
+          const dl = Date.now() + pollMs;
+          let menuOpened = false;
+          while (Date.now() < dl) {
+            await new Promise((r) => setTimeout(r, 45));
+            const menuItems = Array.from(
+              this.doc.querySelectorAll<HTMLElement>(
+                '[role="menu"] [role="menuitem"], .mat-mdc-menu-panel [role="menuitem"], .mat-mdc-menu-panel button, .cdk-overlay-pane [role="menuitem"]'
+              )
+            );
+            if (menuItems.length > 0 && (opensMenu || menuItems.length > existingOverlayCount)) {
+              menuOpened = true;
+              const retryItem = menuItems.find((m) => {
+                const txt = extractCleanButtonText(m).trim().toLowerCase();
+                return /^(?:try again|redo|regenerate|retry|thử lại|tạo lại)$/i.test(txt);
+              });
+              if (retryItem) {
+                this.triggerUserClick(retryItem);
+                return true;
+              }
+            }
+          }
+          if (menuOpened) {
+            this.closeOpenMenuOverlays();
+            return false;
+          }
+          return true;
+        }
+      } catch {
+        // ignore unsupported :has or selector error
+      }
+    }
+    return false;
   }
 
   private findModelPickerButton(): HTMLElement | null {
@@ -1426,7 +2054,13 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
     const seen = new Set<HTMLElement>();
     const out: HTMLElement[] = [];
     for (const el of this.doc.querySelectorAll<HTMLElement>(selectors)) {
-      if (el.closest("nav, mat-sidenav, bard-sidenav, aside, header")) {
+      if (el.closest("nav, mat-sidenav, bard-sidenav, aside")) {
+        continue;
+      }
+      if (
+        el.closest("header") &&
+        !el.closest('[role="menu"], [role="listbox"], [role="dialog"], .cdk-overlay-pane, .mat-mdc-menu-panel, [data-radix-popper-content-wrapper]')
+      ) {
         continue;
       }
       if (!seen.has(el)) {
@@ -1682,43 +2316,46 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
       const activeClaude = (picker ? extractCleanButtonText(picker) : "") || "Claude Sonnet 4";
       const actLow = activeClaude.toLowerCase();
+      const sonnetName = actLow.includes("sonnet") ? activeClaude : "Claude Sonnet 4";
+      const opusName = actLow.includes("opus") ? activeClaude : "Claude Opus 4";
+      const haikuName = actLow.includes("haiku") ? activeClaude : "Claude Haiku";
       return applyClaudeEffortMeta([
         {
-          id: "claude:sonnet-4",
+          id: buildCanonicalModelSlug("claude", sonnetName, "pro"),
           provider: "claude",
-          name: actLow.includes("sonnet") ? activeClaude : "Claude Sonnet 4",
-          display_name: actLow.includes("sonnet") ? activeClaude : "Claude Sonnet 4",
+          name: sonnetName,
+          display_name: sonnetName,
           subtitle: "Balanced coding & reasoning",
           tier: "pro",
           supports_effort: true,
-          efforts: defaultEffortsForModel("claude", "pro", "Claude Sonnet 4"),
-          aliases: ["Claude Sonnet", "Sonnet 4", activeClaude],
+          efforts: defaultEffortsForModel("claude", "pro", sonnetName),
+          aliases: ["Claude Sonnet", "Sonnet 4", sonnetName],
           locked: false,
           selected: !actLow.includes("opus") && !actLow.includes("haiku"),
         },
         {
-          id: "claude:opus-4",
+          id: buildCanonicalModelSlug("claude", opusName, "ultra"),
           provider: "claude",
-          name: actLow.includes("opus") ? activeClaude : "Claude Opus 4",
-          display_name: actLow.includes("opus") ? activeClaude : "Claude Opus 4",
+          name: opusName,
+          display_name: opusName,
           subtitle: "Deep architecture & analysis",
           tier: "ultra",
           supports_effort: true,
-          efforts: defaultEffortsForModel("claude", "ultra", "Claude Opus 4"),
-          aliases: ["Claude Opus", "Opus 4"],
+          efforts: defaultEffortsForModel("claude", "ultra", opusName),
+          aliases: ["Claude Opus", "Opus 4", opusName],
           locked: false,
           selected: actLow.includes("opus"),
         },
         {
-          id: "claude:haiku",
+          id: buildCanonicalModelSlug("claude", haikuName, "fast"),
           provider: "claude",
-          name: actLow.includes("haiku") ? activeClaude : "Claude Haiku",
-          display_name: actLow.includes("haiku") ? activeClaude : "Claude Haiku",
+          name: haikuName,
+          display_name: haikuName,
           subtitle: "Fast everyday responses",
           tier: "fast",
           supports_effort: false,
           efforts: [],
-          aliases: ["Claude Haiku", "Haiku"],
+          aliases: ["Claude Haiku", "Haiku", haikuName],
           locked: false,
           selected: actLow.includes("haiku"),
         },
@@ -1735,6 +2372,10 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
         items = await this.openPickerAndWaitForMenu(picker);
         openedHere = true;
       }
+    } else if (!hadOpenMenu && !openMenuIfClosed) {
+      // Passive scan: NEVER scrape an unrelated open menu (e.g. Redo / Modify Response "Dài hơn" / "Thử lại")
+      // as Gemini models when no real model-picker menu is open!
+      items = [];
     }
 
     const { models, hasThinkingSubmenu } = extractCatalogFromMenuItems(items, provider);
@@ -2408,16 +3049,23 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
             }
             if (effortOpt) {
               const effText = extractCleanButtonText(effortOpt);
-              this.triggerUserClick(effortOpt);
-              const effDl = Date.now() + 360;
-              while (Date.now() < effDl) {
-                await new Promise((r) => setTimeout(r, 70));
-                const curEff = parseModelEffort(this.getActiveModelName());
-                if (curEff === effort) break;
+              if (isElementSelectedOption(effortOpt)) {
+                this.closeOpenMenuOverlays();
+                verifiedEffort = formatEffort(effort);
+                effortMatched = true;
+                diagParts.push(`effort=already_selected/${effText.slice(0, 24)}`);
+              } else {
+                this.triggerUserClick(effortOpt);
+                const effDl = Date.now() + 360;
+                while (Date.now() < effDl) {
+                  await new Promise((r) => setTimeout(r, 70));
+                  const curEff = parseModelEffort(this.getActiveModelName());
+                  if (curEff === effort) break;
+                }
+                verifiedEffort = formatEffort(effort);
+                effortMatched = true;
+                diagParts.push(`effort=true/${effText.slice(0, 24)}`);
               }
-              verifiedEffort = formatEffort(effort);
-              effortMatched = true;
-              diagParts.push(`effort=true/${effText.slice(0, 24)}`);
             } else {
               diagParts.push("effort=false/none", this.buildOverlayDiag(picker));
             }
@@ -2432,9 +3080,14 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     }
 
-    // Ensure no lingering CDK menu backdrop blocks subsequent composer/Send clicks
-    if (this.doc.querySelector(".cdk-overlay-backdrop")) {
+    // Ensure no lingering CDK / Gemini 4 React menu overlay or focus-trap blocks subsequent composer focus/Send
+    if (
+      this.doc.querySelector(
+        '.cdk-overlay-backdrop, [role="menu"], [role="listbox"], .mat-mdc-menu-panel'
+      )
+    ) {
       this.closeOpenMenuOverlays();
+      await this.waitForMenuOverlaysClosed(420);
     }
 
     const afterModel = this.getActiveModelName();
@@ -2469,6 +3122,17 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
       }
     } catch {
       // ignore overlay cleanup error
+    }
+  }
+
+  private async waitForMenuOverlaysClosed(maxMs = 420): Promise<void> {
+    const dl = Date.now() + maxMs;
+    while (Date.now() < dl) {
+      const openOverlay = this.doc.querySelector(
+        '.cdk-overlay-backdrop, [role="menu"], [role="listbox"], .mat-mdc-menu-panel'
+      );
+      if (!openOverlay) return;
+      await new Promise((r) => setTimeout(r, 55));
     }
   }
 
@@ -2570,6 +3234,22 @@ export class DefaultDomAdapter implements WorkerDomAdapter {
           detail: "Authentication dialog detected",
         };
       }
+      const trimmedBanner = txt.replace(/\s+/g, " ").trim();
+      if (
+        trimmedBanner.length > 0 &&
+        trimmedBanner.length <= 260 &&
+        (trimmedBanner.includes("something went wrong") ||
+          trimmedBanner.includes("đã xảy ra lỗi") ||
+          trimmedBanner.includes("couldn't connect") ||
+          trimmedBanner.includes("unable to connect") ||
+          trimmedBanner.includes("failed to send") ||
+          trimmedBanner.includes("network error"))
+      ) {
+        return {
+          reason: "DOM_ERROR",
+          detail: `Transient error banner detected: ${trimmedBanner.slice(0, 140)}`,
+        };
+      }
     }
 
     return null;
@@ -2611,6 +3291,12 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     "ANNOTATION",
     "MODEL-THOUGHTS",
     "THOUGHTS-CONTAINER",
+    "RESPONSE-THOUGHTS",
+    "THOUGHTS-HEADER",
+    "THOUGHT-SUMMARY",
+    "RESPONSE-CONTAINER-HEADER",
+    "PROCESSING-STATE",
+    "BARD-AVATAR",
     "MESSAGE-ACTIONS",
     "TTS-CONTROL",
     "RESPONSE-FOOTER",
@@ -2634,16 +3320,28 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
       contentRoot = panel;
     }
   }
+  // v3.8.0: If an outer response shell (e.g. <model-response>) already mounts inner <message-content>
+  // panels that are STILL empty (0 chars while Gemini 4 Neon High is thinking), return "" immediately
+  // instead of falling back to walking <model-response> chrome (thought headers & "Gemini said")!
+  const rootTag = root.tagName?.toUpperCase() ?? "";
+  if (
+    bestPanelLen === 0 &&
+    innerPanels.length > 0 &&
+    (rootTag === "MODEL-RESPONSE" ||
+      root.querySelector("model-thoughts, thoughts-container, response-thoughts, .thought-header, .thoughts-header, .cdk-visually-hidden") !== null)
+  ) {
+    return "";
+  }
 
   const isSkippedEl = (el: HTMLElement): boolean => {
     const tag = el.tagName?.toUpperCase() ?? "";
     if (SKIP_TAGS.has(tag)) return true;
     if (el.getAttribute("aria-hidden") === "true") return true;
-    const testId = (el.getAttribute("data-testid") ?? "").toLowerCase();
-    if (testId.includes("timestamp")) return true;
+    const testId = (el.getAttribute("data-testid") ?? el.getAttribute("data-test-id") ?? "").toLowerCase();
+    if (testId.includes("timestamp") || testId.includes("thought")) return true;
     const cls = typeof el.className === "string" ? el.className : "";
     if (
-      /\b(sr-only|visually-hidden|ds-think-content|thinking-content|code-block-decoration|katex-mathml|buttons|action-buttons|response-footer|thought-header|copy-button|feedback-buttons)\b/i.test(
+      /\b(sr-only|visually-hidden|cdk-visually-hidden|screen-reader|ds-think-content|thinking-content|thought-content|thoughts-content|code-block-decoration|katex-mathml|buttons|action-buttons|response-footer|response-header|thought-header|thoughts-header|thought-summary|processing-state|copy-button|feedback-buttons)\b/i.test(
         cls
       )
     ) {
@@ -2755,11 +3453,48 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
     const tag = el.tagName?.toUpperCase() ?? "";
     const cls = typeof el.className === "string" ? el.className : "";
 
-    // KaTeX / Math blocks: extract single LaTeX source from <annotation> instead of duplicating visual + MathML text
+    // KaTeX / Math blocks: extract single LaTeX source from <annotation> instead of duplicating visual + MathML text.
+    // v3.9.0: When inside an open XML tool/CRUD block (<blindbox_request>, <run_cmd>, <run_script>, <file_write>, etc.),
+    // two PowerShell `$` vars (e.g. `$env:TEMP ... | Select-Object ... $LASTEXITCODE`) trigger Gemini's KaTeX renderer
+    // and turn `|` into `\vert{}`! Restore raw code tokens instead of emitting LaTeX syntax inside tool/code blocks!
     if (/\b(katex|math-inline|math-block)\b/i.test(cls)) {
       const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
-      const tex = (ann?.textContent ?? "").trim();
+      const rawTex = ann?.textContent ?? "";
+      const tex = rawTex.trim();
       if (tex) {
+        const openXmlIdx = Math.max(
+          out.lastIndexOf("<blindbox_request"),
+          out.lastIndexOf("<blindbox_ops"),
+          out.lastIndexOf("<run_cmd"),
+          out.lastIndexOf("<run_script"),
+          out.lastIndexOf("<file_write"),
+          out.lastIndexOf("<file_patch"),
+          out.lastIndexOf("<replace_lines")
+        );
+        const closeXmlIdx = Math.max(
+          out.lastIndexOf("</blindbox_request>"),
+          out.lastIndexOf("</blindbox_ops>"),
+          out.lastIndexOf("</run_script>"),
+          out.lastIndexOf("</file_write>"),
+          out.lastIndexOf("</file_patch>"),
+          out.lastIndexOf("</replace_lines>")
+        );
+        const insideOpenXml = openXmlIdx > closeXmlIdx;
+        if (insideOpenXml) {
+          const restored = rawTex
+            .replace(/\\text\{([^}]*)\}/g, "$1")
+            .replace(/\\(?:vert|mid)\{\}/g, "|")
+            .replace(/\\(?:vert|mid)(?![a-zA-Z])/g, "|")
+            .replace(/\\_/g, "_")
+            .replace(/\\\{/g, "{")
+            .replace(/\\\}/g, "}")
+            .replace(/\\\$/g, "$")
+            .replace(/\\%/g, "%")
+            .replace(/\\&/g, "&")
+            .replace(/\\ /g, " ");
+          out += `$${restored}$`;
+          return;
+        }
         const isDisplay =
           /\b(katex-display|math-block)\b/i.test(cls) ||
           Boolean(el.closest?.(".katex-display, .math-block"));
@@ -3037,19 +3772,34 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
 
   walk(contentRoot);
   const stripProviderUiArtifacts = (txt: string): string => {
+    let cleaned = txt
+      .replace(/^(?:#{1,6}\s*)?(?:Gemini said|Gemini đã nói)\s*:?\s*(?:\n+|$)/gim, "")
+      .replace(/\n+(?:#{1,6}\s*)?(?:Gemini said|Gemini đã nói)\s*:?\s*$/gim, "")
+      .trim();
     const isClaudeSurface = Boolean(
       root.ownerDocument?.location?.href?.includes("claude.ai") ||
         root.matches?.('[data-testid="assistant-message"], .font-claude-response, .font-claude-message') ||
         root.querySelector?.('[data-testid="assistant-message"], .font-claude-response, .font-claude-message')
     );
-    if (!isClaudeSurface) return txt;
-    return txt
+    if (!isClaudeSurface) return cleaned;
+    return cleaned
       .replace(/^(?:#{1,6}\s*)?Claude responded:[^\n]*\n+/i, "")
       .replace(/(?:\s*\b\d{1,2}:\d{2}\s*(?:AM|PM)){1,2}\s*$/i, "")
       .trim();
   };
   const normalized = stripProviderUiArtifacts(normalizeExtractedMarkdown(out));
   if (!normalized) {
+    // v3.8.0: NEVER bypass SKIP_TAGS / isSkippedEl via raw `root.textContent` when the container
+    // holds skipped thought/screen-reader chrome (otherwise thinking headlines + "Gemini said"
+    // leak as fake 81-char responses and trigger premature 90s stall failovers!).
+    const hasSkippedChrome = Boolean(
+      contentRoot.querySelector?.(
+        'model-thoughts, thoughts-container, response-thoughts, thoughts-header, thought-summary, processing-state, .thought-header, .thoughts-header, .thought-summary, .cdk-visually-hidden, .visually-hidden, .sr-only, .ds-think-content, .thinking-content, [data-test-id*="thought" i]'
+      )
+    );
+    if (hasSkippedChrome) {
+      return "";
+    }
     const rawText = stripProviderUiArtifacts(
       (
         (contentRoot as HTMLElement & { innerText?: string }).innerText ??

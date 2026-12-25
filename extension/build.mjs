@@ -1,7 +1,39 @@
 import { build } from "esbuild";
-import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+function computeBundleNonce() {
+  const hash = createHash("sha256");
+  const collectFiles = (dir) => {
+    const entries = readdirSync(dir).sort();
+    const out = [];
+    for (const name of entries) {
+      const full = path.join(dir, name);
+      const st = statSync(full);
+      if (st.isDirectory()) out.push(...collectFiles(full));
+      else if (st.isFile() && /\.(ts|json)$/i.test(name)) out.push(full);
+    }
+    return out;
+  };
+  const files = [
+    "manifest.json",
+    "selectors.json",
+    "rules/asset_diet.json",
+    ...collectFiles("src"),
+  ];
+  for (const f of files) {
+    hash.update(f.replace(/\\/g, "/"));
+    hash.update("\0");
+    hash.update(readFileSync(f));
+    hash.update("\0");
+  }
+  return `bn_${hash.digest("hex").slice(0, 16)}`;
+}
 
 mkdirSync("dist/lib", { recursive: true });
+const bundleNonce = computeBundleNonce();
+writeFileSync("dist/bundle_nonce.txt", bundleNonce, "utf8");
 
 await Promise.all([
   build({
@@ -12,6 +44,9 @@ await Promise.all([
     platform: "browser",
     target: "chrome120",
     sourcemap: true,
+    define: {
+      __ORBIT_BUNDLE_NONCE__: JSON.stringify(bundleNonce),
+    },
   }),
   build({
     entryPoints: ["src/content/index.ts"],

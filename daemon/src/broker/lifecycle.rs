@@ -3,10 +3,17 @@ use crate::config::{LoadBalancingMode, SlotDefinition};
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
 
+pub const SOFT_BUFFER_5H_PCT: f64 = 15.0;
+pub const SOFT_BUFFER_WEEKLY_PCT: f64 = 30.0;
+
 fn is_exhausted(s: &SlotRuntime) -> bool {
     s.quota
         .as_ref()
-        .map(|q| q.status == QuotaStatus::Exhausted)
+        .map(|q| {
+            q.status == QuotaStatus::Exhausted
+                || q.remaining_percent.is_some_and(|p| p <= 0.0)
+                || q.weekly_remaining_percent.is_some_and(|w| w <= 0.0)
+        })
         .unwrap_or(false)
 }
 
@@ -98,14 +105,75 @@ fn health_penalty_tier(s: &SlotRuntime, now: DateTime<Utc>) -> u8 {
     }
 }
 
-fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
+pub fn slot_remaining_pct(s: &SlotRuntime) -> f64 {
+    remaining_pct(s)
+}
+
+/// Soft priority tiering with safety cushions (`5h > 15%` AND `weekly > 30%`).
+/// Lower tier wins, and accounts below the cushion are NEVER hard-blocked:
+/// - Tier `0` (Preferred): `5h > 15%` AND (`weekly > 30%` or weekly meter unavailable)
+/// - Tier `1` (Soft fallback A): `5h > 15%` while `weekly <= 30%` (still safe for multi-turn 5h window)
+/// - Tier `2` (Soft fallback B): `5h <= 15%` while `weekly > 30%` (or weekly unavailable)
+/// - Tier `3` (Last soft cushion): both `5h <= 15%` AND `weekly <= 30%` (still > 0%, selectable when pool is low)
+pub fn slot_quota_buffer_tier(s: &SlotRuntime) -> u8 {
+    let Some(q) = s.quota.as_ref() else {
+        return 0;
+    };
+    let cur_5h = q.remaining_percent.unwrap_or(100.0);
+    let ok_5h = cur_5h > SOFT_BUFFER_5H_PCT;
+    let ok_weekly = q
+        .weekly_remaining_percent
+        .map(|w| w > SOFT_BUFFER_WEEKLY_PCT)
+        .unwrap_or(true);
+    match (ok_5h, ok_weekly) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+pub fn slot_in_cooldown(s: &SlotRuntime, now: DateTime<Utc>) -> bool {
+    s.health_cooldown_until.map(|ts| ts > now).unwrap_or(false)
+}
+
+fn sort_slot_drain_one_by_one(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     let now = Utc::now();
+    // Prefer healthy, non-exhausted accounts inside the soft safety buffer (`5h > 15%` AND `weekly > 30%`).
+    // Within Tier 0, stick to the currently draining account (warm Idle tab / most-recently-dispatched)
+    // until it dips into the soft cushion, then roll over to another Tier 0 account. If all accounts
+    // are below cushion, gracefully fall back through Tiers 1 -> 2 -> 3 without ever blocking!
     is_exhausted(a)
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
+        .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
+        .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
+        .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
+        .then_with(|| b.last_dispatched_at.cmp(&a.last_dispatched_at))
+        .then_with(|| {
+            remaining_pct(b)
+                .partial_cmp(&remaining_pct(a))
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| a.slot_id.cmp(&b.slot_id))
+}
+
+fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
+    let now = Utc::now();
+    let is_offline = |s: &SlotRuntime| s.state == SlotState::Offline;
+    is_exhausted(a)
+        .cmp(&is_exhausted(b))
+        .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
+        // v3.9.0 Connected-First Priority: ALWAYS use already-connected (`Idle`/`Hibernated`) Chrome
+        // profiles BEFORE cold-launching `Offline` profiles (prevents 18s wake-timeout stalls!).
+        .then_with(|| is_offline(a).cmp(&is_offline(b)))
         // v1.1.3 Slot Health Scoring: strongly prefer healthy profiles over recently-failing/cooling-down ones!
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
         .then_with(|| a.consecutive_failures.cmp(&b.consecutive_failures))
+        // v3.8.0 Soft Cushion Priority (`5h > 15%` AND `weekly > 30%`): prefer cushioned accounts first,
+        // seamlessly falling back to cushion reserves when no Tier 0 account remains.
+        .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
         // Always prioritize highest remaining quota tier (10% bands) BEFORE rotation,
         // so top-quota accounts round-robin evenly without prematurely burning low-quota accounts!
         .then_with(|| quota_band_10pct(b).cmp(&quota_band_10pct(a)))
@@ -162,7 +230,7 @@ pub fn slot_supports_provider(s: &SlotRuntime, provider: &str) -> bool {
 pub fn select_fair_slot_for_provider<'a>(
     slots: impl Iterator<Item = &'a SlotRuntime>,
     role: &str,
-    _mode: LoadBalancingMode,
+    mode: LoadBalancingMode,
     allow_offline: bool,
     provider_filter: Option<&str>,
 ) -> Option<&'a SlotRuntime> {
@@ -173,18 +241,28 @@ pub fn select_fair_slot_for_provider<'a>(
             _ => true,
         })
         .collect();
+    let now = Utc::now();
     let has_exact_role = all.iter().any(|s| s.role == role);
     let mut candidates: Vec<&'a SlotRuntime> = all
         .into_iter()
         .filter(|s| !has_exact_role || s.role == role)
         .filter(|s| match s.state {
             SlotState::Idle | SlotState::Hibernated => true,
-            SlotState::Offline => allow_offline,
+            // v3.9.0: Never re-wake an Offline profile that recently failed Wake timeout (inside 5m cooldown)
+            // — immediately route to connected/healthy slots instead of burning 18s x N on dead profiles!
+            SlotState::Offline => allow_offline && !slot_in_cooldown(s, now),
             _ => false,
         })
         .collect();
 
-    candidates.sort_by(|a, b| sort_slot_round_robin(a, b));
+    match mode {
+        LoadBalancingMode::DrainOneByOne | LoadBalancingMode::PriorityFirst => {
+            candidates.sort_by(|a, b| sort_slot_drain_one_by_one(a, b));
+        }
+        LoadBalancingMode::StickySession | LoadBalancingMode::RoundRobin => {
+            candidates.sort_by(|a, b| sort_slot_round_robin(a, b));
+        }
+    }
     candidates.into_iter().next()
 }
 
@@ -268,6 +346,8 @@ pub fn new_slot_runtime(def: &SlotDefinition) -> SlotRuntime {
         total_failures: 0,
         total_successes: 0,
         health_cooldown_until: None,
+        last_completed_at: None,
+        recent_turn_timestamps: Default::default(),
         quota: None,
         provider_accounts: Default::default(),
     }
@@ -314,6 +394,8 @@ mod tests {
             total_failures: 0,
             total_successes: 0,
             health_cooldown_until: None,
+            last_completed_at: None,
+            recent_turn_timestamps: Default::default(),
             quota: Some(QuotaInfo {
                 status: QuotaStatus::Ok,
                 remaining_percent: Some(pct),
@@ -390,5 +472,90 @@ mod tests {
         // Logical roles (e.g. "reviewer" / "researcher") must cleanly fall back to general coder pool when no dedicated slot exists
         let picked_reviewer = select_fair_slot(slots.iter(), "reviewer", LoadBalancingMode::RoundRobin, true).unwrap();
         assert_eq!(picked_reviewer.slot_id, "profile_1");
+    }
+
+    #[test]
+    fn drain_one_by_one_sticks_to_active_account_until_5pct_floor() {
+        let now = Utc::now();
+        let mut s_active = make_slot("profile_1", 42.0, 25);
+        s_active.last_dispatched_at = Some(now);
+        let s_fresh = make_slot("profile_2", 98.0, 0);
+        let slots = [s_fresh.clone(), s_active.clone()];
+        let picked = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::DrainOneByOne, true).unwrap();
+        assert_eq!(
+            picked.slot_id, "profile_1",
+            "DrainOneByOne must keep burning the active account (42%) instead of switching to 98%"
+        );
+
+        // Once active account drops to <= 5% (below 15% soft buffer), automatically roll over to fresh account!
+        let mut s_depleted = make_slot("profile_1", 4.0, 60);
+        s_depleted.last_dispatched_at = Some(now);
+        let slots2 = [s_fresh, s_depleted];
+        let picked2 = select_fair_slot(slots2.iter(), "coder", LoadBalancingMode::DrainOneByOne, true).unwrap();
+        assert_eq!(
+            picked2.slot_id, "profile_2",
+            "DrainOneByOne must move to next account once active account drops below soft buffer"
+        );
+    }
+
+    fn make_slot_with_weekly(id: &str, pct_5h: f64, pct_weekly: Option<f64>, dispatched: u64) -> SlotRuntime {
+        let mut s = make_slot(id, pct_5h, dispatched);
+        if let Some(ref mut q) = s.quota {
+            q.weekly_remaining_percent = pct_weekly;
+        }
+        s
+    }
+
+    #[test]
+    fn soft_buffer_priority_prefers_above_15h_and_30w_across_all_modes() {
+        let now = Utc::now();
+        // Low weekly (28% <= 30%) despite high 5h (90%) -> Tier 1
+        let mut s_low_wk = make_slot_with_weekly("profile_low_wk", 90.0, Some(28.0), 0);
+        s_low_wk.last_dispatched_at = Some(now);
+        // Low 5h (14% <= 15%) despite high weekly (95%) -> Tier 2
+        let mut s_low_5h = make_slot_with_weekly("profile_low_5h", 14.0, Some(95.0), 0);
+        s_low_5h.last_dispatched_at = Some(now);
+        // Safe cushion (5h=45% > 15% AND weekly=55% > 30%) -> Tier 0 (preferred!)
+        let s_safe = make_slot_with_weekly("profile_safe", 45.0, Some(55.0), 5);
+
+        let slots = [s_low_wk.clone(), s_low_5h.clone(), s_safe.clone()];
+        let rr = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::RoundRobin, true).unwrap();
+        assert_eq!(rr.slot_id, "profile_safe", "RoundRobin/Sticky must prioritize Tier 0 (5h>15% & wk>30%)");
+
+        let drain = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::DrainOneByOne, true).unwrap();
+        assert_eq!(drain.slot_id, "profile_safe", "DrainOneByOne must leave low-weekly/low-5h cushion when a Tier 0 account exists");
+    }
+
+    #[test]
+    fn soft_buffer_never_blocks_when_all_accounts_below_cushion() {
+        // Every account is below at least one cushion threshold — must still pick best available (never None!)
+        let s_both_low = make_slot_with_weekly("profile_both_low", 10.0, Some(20.0), 0); // Tier 3
+        let s_5h_low = make_slot_with_weekly("profile_5h_low", 12.0, Some(70.0), 0); // Tier 2
+        let s_wk_low = make_slot_with_weekly("profile_wk_low", 60.0, Some(25.0), 0); // Tier 1
+        let s_zero = make_slot_with_weekly("profile_zero", 0.0, Some(50.0), 0); // Exhausted
+
+        let slots = [s_zero.clone(), s_both_low.clone(), s_5h_low.clone(), s_wk_low.clone()];
+        let picked1 = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::StickySession, true).unwrap();
+        assert_eq!(picked1.slot_id, "profile_wk_low", "Tier 1 (5h>15%, wk<=30%) wins soft fallback over 5h<=15%");
+
+        // Even if ONLY both-low (10% 5h / 20% wk) and 0% remain, must still pick the non-zero cushion!
+        let slots2 = [s_zero, s_both_low];
+        let picked2 = select_fair_slot(slots2.iter(), "coder", LoadBalancingMode::DrainOneByOne, true).unwrap();
+        assert_eq!(picked2.slot_id, "profile_both_low", "Soft buffer must NEVER block when only cushion accounts remain");
+    }
+
+    #[test]
+    fn connected_tier0_slot_beats_cold_offline_slot_in_round_robin() {
+        let mut s_offline_98 = make_slot("profile_4", 98.0, 0);
+        s_offline_98.state = SlotState::Offline;
+        let mut s_hib_95 = make_slot("profile_2", 95.0, 1);
+        s_hib_95.state = SlotState::Hibernated;
+
+        let slots = [s_offline_98, s_hib_95];
+        let picked = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::StickySession, true).unwrap();
+        assert_eq!(
+            picked.slot_id, "profile_2",
+            "Already-connected Hibernated Tier-0 slot (95%) must beat cold Offline slot (98%) to avoid launch stalls"
+        );
     }
 }

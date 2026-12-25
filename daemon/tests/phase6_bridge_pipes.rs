@@ -232,6 +232,7 @@ async fn named_pipe_native_host_shim_roundtrip_and_chunked_dispatch() {
         extension_version: "0.2.0".into(),
         browser_pid: 7777,
         initial_state: Some(SlotState::Idle),
+        bundle_nonce: None,
     })
     .unwrap();
     write_native_frame(&mut c_in, &reg).await.unwrap();

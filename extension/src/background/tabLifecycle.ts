@@ -1,4 +1,5 @@
 import {
+  AlertReason,
   DispatchJobCommand,
   DomHealthReport,
   FollowupPromptCommand,
@@ -8,7 +9,7 @@ import {
 import { buildWorkerPrompt } from "../shared/delimiter";
 import { formatContextFilesForPrompt, hasBinaryMediaPayloads } from "../content/injector";
 import { NativeClient } from "./nativeClient";
-import { ZeroDomClient } from "./zeroDomClient";
+import { normalizeModelKey, ZeroDomClient } from "./zeroDomClient";
 import { detectProviderFromUrl, getProviderSpec, ProviderId } from "../shared/provider";
 
 export interface TabLike {
@@ -17,12 +18,13 @@ export interface TabLike {
   status?: string;
   url?: string;
   pendingUrl?: string;
+  title?: string;
   active?: boolean;
 }
 
 export interface TabsApiLike {
   get(tabId: number): Promise<TabLike>;
-  create(props: { url: string; active?: boolean }): Promise<TabLike>;
+  create(props: { url: string; active?: boolean; windowId?: number }): Promise<TabLike>;
   update(tabId: number, props: { url?: string; active?: boolean }): Promise<TabLike>;
   reload(tabId: number): Promise<void>;
   discard(tabId: number): Promise<unknown>;
@@ -36,18 +38,23 @@ export interface TabsApiLike {
 }
 
 export interface WindowsApiLike {
+  get?(windowId: number): Promise<{ id?: number; state?: string; width?: number; height?: number } | undefined>;
   create(props: {
     url: string;
     focused?: boolean;
     width?: number;
     height?: number;
+    type?: "normal" | "popup";
   }): Promise<{ id?: number; tabs?: TabLike[] } | undefined>;
   update?(
     windowId: number,
-    updateInfo: { focused?: boolean; state?: string }
+    updateInfo: { focused?: boolean; state?: string; width?: number; height?: number }
   ): Promise<unknown>;
   remove?(windowId: number): Promise<void>;
 }
+
+export const ORBIT_WORKER_WINDOW_WIDTH = 1280;
+export const ORBIT_WORKER_WINDOW_HEIGHT = 800;
 
 function expectedOriginOf(targetUrl: string): string | undefined {
   try {
@@ -59,6 +66,81 @@ function expectedOriginOf(targetUrl: string): string | undefined {
 }
 
 export const ORBIT_WORKER_PARK_URL = "data:text/html,%3Ctitle%3E%5BOrbitWorker%5D%3C/title%3E";
+
+function getOrbitWorkerParkUrl(): string {
+  try {
+    const getUrl = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.runtime?.getURL;
+    if (typeof getUrl === "function") {
+      return getUrl("park.html");
+    }
+  } catch {
+    // fallback in unit tests
+  }
+  return ORBIT_WORKER_PARK_URL;
+}
+
+const WORKER_SESSION_STORAGE_KEY = "orbit_worker_tab_state_v1";
+
+/**
+ * Unambiguously identifies tabs owned by OrbitAgents' background worker.
+ * CRITICAL SAFETY INVARIANT: NEVER matches personal user Chrome tabs (even if they open
+ * Gemini, Claude, DeepSeek, or Setup Guide windows) because personal tabs lack the
+ * `orbit_worker=1` marker, `[OrbitWorker]` park URL/title, and persisted worker IDs.
+ */
+export function isOrbitWorkerTab(
+  tab: TabLike,
+  knownTabId: number | null = null,
+  knownWindowId: number | null = null
+): boolean {
+  const url = (tab.url || tab.pendingUrl || "").trim();
+  const urlLow = url.toLowerCase();
+  const title = (tab.title || "").trim();
+  const titleLow = title.toLowerCase();
+
+  // Never match Setup Guide or OrbitAgents UI tabs
+  if (
+    urlLow.includes("setup-guide") ||
+    urlLow.includes("subagents_profile=") ||
+    urlLow.includes("/bind-profile") ||
+    titleLow.includes("chrome setup guide") ||
+    titleLow.includes("sub-agents_bridge")
+  ) {
+    return false;
+  }
+
+  if (urlLow.includes("orbit_worker=1")) {
+    return true;
+  }
+  if (
+    urlLow.startsWith("data:text/html,%3ctitle%3e%5borbitworker%5d") ||
+    urlLow.startsWith("data:text/html,<title>[orbitworker]") ||
+    (urlLow.startsWith("chrome-extension://") && urlLow.includes("/park.html"))
+  ) {
+    return true;
+  }
+  if (title.startsWith("[OrbitWorker]")) {
+    return true;
+  }
+  if (
+    knownTabId !== null &&
+    typeof tab.id === "number" &&
+    tab.id === knownTabId &&
+    (knownWindowId === null || tab.windowId === knownWindowId)
+  ) {
+    // Only trust a persisted tab ID if it still holds a worker-compatible URL (guards against Chrome ID reuse)
+    if (
+      urlLow === "" ||
+      urlLow === "about:blank" ||
+      urlLow.startsWith("data:text/html") ||
+      urlLow.includes("gemini.google.com") ||
+      urlLow.includes("claude.ai") ||
+      urlLow.includes("deepseek.com")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function withOrbitWorkerHash(url: string): string {
   const clean = url.trim();
@@ -117,6 +199,8 @@ export class TabLifecycleController {
   private activeProvider: ProviderId = "gemini";
   private activeTargetUrl = "https://gemini.google.com/app";
   private activeRequestedModel: string | null = null;
+  private wakeInFlight: Promise<void> | null = null;
+  private reconcileInFlight: Promise<number | null> | null = null;
   private readonly zeroDom: ZeroDomClient;
 
   constructor(
@@ -133,6 +217,10 @@ export class TabLifecycleController {
   }
 
   private tabOwnedJobs = new Set<string>();
+  private lastExecutedLane: "zero_dom" | "chrome_tab" = "zero_dom";
+  private zeroDomConsecutiveTransientErrors = 0;
+  private zeroDomCooldownUntil = 0;
+  private tabDirtyAfterError = false;
 
   public isZeroDomMode(): boolean {
     return this.zeroDomMode;
@@ -150,8 +238,175 @@ export class TabLifecycleController {
     return this.workerTabId;
   }
 
+  public getWorkerWindowId(): number | null {
+    return this.workerWindowId;
+  }
+
+  public isBusyOrWaking(): boolean {
+    const st = this.client.getState();
+    return st === "BUSY" || st === "WAKING" || st === "RECYCLING" || this.wakeInFlight !== null;
+  }
+
   public getAnchorTabId(): number | null {
     return this.anchorTabId;
+  }
+
+  private async persistWorkerTabState(): Promise<void> {
+    try {
+      const storage = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.storage?.session;
+      if (storage?.set) {
+        await storage.set({
+          [WORKER_SESSION_STORAGE_KEY]: {
+            workerTabId: this.workerTabId,
+            workerWindowId: this.workerWindowId,
+          },
+        });
+      }
+    } catch {
+      // ignore in mock test environment or when storage.session is unavailable
+    }
+  }
+
+  private async loadPersistedWorkerTabState(): Promise<{
+    workerTabId: number | null;
+    workerWindowId: number | null;
+  }> {
+    try {
+      const storage = (globalThis as unknown as { chrome?: typeof chrome }).chrome?.storage?.session;
+      if (storage?.get) {
+        const res = await storage.get([WORKER_SESSION_STORAGE_KEY]);
+        const saved = res?.[WORKER_SESSION_STORAGE_KEY] as
+          | { workerTabId?: unknown; workerWindowId?: unknown }
+          | undefined;
+        if (saved) {
+          return {
+            workerTabId: typeof saved.workerTabId === "number" ? saved.workerTabId : null,
+            workerWindowId: typeof saved.workerWindowId === "number" ? saved.workerWindowId : null,
+          };
+        }
+      }
+    } catch {
+      // ignore in mock test environment
+    }
+    return { workerTabId: null, workerWindowId: null };
+  }
+
+  /**
+   * Enforces the STRICT 1-Window / 1-Tab-Per-Profile invariant across MV3 Service Worker
+   * restarts, extension reloads, and Chrome launcher windows:
+   * - Adopts an existing `[OrbitWorker]` / `#orbit_worker=1` tab instead of creating a new window.
+   * - Closes ALL extra duplicate `[OrbitWorker]` tabs across all windows in this profile
+   *   (which automatically closes orphaned duplicate `[OrbitWorker]` windows).
+   * - NEVER touches or closes any personal user Chrome tab or window.
+   */
+  public async reconcileWorkerTabs(preferredOrigin?: string): Promise<number | null> {
+    if (this.reconcileInFlight) {
+      return this.reconcileInFlight;
+    }
+    const run = async (): Promise<number | null> => {
+      if (!this.tabs.query) {
+        return this.workerTabId;
+      }
+      const persisted = await this.loadPersistedWorkerTabState();
+      const knownTabId = this.workerTabId ?? persisted.workerTabId;
+      const knownWindowId = this.workerWindowId ?? persisted.workerWindowId;
+
+      let allTabs: TabLike[] = [];
+      try {
+        allTabs = await this.tabs.query({});
+      } catch {
+        return this.workerTabId;
+      }
+
+      const workerTabs = allTabs.filter(
+        (t) =>
+          typeof t.id === "number" &&
+          isOrbitWorkerTab(t, knownTabId, knownWindowId)
+      );
+
+      if (workerTabs.length === 0) {
+        // Keep current workerTabId only if it still exists via tabs.get? No — query({}) saw all tabs in this profile.
+        if (this.workerTabId !== null && !allTabs.some((t) => t.id === this.workerTabId)) {
+          this.workerTabId = null;
+          this.workerWindowId = null;
+          await this.persistWorkerTabState();
+        }
+        return this.workerTabId;
+      }
+
+      const prefLow = preferredOrigin?.toLowerCase() ?? "";
+      const scoreTab = (t: TabLike): number => {
+        const u = (t.url || t.pendingUrl || "").toLowerCase();
+        let score = 0;
+        if (this.workerTabId !== null && t.id === this.workerTabId) score += 100;
+        else if (persisted.workerTabId !== null && t.id === persisted.workerTabId) score += 80;
+        if (prefLow && u.startsWith(prefLow) && !u.includes("/usage")) score += 50;
+        if (!u.startsWith("data:text/html") && u !== "about:blank" && u !== "") score += 20;
+        if (t.status === "complete") score += 10;
+        if (t.active) score += 5;
+        return score;
+      };
+
+      workerTabs.sort((a, b) => scoreTab(b) - scoreTab(a));
+      const keeper = workerTabs[0];
+      const keepId = keeper.id as number;
+      this.workerTabId = keepId;
+      this.workerWindowId = typeof keeper.windowId === "number" ? keeper.windowId : this.workerWindowId;
+      await this.persistWorkerTabState();
+
+      // Close EVERY duplicate [OrbitWorker] tab across ALL windows in this profile
+      if (this.tabs.remove) {
+        for (const dup of workerTabs.slice(1)) {
+          if (typeof dup.id !== "number" || dup.id === keepId) continue;
+          if (this.anchorTabId === dup.id) this.anchorTabId = null;
+          try {
+            await this.tabs.remove(dup.id);
+          } catch {
+            // ignore already closed
+          }
+        }
+      }
+
+      // Also clean up any stray blank/duplicate tabs inside the keeper's own dedicated worker window
+      await this.closeDuplicateWorkerTabs(keepId, preferredOrigin);
+      await this.ensureWorkerWindowCanonicalGeometry();
+      return keepId;
+    };
+
+    this.reconcileInFlight = run().finally(() => {
+      this.reconcileInFlight = null;
+    });
+    return this.reconcileInFlight;
+  }
+
+  /**
+   * Enforces ONE fixed, easiest-to-read desktop Chrome viewport (1280x800, state="normal")
+   * on OrbitAgents' dedicated `[OrbitWorker]` window — even when hidden (`Hide Chrome: ON`)
+   * or running in `Zero-DOM` mode — so Gemini/Claude/DeepSeek NEVER switch into narrow
+   * mobile/responsive layouts or trigger Chromium Occlusion Throttling.
+   * CRITICAL SAFETY INVARIANT: Operates ONLY on `this.workerWindowId` (never personal windows).
+   */
+  private async ensureWorkerWindowCanonicalGeometry(): Promise<void> {
+    if (this.workerWindowId === null || !this.windows?.update) return;
+    try {
+      if (this.windows.get) {
+        const win = await this.windows.get(this.workerWindowId);
+        if (!win) return;
+        const isNotNormal = typeof win.state === "string" && win.state !== "normal";
+        const tooNarrow = typeof win.width === "number" && win.width < 1200;
+        const tooShort = typeof win.height === "number" && win.height < 720;
+        if (isNotNormal || tooNarrow || tooShort) {
+          await this.windows.update(this.workerWindowId, {
+            state: "normal",
+            width: ORBIT_WORKER_WINDOW_WIDTH,
+            height: ORBIT_WORKER_WINDOW_HEIGHT,
+            focused: false,
+          });
+        }
+      }
+    } catch {
+      // ignore if window already closed or API unavailable in mock
+    }
   }
 
   private async ensureMainWorldNetTap(tabId: number): Promise<void> {
@@ -276,16 +531,29 @@ export class TabLifecycleController {
 
   private async closeDuplicateWorkerTabs(keepTabId: number, targetOrigin?: string): Promise<void> {
     if (!this.tabs.query || !this.tabs.remove) return;
-    // CRITICAL SAFETY RULE: NEVER touch or close tabs in the user's normal Chrome windows!
-    // Only clean up extra tabs inside OrbitAgents' own dedicated workerWindowId.
-    if (this.workerWindowId === null) return;
     try {
       const allTabs = await this.tabs.query({});
       for (const t of allTabs) {
         if (typeof t.id !== "number" || t.id === keepTabId) continue;
-        if (t.windowId !== this.workerWindowId) continue;
         const u = (t.url || t.pendingUrl || "").toLowerCase();
-        if (u.includes("/usage") || u.includes("claude.ai") || u.includes("deepseek.com") || u.includes("setup-guide")) {
+        if (u.includes("setup-guide") || u.includes("subagents_profile=") || u.includes("/bind-profile")) {
+          continue;
+        }
+        // Rule 1: Close ANY orphaned duplicate [OrbitWorker] / #orbit_worker=1 tab across all windows
+        // (personal user tabs NEVER match isOrbitWorkerTab!).
+        if (isOrbitWorkerTab(t, null, null)) {
+          if (this.anchorTabId === t.id) this.anchorTabId = null;
+          try {
+            await this.tabs.remove(t.id);
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        // Rule 2: Inside OrbitAgents' own dedicated workerWindowId ONLY, also sweep stray blank/AI tabs.
+        // CRITICAL SAFETY RULE: NEVER touch or close non-worker tabs in the user's normal Chrome windows!
+        if (this.workerWindowId === null || t.windowId !== this.workerWindowId) continue;
+        if (u.includes("/usage") || u.includes("claude.ai") || u.includes("deepseek.com")) {
           continue;
         }
         const isDuplicate =
@@ -309,6 +577,36 @@ export class TabLifecycleController {
   }
 
   public async wakeTab(targetUrl: string, preserveBusyJobId: string | null = null): Promise<void> {
+    // Serialize concurrent WAKE_TAB / DISPATCH_JOB calls so this profile NEVER opens 2 windows in parallel!
+    if (this.wakeInFlight) {
+      await this.wakeInFlight.catch(() => {});
+      // If the in-flight wake already opened our worker tab on the desired origin and we're just waking idle,
+      // no need to spawn or reload again unless targetUrl differs!
+      const desiredOrigin = expectedOriginOf(withOrbitWorkerHash(targetUrl));
+      if (this.workerTabId !== null && !preserveBusyJobId) {
+        try {
+          const cur = await this.tabs.get(this.workerTabId);
+          const curUrl = cur?.url || cur?.pendingUrl || "";
+          if (!desiredOrigin || curUrl.startsWith(desiredOrigin)) {
+            this.client.setState("IDLE", null);
+            await this.client.emitHeartbeat();
+            return;
+          }
+        } catch {
+          this.workerTabId = null;
+        }
+      }
+    }
+    const run = this.wakeTabInner(targetUrl, preserveBusyJobId);
+    this.wakeInFlight = run.finally(() => {
+      if (this.wakeInFlight === run) {
+        this.wakeInFlight = null;
+      }
+    });
+    return this.wakeInFlight;
+  }
+
+  private async wakeTabInner(targetUrl: string, preserveBusyJobId: string | null = null): Promise<void> {
     if (!preserveBusyJobId) {
       this.client.setState("WAKING");
     }
@@ -320,12 +618,27 @@ export class TabLifecycleController {
     const workerUrl = withOrbitWorkerHash(targetUrl);
     try {
       const origin = expectedOriginOf(workerUrl);
+      // FIRST: Reconcile & adopt any existing [OrbitWorker] tab (e.g. launched by daemon or surviving SW sleep!)
+      // and close any duplicate [OrbitWorker] tabs BEFORE ever considering windows.create()!
+      await this.reconcileWorkerTabs(origin);
+
       if (this.workerTabId !== null) {
         try {
-          await this.tabs.update(this.workerTabId, { url: workerUrl, active: true });
+          const existing = await this.tabs.get(this.workerTabId);
+          const curUrl = existing?.url || existing?.pendingUrl || "";
+          const onTargetOrigin = Boolean(origin && curUrl.startsWith(origin) && !curUrl.includes("/usage"));
+          const onOldConversation = /\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/.test(curUrl);
+          const targetConvMatch = workerUrl.match(/\/(?:app|chat|a\/chat\/s)\/([a-zA-Z0-9_-]{4,})/);
+          const needsSpecificConv = Boolean(targetConvMatch && !curUrl.includes(targetConvMatch[0]));
+          if (!onTargetOrigin || onOldConversation || needsSpecificConv) {
+            await this.tabs.update(this.workerTabId, { url: workerUrl, active: true });
+          } else {
+            await this.tabs.update(this.workerTabId, { active: true });
+          }
         } catch {
           this.workerTabId = null;
           this.workerWindowId = null;
+          await this.persistWorkerTabState();
         }
       }
 
@@ -335,9 +648,10 @@ export class TabLifecycleController {
         if (this.windows) {
           const win = await this.windows.create({
             url: workerUrl,
+            type: "normal",
             focused: false,
-            width: 1280,
-            height: 720,
+            width: ORBIT_WORKER_WINDOW_WIDTH,
+            height: ORBIT_WORKER_WINDOW_HEIGHT,
           });
           this.workerWindowId = typeof win?.id === "number" ? win.id : null;
           this.workerTabId = win?.tabs?.[0]?.id ?? null;
@@ -372,6 +686,7 @@ export class TabLifecycleController {
             this.workerWindowId = typeof created.windowId === "number" ? created.windowId : null;
           }
         }
+        await this.persistWorkerTabState();
       }
 
       if (this.workerTabId !== null) {
@@ -381,7 +696,9 @@ export class TabLifecycleController {
         const loaded = await this.tabs.get(this.workerTabId);
         if (typeof loaded.windowId === "number") {
           this.workerWindowId = loaded.windowId;
+          await this.persistWorkerTabState();
         }
+        await this.ensureWorkerWindowCanonicalGeometry();
         if (this.anchorTabId !== null && this.anchorTabId !== this.workerTabId && this.tabs.remove) {
           const aid = this.anchorTabId;
           this.anchorTabId = null;
@@ -402,7 +719,7 @@ export class TabLifecycleController {
           const slotId = this.client.getSlotId();
           this.client.setState("QUARANTINED", null);
           if (slotId) {
-            this.client.send({
+            this.client.sendCritical({
               type: "SLOT_ALERT",
               slot_id: slotId,
               job_id: preserveBusyJobId,
@@ -430,7 +747,7 @@ export class TabLifecycleController {
       const slotId = this.client.getSlotId();
       this.client.setState("HIBERNATED", null);
       if (slotId) {
-        this.client.send({
+        this.client.sendCritical({
           type: "SLOT_ALERT",
           slot_id: slotId,
           job_id: preserveBusyJobId,
@@ -524,7 +841,7 @@ export class TabLifecycleController {
       if (report && !report.ok) {
         const slotId = this.client.getSlotId();
         if (slotId) {
-          this.client.send({
+          this.client.sendCritical({
             type: "SLOT_ALERT",
             slot_id: slotId,
             job_id: this.client.getActiveJobId(),
@@ -542,30 +859,20 @@ export class TabLifecycleController {
   public async hibernateTab(): Promise<void> {
     this.zeroDom.abortActive();
     this.zeroDom.clearConversation();
+    await this.reconcileWorkerTabs();
     if (this.workerTabId !== null) {
-      const oldTabId = this.workerTabId;
+      const tabId = this.workerTabId;
       try {
-        // Strictly keep ONLY 1 tab per worker window AND park on [OrbitWorker] title page
-        // so Win32 hide_sweep ALWAYS recognizes & hides it (never leaving "about:blank" visible!).
-        if (this.tabs.remove) {
-          const parkOpts: { url: string; active?: boolean; windowId?: number } = {
-            url: ORBIT_WORKER_PARK_URL,
-            active: false,
-          };
-          if (this.workerWindowId !== null) parkOpts.windowId = this.workerWindowId;
-          const parked = await this.tabs.create(parkOpts);
-          this.workerTabId = parked.id ?? null;
-          if (this.workerTabId !== null && this.workerTabId !== oldTabId) {
-            await this.tabs.remove(oldTabId);
-          }
-        } else {
-          await this.tabs.update(oldTabId, { url: ORBIT_WORKER_PARK_URL });
-        }
-        if (this.workerTabId !== null) {
-          await this.closeDuplicateWorkerTabs(this.workerTabId, "https://gemini.google.com");
-        }
+        // Strictly update the single worker tab IN-PLACE to the [OrbitWorker] park page
+        // (ZERO extra tab creation — Chrome runs with --disable-features=...,BackForwardCache so
+        // navigating in-place releases the renderer cleanly without spawning a 2nd tab!).
+        await this.tabs.update(tabId, { url: getOrbitWorkerParkUrl() });
+        await this.closeDuplicateWorkerTabs(tabId, "https://gemini.google.com");
+        await this.ensureWorkerWindowCanonicalGeometry();
       } catch {
         this.workerTabId = null;
+        this.workerWindowId = null;
+        await this.persistWorkerTabState();
       }
     }
     if (this.anchorTabId !== null && this.tabs.remove) {
@@ -583,57 +890,71 @@ export class TabLifecycleController {
   public async recycleTab(mode: RecycleMode): Promise<void> {
     this.zeroDom.abortActive();
     this.zeroDom.clearConversation();
+    await this.reconcileWorkerTabs();
     if (this.workerTabId === null) {
       this.client.setState("IDLE", null);
       await this.client.emitHeartbeat();
       return;
     }
     this.client.setState("RECYCLING", null);
-    if (this.zeroDomMode) {
-      // Eco RAM: destroy the old Gemini renderer tab (bypassing Chrome's ~350 MB BFCache)
-      // while keeping 1 tiny [OrbitWorker] anchor tab (~0 MB) so the worker window stays hidden!
-      const oldTabId = this.workerTabId;
+    // Eco RAM park ONLY when the slot's last job ran via Zero-DOM (so tabs aren't needed).
+    // For Chrome-Tab lane jobs (Gemini 4 Neon / Helium High / Claude / DeepSeek), keep the warm
+    // tab alive via instant RECYCLE_NEW_CHAT until HIBERNATE_TAB fires after idle_ttl_sec (cuts
+    // cold start latency from ~6s down to <0.5s!).
+    if (this.zeroDomMode && this.lastExecutedLane === "zero_dom") {
+      const tabId = this.workerTabId;
       try {
-        if (this.tabs.remove) {
-          const parkOpts: { url: string; active?: boolean; windowId?: number } = {
-            url: ORBIT_WORKER_PARK_URL,
-            active: false,
-          };
-          if (this.workerWindowId !== null) parkOpts.windowId = this.workerWindowId;
-          const parked = await this.tabs.create(parkOpts);
-          this.workerTabId = parked.id ?? null;
-          if (this.workerTabId !== null && this.workerTabId !== oldTabId) {
-            await this.tabs.remove(oldTabId);
-          }
-        } else {
-          await this.tabs.update(oldTabId, { url: ORBIT_WORKER_PARK_URL });
-        }
+        await this.tabs.update(tabId, { url: getOrbitWorkerParkUrl() });
+        await this.closeDuplicateWorkerTabs(tabId, "https://gemini.google.com");
+        await this.ensureWorkerWindowCanonicalGeometry();
       } catch {
         this.workerTabId = null;
+        this.workerWindowId = null;
+        await this.persistWorkerTabState();
       }
       this.client.setState("IDLE", null);
-      await this.client.emitHeartbeat();
+      await this.client.emitHeartbeat(true);
       return;
     }
-    if (mode === "reload") {
-      await this.tabs.reload(this.workerTabId);
+    if (mode === "reload" || this.tabDirtyAfterError) {
+      this.tabDirtyAfterError = false;
+      const cleanUrl = withOrbitWorkerHash(this.activeTargetUrl.split("/app/")[0].includes("gemini.google.com")
+        ? "https://gemini.google.com/app"
+        : this.activeTargetUrl);
+      await this.tabs.update(this.workerTabId, { url: cleanUrl, active: true }).catch(async () => {
+        if (this.workerTabId !== null) await this.tabs.reload(this.workerTabId);
+      });
       await this.waitForTabComplete(this.workerTabId);
     } else {
+      let recycledOk = false;
       try {
-        await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" });
+        const resp = (await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" })) as
+          | { ok?: boolean }
+          | undefined;
+        recycledOk = Boolean(resp?.ok);
       } catch {
-        await this.tabs.reload(this.workerTabId);
+        recycledOk = false;
+      }
+      if (!recycledOk) {
+        const cleanUrl = withOrbitWorkerHash(this.activeTargetUrl.includes("gemini.google.com")
+          ? "https://gemini.google.com/app"
+          : this.activeTargetUrl);
+        await this.tabs.update(this.workerTabId, { url: cleanUrl, active: true }).catch(async () => {
+          if (this.workerTabId !== null) await this.tabs.reload(this.workerTabId);
+        });
         await this.waitForTabComplete(this.workerTabId);
       }
     }
     this.client.setState("IDLE", null);
-    await this.client.emitHeartbeat();
+    await this.client.emitHeartbeat(true);
   }
 
   public async cancelJob(jobId: string): Promise<void> {
+    this.tabOwnedJobs.delete(jobId);
     if (this.client.getActiveJobId() !== jobId) {
       return;
     }
+    this.tabDirtyAfterError = true;
     this.zeroDom.abortActive();
     if (this.workerTabId !== null) {
       try {
@@ -691,11 +1012,21 @@ export class TabLifecycleController {
     this.activeTargetUrl = effectiveTargetUrl;
     this.activeRequestedModel = cmd.selected_model ?? null;
 
-    // Zero-DOM Fast Lane: execute Gemini text turns via authenticated Chrome fetch() (~0 MB Renderer RAM).
-    // Automatically skips to isolated Worker Tab for binary/media upload, Task mode, or Claude/DeepSeek DOM providers!
+    // v3.9.0 Smart Gemini 4 Transport Routing:
+    // Zero-DOM (`StreamGenerate`) runs fast (~3-7s, ~0 MB RAM) for Auto, Helium Low, and Helium Medium,
+    // whereas Google's legacy `StreamGenerate` endpoint refuses/hangs (33s 0-byte EOF) on Gemini 4
+    // Neon (`4_neon_*` [3,*]), `4_hydrogen_high` ([1,2]), and `4_carbon` — route those directly to
+    // the warm Chrome Tab (`processSession` / `multi-watch`) without burning 70s on Zero-DOM fallbacks!
+    const normalizedGemKey = normalizeModelKey(cmd.selected_model);
+    const requiresProcessSessionTab =
+      normalizedGemKey === "4_hydrogen_high" ||
+      normalizedGemKey.startsWith("4_neon_") ||
+      normalizedGemKey === "4_carbon";
     const useZeroDom =
       isGeminiProvider &&
       (cmd.zero_dom_mode ?? this.zeroDomMode) &&
+      Date.now() >= this.zeroDomCooldownUntil &&
+      !requiresProcessSessionTab &&
       cmd.gemini_mode !== "task" &&
       !hasBinaryMediaPayloads(cmd.context_payloads);
 
@@ -717,10 +1048,11 @@ export class TabLifecycleController {
           availableSubWorkers: cmd.available_sub_workers,
         }
       );
-      const isDeepThinking = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
-        cmd.selected_model || ""
-      );
-      const zTimeoutMs = isDeepThinking ? 720_000 : 180_000;
+      const reqModelZd = cmd.selected_model || "";
+      const isDeepThinking =
+        /\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelZd) ||
+        (/\b(neon|pro)\b/i.test(reqModelZd) && !/\b(low|medium)\b/i.test(reqModelZd));
+      const zTimeoutMs = isDeepThinking ? 720_000 : 120_000;
       const zStart = Date.now();
       let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
@@ -745,19 +1077,23 @@ export class TabLifecycleController {
       if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
         return;
       }
-      // v3.7.1 Zero-DOM Fast Self-Heal on Turn 0:
-      // If Gemini returned an explicit transient error or quick empty response, cool off 2.5s,
-      // refresh SNlM0e tokens + fresh UUIDv4, and retry ONCE on Zero-DOM before ever touching a Chrome tab!
+      // v3.9.0 Zero-DOM Fast Self-Heal & Tab Fallback on Turn 0:
+      // On legacy BardChatUi accounts a 1-off hiccup heals after 1 token refresh retry;
+      // on Gemini 4 (`boq_gemini-web-uiserver_*`) accounts legacy StreamGenerate rejects
+      // consistently while the Chrome Tab (`executeGraphqlStream`) succeeds cleanly.
+      // NEVER abort with SLOT_ALERT(UPSTREAM_ERROR) on Zero-DOM failure — open a 20-min
+      // per-slot Zero-DOM circuit-breaker and fall straight through to Chrome Tab on the SAME slot!
       if (
         !zRes.ok &&
-        (zRes.error_code === "GEMINI_TRANSIENT_ERROR" ||
+        ((zRes.error_code === "GEMINI_TRANSIENT_ERROR" &&
+          this.zeroDomConsecutiveTransientErrors === 0) ||
           (zRes.error_code === "ZERO_DOM_EMPTY" && Date.now() - zStart < 45_000))
       ) {
         this.client.sendLoadingStatus(
           cmd.job_id,
           "⚡ Zero-DOM hiccup — refreshing token & retrying…"
         );
-        await new Promise((r) => setTimeout(r, 2500));
+        await new Promise((r) => setTimeout(r, 1500));
         if (this.client.getActiveJobId() !== cmd.job_id) return;
         zRes = await this.zeroDom.executePrompt({
           jobId: cmd.job_id,
@@ -783,22 +1119,21 @@ export class TabLifecycleController {
         if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
           return;
         }
-        // v3.7.1: If BOTH Zero-DOM attempts (with fresh SNlM0e & fresh UUID) got explicit
-        // GEMINI_TRANSIENT_ERROR on this Google account, do NOT open a Chrome tab on the exact
-        // same overloaded account to stall another 210s — report SLOT_ALERT cleanly!
-        if (!zRes.ok && zRes.error_code === "GEMINI_TRANSIENT_ERROR") {
-          this.client.setState("HIBERNATED", null);
-          this.client.send({
-            type: "SLOT_ALERT",
-            slot_id: cmd.slot_id,
-            job_id: cmd.job_id,
-            reason: "DOM_ERROR",
-            detail: `Zero-DOM transient error persisted after token refresh retry: ${zRes.detail}`,
-          });
-          return;
-        }
+      }
+      if (!zRes.ok && zRes.error_code === "GEMINI4_GRAPHQL_TAB_ONLY") {
+        this.zeroDomCooldownUntil = Date.now() + 60 * 60_000;
+      } else if (!zRes.ok && zRes.error_code === "GEMINI_TRANSIENT_ERROR") {
+        this.zeroDomConsecutiveTransientErrors++;
+        this.zeroDomCooldownUntil = Date.now() + 20 * 60_000;
+        this.client.sendLoadingStatus(
+          cmd.job_id,
+          "[ZD] fallback_tab reason=GEMINI_TRANSIENT_ERROR cooldown=20m"
+        );
       }
       if (zRes.ok) {
+        this.zeroDomConsecutiveTransientErrors = 0;
+        this.zeroDomCooldownUntil = 0;
+        this.lastExecutedLane = "zero_dom";
         await this.client.sendJobResult(
           cmd.job_id,
           zRes.artifact,
@@ -812,11 +1147,11 @@ export class TabLifecycleController {
           }
         );
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
         return;
       }
       if (!zRes.fallbackToTab) {
-        this.client.send({
+        this.client.sendCritical({
           type: "JOB_RESULT",
           slot_id: cmd.slot_id,
           job_id: cmd.job_id,
@@ -825,9 +1160,10 @@ export class TabLifecycleController {
           summary_path: null,
           checksum_sha256: null,
           error_code: zRes.error_code,
+          summary_text: zRes.detail ?? undefined,
         });
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
         return;
       }
       this.client.sendLoadingStatus(
@@ -840,6 +1176,10 @@ export class TabLifecycleController {
     this.tabOwnedJobs.add(cmd.job_id);
     const routedUrl = withOrbitWorkerHash(effectiveTargetUrl);
     const targetOrigin = expectedOriginOf(routedUrl);
+    // Reconcile & adopt any surviving [OrbitWorker] tab first so we NEVER spawn a duplicate window!
+    if (this.workerTabId === null) {
+      await this.reconcileWorkerTabs(targetOrigin);
+    }
     if (this.workerTabId === null) {
       await this.wakeTab(routedUrl, cmd.job_id);
     } else {
@@ -847,33 +1187,39 @@ export class TabLifecycleController {
       try {
         const curTab = await this.tabs.get(this.workerTabId);
         const curUrl = curTab?.url || curTab?.pendingUrl || "";
-        // If existing tab is blank or not yet on target provider, navigate & wait for full page load!
-        if (!targetOrigin || !curUrl.startsWith(targetOrigin)) {
+        // If existing tab is blank, dirty after a previous error/cancel, or not yet on target provider,
+        // force a clean navigation to routedUrl so stale error bubbles (`mc=91`/`mc=69`) NEVER poison the next job!
+        if (this.tabDirtyAfterError || !targetOrigin || !curUrl.startsWith(targetOrigin)) {
+          this.tabDirtyAfterError = false;
           this.client.sendLoadingStatus(cmd.job_id, loadingLabelForProvider(effectiveProvider, "page"));
           await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
         } else if (curTab.status !== "complete") {
           // Slow network: tab is STILL spinning — wait cleanly instead of failing!
           await this.waitForTabComplete(this.workerTabId, targetOrigin, 180_000, cmd.job_id);
-        } else if (/\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/.test(curUrl)) {
+        } else {
+          // Always ensure a brand-new clean conversation before Turn 0 — even when a prior turn failed
+          // on bare `/app#orbit_worker=1` without pushing `/app/<cid>` to the URL bar!
           const oldConvRe = /\/app\/[a-zA-Z0-9_-]{4,}|\/chat\/[a-zA-Z0-9_-]{4,}|\/a\/chat\/s\/[a-zA-Z0-9_-]{4,}/;
-          await this.tabs.sendMessage(this.workerTabId, { type: "RECYCLE_NEW_CHAT" }).catch(() => {});
-          let stillOld = true;
-          const resetDeadline = Date.now() + 800;
-          while (Date.now() < resetDeadline) {
-            await new Promise((r) => setTimeout(r, 150));
-            try {
-              const tCheck = await this.tabs.get(this.workerTabId);
-              const uCheck = tCheck?.url || tCheck?.pendingUrl || "";
-              if (!oldConvRe.test(uCheck)) {
-                stillOld = false;
-                break;
-              }
-            } catch {
-              break;
-            }
-          }
-          if (stillOld) {
+          const isOldConvUrl = oldConvRe.test(curUrl);
+          // v3.9.0: For Gemini 4 Neon/Carbon on an existing `/app/<cid>` tab, always hard-navigate
+          // to bare `/app#orbit_worker=1` (~1.2s) instead of soft-clicking New Chat so the Angular
+          // GraphQL client session starts 100% clean without stale session nudges.
+          const forceHardCleanForNeon =
+            isOldConvUrl &&
+            isGeminiProvider &&
+            (normalizedGemKey.startsWith("4_neon_") || normalizedGemKey === "4_carbon");
+          const cleanResp = forceHardCleanForNeon
+            ? null
+            : ((await this.tabs
+                .sendMessage(this.workerTabId, { type: "ENSURE_CLEAN_NEW_CHAT" })
+                .catch(() => null)) as { ok?: boolean; clean?: boolean } | null);
+          const needsHardNav = forceHardCleanForNeon
+            ? true
+            : isOldConvUrl
+              ? !cleanResp?.clean
+              : cleanResp !== null && cleanResp.clean === false;
+          if (needsHardNav) {
             await this.tabs.update(this.workerTabId, { url: routedUrl, active: true });
             await this.waitForTabComplete(this.workerTabId, targetOrigin, 60_000, cmd.job_id);
           }
@@ -887,8 +1233,9 @@ export class TabLifecycleController {
       }
     }
     if (this.workerTabId === null) {
+      this.tabOwnedJobs.delete(cmd.job_id);
       this.client.setState("HIBERNATED", null);
-      this.client.send({
+      this.client.sendCritical({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
@@ -898,16 +1245,21 @@ export class TabLifecycleController {
       return;
     }
 
-    // Guarantee MAIN-world Zero-Render NetTap is installed on Gemini Chrome tabs
+    // Never run a Chrome tab job in a minimized window (Chromium Occlusion Throttling freezes
+    // Blink/Angular composer flush and stalls prompt submission!)
+    await this.ensureWorkerWindowCanonicalGeometry();
+
+    // Guarantee MAIN-world Zero-Render NetTap is installed on Gemini Chrome tabs before submit
     if (isGeminiProvider) {
-      void this.ensureMainWorldNetTap(this.workerTabId);
+      await this.ensureMainWorldNetTap(this.workerTabId);
     }
 
     // Strict Readiness Gate: NEVER inject/send prompt data until provider composer UI is genuinely mounted (up to 180s)!
     const ready = await this.waitForDomHydration(180_000, cmd.job_id);
     if (!ready) {
+      this.tabOwnedJobs.delete(cmd.job_id);
       this.client.setState("HIBERNATED", null);
-      this.client.send({
+      this.client.sendCritical({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
@@ -915,6 +1267,13 @@ export class TabLifecycleController {
         detail: `SLOW_NETWORK_LOAD: Timed out (180s) waiting for ${effectiveProvider} page & composer UI to finish loading`,
       });
       return;
+    }
+
+    await this.ensureWorkerWindowCanonicalGeometry();
+
+    // Re-ensure MAIN-world NetTap AFTER hydration in case tab navigated/redirected while waking!
+    if (isGeminiProvider) {
+      await this.ensureMainWorldNetTap(this.workerTabId);
     }
 
     // Transition status from "Loading ... page" -> "Thinking..." before EXECUTE_JOB
@@ -936,7 +1295,7 @@ export class TabLifecycleController {
             ok: false;
             error_code: string;
             detail: string;
-            alert_reason?: "NEEDS_HUMAN" | "SESSION_EXPIRED" | "DOM_ERROR" | "RATE_LIMITED";
+            alert_reason?: AlertReason;
           };
       try {
         res = (await this.tabs.sendMessage(this.workerTabId, {
@@ -966,6 +1325,7 @@ export class TabLifecycleController {
       }
 
       if (res.ok) {
+        this.lastExecutedLane = (res.executed_lane ?? "chrome_tab") === "zero_dom" ? "zero_dom" : "chrome_tab";
         await this.client.sendJobResult(
           cmd.job_id,
           res.artifact,
@@ -979,13 +1339,13 @@ export class TabLifecycleController {
           }
         );
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
       } else if (res.alert_reason) {
-        // v1.1.3 Same-Slot Zero-DOM Upgrade: if DOM failed with transient DOM_ERROR on Turn 1
+        // v1.1.3 Same-Slot Zero-DOM Upgrade: if DOM failed with transient DOM_ERROR/STREAM_STALL on Turn 1
         // and we didn't try Zero-DOM yet (e.g. header was just learned/shared), try Zero-DOM
         // directly on this slot before triggering a cross-profile failover!
         if (
-          res.alert_reason === "DOM_ERROR" &&
+          (res.alert_reason === "DOM_ERROR" || res.alert_reason === "STREAM_STALL") &&
           useZeroDom &&
           !triedZeroDom &&
           (await this.zeroDom.canHandleModel(cmd.selected_model, cmd.model_header_hint))
@@ -1006,9 +1366,10 @@ export class TabLifecycleController {
               availableSubWorkers: cmd.available_sub_workers,
             }
           );
-          const isDeepUpgrade = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
-            cmd.selected_model || ""
-          );
+          const reqModelUp = cmd.selected_model || "";
+          const isDeepUpgrade =
+            /\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(reqModelUp) ||
+            (/\b(neon|pro)\b/i.test(reqModelUp) && !/\b(low|medium)\b/i.test(reqModelUp));
           const zUpgrade = await this.zeroDom.executePrompt({
             jobId: cmd.job_id,
             promptText: wrappedPrompt,
@@ -1016,7 +1377,7 @@ export class TabLifecycleController {
             requestedModel: cmd.selected_model,
             modelHeaderHint: cmd.model_header_hint,
             modelEndpointHint: cmd.model_endpoint_hint,
-            timeoutMs: isDeepUpgrade ? 720_000 : 180_000,
+            timeoutMs: isDeepUpgrade ? 720_000 : 120_000,
             onStatus: (label) => this.client.sendLoadingStatus(cmd.job_id, label),
             onStream: (preview, thinkingChars, totalChars, thinkingText, thinkingSec) => {
               this.client.sendStreamProgress(
@@ -1033,6 +1394,7 @@ export class TabLifecycleController {
             return;
           }
           if (zUpgrade.ok) {
+            this.lastExecutedLane = "zero_dom";
             await this.client.sendJobResult(
               cmd.job_id,
               zUpgrade.artifact,
@@ -1046,14 +1408,16 @@ export class TabLifecycleController {
               }
             );
             this.client.setState("IDLE", null);
-            void this.client.emitHeartbeat();
+            void this.client.emitHeartbeat(true);
             return;
           }
         }
+        this.tabDirtyAfterError = true;
+        this.tabOwnedJobs.delete(cmd.job_id);
         const isHardQuarantine =
           res.alert_reason === "NEEDS_HUMAN" || res.alert_reason === "SESSION_EXPIRED";
         this.client.setState(isHardQuarantine ? "QUARANTINED" : "HIBERNATED", null);
-        this.client.send({
+        this.client.sendCritical({
           type: "SLOT_ALERT",
           slot_id: cmd.slot_id,
           job_id: cmd.job_id,
@@ -1061,7 +1425,9 @@ export class TabLifecycleController {
           detail: res.detail,
         });
       } else {
-        this.client.send({
+        this.tabDirtyAfterError = true;
+        this.tabOwnedJobs.delete(cmd.job_id);
+        this.client.sendCritical({
           type: "JOB_RESULT",
           slot_id: cmd.slot_id,
           job_id: cmd.job_id,
@@ -1070,16 +1436,19 @@ export class TabLifecycleController {
           summary_path: null,
           checksum_sha256: null,
           error_code: res.error_code,
+          summary_text: res.detail ?? undefined,
         });
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
       }
     } catch (err) {
       if (this.client.getActiveJobId() !== cmd.job_id) {
         return;
       }
+      this.tabDirtyAfterError = true;
+      this.tabOwnedJobs.delete(cmd.job_id);
       this.client.setState("HIBERNATED", null);
-      this.client.send({
+      this.client.sendCritical({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
@@ -1113,14 +1482,39 @@ export class TabLifecycleController {
       this.activeRequestedModel = cmd.selected_model;
     }
     const isGeminiFollowup = followupProvider === "gemini";
+    // v3.9.0 2-Phase Adaptive Effort promotion: if Turn 0 ran fast on Zero-DOM (`Helium (Low)`),
+    // and Turn 1 upgrades to a `processSession`-required tier (`Helium (High)` / `Neon (*)` / `Carbon`),
+    // promote the Zero-DOM `[cid]` smoothly into the Chrome tab on `/app/<cid>` instead of stalling on StreamGenerate!
+    const effectiveFollowupEffortModel =
+      cmd.adaptive_low_effort && followupModel && /\((?:high|medium)\)|\b(?:high|medium)\b/i.test(followupModel)
+        ? followupModel
+            .replace(/\((?:high|medium)\)/gi, "(Low)")
+            .replace(/\b(?:high|medium)\b/gi, "Low")
+        : followupModel;
+    const followupNormKey = normalizeModelKey(effectiveFollowupEffortModel);
+    const followupRequiresProcessSessionTab =
+      followupNormKey === "4_hydrogen_high" ||
+      followupNormKey.startsWith("4_neon_") ||
+      followupNormKey === "4_carbon";
+    if (isGeminiFollowup && followupRequiresProcessSessionTab && this.zeroDom.hasConversation(cmd.job_id)) {
+      const priorCid = this.zeroDom.getConversationCid(cmd.job_id);
+      if (priorCid) {
+        const cleanCid = priorCid.replace(/^c_/, "");
+        this.activeTargetUrl = `https://gemini.google.com/app/${cleanCid}`;
+      }
+      this.zeroDom.clearConversation(cmd.job_id);
+      this.tabOwnedJobs.add(cmd.job_id);
+    }
     const hasActiveDomTabOwner =
       this.tabOwnedJobs.has(cmd.job_id) ||
       (this.workerTabId !== null && !this.zeroDom.hasConversation(cmd.job_id));
 
     // v3.4.1 Strict Provider & Lane Isolation: ONLY use Zero-DOM when the follow-up is genuinely Gemini
-    // AND this job is not already owned by a live Chrome Tab!
+    // AND this job is not already owned by a live Chrome Tab AND effort doesn't require processSession!
     const canZeroDomFollowup =
       isGeminiFollowup &&
+      Date.now() >= this.zeroDomCooldownUntil &&
+      !followupRequiresProcessSessionTab &&
       !hasBinaryMediaPayloads(cmd.context_payloads) &&
       !hasActiveDomTabOwner &&
       (this.zeroDom.hasConversation(cmd.job_id) ||
@@ -1128,10 +1522,11 @@ export class TabLifecycleController {
           cmd.turn_index === 1 &&
           (await this.zeroDom.canHandleModel(followupModel))));
     if (canZeroDomFollowup) {
-      const isDeepFollowup = /\b(neon|pro|ultra|high|max|extended|r1|opus)\b/i.test(
-        (followupModel ?? this.zeroDom.getLastRequestedModel()) || ""
-      );
-      const zFollowTimeoutMs = isDeepFollowup ? 720_000 : 180_000;
+      const effFollowModelStr = (effectiveFollowupEffortModel ?? this.zeroDom.getLastRequestedModel()) || "";
+      const isDeepFollowup =
+        /\b(high|max|extended|ultra|carbon|r1|opus)\b/i.test(effFollowModelStr) ||
+        (/\b(neon|pro)\b/i.test(effFollowModelStr) && !/\b(low|medium)\b/i.test(effFollowModelStr));
+      const zFollowTimeoutMs = isDeepFollowup ? 720_000 : 120_000;
       const zStart = Date.now();
       let zRes = await this.zeroDom.executePrompt({
         jobId: cmd.job_id,
@@ -1200,22 +1595,21 @@ export class TabLifecycleController {
         if (this.client.getActiveJobId() !== cmd.job_id || (!zRes.ok && zRes.error_code === "JOB_CANCELLED")) {
           return;
         }
-        // v3.7.1: If BOTH Zero-DOM attempts (with fresh SNlM0e & fresh UUID) got explicit
-        // GEMINI_TRANSIENT_ERROR on this Google account, do NOT open a Chrome tab on the exact
-        // same overloaded account to stall another 210s — report SLOT_ALERT cleanly!
-        if (!zRes.ok && zRes.error_code === "GEMINI_TRANSIENT_ERROR") {
-          this.client.setState("HIBERNATED", null);
-          this.client.send({
-            type: "SLOT_ALERT",
-            slot_id: cmd.slot_id,
-            job_id: cmd.job_id,
-            reason: "DOM_ERROR",
-            detail: `Zero-DOM transient error persisted after token refresh retry: ${zRes.detail}`,
-          });
-          return;
-        }
+      }
+      if (!zRes.ok && zRes.error_code === "GEMINI4_GRAPHQL_TAB_ONLY") {
+        this.zeroDomCooldownUntil = Date.now() + 60 * 60_000;
+      } else if (!zRes.ok && zRes.error_code === "GEMINI_TRANSIENT_ERROR") {
+        this.zeroDomConsecutiveTransientErrors++;
+        this.zeroDomCooldownUntil = Date.now() + 20 * 60_000;
+        this.client.sendLoadingStatus(
+          cmd.job_id,
+          "[ZD] followup_fallback_tab reason=GEMINI_TRANSIENT_ERROR cooldown=20m"
+        );
       }
       if (zRes.ok) {
+        this.zeroDomConsecutiveTransientErrors = 0;
+        this.zeroDomCooldownUntil = 0;
+        this.lastExecutedLane = "zero_dom";
         await this.client.sendJobResult(
           cmd.job_id,
           zRes.artifact,
@@ -1229,11 +1623,11 @@ export class TabLifecycleController {
           }
         );
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
         return;
       }
       if (!zRes.fallbackToTab) {
-        this.client.send({
+        this.client.sendCritical({
           type: "JOB_RESULT",
           slot_id: cmd.slot_id,
           job_id: cmd.job_id,
@@ -1242,9 +1636,10 @@ export class TabLifecycleController {
           summary_path: null,
           checksum_sha256: null,
           error_code: zRes.error_code,
+          summary_text: zRes.detail ?? undefined,
         });
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
         return;
       }
       const priorCid = this.zeroDom.getConversationCid(cmd.job_id);
@@ -1262,12 +1657,18 @@ export class TabLifecycleController {
     // If Turn 1 ran via Zero-DOM (so no tab was open yet) or provider/origin changed,
     // wake & hydrate a hidden worker tab on the target provider instead of hardcoding Gemini!
     const followupOrigin = expectedOriginOf(effectiveFollowupUrl);
+    const expectedConvMatch = effectiveFollowupUrl.match(/\/(?:app|chat|a\/chat\/s)\/([a-zA-Z0-9_-]{4,})/);
+    const expectedConvPath = expectedConvMatch ? expectedConvMatch[0] : null;
     let tabReady = false;
     if (this.workerTabId !== null) {
       try {
         const cur = await this.tabs.get(this.workerTabId);
         const curUrl = cur?.url || cur?.pendingUrl || "";
-        tabReady = Boolean(followupOrigin && curUrl.startsWith(followupOrigin));
+        tabReady = Boolean(
+          followupOrigin &&
+            curUrl.startsWith(followupOrigin) &&
+            (!expectedConvPath || curUrl.includes(expectedConvPath))
+        );
       } catch {
         this.workerTabId = null;
       }
@@ -1276,14 +1677,18 @@ export class TabLifecycleController {
       await this.wakeTab(effectiveFollowupUrl, cmd.job_id);
       if (this.workerTabId !== null) {
         if (isGeminiFollowup) {
-          void this.ensureMainWorldNetTap(this.workerTabId);
+          await this.ensureMainWorldNetTap(this.workerTabId);
         }
         await this.waitForDomHydration(180_000, cmd.job_id);
+        if (isGeminiFollowup && this.workerTabId !== null) {
+          await this.ensureMainWorldNetTap(this.workerTabId);
+        }
       }
     }
     if (this.workerTabId === null) {
+      this.tabOwnedJobs.delete(cmd.job_id);
       this.client.setState("HIBERNATED", null);
-      this.client.send({
+      this.client.sendCritical({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
@@ -1292,6 +1697,8 @@ export class TabLifecycleController {
       });
       return;
     }
+
+    await this.ensureWorkerWindowCanonicalGeometry();
 
     // Transition status from "Loading ... page" -> "Thinking..." before EXECUTE_JOB
     this.client.sendLoadingStatus(cmd.job_id, `Thinking (${this.activeProvider})…`);
@@ -1312,7 +1719,7 @@ export class TabLifecycleController {
             ok: false;
             error_code: string;
             detail: string;
-            alert_reason?: "NEEDS_HUMAN" | "SESSION_EXPIRED" | "DOM_ERROR" | "RATE_LIMITED";
+            alert_reason?: AlertReason;
           };
       res = (await this.tabs.sendMessage(this.workerTabId, {
         type: "EXECUTE_FOLLOWUP",
@@ -1324,6 +1731,7 @@ export class TabLifecycleController {
       }
 
       if (res.ok) {
+        this.lastExecutedLane = (res.executed_lane ?? "chrome_tab") === "zero_dom" ? "zero_dom" : "chrome_tab";
         await this.client.sendJobResult(
           cmd.job_id,
           res.artifact,
@@ -1337,12 +1745,14 @@ export class TabLifecycleController {
           }
         );
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
       } else if (res.alert_reason) {
+        this.tabDirtyAfterError = true;
+        this.tabOwnedJobs.delete(cmd.job_id);
         const isHardQuarantine =
           res.alert_reason === "NEEDS_HUMAN" || res.alert_reason === "SESSION_EXPIRED";
         this.client.setState(isHardQuarantine ? "QUARANTINED" : "HIBERNATED", null);
-        this.client.send({
+        this.client.sendCritical({
           type: "SLOT_ALERT",
           slot_id: cmd.slot_id,
           job_id: cmd.job_id,
@@ -1350,7 +1760,9 @@ export class TabLifecycleController {
           detail: res.detail,
         });
       } else {
-        this.client.send({
+        this.tabDirtyAfterError = true;
+        this.tabOwnedJobs.delete(cmd.job_id);
+        this.client.sendCritical({
           type: "JOB_RESULT",
           slot_id: cmd.slot_id,
           job_id: cmd.job_id,
@@ -1359,16 +1771,19 @@ export class TabLifecycleController {
           summary_path: null,
           checksum_sha256: null,
           error_code: res.error_code,
+          summary_text: res.detail ?? undefined,
         });
         this.client.setState("IDLE", null);
-        void this.client.emitHeartbeat();
+        void this.client.emitHeartbeat(true);
       }
     } catch (err) {
       if (this.client.getActiveJobId() !== cmd.job_id) {
         return;
       }
+      this.tabDirtyAfterError = true;
+      this.tabOwnedJobs.delete(cmd.job_id);
       this.client.setState("HIBERNATED", null);
-      this.client.send({
+      this.client.sendCritical({
         type: "SLOT_ALERT",
         slot_id: cmd.slot_id,
         job_id: cmd.job_id,
@@ -1389,6 +1804,8 @@ export class TabLifecycleController {
     const lostJob = this.client.getActiveJobId();
     const slotId = this.client.getSlotId();
     this.workerTabId = null;
+    this.workerWindowId = null;
+    void this.persistWorkerTabState();
 
     if (!slotId) return;
     // If no job was actively running, simply return cleanly to HIBERNATED without quarantining!
@@ -1398,8 +1815,9 @@ export class TabLifecycleController {
       return;
     }
 
+    this.tabOwnedJobs.delete(lostJob);
     this.client.setState("HIBERNATED", null);
-    this.client.send({
+    this.client.sendCritical({
       type: "SLOT_ALERT",
       slot_id: slotId,
       job_id: lostJob,

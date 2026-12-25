@@ -203,23 +203,19 @@ async function probeDeepSeekSessionSilent(): Promise<void> {
     };
 
     let result: DsCheckResult = "unknown";
+    let usedBearerToken = false;
+    let storedToken = "";
     try {
-      const res = await fetch("https://chat.deepseek.com/api/v0/users/current", {
-        credentials: "include",
-        headers: { Accept: "application/json" },
-      });
-      const ct = (res.headers.get("content-type") || "").toLowerCase();
-      if (res.status === 401) {
-        result = "logged_out";
-      } else if (ct.includes("json")) {
-        const json = await res.json().catch(() => null);
-        result = interpretDeepSeekJson(json, res.status);
+      const st = await chrome.storage.local.get(["orbit_deepseek_token"]);
+      if (typeof st?.orbit_deepseek_token === "string" && st.orbit_deepseek_token.trim().length > 8) {
+        storedToken = st.orbit_deepseek_token.trim();
       }
     } catch {
-      // fall through to same-origin tab probe
+      // ignore
     }
 
-    if (result === "unknown" && chrome.tabs?.query && chrome.scripting?.executeScript) {
+    // 1. Prefer live same-origin DeepSeek tab probe (reads localStorage.userToken -> Authorization: Bearer)
+    if (chrome.tabs?.query && chrome.scripting?.executeScript) {
       const tabs = await chrome.tabs.query({ url: "*://chat.deepseek.com/*" });
       const dsTab = tabs.find((t) => typeof t.id === "number");
       if (dsTab && typeof dsTab.id === "number") {
@@ -227,21 +223,76 @@ async function probeDeepSeekSessionSilent(): Promise<void> {
           target: { tabId: dsTab.id },
           func: async () => {
             try {
+              let token = "";
+              try {
+                const raw = localStorage.getItem("userToken") || "";
+                if (raw.startsWith("{")) {
+                  const parsed = JSON.parse(raw) as { value?: string };
+                  if (typeof parsed?.value === "string") token = parsed.value;
+                } else if (raw.length > 8) {
+                  token = raw.replace(/^"|"$/g, "");
+                }
+              } catch {
+                // ignore storage read error
+              }
+              const hdrs: Record<string, string> = { Accept: "application/json" };
+              if (token) hdrs.Authorization = `Bearer ${token}`;
               const r = await fetch("https://chat.deepseek.com/api/v0/users/current", {
                 credentials: "include",
-                headers: { Accept: "application/json" },
+                headers: hdrs,
               });
               const j = await r.json().catch(() => null);
-              return { status: r.status, body: j };
+              return { status: r.status, body: j, token };
             } catch {
-              return { status: 0, body: null };
+              return { status: 0, body: null, token: "" };
             }
           },
         });
-        const payload = execRes?.[0]?.result as { status: number; body: unknown } | undefined;
+        const payload = execRes?.[0]?.result as { status: number; body: unknown; token?: string } | undefined;
         if (payload) {
+          if (payload.token && payload.token.length > 8) {
+            usedBearerToken = true;
+            storedToken = payload.token;
+            void chrome.storage.local.set({ orbit_deepseek_token: payload.token }).catch(() => {});
+          }
           result = interpretDeepSeekJson(payload.body, payload.status);
+          if (result === "logged_out" && !payload.token) {
+            // Confirmed no userToken in live chat.deepseek.com tab localStorage
+            void chrome.storage.local.remove(["orbit_deepseek_token"]).catch(() => {});
+          }
         }
+      }
+    }
+
+    // 2. Service Worker fallback: ONLY send a definitive logged_out if we actually validated a Bearer token!
+    // DeepSeek authenticates /api/v0/users/current via localStorage Bearer JWT, so a bare cookie-only 401
+    // from the Service Worker must NOT falsely mark a logged-in profile as logged_out!
+    if (result === "unknown") {
+      try {
+        const hdrs: Record<string, string> = { Accept: "application/json" };
+        if (storedToken) {
+          hdrs.Authorization = `Bearer ${storedToken}`;
+          usedBearerToken = true;
+        }
+        const res = await fetch("https://chat.deepseek.com/api/v0/users/current", {
+          credentials: "include",
+          headers: hdrs,
+        });
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        if (res.status === 401) {
+          if (usedBearerToken) {
+            result = "logged_out";
+            void chrome.storage.local.remove(["orbit_deepseek_token"]).catch(() => {});
+          }
+        } else if (ct.includes("json")) {
+          const json = await res.json().catch(() => null);
+          const parsedRes = interpretDeepSeekJson(json, res.status);
+          if (parsedRes === "connected" || usedBearerToken) {
+            result = parsedRes;
+          }
+        }
+      } catch {
+        // offline or SW fetch blocked
       }
     }
 
@@ -347,6 +398,19 @@ async function checkDiskVersionAndReloadIfStale(): Promise<boolean> {
   }
 }
 
+declare const __ORBIT_BUNDLE_NONCE__: string | undefined;
+
+function getCompiledBundleNonce(): string | undefined {
+  try {
+    if (typeof __ORBIT_BUNDLE_NONCE__ === "string" && __ORBIT_BUNDLE_NONCE__.trim().length > 0) {
+      return __ORBIT_BUNDLE_NONCE__.trim();
+    }
+  } catch {
+    // undefined in non-bundled unit test runs
+  }
+  return undefined;
+}
+
 async function resolveProfileDir(): Promise<string> {
   const stored = await chrome.storage.local.get(["profile_dir"]);
   if (typeof stored.profile_dir === "string" && stored.profile_dir.trim().length > 0) {
@@ -366,7 +430,10 @@ const tabCatalogScanned = new Set<number>();
 let cachedAvailableModels: DiscoveredModel[] = [];
 
 function clearStaleJobWaitDiag(): void {
-  if (client?.getActiveJobId() === null && lastSyncDiag.startsWith("job_wait(")) {
+  if (
+    client?.getActiveJobId() === null &&
+    (lastSyncDiag.startsWith("job_wait(") || lastSyncDiag.startsWith("[MODEL] "))
+  ) {
     lastSyncDiag = "idle_clean";
   }
 }
@@ -788,9 +855,10 @@ async function probeRealGeminiUsagePage(allowOpenTempTab: boolean): Promise<Quot
       // ignore query failure
     }
 
-    // 2. On explicit Refresh Quota (and when NOT BUSY), briefly open a quiet background tab to /usage,
-    // read exact Google Current usage % + Weekly limit % + Resets at, then close the temp tab immediately!
-    if (!allowOpenTempTab || !chrome.tabs?.create || !chrome.tabs?.remove) {
+    // 2. On explicit Refresh Quota (and when NOT BUSY), briefly open a quiet background tab to /usage
+    // STRICTLY inside OrbitAgents' own dedicated workerWindowId (NEVER pollute user's personal Chrome window!).
+    const workerWinId = lifecycle?.getWorkerWindowId() ?? null;
+    if (!allowOpenTempTab || !chrome.tabs?.create || !chrome.tabs?.remove || workerWinId === null) {
       return null;
     }
     let tempTabId: number | null = null;
@@ -798,6 +866,7 @@ async function probeRealGeminiUsagePage(allowOpenTempTab: boolean): Promise<Quot
       const created = await chrome.tabs.create({
         url: "https://gemini.google.com/usage",
         active: false,
+        windowId: workerWinId,
       });
       tempTabId = typeof created.id === "number" ? created.id : null;
       if (tempTabId === null) return null;
@@ -891,9 +960,8 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
   switch (cmd.type) {
     case "WAKE_TAB":
       await lifecycle.wakeTab(cmd.target_url);
-      if (activeSelectedModel && lifecycle.getWorkerTabId() !== null) {
-        void syncModelToGeminiTab(lifecycle.getWorkerTabId()!, activeSelectedModel);
-      }
+      // Do NOT fire unawaited SET_MODEL right after WAKE_TAB — DISPATCH_JOB immediately follows
+      // and calls selectModelDetailed() synchronously inside EXECUTE_JOB (avoiding menu click races!).
       break;
     case "DISPATCH_JOB":
       if (!cmd.selected_model && activeSelectedModel) {
@@ -963,14 +1031,7 @@ async function onDaemonCommand(cmd: DaemonToExtMessage): Promise<void> {
     case "RECYCLE_TAB":
       lastSyncDiag = "";
       await lifecycle.recycleTab(cmd.mode);
-      // Async background pre-warm ONLY in Native Tab mode when a worker tab is open
-      if (!activeZeroDomMode && activeSelectedModel && lifecycle.getWorkerTabId() !== null && client?.getState() !== "BUSY") {
-        setTimeout(() => {
-          if (client?.getState() !== "BUSY" && lifecycle?.getWorkerTabId() !== null) {
-            void ensureGeminiTabSynced(false);
-          }
-        }, 700);
-      }
+      // Do NOT fire delayed background SET_MODEL after RECYCLE_TAB — avoids racing with the next DISPATCH_JOB!
       break;
     case "HIBERNATE_TAB":
       lastSyncDiag = "";
@@ -1043,8 +1104,10 @@ async function bootstrap(): Promise<void> {
   }
 
   const profileDir = await resolveProfileDir();
+  const bundleNonce = getCompiledBundleNonce();
   client = new NativeClient({
     profileDir,
+    bundleNonce,
     connectNative: (name) => chrome.runtime.connectNative(name),
     onRegistered: async (ack) => {
       if (await checkDiskVersionAndReloadIfStale()) return;
@@ -1074,6 +1137,8 @@ async function bootstrap(): Promise<void> {
       setTimeout(() => {
         if (client?.getState() !== "BUSY") {
           void (async () => {
+            // Reconcile & collapse any orphaned duplicate [OrbitWorker] tabs/windows on startup/reload!
+            await lifecycle?.reconcileWorkerTabs();
             await scanOpenProviderTabs(false);
             await Promise.allSettled([probeClaudeUsageSilent(), probeDeepSeekSessionSilent()]);
             const zdQuota = await lifecycle?.probeQuotaZeroDom();
@@ -1087,7 +1152,7 @@ async function bootstrap(): Promise<void> {
             }
           })();
         }
-      }, 1_800);
+      }, 1_200);
     },
     onCommand: onDaemonCommand,
     getTabId: () => lifecycle?.getWorkerTabId() ?? null,
@@ -1105,14 +1170,17 @@ async function bootstrap(): Promise<void> {
     },
     getQuota: async () => {
       clearStaleJobWaitDiag();
-      // Read-only passive quota probe: NEVER open the model menu or clobber standby Worker models during heartbeat!
-      const q = await queryTabQuota(lifecycle?.getWorkerTabId() ?? null);
-      if (q) {
-        enrichQuotaWithCatalog(q, "gemini");
-        if (!q.raw_label) {
-          q.raw_label = lastSyncDiag.slice(0, 380);
+      const curState = client?.getState();
+      // Skip expensive tabs.query + DOM quota scan while HIBERNATED or BUSY (eliminates 10s heartbeat overhead)
+      if (curState !== "HIBERNATED" && curState !== "BUSY") {
+        const q = await queryTabQuota(lifecycle?.getWorkerTabId() ?? null);
+        if (q) {
+          enrichQuotaWithCatalog(q, "gemini");
+          if (!q.raw_label) {
+            q.raw_label = lastSyncDiag.slice(0, 380);
+          }
+          return q;
         }
-        return q;
       }
       const gemCached = cachedAvailableModels.filter((m) => (m.provider || "gemini") === "gemini");
       const fallback: QuotaInfo = {
@@ -1135,6 +1203,9 @@ async function bootstrap(): Promise<void> {
   });
 
   lifecycle = new TabLifecycleController(client, chrome.tabs, chrome.windows);
+  // Immediately reconcile & adopt any pre-existing [OrbitWorker] tab (e.g. launched by daemon or
+  // surviving MV3 Service Worker sleep) and close orphaned duplicate [OrbitWorker] windows.
+  void lifecycle.reconcileWorkerTabs();
 
   chrome.tabs.onRemoved.addListener((closedTabId) => {
     syncedTabModel.delete(closedTabId);
@@ -1185,14 +1256,15 @@ async function bootstrap(): Promise<void> {
       changeInfo.status === "complete" &&
       fullUrl.includes("gemini.google.com") &&
       !fullUrl.includes("/usage") &&
-      client?.getState() !== "BUSY"
+      !lifecycle?.isBusyOrWaking()
     ) {
-      if (tabId === lifecycle?.getWorkerTabId() && activeSelectedModel && !syncedTabModel.has(tabId)) {
-        void ensureGeminiTabSynced(false);
+      if (tabId === lifecycle?.getWorkerTabId()) {
+        // Worker tab: DO NOT fire unawaited SET_MODEL here because WAKE_TAB / DISPATCH_JOB
+        // manages model selection synchronously inside EXECUTE_JOB (eliminates picker click races!).
       } else {
         // Non-intrusive read-only scan of user's open Gemini tab (never hijack or click user tabs)
         setTimeout(() => {
-          if (client?.getState() !== "BUSY") {
+          if (!lifecycle?.isBusyOrWaking()) {
             void scanOpenProviderTabs(false);
           }
         }, 1_400);
@@ -1212,6 +1284,8 @@ async function bootstrap(): Promise<void> {
         thinking_text?: string;
         thinking_sec?: number;
         status_label?: string;
+        delta_offset?: number;
+        is_delta?: boolean;
         model?: string;
         header?: string;
         endpoint_url?: string;
@@ -1252,7 +1326,11 @@ async function bootstrap(): Promise<void> {
             typeof msg.total_chars === "number" ? msg.total_chars : 0,
             typeof msg.thinking_text === "string" ? msg.thinking_text.slice(0, 1200) : undefined,
             typeof msg.thinking_sec === "number" ? msg.thinking_sec : undefined,
-            typeof msg.status_label === "string" ? msg.status_label.slice(0, 120) : undefined
+            typeof msg.status_label === "string"
+              ? msg.status_label.slice(0, msg.status_label.startsWith("[ZD]") ? 420 : 120)
+              : undefined,
+            typeof msg.delta_offset === "number" ? msg.delta_offset : undefined,
+            msg.is_delta === true
           );
         }
         return false;
