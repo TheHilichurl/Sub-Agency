@@ -2391,3 +2391,84 @@ test("v4.0.0 deadProcessSessionSocket fast-fails 267B zombie stream with mr=0 ev
   assert.equal(outcome.alert.reason, "STREAM_STALL");
   assert.ok(outcome.alert.detail.includes("netEp=processSession"), `Expected processSession in detail, got: ${outcome.alert.detail}`);
 });
+
+test("v4.1.0 preferPristineNetTap chooses raw wire <blindbox_ops> over KaTeX-corrupted DOM text", async () => {
+  const pristineJs = [
+    "function fmt(a, b) {",
+    "  // preserve comment newline",
+    "  const s = `${a || 'x'} - ${b || 'y'}`;",
+    "  return s;",
+    "}",
+  ].join("\n");
+  const pristineWire =
+    `<blindbox_ops job_id="job_katex" nonce="bbx_katex410"><file_write path="static/app.js" op="create">${pristineJs}</file_write></blindbox_ops>` +
+    `<blindbox_summary nonce="bbx_katex410">- wrote static/app.js</blindbox_summary>`;
+  // Simulate KaTeX-mangled DOM where `||` became `\vert` and newlines collapsed around `${...}`
+  const corruptedDom =
+    `<blindbox_ops job_id="job_katex" nonce="bbx_katex410"><file_write path="static/app.js" op="create">` +
+    `function fmt(a, b) { // preserve comment newline const s = \`\${a \\vert\\vert 'x'} - \${b \\vert\\vert 'y'}\`; return s; }` +
+    `</file_write></blindbox_ops><blindbox_summary nonce="bbx_katex410">- wrote static/app.js</blindbox_summary>`;
+
+  const dom = new JSDOM(
+    `<!DOCTYPE html><html><body><main>
+      <model-response><div class="markdown"></div></model-response>
+      <button aria-label="Stop response">Stop</button>
+    </main></body></html>`,
+    { url: "https://gemini.google.com/app/c_katex410#orbit_worker=1" }
+  );
+  const adapter = new DefaultDomAdapter(dom.window.document);
+  const listeners = new Set();
+  const mockNetTap = {
+    getLatest: () => null,
+    getRecent: () => [],
+    subscribe: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    dispose: () => listeners.clear(),
+  };
+  const p = waitForCompletion(adapter, {
+    jobId: "job_katex",
+    delimiterNonce: "bbx_katex410",
+    debounceMs: 60,
+    pollIntervalMs: 30,
+    timeoutMs: 5_000,
+    win: dom.window,
+    netTap: mockNetTap,
+    MutationObserverCtor: dom.window.MutationObserver,
+  });
+  setTimeout(() => {
+    const md = dom.window.document.querySelector(".markdown");
+    if (md) md.textContent = corruptedDom;
+    for (const fn of listeners) {
+      fn({
+        __orbitNetTap: true,
+        kind: "start",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: "",
+        thinkingChars: 0,
+        bytes: 0,
+        endpoint: "processSession",
+      });
+      fn({
+        __orbitNetTap: true,
+        kind: "chunk",
+        reqId: 1,
+        startedAt: Date.now(),
+        text: pristineWire,
+        thinkingChars: 0,
+        bytes: pristineWire.length,
+        endpoint: "processSession",
+      });
+    }
+    // Remove Stop button BEFORE netDone fires, simulating DOM finishing slightly ahead of HTTP EOF
+    dom.window.document.querySelector("button")?.remove();
+  }, 50);
+
+  const outcome = await p;
+  assert.equal(outcome.kind, "parsed", `Expected parsed outcome, got: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.result.kind, "ops");
+  assert.ok(!outcome.result.opsXml.includes("\\vert"), `Must NOT leak KaTeX \\vert from DOM: ${outcome.result.opsXml}`);
+  assert.ok(outcome.result.opsXml.includes("// preserve comment newline\n  const s = `${a || 'x'}"), `Expected pristine raw wire newlines & ||: ${outcome.result.opsXml}`);
+});

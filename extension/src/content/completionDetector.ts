@@ -776,6 +776,48 @@ export async function waitForCompletion(
       return true;
     };
 
+    type CompleteWorkerResponse = Exclude<ReturnType<typeof parseWorkerResponse>, { kind: "incomplete" }>;
+    const preferPristineNetTap = (
+      domText: string,
+      domParsed: CompleteWorkerResponse,
+      allowRelaxed: boolean
+    ): { result: CompleteWorkerResponse; source: string } => {
+      // v4.1.0 Raw-Wire Anti-KaTeX Priority:
+      // Gemini's DOM Markdown/KaTeX renderer can flatten newlines and turn `||` into `\vert`
+      // whenever JS/TS/Shell code inside `<blindbox_ops>` contains multiple `$` template literals (`${...}`).
+      // Whenever NetTap captured the pristine raw HTTP wire payload (`netText`) and it parses cleanly
+      // with comparable coverage (or cleaner code/ops), ALWAYS prefer `netText` over DOM-rendered text!
+      const rawWire = netText.trim();
+      if (!rawWire || isSameAsIgnored(rawWire)) {
+        return { result: domParsed, source: "dom" };
+      }
+      const wireStrict = parseWorkerResponse(rawWire, opts.jobId, opts.delimiterNonce, false);
+      const wireParsed =
+        wireStrict.kind !== "incomplete"
+          ? wireStrict
+          : allowRelaxed
+            ? parseWorkerResponse(rawWire, opts.jobId, opts.delimiterNonce, true)
+            : wireStrict;
+      if (wireParsed.kind === "incomplete") {
+        return { result: domParsed, source: "dom" };
+      }
+      const domHasCodeOps =
+        /<(?:blindbox_ops|file_write|file_patch|replace_lines|run_script)\b/i.test(domText);
+      const wireHasCodeOps =
+        /<(?:blindbox_ops|file_write|file_patch|replace_lines|run_script)\b/i.test(rawWire);
+      const wireCoverageOk =
+        rawWire.length >= Math.floor(domText.trim().length * 0.8) ||
+        (wireHasCodeOps && !domHasCodeOps);
+      const domHasLatexCorruption = /\\(?:vert|mid)\b/.test(domText) && !/\\(?:vert|mid)\b/.test(rawWire);
+      if (wireCoverageOk || domHasLatexCorruption) {
+        return {
+          result: wireParsed,
+          source: wireStrict.kind !== "incomplete" ? "netTap_wire_prefer_strict" : "netTap_wire_prefer_relaxed",
+        };
+      }
+      return { result: domParsed, source: "dom" };
+    };
+
     const tryResolveFromNetTap = (isFinal: boolean): boolean => {
       const trimmed = netText.trim();
       if (!trimmed) return false;
@@ -1775,6 +1817,10 @@ export async function waitForCompletion(
             lastMutationAt = now;
             resetInactivityTimeout();
           }
+          // v4.1.0: Check pristine NetTap raw wire FIRST before settling from KaTeX-rendered DOM!
+          if (netText.trim().length > 0 && tryResolveFromNetTap(netDone)) {
+            return;
+          }
           const instantStrict = parseWorkerResponse(
             lastObservedText,
             opts.jobId,
@@ -1782,7 +1828,8 @@ export async function waitForCompletion(
             false
           );
           if (instantStrict.kind !== "incomplete") {
-            finish({ kind: "parsed", result: instantStrict });
+            const best = preferPristineNetTap(lastObservedText, instantStrict, false);
+            finish({ kind: "parsed", result: best.result }, best.source);
             return;
           }
         }
@@ -1915,7 +1962,8 @@ export async function waitForCompletion(
           false
         );
         if (strictParsed.kind !== "incomplete") {
-          finish({ kind: "parsed", result: strictParsed });
+          const best = preferPristineNetTap(lastObservedText, strictParsed, false);
+          finish({ kind: "parsed", result: best.result }, best.source);
           return;
         }
       }
@@ -1953,7 +2001,8 @@ export async function waitForCompletion(
           true
         );
         if (relaxedParsed.kind !== "incomplete") {
-          finish({ kind: "parsed", result: relaxedParsed });
+          const best = preferPristineNetTap(lastObservedText, relaxedParsed, true);
+          finish({ kind: "parsed", result: best.result }, best.source);
           return;
         }
         // If nonce-scoped extraction missed a drifted-nonce / bare-<file_write> final turn after stream ended,

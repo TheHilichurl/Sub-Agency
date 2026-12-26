@@ -6,19 +6,23 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-Write-Host "=== [Tier 1a] Rust Daemon Unit Tests ===" -ForegroundColor Cyan
-Push-Location "daemon"
-cargo test --lib
-if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
-Pop-Location
-
-Write-Host "=== [Tier 1b] Chrome MV3 Extension Typecheck, Build & Tests ===" -ForegroundColor Cyan
+Write-Host "=== [Tier 1a] Chrome MV3 Extension Typecheck, Build & Tests ===" -ForegroundColor Cyan
 Push-Location "extension"
+if (-not (Test-Path "node_modules")) {
+    npm ci
+    if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+}
 npm run typecheck
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 npm run build
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 npm test
+if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+Pop-Location
+
+Write-Host "=== [Tier 1b] Rust Daemon Unit Tests ===" -ForegroundColor Cyan
+Push-Location "daemon"
+cargo test --lib
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
 Pop-Location
 

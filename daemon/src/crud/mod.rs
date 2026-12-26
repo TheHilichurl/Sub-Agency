@@ -8608,7 +8608,9 @@ async fn run_web_fetch(url: &str) -> String {
     match res {
         Ok(Ok(out)) if out.status.success() => {
             let raw = String::from_utf8_lossy(&out.stdout);
-            let compact_raw = strip_html_to_compact_text(&raw, 3_600);
+            // v4.1.0: Tighter 2,200-char compact budget per fetched spec page prevents Turn-1 bloat
+            // across 3-4 parallel standard lookups while preserving titles, RFC sections, and rules.
+            let compact_raw = strip_html_to_compact_text(&raw, 2_200);
             // v4.0.4: Strip offensive exploit sentences from third-party CWE/OWASP spec pages while
             // keeping 100% of titles, IDs, technical descriptions, URLs, and mitigation guidance.
             let compact: String = compact_raw
@@ -13969,6 +13971,119 @@ pub fn verify_file_syntax_builtin(workspace_root: &Path, rel_path: &str) -> Opti
         });
     }
 
+    // 5. v4.1.0 JavaScript (.js/.mjs/.cjs): instant KaTeX `\vert` scan + fast `node --check`
+    if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        let mut issues: Vec<String> = Vec::new();
+        let latex_lines: Vec<usize> = src
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                if line.contains("\\vert{}")
+                    || line.contains("\\mid{}")
+                    || (line.contains("\\vert") && !line.contains("\"\\\\vert\"") && !line.contains("'\\\\vert'"))
+                {
+                    Some(i + 1)
+                } else {
+                    None
+                }
+            })
+            .take(5)
+            .collect();
+        if !latex_lines.is_empty() {
+            issues.push(format!(
+                "Possible KaTeX corruption (`\\vert`/`\\mid`) on line(s) {:?}",
+                latex_lines
+            ));
+        }
+        let mut node_cmd = std::process::Command::new("node");
+        node_cmd.arg("--check").arg(&abs);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            node_cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = node_cmd.output() {
+            if !out.status.success() {
+                let err_txt = String::from_utf8_lossy(&out.stderr);
+                let excerpt: String = err_txt
+                    .lines()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .chars()
+                    .take(420)
+                    .collect();
+                issues.push(format!("node --check failed: {}", excerpt.trim()));
+            }
+        }
+        let passed = issues.is_empty();
+        return Some(BuiltinSyntaxReport {
+            path: norm,
+            language: "javascript".to_string(),
+            passed,
+            detail: if passed {
+                format!("JavaScript syntax OK ({} lines, 0 KaTeX artifacts)", src.lines().count())
+            } else {
+                issues.join("; ")
+            },
+        });
+    }
+
+    // 6. v4.1.0 Python (.py): instant KaTeX `\vert{}` scan + fast `python -B -m py_compile`
+    if lower.ends_with(".py") {
+        let mut issues: Vec<String> = Vec::new();
+        let latex_lines: Vec<usize> = src
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                if line.contains("\\vert{}") || line.contains("\\mid{}") {
+                    Some(i + 1)
+                } else {
+                    None
+                }
+            })
+            .take(5)
+            .collect();
+        if !latex_lines.is_empty() {
+            issues.push(format!(
+                "Possible KaTeX corruption (`\\vert{{}}`/`\\mid{{}}`) on line(s) {:?}",
+                latex_lines
+            ));
+        }
+        let mut py_cmd = std::process::Command::new("python");
+        py_cmd.args(["-B", "-m", "py_compile"]).arg(&abs);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            py_cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = py_cmd.output() {
+            if !out.status.success() {
+                let err_txt = String::from_utf8_lossy(&out.stderr);
+                let excerpt: String = err_txt
+                    .lines()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .chars()
+                    .take(420)
+                    .collect();
+                issues.push(format!("py_compile failed: {}", excerpt.trim()));
+            }
+        }
+        let passed = issues.is_empty();
+        return Some(BuiltinSyntaxReport {
+            path: norm,
+            language: "python".to_string(),
+            passed,
+            detail: if passed {
+                format!("Python syntax OK ({} lines)", src.lines().count())
+            } else {
+                issues.join("; ")
+            },
+        });
+    }
+
     None
 }
 
@@ -16694,6 +16809,24 @@ print(raw_html)
         assert!(!clean_mdn.contains("Copyright MDN"), "{clean_mdn}");
         assert!(!clean_mdn.contains("Internet Explorer"), "{clean_mdn}");
         assert!(!clean_mdn.contains("Opera Android"), "{clean_mdn}");
+
+        // v4.1.0 built-in JavaScript & Python post-write syntax & KaTeX artifact verification
+        std::fs::write(ws.join("good.js"), "const x = (a, b) => `${a || 1}-${b || 2}`;\n").unwrap();
+        let js_ok = verify_file_syntax_builtin(ws, "good.js").expect("js report");
+        assert!(js_ok.passed, "valid JS must pass: {:?}", js_ok);
+
+        std::fs::write(ws.join("katex_bad.js"), "const x = a \\vert\\vert b;\n").unwrap();
+        let js_bad = verify_file_syntax_builtin(ws, "katex_bad.js").expect("js bad report");
+        assert!(!js_bad.passed, "KaTeX-corrupted JS must fail: {:?}", js_bad);
+        assert!(js_bad.detail.contains("KaTeX") || js_bad.detail.contains("node --check"), "{:?}", js_bad);
+
+        std::fs::write(ws.join("good.py"), "def add(a: int, b: int) -> int:\n    return a + b\n").unwrap();
+        let py_ok = verify_file_syntax_builtin(ws, "good.py").expect("py report");
+        assert!(py_ok.passed, "valid Python must pass: {:?}", py_ok);
+
+        std::fs::write(ws.join("bad.py"), "def broken(:\n    pass\n").unwrap();
+        let py_bad = verify_file_syntax_builtin(ws, "bad.py").expect("py bad report");
+        assert!(!py_bad.passed, "broken Python must fail: {:?}", py_bad);
 
         let mock_resp = serde_json::json!({
             "ok": true,

@@ -87,29 +87,33 @@ fn format_catalog_entry_label(m: &DiscoveredModel, multi_provider: bool) -> Stri
     }
 }
 
-// Purple Onyx Palette
-const BG_ONYX: egui::Color32 = egui::Color32::from_rgb(10, 9, 16);
-const PANEL_ONYX: egui::Color32 = egui::Color32::from_rgb(15, 13, 24);
-const CARD_ONYX: egui::Color32 = egui::Color32::from_rgb(21, 18, 34);
-const SUBCARD_ONYX: egui::Color32 = egui::Color32::from_rgb(28, 24, 45);
-const EXTREME_ONYX: egui::Color32 = egui::Color32::from_rgb(13, 11, 21);
-const FAINT_ONYX: egui::Color32 = egui::Color32::from_rgb(26, 22, 42);
-const BORDER_AMETHYST: egui::Color32 = egui::Color32::from_rgb(52, 43, 82);
-const BORDER_HOVER: egui::Color32 = egui::Color32::from_rgb(124, 88, 210);
-const BTN_IDLE: egui::Color32 = egui::Color32::from_rgb(36, 30, 58);
-const BTN_HOVER: egui::Color32 = egui::Color32::from_rgb(52, 42, 86);
-const BTN_ACTIVE: egui::Color32 = egui::Color32::from_rgb(69, 55, 114);
-const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(124, 58, 237);
-const ACCENT_PURPLE_DEEP: egui::Color32 = egui::Color32::from_rgb(91, 33, 182);
-const ACCENT_LAVENDER: egui::Color32 = egui::Color32::from_rgb(196, 181, 253);
-const ACCENT_VIOLET_SOFT: egui::Color32 = egui::Color32::from_rgb(167, 139, 250);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(243, 240, 255);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(157, 149, 184);
-const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(52, 211, 153);
-const STATUS_OK_DARK: egui::Color32 = egui::Color32::from_rgb(22, 92, 74);
-const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
-const STATUS_DANGER: egui::Color32 = egui::Color32::from_rgb(244, 63, 94);
-const STATUS_DANGER_DARK: egui::Color32 = egui::Color32::from_rgb(127, 29, 58);
+// True Dark Obsidian / Graphite Palette (v4.1.0 — crisp neutral dark surfaces & punchy WCAG-AA controls)
+const BG_ONYX: egui::Color32 = egui::Color32::from_rgb(9, 10, 13);
+const PANEL_ONYX: egui::Color32 = egui::Color32::from_rgb(14, 16, 21);
+const CARD_ONYX: egui::Color32 = egui::Color32::from_rgb(19, 22, 29);
+const SUBCARD_ONYX: egui::Color32 = egui::Color32::from_rgb(25, 29, 38);
+const EXTREME_ONYX: egui::Color32 = egui::Color32::from_rgb(11, 13, 17);
+const FAINT_ONYX: egui::Color32 = egui::Color32::from_rgb(23, 27, 35);
+const BORDER_AMETHYST: egui::Color32 = egui::Color32::from_rgb(44, 51, 66);
+const BORDER_MODAL: egui::Color32 = egui::Color32::from_rgb(66, 77, 98);
+const BORDER_HOVER: egui::Color32 = egui::Color32::from_rgb(96, 165, 250);
+const BTN_BORDER: egui::Color32 = egui::Color32::from_rgb(58, 67, 86);
+const BTN_IDLE: egui::Color32 = egui::Color32::from_rgb(32, 37, 48);
+const BTN_HOVER: egui::Color32 = egui::Color32::from_rgb(44, 51, 66);
+const BTN_ACTIVE: egui::Color32 = egui::Color32::from_rgb(56, 66, 86);
+const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
+const ACCENT_LAVENDER: egui::Color32 = egui::Color32::from_rgb(147, 197, 253);
+const ACCENT_VIOLET_SOFT: egui::Color32 = egui::Color32::from_rgb(96, 165, 250);
+const TEXT_BRIGHT: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(241, 245, 249);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+const STATUS_OK: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
+const STATUS_OK_DARK: egui::Color32 = egui::Color32::from_rgb(22, 163, 74);
+const STATUS_OK_RIM: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
+const STATUS_WARN: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
+const STATUS_DANGER: egui::Color32 = egui::Color32::from_rgb(239, 68, 68);
+const STATUS_DANGER_DARK: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
+const STATUS_DANGER_RIM: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
 
 #[derive(Clone)]
 pub struct NativeUiControl {
@@ -1103,14 +1107,20 @@ fn configure_dark_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.override_text_color = Some(TEXT_PRIMARY);
-    style.visuals.window_fill = BG_ONYX;
+    style.visuals.window_fill = PANEL_ONYX;
     style.visuals.panel_fill = PANEL_ONYX;
     style.visuals.extreme_bg_color = EXTREME_ONYX;
     style.visuals.faint_bg_color = FAINT_ONYX;
-    style.visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_AMETHYST);
-    style.visuals.window_corner_radius = egui::CornerRadius::same(10);
+    style.visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_MODAL);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(12);
+    style.visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(170),
+    };
 
-    style.visuals.selection.bg_fill = ACCENT_PURPLE_DEEP;
+    style.visuals.selection.bg_fill = ACCENT_PURPLE;
     style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_LAVENDER);
 
     style.visuals.widgets.noninteractive.bg_fill = CARD_ONYX;
@@ -1123,21 +1133,21 @@ fn configure_dark_theme(ctx: &egui::Context) {
 
     style.visuals.widgets.inactive.bg_fill = BTN_IDLE;
     style.visuals.widgets.inactive.weak_bg_fill = BTN_IDLE;
-    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_AMETHYST);
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BTN_BORDER);
     style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
-    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(7);
 
     style.visuals.widgets.hovered.bg_fill = BTN_HOVER;
     style.visuals.widgets.hovered.weak_bg_fill = BTN_HOVER;
     style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_HOVER);
-    style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
-    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_BRIGHT);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(7);
 
     style.visuals.widgets.active.bg_fill = BTN_ACTIVE;
     style.visuals.widgets.active.weak_bg_fill = BTN_ACTIVE;
     style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_LAVENDER);
-    style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_PRIMARY);
-    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT_BRIGHT);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(7);
 
     style.text_styles.insert(
         egui::TextStyle::Heading,
@@ -1549,6 +1559,68 @@ fn subcard_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(12, 10))
 }
 
+fn modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL_ONYX)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER_MODAL))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(16))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(185),
+        })
+}
+
+fn paint_modal_backdrop(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("orbit_modal_backdrop_scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (_id, rect) = ui.allocate_space(screen.size());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(145));
+        });
+}
+
+fn primary_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label.into()).strong().color(TEXT_BRIGHT))
+        .fill(ACCENT_PURPLE)
+        .stroke(egui::Stroke::new(1.0_f32, ACCENT_VIOLET_SOFT))
+}
+
+fn success_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label.into()).strong().color(TEXT_BRIGHT))
+        .fill(STATUS_OK_DARK)
+        .stroke(egui::Stroke::new(1.0_f32, STATUS_OK_RIM))
+}
+
+fn danger_button(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label.into()).strong().color(TEXT_BRIGHT))
+        .fill(STATUS_DANGER_DARK)
+        .stroke(egui::Stroke::new(1.0_f32, STATUS_DANGER_RIM))
+}
+
+fn render_pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: egui::Color32,
+    fg: egui::Color32,
+    stroke: egui::Color32,
+) {
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(10.5).strong().color(fg));
+        });
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
@@ -1838,19 +1910,11 @@ impl RunningState {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let master_on = self.snapshot.master_switch;
-                                        let m_btn = egui::Button::new(
-                                            egui::RichText::new(if master_on {
-                                                "Master Switch: ON"
-                                            } else {
-                                                "Master Switch: OFF"
-                                            })
-                                            .strong(),
-                                        )
-                                        .fill(if master_on {
-                                            STATUS_OK_DARK
+                                        let m_btn = if master_on {
+                                            success_button("Master Switch: ON")
                                         } else {
-                                            STATUS_DANGER_DARK
-                                        });
+                                            danger_button("Master Switch: OFF")
+                                        };
                                         if ui.add_sized([inner_w, 32.0], m_btn).clicked() {
                                             match self.svc.set_master_switch(!master_on) {
                                                 Ok(_) => {
@@ -1869,11 +1933,11 @@ impl RunningState {
                                         );
                                         ui.horizontal(|ui| {
                                             let is_manual = self.snapshot.manual_slot_models;
-                                            let auto_btn = egui::Button::new("Auto (All)").fill(if !is_manual {
-                                                ACCENT_PURPLE
+                                            let auto_btn = if !is_manual {
+                                                primary_button("Auto (All)")
                                             } else {
-                                                BTN_IDLE
-                                            });
+                                                egui::Button::new("Auto (All)").fill(BTN_IDLE)
+                                            };
                                             if ui
                                                 .add_sized([half_w, 26.0], auto_btn)
                                                 .on_hover_text("All Chrome accounts follow the global / VS Code Orchestrator model")
@@ -1884,11 +1948,11 @@ impl RunningState {
                                                 self.toast = "Model Policy: Auto (All Profiles)".into();
                                                 self.reload_now();
                                             }
-                                            let man_btn = egui::Button::new("Manual").fill(if is_manual {
-                                                ACCENT_PURPLE
+                                            let man_btn = if is_manual {
+                                                primary_button("Manual")
                                             } else {
-                                                BTN_IDLE
-                                            });
+                                                egui::Button::new("Manual").fill(BTN_IDLE)
+                                            };
                                             if ui
                                                 .add_sized([half_w, 26.0], man_btn)
                                                 .on_hover_text("Pick custom Model & Effort individually on each Chrome profile card")
@@ -2004,11 +2068,11 @@ impl RunningState {
                                             ui.horizontal(|ui| {
                                                 for lvl in AVAILABLE_THINKING_LEVELS {
                                                     let active = chosen_effort.eq_ignore_ascii_case(lvl);
-                                                    let btn = egui::Button::new(*lvl).fill(if active {
-                                                        ACCENT_PURPLE
+                                                    let btn = if active {
+                                                        primary_button(*lvl)
                                                     } else {
-                                                        BTN_IDLE
-                                                    });
+                                                        egui::Button::new(*lvl).fill(BTN_IDLE)
+                                                    };
                                                     if ui.add_sized([third_w, 26.0], btn).clicked() {
                                                         chosen_effort = (*lvl).to_string();
                                                     }
@@ -2602,14 +2666,7 @@ impl RunningState {
 
                                         ui.add_space(4.0);
                                         if ui
-                                            .add_sized(
-                                                [inner_w, 30.0],
-                                                egui::Button::new(
-                                                    egui::RichText::new("Repair / Re-Setup Bridge")
-                                                        .strong(),
-                                                )
-                                                .fill(ACCENT_PURPLE),
-                                            )
+                                            .add_sized([inner_w, 30.0], primary_button("Repair / Re-Setup Bridge"))
                                             .on_hover_text(
                                                 "Repairs Chrome Native Host Registry, Antigravity mcp_config.json, global GEMINI.md, Startup key & Extension files",
                                             )
@@ -2649,20 +2706,13 @@ impl RunningState {
 
                                         ui.add_space(2.0);
                                         let win_start_on = self.snapshot.start_with_windows;
+                                        let win_btn = if win_start_on {
+                                            success_button("Start with Windows: ON")
+                                        } else {
+                                            egui::Button::new("Start with Windows: OFF").fill(BTN_IDLE)
+                                        };
                                         if ui
-                                            .add_sized(
-                                                [inner_w, 26.0],
-                                                egui::Button::new(if win_start_on {
-                                                    "Start with Windows: ON"
-                                                } else {
-                                                    "Start with Windows: OFF"
-                                                })
-                                                .fill(if win_start_on {
-                                                    STATUS_OK_DARK
-                                                } else {
-                                                    BTN_IDLE
-                                                }),
-                                            )
+                                            .add_sized([inner_w, 26.0], win_btn)
                                             .on_hover_text(
                                                 "Automatically launch OrbitAgents silently in System Tray at Windows sign-in",
                                             )
@@ -2772,8 +2822,8 @@ impl RunningState {
                                             {
                                                 let cat = crate::crud::list_orbit_skills_catalog(None);
                                                 self.skills_modal.status_msg = format!(
-                                                    "Loaded {} skills ({} folder + {} built-in)",
-                                                    cat.total, cat.folder_count, cat.builtin_count
+                                                    "Loaded {} skills ({} folder + {} built-in + {} global)",
+                                                    cat.total, cat.folder_count, cat.builtin_count, cat.global_count
                                                 );
                                                 self.skills_modal.catalog = Some(cat);
                                                 self.skills_modal.open = true;
@@ -2805,11 +2855,7 @@ impl RunningState {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             let half_w = ((inner_w - 6.0) / 2.0).max(80.0);
                                             if ui
-                                                .add_sized(
-                                                    [half_w, 28.0],
-                                                    egui::Button::new("Restart App")
-                                                        .fill(ACCENT_PURPLE),
-                                                )
+                                                .add_sized([half_w, 28.0], primary_button("Restart App"))
                                                 .on_hover_text(
                                                     "Cleanly restarts OrbitAgents using the latest build on disk",
                                                 )
@@ -2821,11 +2867,7 @@ impl RunningState {
                                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                             }
                                             if ui
-                                                .add_sized(
-                                                    [half_w, 28.0],
-                                                    egui::Button::new("Quit App")
-                                                        .fill(STATUS_DANGER_DARK),
-                                                )
+                                                .add_sized([half_w, 28.0], danger_button("Quit App"))
                                                 .on_hover_text(
                                                     "Shuts down OrbitAgents and closes all active Chrome worker windows",
                                                 )
@@ -2905,13 +2947,7 @@ impl RunningState {
                                                 }
                                                 ui.separator();
                                                 if ui
-                                                    .add_sized(
-                                                        [124.0, 28.0],
-                                                        egui::Button::new(
-                                                            egui::RichText::new("+ Add Profile").strong(),
-                                                        )
-                                                        .fill(ACCENT_PURPLE),
-                                                    )
+                                                    .add_sized([124.0, 28.0], primary_button("+ Add Profile"))
                                                     .clicked()
                                                 {
                                                     self.open_add_modal();
@@ -3297,7 +3333,61 @@ impl RunningState {
                                                                         });
                                                                 }
 
-                                                                // 3. Footer Actions pinned cleanly at bottom
+                                                                // 3. Live Agent Activity Strip (inside vertical layout — zero overlap!)
+                                                                if s.state == SlotState::Busy {
+                                                                    let elapsed = s
+                                                                        .active_job_started_at
+                                                                        .map(|t| (chrono::Utc::now() - t).num_seconds().max(0))
+                                                                        .unwrap_or(0);
+                                                                    let hud_lbl = s
+                                                                        .active_role_label
+                                                                        .as_deref()
+                                                                        .unwrap_or("Active Agent");
+                                                                    egui::Frame::new()
+                                                                        .fill(egui::Color32::from_rgb(20, 32, 52))
+                                                                        .stroke(egui::Stroke::new(1.0_f32, ACCENT_VIOLET_SOFT.gamma_multiply(0.75)))
+                                                                        .corner_radius(egui::CornerRadius::same(6))
+                                                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                                                        .show(ui, |ui| {
+                                                                            ui.set_min_width(inner_w - 16.0);
+                                                                            ui.horizontal(|ui| {
+                                                                                ui.label(
+                                                                                    egui::RichText::new("● LIVE")
+                                                                                        .size(10.5)
+                                                                                        .strong()
+                                                                                        .color(STATUS_OK),
+                                                                                );
+                                                                                ui.label(
+                                                                                    egui::RichText::new(format!(
+                                                                                        "{}  •  {}s",
+                                                                                        truncate_chars(hud_lbl, 18),
+                                                                                        elapsed
+                                                                                    ))
+                                                                                    .size(10.5)
+                                                                                    .strong()
+                                                                                    .color(TEXT_PRIMARY),
+                                                                                );
+                                                                                if let Some(ref jid) = s.active_job_id {
+                                                                                    ui.with_layout(
+                                                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                                                        |ui| {
+                                                                                            if ui
+                                                                                                .add_sized([54.0, 22.0], danger_button("Stop"))
+                                                                                                .on_hover_text("Cancel active job on this Chrome profile")
+                                                                                                .clicked()
+                                                                                            {
+                                                                                                let _ = self.svc.cancel_slot_job(jid);
+                                                                                                self.toast = format!("Stopped job on {}", s.profile_directory);
+                                                                                                self.reload_now();
+                                                                                            }
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                            });
+                                                                        });
+                                                                }
+
+                                                                // 4. Footer Actions pinned cleanly at bottom
                                                                 ui.add_space(2.0);
                                                                 ui.horizontal(|ui| {
                                                                     if ui
@@ -3311,18 +3401,18 @@ impl RunningState {
                                                                             Err(e) => self.toast = format!("Failed to open Chrome: {e}"),
                                                                         }
                                                                     }
-                                                                    let (toggle_label, toggle_fill, toggle_stroke, toggle_tip) = if s.enabled {
-                                                                        ("ON", STATUS_OK_DARK, STATUS_OK, "Enabled — click to disable this profile")
+                                                                    let toggle_tip = if s.enabled {
+                                                                        "Enabled — click to disable this profile"
                                                                     } else {
-                                                                        ("OFF", STATUS_DANGER_DARK, STATUS_DANGER, "Disabled — click to enable this profile")
+                                                                        "Disabled — click to enable this profile"
+                                                                    };
+                                                                    let toggle_btn = if s.enabled {
+                                                                        success_button("ON")
+                                                                    } else {
+                                                                        danger_button("OFF")
                                                                     };
                                                                     if ui
-                                                                        .add_sized(
-                                                                            [48.0, 26.0],
-                                                                            egui::Button::new(egui::RichText::new(toggle_label).strong().color(TEXT_PRIMARY))
-                                                                                .fill(toggle_fill)
-                                                                                .stroke(egui::Stroke::new(1.0_f32, toggle_stroke)),
-                                                                        )
+                                                                        .add_sized([48.0, 26.0], toggle_btn)
                                                                         .on_hover_text(toggle_tip)
                                                                         .clicked()
                                                                     {
@@ -3330,68 +3420,24 @@ impl RunningState {
                                                                         self.reload_now();
                                                                     }
                                                                     if s.state == SlotState::Quarantined
-                                                                        && ui.add_sized([64.0, 26.0], egui::Button::new("Release")).clicked()
+                                                                        && ui.add_sized([66.0, 26.0], primary_button("Release")).clicked()
                                                                     {
                                                                         let _ = self.svc.release_quarantine(&s.slot_id);
                                                                         self.reload_now();
                                                                     }
                                                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                                        if ui.add_sized([54.0, 26.0], egui::Button::new("Delete")).clicked() {
+                                                                        let del_btn = egui::Button::new(
+                                                                            egui::RichText::new("Delete").color(STATUS_DANGER_RIM),
+                                                                        )
+                                                                        .fill(BTN_IDLE)
+                                                                        .stroke(egui::Stroke::new(1.0_f32, STATUS_DANGER.gamma_multiply(0.45)));
+                                                                        if ui.add_sized([58.0, 26.0], del_btn).clicked() {
                                                                             let _ = self.svc.delete_slot(&s.slot_id);
                                                                             self.toast = format!("Deleted {}", s.slot_id);
                                                                             self.reload_now();
                                                                         }
                                                                     });
                                                                 });
-                                                            });
-                                                    // A4: Live Agent Activity Mini-HUD when this Chrome profile is actively running a job
-                                                    if s.state == SlotState::Busy {
-                                                        ui.add_space(4.0);
-                                                        ui.horizontal(|ui| {
-                                                            let elapsed = s
-                                                                .active_job_started_at
-                                                                .map(|t| (chrono::Utc::now() - t).num_seconds().max(0))
-                                                                .unwrap_or(0);
-                                                            let hud_lbl = s
-                                                                .active_role_label
-                                                                .as_deref()
-                                                                .unwrap_or("Active Agent");
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "● LIVE  {hud_lbl}  •  {elapsed}s"
-                                                                ))
-                                                                .small()
-                                                                .strong()
-                                                                .color(ACCENT_LAVENDER),
-                                                            );
-                                                            if let Some(ref jid) = s.active_job_id {
-                                                                ui.with_layout(
-                                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                                    |ui| {
-                                                                        if ui
-                                                                            .add_sized(
-                                                                                [54.0, 22.0],
-                                                                                egui::Button::new(
-                                                                                    egui::RichText::new("Stop")
-                                                                                        .small()
-                                                                                        .strong()
-                                                                                        .color(TEXT_PRIMARY),
-                                                                                )
-                                                                                .fill(STATUS_DANGER_DARK)
-                                                                                .stroke(egui::Stroke::new(1.0_f32, STATUS_DANGER)),
-                                                                            )
-                                                                            .on_hover_text("Cancel active job on this Chrome profile")
-                                                                            .clicked()
-                                                                        {
-                                                                            let _ = self.svc.cancel_slot_job(jid);
-                                                                            self.toast = format!("Stopped job on {}", s.profile_directory);
-                                                                            self.reload_now();
-                                                                        }
-                                                                    },
-                                                                );
-                                                            }
-                                                        });
-                                                    }
                                                     if self.snapshot.manual_slot_models {
                                                         ui.add_space(4.0);
                                                         ui.horizontal(|ui| {
@@ -3501,6 +3547,7 @@ impl RunningState {
                                                             }
                                                         });
                                                     }
+                                                            }); // end card ui.vertical
                                                 });
                                                 } // end for s in pair
                                                 }); // end horizontal row
@@ -3601,12 +3648,26 @@ impl RunningState {
                                                                 ui.end_row();
 
                                                                 for j in self.snapshot.jobs.iter().take(25) {
-                                                                    ui.label(&j.job_id);
-                                                                    ui.label(&j.role_required);
-                                                                    ui.label(j.assigned_slot_id.as_deref().unwrap_or("-"));
-                                                                    ui.label(format!("{:?}", j.status));
-                                                                    ui.label(format!("{}/{}", j.attempt, j.max_retries));
-                                                                    ui.label(j.error_code.as_deref().unwrap_or("-"));
+                                                                    ui.label(egui::RichText::new(&j.job_id).monospace().small().color(TEXT_PRIMARY));
+                                                                    ui.label(egui::RichText::new(&j.role_required).small().color(TEXT_MUTED));
+                                                                    ui.label(egui::RichText::new(j.assigned_slot_id.as_deref().unwrap_or("-")).small().color(TEXT_PRIMARY));
+                                                                    let st_str = format!("{:?}", j.status);
+                                                                    let st_col = match st_str.as_str() {
+                                                                        "Completed" => STATUS_OK,
+                                                                        "Running" | "Dispatched" | "Extracting" => ACCENT_VIOLET_SOFT,
+                                                                        "DeadLetter" | "Cancelled" => STATUS_DANGER,
+                                                                        _ => STATUS_WARN,
+                                                                    };
+                                                                    ui.label(egui::RichText::new(st_str).small().strong().color(st_col));
+                                                                    ui.label(egui::RichText::new(format!("{}/{}", j.attempt, j.max_retries)).monospace().small().color(TEXT_MUTED));
+                                                                    match j.error_code.as_deref() {
+                                                                        Some(ec) if !ec.is_empty() => {
+                                                                            ui.label(egui::RichText::new(ec).small().strong().color(STATUS_DANGER));
+                                                                        }
+                                                                        _ => {
+                                                                            ui.label(egui::RichText::new("-").small().color(TEXT_MUTED));
+                                                                        }
+                                                                    }
                                                                     ui.end_row();
                                                                 }
                                                             });
@@ -3646,6 +3707,11 @@ impl RunningState {
             });
         });
 
+        // Dimmed backdrop scrim whenever any modal popup is active
+        if self.modal.open || self.drive_modal.open || self.mcp_modal.open || self.skills_modal.open {
+            paint_modal_backdrop(ctx);
+        }
+
         // Guided 1-by-1 "+ Add Chrome Worker Profile" Modal
         if self.modal.open {
             let mut open = self.modal.open;
@@ -3653,8 +3719,10 @@ impl RunningState {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .frame(modal_frame())
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(460.0, 340.0))
+                .fixed_size(egui::vec2(480.0, 360.0))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui
@@ -3768,23 +3836,20 @@ impl RunningState {
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.modal.open = false;
-                        }
-                        if ui.button("Save Only").clicked() {
-                            self.save_modal_profile(ctx, false);
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Save & Launch Chrome Setup").strong(),
-                                )
-                                .fill(ACCENT_PURPLE),
-                            )
-                            .clicked()
-                        {
-                            self.save_modal_profile(ctx, true);
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized([215.0, 30.0], primary_button("Save & Launch Chrome Setup"))
+                                .clicked()
+                            {
+                                self.save_modal_profile(ctx, true);
+                            }
+                            if ui.add_sized([92.0, 30.0], egui::Button::new("Save Only")).clicked() {
+                                self.save_modal_profile(ctx, false);
+                            }
+                            if ui.add_sized([76.0, 30.0], egui::Button::new("Cancel")).clicked() {
+                                self.modal.open = false;
+                            }
+                        });
                     });
                 });
             if !open {
@@ -3799,8 +3864,10 @@ impl RunningState {
                 .open(&mut d_open)
                 .collapsible(false)
                 .resizable(false)
+                .frame(modal_frame())
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(480.0, 310.0))
+                .fixed_size(egui::vec2(500.0, 325.0))
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
@@ -3888,35 +3955,32 @@ impl RunningState {
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.drive_modal.open = false;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Save & Enable Drive").strong(),
-                                )
-                                .fill(ACCENT_PURPLE),
-                            )
-                            .clicked()
-                        {
-                            match self.svc.set_drive_config(
-                                &self.drive_modal.path_input,
-                                &self.drive_modal.account_input,
-                            ) {
-                                Ok(_) => {
-                                    self.drive_modal.open = false;
-                                    self.toast = format!(
-                                        "Drive Storage enabled: {}",
-                                        self.drive_modal.path_input.trim()
-                                    );
-                                    self.reload_now();
-                                }
-                                Err(e) => {
-                                    self.drive_modal.error_msg = e;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized([165.0, 30.0], primary_button("Save & Enable Drive"))
+                                .clicked()
+                            {
+                                match self.svc.set_drive_config(
+                                    &self.drive_modal.path_input,
+                                    &self.drive_modal.account_input,
+                                ) {
+                                    Ok(_) => {
+                                        self.drive_modal.open = false;
+                                        self.toast = format!(
+                                            "Drive Storage enabled: {}",
+                                            self.drive_modal.path_input.trim()
+                                        );
+                                        self.reload_now();
+                                    }
+                                    Err(e) => {
+                                        self.drive_modal.error_msg = e;
+                                    }
                                 }
                             }
-                        }
+                            if ui.add_sized([76.0, 30.0], egui::Button::new("Cancel")).clicked() {
+                                self.drive_modal.open = false;
+                            }
+                        });
                     });
                 });
             if !d_open {
@@ -3931,7 +3995,10 @@ impl RunningState {
                 .open(&mut m_open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(510.0)
+                .frame(modal_frame())
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .default_width(530.0)
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
@@ -3940,7 +4007,7 @@ impl RunningState {
                         .small()
                         .color(TEXT_MUTED),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     for preset in crate::mcp_client::recommended_mcp_presets() {
                         let enabled = cur_map
                             .get(preset.id)
@@ -3948,14 +4015,17 @@ impl RunningState {
                             .unwrap_or(false);
                         egui::Frame::new()
                             .fill(CARD_ONYX)
-                            .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if enabled { STATUS_OK.gamma_multiply(0.65) } else { BORDER_AMETHYST },
+                            ))
                             .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
-                                        ui.set_width(360.0);
-                                        ui.label(egui::RichText::new(preset.title).strong().color(ACCENT_LAVENDER));
+                                        ui.set_width(370.0);
+                                        ui.label(egui::RichText::new(preset.title).strong().color(TEXT_PRIMARY));
                                         ui.label(egui::RichText::new(preset.description).small().color(TEXT_MUTED));
                                         if let Some(env_k) = preset.env_key {
                                             let buf = self
@@ -3964,18 +4034,21 @@ impl RunningState {
                                                 .entry(preset.id.to_string())
                                                 .or_default();
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new(format!("{env_k}:")).small());
+                                                ui.label(egui::RichText::new(format!("{env_k}:")).small().color(TEXT_MUTED));
                                                 ui.add_sized(
-                                                    [210.0, 22.0],
+                                                    [210.0, 24.0],
                                                     egui::TextEdit::singleline(buf).password(true).hint_text(preset.env_hint),
                                                 );
                                             });
                                         }
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let lbl = if enabled { "ON" } else { "OFF" };
-                                        let fill = if enabled { STATUS_OK_DARK } else { BTN_IDLE };
-                                        if ui.add_sized([68.0, 28.0], egui::Button::new(lbl).fill(fill)).clicked() {
+                                        let btn = if enabled {
+                                            success_button("ON")
+                                        } else {
+                                            egui::Button::new("OFF").fill(BTN_IDLE)
+                                        };
+                                        if ui.add_sized([68.0, 28.0], btn).clicked() {
                                             let env_val = self
                                                 .mcp_modal
                                                 .env_inputs
@@ -3997,19 +4070,24 @@ impl RunningState {
                                     });
                                 });
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
                     }
                     if !self.mcp_modal.error_msg.is_empty() {
                         ui.label(egui::RichText::new(&self.mcp_modal.error_msg).small().color(STATUS_DANGER));
                     }
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Open mcp_servers.json").clicked() {
+                        if ui.add_sized([164.0, 28.0], egui::Button::new("Open mcp_servers.json")).clicked() {
                             let p = crate::mcp_client::ensure_default_mcp_config_file();
                             crate::desktop::tray::open_url_in_default_browser(&p.to_string_lossy());
                         }
-                        if ui.button("Close").clicked() {
-                            self.mcp_modal.open = false;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_sized([82.0, 28.0], egui::Button::new("Close")).clicked() {
+                                self.mcp_modal.open = false;
+                            }
+                        });
                     });
                 });
             if !m_open {
@@ -4027,45 +4105,53 @@ impl RunningState {
             egui::Window::new("OrbitAgents — Custom Skills Folder")
                 .open(&mut s_open)
                 .collapsible(false)
-                .resizable(true)
-                .default_width(540.0)
-                .default_height(430.0)
+                .resizable(false)
+                .frame(modal_frame())
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(560.0, 485.0))
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "Drop multiple skills (<name>/SKILL.md or <name>.md) into this folder, then click Load / Reload Skills. OrbitAgents loads all of them automatically alongside built-in skills.",
+                            "Drop multiple skills (<name>/SKILL.md or <name>.md) into this folder, then click Load / Reload Skills. OrbitAgents loads all of them automatically alongside built-in and global skills.",
                         )
                         .small()
                         .color(TEXT_MUTED),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     egui::Frame::new()
                         .fill(CARD_ONYX)
                         .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
                         .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(8))
+                        .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
+                            ui.set_min_width(500.0);
                             ui.label(
-                                egui::RichText::new("Skills Folder Path:")
-                                    .small()
+                                egui::RichText::new("SKILLS FOLDER PATH")
+                                    .size(10.5)
                                     .strong()
                                     .color(ACCENT_LAVENDER),
                             );
-                            ui.label(
-                                egui::RichText::new(&cat.skills_dir)
-                                    .monospace()
-                                    .small()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.add_space(6.0);
+                            ui.add_space(3.0);
+                            egui::Frame::new()
+                                .fill(EXTREME_ONYX)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(476.0);
+                                    ui.label(
+                                        egui::RichText::new(&cat.skills_dir)
+                                            .monospace()
+                                            .small()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                            ui.add_space(8.0);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Open Skills Folder").strong(),
-                                        )
-                                        .fill(ACCENT_PURPLE),
-                                    )
+                                    .add_sized([156.0, 30.0], primary_button("Open Skills Folder"))
                                     .clicked()
                                 {
                                     match crate::crud::open_orbit_skills_folder() {
@@ -4077,12 +4163,7 @@ impl RunningState {
                                     }
                                 }
                                 if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Load / Reload Skills").strong(),
-                                        )
-                                        .fill(STATUS_OK_DARK),
-                                    )
+                                    .add_sized([164.0, 30.0], success_button("Load / Reload Skills"))
                                     .clicked()
                                 {
                                     let refreshed = crate::crud::list_orbit_skills_catalog(None);
@@ -4096,58 +4177,98 @@ impl RunningState {
                                     self.toast = self.skills_modal.status_msg.clone();
                                     self.skills_modal.catalog = Some(refreshed);
                                 }
-                                if ui.button("Copy Path").clicked() {
+                                if ui.add_sized([92.0, 30.0], egui::Button::new("Copy Path")).clicked() {
                                     ctx.copy_text(cat.skills_dir.clone());
                                     self.skills_modal.status_msg = "Copied skills folder path".into();
                                 }
                             });
                         });
 
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Loaded: {} total  |  Folder: {}  |  Built-in: {}  |  Global: {}",
-                                cat.total, cat.folder_count, cat.builtin_count, cat.global_count
-                            ))
-                            .small()
-                            .strong()
-                            .color(ACCENT_LAVENDER),
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        render_pill_badge(
+                            ui,
+                            &format!("Total: {}", cat.total),
+                            egui::Color32::from_rgb(24, 38, 62),
+                            ACCENT_LAVENDER,
+                            ACCENT_VIOLET_SOFT.gamma_multiply(0.65),
+                        );
+                        render_pill_badge(
+                            ui,
+                            &format!("Folder: {}", cat.folder_count),
+                            egui::Color32::from_rgb(18, 42, 30),
+                            STATUS_OK_RIM,
+                            STATUS_OK.gamma_multiply(0.55),
+                        );
+                        render_pill_badge(
+                            ui,
+                            &format!("Built-in: {}", cat.builtin_count),
+                            SUBCARD_ONYX,
+                            TEXT_PRIMARY,
+                            BTN_BORDER,
+                        );
+                        render_pill_badge(
+                            ui,
+                            &format!("Global: {}", cat.global_count),
+                            egui::Color32::from_rgb(17, 37, 54),
+                            egui::Color32::from_rgb(125, 211, 252),
+                            egui::Color32::from_rgb(56, 189, 248).gamma_multiply(0.55),
                         );
                     });
                     if !self.skills_modal.status_msg.is_empty() {
+                        ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(&self.skills_modal.status_msg)
                                 .small()
                                 .color(STATUS_OK),
                         );
                     }
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
 
                     egui::ScrollArea::vertical()
                         .id_salt("skills_catalog_scroll")
-                        .max_height(240.0)
+                        .max_height(220.0)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for sk in &cat.skills {
-                                let (badge_txt, badge_col) = match sk.source.as_str() {
-                                    "folder" => ("[Folder]", STATUS_OK),
-                                    "workspace" => ("[Workspace]", ACCENT_LAVENDER),
-                                    "global" => ("[Global]", ACCENT_VIOLET_SOFT),
-                                    _ => ("[Built-in]", TEXT_MUTED),
+                                let (badge_txt, badge_bg, badge_fg, badge_stroke) = match sk.source.as_str() {
+                                    "folder" => (
+                                        "Folder",
+                                        egui::Color32::from_rgb(18, 44, 30),
+                                        STATUS_OK_RIM,
+                                        STATUS_OK.gamma_multiply(0.6),
+                                    ),
+                                    "workspace" => (
+                                        "Workspace",
+                                        egui::Color32::from_rgb(24, 38, 66),
+                                        ACCENT_LAVENDER,
+                                        ACCENT_VIOLET_SOFT.gamma_multiply(0.65),
+                                    ),
+                                    "global" => (
+                                        "Global",
+                                        egui::Color32::from_rgb(17, 38, 56),
+                                        egui::Color32::from_rgb(125, 211, 252),
+                                        egui::Color32::from_rgb(56, 189, 248).gamma_multiply(0.6),
+                                    ),
+                                    _ => (
+                                        "Built-in",
+                                        SUBCARD_ONYX,
+                                        TEXT_MUTED,
+                                        BTN_BORDER,
+                                    ),
                                 };
                                 egui::Frame::new()
                                     .fill(CARD_ONYX)
                                     .stroke(egui::Stroke::new(1.0_f32, BORDER_AMETHYST))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .corner_radius(egui::CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
                                     .show(ui, |ui| {
+                                        ui.set_min_width(500.0);
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(badge_txt)
-                                                    .small()
-                                                    .strong()
-                                                    .color(badge_col),
-                                            );
+                                            render_pill_badge(ui, badge_txt, badge_bg, badge_fg, badge_stroke);
                                             ui.label(
                                                 egui::RichText::new(&sk.name)
                                                     .strong()
@@ -4155,6 +4276,7 @@ impl RunningState {
                                             );
                                         });
                                         if !sk.description.is_empty() {
+                                            ui.add_space(2.0);
                                             ui.label(
                                                 egui::RichText::new(&sk.description)
                                                     .small()
@@ -4168,15 +4290,19 @@ impl RunningState {
                                     } else {
                                         sk.path.clone()
                                     });
-                                ui.add_space(3.0);
+                                ui.add_space(5.0);
                             }
                         });
 
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Close").clicked() {
-                            self.skills_modal.open = false;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_sized([84.0, 28.0], egui::Button::new("Close")).clicked() {
+                                self.skills_modal.open = false;
+                            }
+                        });
                     });
                 });
             if !s_open {

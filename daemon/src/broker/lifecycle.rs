@@ -156,6 +156,19 @@ pub fn slot_in_cooldown(s: &SlotRuntime, now: DateTime<Utc>) -> bool {
     s.health_cooldown_until.map(|ts| ts > now).unwrap_or(false)
 }
 
+/// v4.1.0 EMA Speed Band within the same engine tier:
+/// Prefer proven fast Classic accounts (<60s/turn) over unproven/moderate (60..150s or None)
+/// and sluggish (150..300s / >=300s) accounts on Turn 1 & ping-pong handoffs!
+pub fn slot_ema_speed_band(s: &SlotRuntime) -> u8 {
+    match s.ema_turn_sec {
+        Some(sec) if sec < 60.0 => 0,
+        Some(sec) if sec < 150.0 => 1,
+        None => 1,
+        Some(sec) if sec < 300.0 => 2,
+        Some(_) => 3,
+    }
+}
+
 fn sort_slot_drain_one_by_one(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     let now = Utc::now();
     // Prefer healthy, non-exhausted accounts inside the soft safety buffer (`5h > 15%` AND `weekly > 30%`).
@@ -170,6 +183,7 @@ fn sort_slot_drain_one_by_one(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         .then_with(|| is_react(a).cmp(&is_react(b)))
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
         .then_with(|| slot_engine_speed_tier(a).cmp(&slot_engine_speed_tier(b)))
+        .then_with(|| slot_ema_speed_band(a).cmp(&slot_ema_speed_band(b)))
         .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
         .then_with(|| state_rank(a.state).cmp(&state_rank(b.state)))
         .then_with(|| b.last_dispatched_at.cmp(&a.last_dispatched_at))
@@ -201,6 +215,7 @@ fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
         // v4.0.0 Classic-First / React-Fallback & Speed Tiering: always route main tasks to fast Classic Angular
         // profiles before falling back to slower React/StyleX (`executeGraphqlStream`) slots.
         .then_with(|| slot_engine_speed_tier(a).cmp(&slot_engine_speed_tier(b)))
+        .then_with(|| slot_ema_speed_band(a).cmp(&slot_ema_speed_band(b)))
         // v3.8.0 Soft Cushion Priority (`5h > 15%` AND `weekly > 30%`): prefer cushioned accounts first,
         // seamlessly falling back to cushion reserves when no Tier 0 account remains.
         .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
@@ -615,6 +630,28 @@ mod tests {
         assert_eq!(
             picked.slot_id, "profile_2",
             "Already-connected Hibernated Tier-0 slot (95%) must beat cold Offline slot (98%) to avoid launch stalls"
+        );
+    }
+
+    #[test]
+    fn v410_fast_ema_classic_beats_moderate_and_slow_classic_slots() {
+        let mut s_mod = make_slot("profile_moderate", 98.0, 0);
+        s_mod.ui_engine = Some("classic".into());
+        s_mod.ema_turn_sec = Some(190.0); // band 2
+
+        let mut s_unproven = make_slot("profile_unproven", 99.0, 0);
+        s_unproven.ui_engine = Some("classic".into());
+        s_unproven.ema_turn_sec = None; // band 1
+
+        let mut s_fast = make_slot("profile_fast", 92.0, 5);
+        s_fast.ui_engine = Some("classic".into());
+        s_fast.ema_turn_sec = Some(22.0); // band 0
+
+        let slots = [s_mod, s_unproven, s_fast];
+        let picked = select_fair_slot(slots.iter(), "coder", LoadBalancingMode::StickySession, true).unwrap();
+        assert_eq!(
+            picked.slot_id, "profile_fast",
+            "Proven fast Classic slot (<60s EMA) must beat unproven/moderate slots on Turn 1"
         );
     }
 }

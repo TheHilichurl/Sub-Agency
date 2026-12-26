@@ -53,14 +53,16 @@ async fn connect_or_autostart_pipe(pipe_name: &str) -> std::io::Result<tokio::ne
 fn find_sibling_bridge() -> std::io::Result<PathBuf> {
     let cur = std::env::current_exe()?;
     if let Some(dir) = cur.parent() {
-        let candidate = dir.join("Sub-Agents_Bridge.exe");
-        if candidate.is_file() {
-            return Ok(candidate);
+        for name in ["OrbitAgents.exe", "Sub-Agents_Bridge.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        "Sub-Agents_Bridge.exe not found next to blindbox-mcp-shim.exe",
+        "OrbitAgents.exe not found next to blindbox-mcp-shim.exe",
     ))
 }
 

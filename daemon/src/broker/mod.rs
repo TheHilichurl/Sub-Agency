@@ -4593,8 +4593,22 @@ impl Broker {
                                                         }
                                                     }
                                                 }
+                                                // v4.1.0 Post-Write Instant Syntax Auto-Feedback:
+                                                // Immediately validate newly written/patched JS/Python/JSON/CSS/HTML/Luau files
+                                                // so any syntax error or KaTeX artifact is surfaced with exact line numbers in 0 extra turns!
+                                                let post_write_syntax_warn = if !badges.is_empty() {
+                                                    crud::run_builtin_syntax_verify(&meta.workspace_root, &badges)
+                                                        .map(|(lbl, det)| {
+                                                            format!(
+                                                                "[POST-WRITE SYNTAX ERROR — FIX IMMEDIATELY]\n{lbl}:\n{det}\nFix the exact syntax error(s) above on the next edit (wrap JS/TS/Shell bodies containing `$` inside `<![CDATA[...]]>`).\n\n"
+                                                            )
+                                                        })
+                                                        .unwrap_or_default()
+                                                } else {
+                                                    String::new()
+                                                };
                                                 combined_ops_note = format!(
-                                                    "[APPLIED FILE OPS IN THIS TURN]\nApplied: {:?}\nBackup ID: {}\n\n",
+                                                    "[APPLIED FILE OPS IN THIS TURN]\nApplied: {:?}\nBackup ID: {}\n\n{post_write_syntax_warn}",
                                                     badges,
                                                     rep.backup_id
                                                 );
@@ -5233,9 +5247,9 @@ impl Broker {
                                     }
                                     if m.no_progress_streak >= 5 {
                                         loop_breaker_stop = true;
-                                    } else if m.no_progress_streak >= 3 {
+                                    } else if m.no_progress_streak >= 2 {
                                         loop_nudge = format!(
-                                            "\n[LOOP BREAKER WARNING — no-progress streak {}/5]: You have repeated identical tool calls without new file mutations or discoveries. Change strategy immediately, inspect a different target, or emit your final answer now (streak 5 triggers automatic handoff).\n",
+                                            "\n[LOOP BREAKER WARNING — no-progress streak {}/5]: You have repeated identical tool calls without new file mutations or discoveries. Change strategy immediately, batch your remaining checks + fixes in ONE turn, or emit your final deliverables now (streak 5 triggers automatic handoff).\n",
                                             m.no_progress_streak
                                         );
                                     } else if m.read_only_streak >= 3 {
@@ -5446,8 +5460,11 @@ impl Broker {
                                 }
                                 if let Some(job) = guard.jobs.get_mut(job_id) {
                                     job.tool_turns = next_turn;
-                                    // v4.0.3: Real forward tool progress starts a fresh per-turn retry budget!
+                                    // v4.0.3: Real forward tool progress starts a fresh per-turn retry budget
+                                    // and clears any stale transient failover error_code from an earlier attempt!
                                     job.attempt = 1;
+                                    job.error_code = None;
+                                    job.error_detail = None;
                                     job.delimiter_nonce = next_nonce.clone();
                                     job.updated_at = Utc::now();
                                     let _ = self.packager.update_manifest_in_dir(&job_dir, job);
@@ -5518,9 +5535,23 @@ impl Broker {
                                             | crud::WorkerContextRequest::ClipboardSet { .. }
                                     )
                                 });
+                            let clean_verify_only = !reqs.is_empty()
+                                && clean_tool_output
+                                && context_block.len() < 6_000
+                                && reqs.iter().all(|r| {
+                                    matches!(
+                                        r,
+                                        crud::WorkerContextRequest::SyntaxCheck { .. }
+                                            | crud::WorkerContextRequest::AuditFile { .. }
+                                            | crud::WorkerContextRequest::GetDiagnostics { .. }
+                                    )
+                                });
                             let adaptive_low_effort = pinned_low_now
                                 || (sys_cfg.smart_effort_routing
-                                    && (post_edit_clean_summary || mechanical_nav_only || trivial_pc_action));
+                                    && (post_edit_clean_summary
+                                        || clean_verify_only
+                                        || mechanical_nav_only
+                                        || trivial_pc_action));
                             tracing::info!(
                                 job_id = %job_id,
                                 slot_id = %slot_id,
@@ -6367,6 +6398,8 @@ impl Broker {
                                     if let Some(job) = guard.jobs.get_mut(job_id) {
                                         job.tool_turns = next_turn;
                                         job.attempt = 1;
+                                        job.error_code = None;
+                                        job.error_detail = None;
                                         job.delimiter_nonce = next_nonce.clone();
                                         for af in &applied_badges {
                                             if !job.applied_files.contains(af) {

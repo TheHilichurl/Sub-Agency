@@ -243,7 +243,7 @@ async fn connect_or_autostart_pipe(
                 if tokio::time::Instant::now() >= deadline {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("Timed out waiting for Sub-Agents_Bridge pipe {pipe_name}"),
+                        format!("Timed out waiting for OrbitAgents pipe {pipe_name}"),
                     ));
                 }
                 tokio::time::sleep(tokio::time::Duration::from_millis(70)).await;

@@ -570,7 +570,7 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   const { readFileSync } = await import("node:fs");
   const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "4.0.6");
+  assert.equal(manifest.version, "4.1.0");
   const protocolSrc = readFileSync(new URL("../src/shared/protocol.ts", import.meta.url), "utf8");
   assert.ok(
     protocolSrc.includes(`EXTENSION_VERSION = "${manifest.version}"`),
@@ -941,4 +941,20 @@ screenshot click desktop gui`;
   const parsedOps = parseWorkerResponse(mangledOps, "job_u1", "bbx_12345678");
   assert.equal(parsedOps.kind, "ops");
   assert.ok(parsedOps.opsXml.includes('const SVG_NS = "http://www.w3.org/2000/svg";'), `Expected unwrapped SVG_NS, got: ${parsedOps.opsXml}`);
+});
+
+test("v4.1.0 buildWorkerPrompt includes CDATA guidance for JS/TS/Shell template literals with $", () => {
+  const prompt = buildWorkerPrompt("job_v410", "bbx_41004100", "Build static/app.js with template literals", {
+    crudEnabled: true,
+    isOrchestrator: false,
+    writeFiles: ["static/**"],
+  });
+  assert.ok(prompt.includes("<![CDATA[...]]>"), "Expected CDATA guidance in worker prompt");
+  const orchPrompt = buildWorkerPrompt("job_v410o", "bbx_41004101", "Build app", {
+    crudEnabled: true,
+    isOrchestrator: true,
+    writeFiles: ["**"],
+    availableSubWorkers: 3,
+  });
+  assert.ok(orchPrompt.includes("<![CDATA[...]]>"), "Expected CDATA guidance in orchestrator prompt");
 });

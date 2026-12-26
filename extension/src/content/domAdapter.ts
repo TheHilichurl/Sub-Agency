@@ -3579,8 +3579,14 @@ export function extractResponsePreservingCode(root: HTMLElement): string {
         if (insideOpenXml) {
           const restored = rawTex
             .replace(/\\text\{([^}]*)\}/g, "$1")
+            .replace(/\\(?:left|right)\s*\|/g, "|")
+            .replace(/\\Vert(?:\{\}|(?![a-zA-Z]))/g, "||")
             .replace(/\\(?:vert|mid)\{\}/g, "|")
             .replace(/\\(?:vert|mid)(?![a-zA-Z])/g, "|")
+            .replace(/\\lbrace(?:\{\}|(?![a-zA-Z]))/g, "{")
+            .replace(/\\rbrace(?:\{\}|(?![a-zA-Z]))/g, "}")
+            .replace(/\\setminus(?:\{\}|(?![a-zA-Z]))/g, "\\")
+            .replace(/\\sim(?:\{\}|(?![a-zA-Z]))/g, "~")
             .replace(/\\_/g, "_")
             .replace(/\\\{/g, "{")
             .replace(/\\\}/g, "}")

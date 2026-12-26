@@ -2410,19 +2410,57 @@ class OrbitChatSession {
                 }
               });
           } else {
-            const toastBtns = changedCount > 0 ? ["Open Chat", "Review Diff"] : ["Open Chat"];
-            void vscode.window
-              .showInformationMessage(`✨ OrbitAgents hoàn thành: ${detailStr}`, ...toastBtns)
-              .then((choice) => {
-                if (choice === "Review Diff" && fileDiffs.length > 0) {
-                  void this.handleOpenDiff(fileDiffs[0]);
-                } else if (choice === "Open Chat") {
-                  if (this._panel) this._panel.reveal();
-                  else void vscode.commands.executeCommand("orbitagents.chatView.focus");
+            // v4.1.0 Honest Completion Toast: do NOT show green celebration when 0 files were modified
+            // and the task plan remained incomplete or the model emitted a policy refusal!
+            const latestPlanStep = [...capturedSteps]
+              .reverse()
+              .find((s) => s && s.stage === "plan_update" && s.detail);
+            let hasIncompletePlan = false;
+            if (latestPlanStep) {
+              try {
+                const parsedPlan = JSON.parse(String(latestPlanStep.detail));
+                if (
+                  Array.isArray(parsedPlan) &&
+                  parsedPlan.length > 0 &&
+                  parsedPlan.some((p) => String(p?.status || "").toLowerCase() !== "done")
+                ) {
+                  hasIncompletePlan = true;
                 }
-              });
-            if (uiPrefs.notifySound !== false) {
-              this._post({ type: "playCompletionChime" });
+              } catch {}
+            }
+            const trimmedMd = String(combinedMarkdown || "").trim();
+            const isPolicyRefusal =
+              changedCount === 0 &&
+              trimmedMd.length > 0 &&
+              trimmedMd.length < 700 &&
+              /(?:cannot fulfill|can't fulfill|cannot assist|unable to assist|as an ai|as a language model|không thể hỗ trợ|không thể đáp ứng|là một mô hình ngôn ngữ|tôi không thể tạo)/i.test(
+                trimmedMd
+              );
+            if (changedCount === 0 && (hasIncompletePlan || isPolicyRefusal)) {
+              const reasonLabel = isPolicyRefusal ? "Model từ chối yêu cầu" : "Chưa hoàn tất kế hoạch";
+              void vscode.window
+                .showWarningMessage(`⚠️ OrbitAgents dừng sớm (${reasonLabel}): ${detailStr}`, "Open Chat")
+                .then((choice) => {
+                  if (choice === "Open Chat") {
+                    if (this._panel) this._panel.reveal();
+                    else void vscode.commands.executeCommand("orbitagents.chatView.focus");
+                  }
+                });
+            } else {
+              const toastBtns = changedCount > 0 ? ["Open Chat", "Review Diff"] : ["Open Chat"];
+              void vscode.window
+                .showInformationMessage(`✨ OrbitAgents hoàn thành: ${detailStr}`, ...toastBtns)
+                .then((choice) => {
+                  if (choice === "Review Diff" && fileDiffs.length > 0) {
+                    void this.handleOpenDiff(fileDiffs[0]);
+                  } else if (choice === "Open Chat") {
+                    if (this._panel) this._panel.reveal();
+                    else void vscode.commands.executeCommand("orbitagents.chatView.focus");
+                  }
+                });
+              if (uiPrefs.notifySound !== false) {
+                this._post({ type: "playCompletionChime" });
+              }
             }
           }
         }
@@ -5539,7 +5577,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
         <span id="qpFill" class="qp-fill"></span>
         <span id="qpText" class="qp-text">--%</span>
       </button>
-      <span id="verTag" class="ver-tag">v4.0.6${winBadge}</span>
+      <span id="verTag" class="ver-tag">v4.1.0${winBadge}</span>
       <button id="bgPill" class="bg-pill" title="Active background processes (click to stop all)"></button>
       <span id="convTitle" class="conv-title"></span>
     </div>
@@ -5577,7 +5615,7 @@ function buildChatWebviewHtml(isWindow, windowNumber) {
     <button id="menuRefresh"><span>Refresh Status</span></button>
     <button id="menuClearHist"><span>Clear History</span></button>
     <div class="more-sep"></div>
-    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v4.0.6</span></div>
+    <div class="pop-hdr" style="padding:3px 9px;"><span id="menuVerNote">OrbitAgents v4.1.0</span></div>
   </div>
 
   <!-- Floating Orchestrator & Per-Profile Model Settings Popup -->
