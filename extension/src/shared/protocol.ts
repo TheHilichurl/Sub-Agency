@@ -2,7 +2,7 @@ export const NATIVE_HOST_NAME = "com.blindbox.broker";
 export const PINNED_EXTENSION_ID = "bbedopggmiinphanmhaojfgjkchhpjbn";
 export const MAX_SAFE_JSON_BYTES = 700_000;
 export const CHUNK_SIZE_BYTES = 450_000;
-export const EXTENSION_VERSION = "4.0.0";
+export const EXTENSION_VERSION = "4.0.6";
 
 export type SlotState =
   | "OFFLINE"

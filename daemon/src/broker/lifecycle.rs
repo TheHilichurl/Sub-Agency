@@ -162,9 +162,12 @@ fn sort_slot_drain_one_by_one(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     // Within Tier 0, stick to the currently draining account (warm Idle tab / most-recently-dispatched)
     // until it dips into the soft cushion, then roll over to another Tier 0 account. If all accounts
     // are below cushion, gracefully fall back through Tiers 1 -> 2 -> 3 without ever blocking!
+    let is_react = |s: &SlotRuntime| slot_engine_speed_tier(s) >= 2;
     is_exhausted(a)
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
+        .then_with(|| slot_in_cooldown(a, now).cmp(&slot_in_cooldown(b, now)))
+        .then_with(|| is_react(a).cmp(&is_react(b)))
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
         .then_with(|| slot_engine_speed_tier(a).cmp(&slot_engine_speed_tier(b)))
         .then_with(|| slot_quota_buffer_tier(a).cmp(&slot_quota_buffer_tier(b)))
@@ -182,12 +185,16 @@ fn sort_slot_drain_one_by_one(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
 fn sort_slot_round_robin(a: &SlotRuntime, b: &SlotRuntime) -> Ordering {
     let now = Utc::now();
     let is_offline = |s: &SlotRuntime| s.state == SlotState::Offline;
+    let is_react = |s: &SlotRuntime| slot_engine_speed_tier(s) >= 2;
     is_exhausted(a)
         .cmp(&is_exhausted(b))
         .then_with(|| is_auto_fallback_or_free(a).cmp(&is_auto_fallback_or_free(b)))
         // v3.9.0 Connected-First Priority: ALWAYS use already-connected (`Idle`/`Hibernated`) Chrome
         // profiles BEFORE cold-launching `Offline` profiles (prevents 18s wake-timeout stalls!).
         .then_with(|| is_offline(a).cmp(&is_offline(b)))
+        .then_with(|| slot_in_cooldown(a, now).cmp(&slot_in_cooldown(b, now)))
+        // v4.0.4 Classic-over-React Guard: any ready (non-cooldown) Classic slot ALWAYS beats React!
+        .then_with(|| is_react(a).cmp(&is_react(b)))
         // v1.1.3 Slot Health Scoring: strongly prefer healthy profiles over recently-failing/cooling-down ones!
         .then_with(|| health_penalty_tier(a, now).cmp(&health_penalty_tier(b, now)))
         .then_with(|| a.consecutive_failures.cmp(&b.consecutive_failures))

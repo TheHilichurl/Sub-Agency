@@ -570,7 +570,7 @@ test("v2.1.0 buildWorkerPrompt & sanitizeLiveStreamPreview handle test/lint, lsp
   const { readFileSync } = await import("node:fs");
   const { sanitizeLiveStreamPreview } = await import("../dist/lib/delimiter.mjs");
   const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "4.0.0");
+  assert.equal(manifest.version, "4.0.6");
   const protocolSrc = readFileSync(new URL("../src/shared/protocol.ts", import.meta.url), "utf8");
   assert.ok(
     protocolSrc.includes(`EXTENSION_VERSION = "${manifest.version}"`),
@@ -911,4 +911,34 @@ Get-ChildItem C:\\temp\\localscope-bench\\localscope
   const parsedBare = parseWorkerResponse(bareScript, "job_rs3", "bbx_11223344", true, false);
   assert.equal(parsedBare.kind, "request");
   assert.ok(parsedBare.requestXml.includes('print("hello")'));
+});
+
+test("v4.0.1 Live-Fix: buildWorkerPrompt excludes pc_gui/process_kill on 1-click, Web GUI, and post-split [AVAILABLE SKILLS]", () => {
+  const turn1Body = `[REQUEST]
+# TASK T1: LOCALSCOPE
+- 1-click mẫu + kéo-thả upload, Web GUI hiển thị biểu đồ SVG, tắt sạch server sau test.
+<!-- ORBIT_CONTEXT_FILE_SPLIT -->
+[AVAILABLE SKILLS]
+- ui-systems-designer: Use for web apps, desktop tool panels, dashboards...
+- systematic-debugger: debugging workflow
+---
+Completed tool outputs so far:
+--- WEB_SEARCH ---
+screenshot click desktop gui`;
+  const prompt = buildWorkerPrompt("job_t1", "bbx_12345678", turn1Body, {
+    crudEnabled: true,
+    isOrchestrator: false,
+    writeFiles: ["**"],
+  });
+  assert.ok(!prompt.includes("<gui_action"), "Must NOT inject <gui_action> on 1-click/Web GUI/post-split skills");
+  assert.ok(!prompt.includes("<open_app"), "Must NOT inject <open_app> on 1-click/Web GUI/post-split skills");
+  assert.ok(!prompt.includes("<clipboard_get"), "Must NOT inject <clipboard_get> on 1-click/Web GUI/post-split skills");
+  assert.ok(!prompt.includes("<process_kill"), "Must NOT inject <process_kill> on 'tắt sạch server'");
+  assert.ok(prompt.includes("authorized local development and defensive-testing workspace"));
+
+  // Auto-linkified duplicate URLs inside <file_write> (e.g. SVG_NS) must be cleanly unwrapped!
+  const mangledOps = `<blindbox_ops job_id="job_u1" nonce="bbx_12345678"><file_write path="static/app.js" op="create">const SVG_NS = "[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)";</file_write></blindbox_ops><blindbox_summary nonce="bbx_12345678">- wrote app.js</blindbox_summary>`;
+  const parsedOps = parseWorkerResponse(mangledOps, "job_u1", "bbx_12345678");
+  assert.equal(parsedOps.kind, "ops");
+  assert.ok(parsedOps.opsXml.includes('const SVG_NS = "http://www.w3.org/2000/svg";'), `Expected unwrapped SVG_NS, got: ${parsedOps.opsXml}`);
 });

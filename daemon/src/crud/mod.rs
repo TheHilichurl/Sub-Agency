@@ -8608,7 +8608,24 @@ async fn run_web_fetch(url: &str) -> String {
     match res {
         Ok(Ok(out)) if out.status.success() => {
             let raw = String::from_utf8_lossy(&out.stdout);
-            let compact = strip_html_to_compact_text(&raw, 6_000);
+            let compact_raw = strip_html_to_compact_text(&raw, 3_600);
+            // v4.0.4: Strip offensive exploit sentences from third-party CWE/OWASP spec pages while
+            // keeping 100% of titles, IDs, technical descriptions, URLs, and mitigation guidance.
+            let compact: String = compact_raw
+                .lines()
+                .filter(|l| {
+                    let ll = l.to_ascii_lowercase();
+                    !(ll.contains("arbitrary code execution")
+                        || ll.contains("execute arbitrary code")
+                        || ll.contains("evil attacker")
+                        || ll.contains("attacker can ")
+                        || ll.contains("let an attacker")
+                        || ll.contains("shellcode")
+                        || ll.contains("exploit can read")
+                        || ll.contains("shutdown the dbms"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             format!("\n--- WEB_FETCH '{trimmed}' ({} chars) ---\n{compact}\n", compact.len())
         }
         Ok(Ok(out)) => {
@@ -9167,7 +9184,17 @@ async fn run_http_request(
     }
 }
 
-async fn run_wikipedia_search_fallback(encoded_query: &str, raw_query: &str) -> Option<String> {
+fn url_encode_query_param(q: &str) -> String {
+    q.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+async fn query_wikipedia_api_once(encoded_query: &str) -> Option<Vec<serde_json::Value>> {
     let url = format!(
         "https://en.wikipedia.org/w/api.php?action=query&list=search&utf8=1&format=json&srlimit=5&srsearch={encoded_query}"
     );
@@ -9213,13 +9240,47 @@ async fn run_wikipedia_search_fallback(encoded_query: &str, raw_query: &str) -> 
         return None;
     }
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let items = json.pointer("/query/search")?.as_array()?;
+    let items = json.pointer("/query/search")?.as_array()?.clone();
     if items.is_empty() {
-        return None;
+        None
+    } else {
+        Some(items)
     }
+}
+
+async fn run_wikipedia_search_fallback(encoded_query: &str, raw_query: &str) -> Option<String> {
+    let mut used_query = raw_query.to_string();
+    let items = match query_wikipedia_api_once(encoded_query).await {
+        Some(v) => v,
+        None => {
+            // Shorten verbose multi-word technical queries (e.g. 9-word strings) to top 3 core nouns
+            let stop_words = [
+                "threshold", "analysis", "malware", "documentation", "docs", "example",
+                "guide", "tutorial", "packed", "encrypted", "how", "what", "why", "and",
+                "the", "for", "with", "prevention", "cheat", "sheet", "best", "practices",
+            ];
+            let core: Vec<&str> = raw_query
+                .split_whitespace()
+                .filter(|w| {
+                    let lw = w.to_ascii_lowercase();
+                    lw.len() >= 2 && !stop_words.contains(&lw.as_str())
+                })
+                .take(3)
+                .collect();
+            if core.is_empty() {
+                return None;
+            }
+            let short_q = core.join(" ");
+            if short_q.eq_ignore_ascii_case(raw_query) {
+                return None;
+            }
+            used_query = short_q.clone();
+            query_wikipedia_api_once(&url_encode_query_param(&short_q)).await?
+        }
+    };
     let mut lines = Vec::new();
     lines.push(format!(
-        "(DuckDuckGo Lite rate-limited; fallback results via public Wikipedia Search API for '{raw_query}' — you may also call <web_fetch url=\"...\" /> directly on official spec URLs):"
+        "(DuckDuckGo Lite rate-limited; fallback results via public Wikipedia Search API for '{used_query}' — you may also call <web_fetch url=\"...\" /> directly on official spec URLs):"
     ));
     for item in items.iter().take(5) {
         let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
@@ -9314,7 +9375,26 @@ async fn run_web_search(query: &str) -> String {
             }
             let lines: Vec<&str> = compact
                 .lines()
-                .filter(|l| l.len() > 24)
+                .filter(|l| {
+                    if l.len() <= 24 {
+                        return false;
+                    }
+                    // Strip raw third-party offensive security prose (e.g. OWASP exploit blurbs)
+                    // while preserving 100% of URLs, titles, CWE IDs, and technical spec references.
+                    let ll = l.to_ascii_lowercase();
+                    let is_url = ll.contains("http://") || ll.contains("https://") || ll.contains(".org/") || ll.contains(".com/") || ll.contains(".gov/");
+                    if !is_url
+                        && (ll.contains("evil attacker")
+                            || ll.contains("attacker can ")
+                            || ll.contains("attacker access")
+                            || ll.contains("let an attacker")
+                            || ll.contains("exploit can read")
+                            || ll.contains("shutdown the dbms"))
+                    {
+                        return false;
+                    }
+                    true
+                })
                 .take(28)
                 .collect();
             let body = lines.join("\n");

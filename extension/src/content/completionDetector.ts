@@ -1581,7 +1581,7 @@ export async function waitForCompletion(
         // When Gemini 4 React/StyleX `executeGraphqlStream` stops delivering new wire bytes with 0
         // answer chars (either never streamed OR froze mid-thinking after a burst — e.g. 548KB frozen
         // for 180s+ while DOM spinner ticks every 30s), fail over cleanly instead of hanging 720s!
-        const deadGqlSocketLimitMs = opts.isUltraDeepThinking ? 260_000 : 150_000;
+        const deadGqlSocketLimitMs = opts.isUltraDeepThinking ? 220_000 : 140_000;
         const deadGqlMidThinkLimitMs = opts.isUltraDeepThinking ? 180_000 : 110_000;
         const deadGraphqlSocket =
           genActive &&
@@ -1594,9 +1594,9 @@ export async function waitForCompletion(
             now - lastAnyDomMutationAt >= 60_000 &&
             now - genLastByteAt >= deadGqlSocketLimitMs &&
             now - startedAt >= deadGqlSocketLimitMs) ||
-            (netThinkingChars > 0 &&
-              now - genLastByteAt >= deadGqlMidThinkLimitMs &&
-              now - lastSubstantiveSignalAt >= deadGqlMidThinkLimitMs));
+            (now - genLastByteAt >= deadGqlMidThinkLimitMs &&
+              now - lastSubstantiveSignalAt >= deadGqlMidThinkLimitMs &&
+              now - startedAt >= deadGqlMidThinkLimitMs));
         // v4.0.0 Dead Classic Angular `processSession` Zombie Fast-Fail:
         // When Gemini Classic returns only the initial 152-267B conversation ACK over `processSession`
         // (`netBytes <= 1_024`) and NEVER mounts `<model-response>` (`mr=0`) or streams thinking/answer
@@ -1606,7 +1606,7 @@ export async function waitForCompletion(
         // legitimate deep thinking while cutting dead zombie hangs by ~9 minutes.
         const deadProcessSessionLimitMs =
           opts.deadProcessSessionLimitMs ??
-          (opts.isUltraDeepThinking ? 240_000 : opts.isDeepThinking ? 110_000 : 65_000);
+          (opts.isUltraDeepThinking ? 240_000 : opts.isDeepThinking ? 150_000 : 90_000);
         const deadProcessSessionSocket =
           opts.netTap !== undefined &&
           !netDone &&

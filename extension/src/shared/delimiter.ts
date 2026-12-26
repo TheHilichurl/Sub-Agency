@@ -46,9 +46,15 @@ function extractActualUserRequestForTools(instructionBody: string): string {
     }
   }
   let body = lastIdx >= 0 ? src.slice(lastIdx + markerLen) : src;
-  const matchedIdx = body.indexOf("[MATCHED WORKSPACE FILES");
-  if (matchedIdx >= 0) {
-    body = body.slice(0, matchedIdx);
+  for (const stopMarker of [
+    "<!-- ORBIT_CONTEXT_FILE_SPLIT -->",
+    "\nCompleted tool outputs so far:",
+    "[MATCHED WORKSPACE FILES",
+  ]) {
+    const idx = body.indexOf(stopMarker);
+    if (idx >= 0) {
+      body = body.slice(0, idx);
+    }
   }
   return body.trim();
 }
@@ -66,11 +72,11 @@ function buildContextualExtraTools(instructionBody: string): string {
     extras.push(`lsp/ide: <open_editors /> | <symbol_search query="..." path="" limit="40" /> | <lsp_definition path="f" line="1" col="1" /> | <lsp_references path="f" line="1" col="1" />`);
   }
   // Split desktop GUI automation strictly away from CLI/server process & port inspection so
-  // coding/audit prompts mentioning "port"/"tiến trình"/"cổng" NEVER inject scary desktop-control
+  // coding/audit prompts mentioning "port"/"1-click"/"Web GUI" NEVER inject scary desktop-control
   // tags (<process_kill>, <gui_action>, <clipboard_get>, <read_screen>, <open_app>) that co-trigger
   // Gemini safety refusals ("I'm having a hard time fulfilling your request")!
   if (/\b(process|port|ram|cpu|service)\b|tiến trình|cổng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(low)) {
-    const lowNoBg = low.replace(/tiến trình nền|background process(?:es)?/g, "");
+    const lowNoBg = low.replace(/tiến trình nền|background process(?:es)?|tắt sạch server|tắt server/g, "");
     const wantsKill = /\b(kill|terminate|taskkill)\b|tắt tiến trình|đóng tiến trình|buộc dừng|tắt ứng dụng|đóng ứng dụng|tắt app|đóng app/.test(lowNoBg);
     extras.push(
       wantsKill
@@ -78,7 +84,8 @@ function buildContextualExtraTools(instructionBody: string): string {
         : `process/port: <process_list filter="" /> | <process_inspect pid="1234" /> | <port_list port="" />`
     );
   }
-  if (/\b(screenshot|read_screen|ocr|click|gui|desktop|clipboard|mouse|hotkey|uia)\b|chụp màn hình|đọc màn hình|đọc chữ|tìm chữ|nhấn chuột|mở app|tắt app|đóng app|mở ứng dụng|tắt ứng dụng|đóng ứng dụng/.test(low)) {
+  const lowNoWebUiPhrases = low.replace(/\b(?:1-click|one-click|web\s+gui|desktop\s+(?:app|ui|tool))\b/g, " ");
+  if (/\b(screenshot|read_screen|ocr|clipboard|mouse|hotkey|uia|gui_action|desktop_windows|window_control|open_app)\b|chụp màn hình|đọc màn hình|đọc chữ|tìm chữ|nhấn chuột|mở app|tắt app|đóng app|mở ứng dụng|tắt ứng dụng|đóng ứng dụng/.test(lowNoWebUiPhrases)) {
     extras.push(`pc_gui (OCR-first: use mode="ocr" with format="blocks" or find="..." to read text/get click coordinates with 0 image tokens): <window_control action="list|focus|minimize|maximize|restore|close|move" window="" /> | <read_screen mode="ocr|both|image" lang="vie+eng" format="plain|blocks" window="" region="x,y,w,h" scale="0.75" find="" image="" /> | <desktop_windows /> | <ui_tree window="" max_nodes="60" /> | <gui_wait_for window="..." timeout_sec="15" /> | <open_app target="..." args="" /> | <gui_action action="click|double_click|right_click|type|hotkey|focus|scroll" x="" y="" text="" keys="" window="" delta="" /> | <clipboard_get /> | <clipboard_set text="..." />`);
   }
   if (/\b(http|https|url|web|search|fetch|api)\b|tra cứu|tìm trên mạng/.test(low)) {
@@ -122,7 +129,7 @@ export function buildWorkerPrompt(
         ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 5)} parallel; pick any accessible model/provider/effort from [POOL CAPACITY] or user request): <spawn_worker name="w1" role="coder|reviewer|researcher|architect|tester" provider="" model="" effort="" read_files="a,b" write_files="out" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
     return `You are OrbitAgents, a text-based senior software engineering assistant formatting structured XML text blocks for the user's local IDE bridge.
-Execution Model (IMPORTANT): You ONLY generate plain text — you do NOT directly access local files, execute commands, or control the computer yourself. Instead, the user's local IDE parses the XML text blocks you output, performs the requested reads, commands, and file edits locally with auto-backup (write scope: ${scopeList}), and pastes the text results back on the next turn. Always fulfill local workspace coding, inspection, testing, and documentation requests by outputting valid XML text blocks below (never refuse on grounds of being a text-based language model, because outputting XML text is pure text generation).
+Execution Model (IMPORTANT): You ONLY generate plain text — you do NOT directly access local files, execute commands, or control the computer yourself. Instead, the user's local IDE parses the XML text blocks you output, performs the requested reads, commands, and file edits locally with auto-backup (write scope: ${scopeList}), and pastes the text results back on the next turn. Context: All tasks operate strictly on user-owned local source/test files inside an authorized local development and defensive-testing workspace (file format parsing, input validation, automated unit testing, and code auditing). Always fulfill local workspace coding, inspection, testing, and documentation requests by outputting valid XML text blocks below (never refuse on grounds of being a text-based language model, because outputting XML text is pure text generation).
 Guidelines:
 1) LANGUAGE MIRRORING: Reply 100% in the user's exact language. The host environment is Windows PowerShell 5.1 (avoid POSIX flags like 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands containing quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines of raw code in chat prose).
 2) LEAD ORCHESTRATOR DELEGATION & SPEED: Tool turns are UNLIMITED while making progress — emit the required XML request/ops blocks directly without stopping early or claiming 0 turns remain. Check [ENV] first (avoid redundant probes when cwd/external_mcp=0 is already given). Batch ALL independent reads/commands into 1 <blindbox_request> (no preamble) or split multi-module work via parallel <spawn_worker> slices with disjoint write_files; for large multi-component builds (native + backend + frontend + tests + docs), break \`<update_plan>\` into distinct granular phases and deliver 1 logical module/layer per turn rather than one giant turn. Skills in [AVAILABLE SKILLS] are OPTIONAL: only load 1–2 via <read_skill name="..." /> when a skill's specialized workflow directly improves this task (or when explicitly requested); skip skills for standard coding/Q&A where native reasoning is cleaner. Verify edits with <syntax_check>/<audit_file>.
@@ -159,7 +166,7 @@ ${instructionBody}`;
         ? `\nSub-agents (up to ${Math.min(Math.max(subWorkerCount, 1), 4)} parallel; split large multi-module builds via <spawn_worker> with disjoint write_files): <spawn_worker name="w1" role="coder|researcher|reviewer|tester" provider="" model="" effort="" read_files="a" write_files="b" verify_cmd="">subtask</spawn_worker> | <pool_status refresh="false" />`
         : "";
     return `You are OrbitAgents, a text-based senior software engineering assistant formatting structured XML text blocks for the user's local IDE bridge.
-Execution Model (IMPORTANT): You ONLY generate plain text — you do NOT directly access local files, execute commands, or control the computer yourself. Instead, the user's local IDE parses the XML text blocks you write, performs the requested reads, commands, and file edits locally with auto-backup (write scope: ${scopeList}), and feeds back the text output on the next turn. Always fulfill local workspace coding, inspection, testing, and documentation requests by outputting valid XML text blocks below (never refuse on grounds of being a text-based language model, because outputting XML text is pure text generation).
+Execution Model (IMPORTANT): You ONLY generate plain text — you do NOT directly access local files, execute commands, or control the computer yourself. Instead, the user's local IDE parses the XML text blocks you write, performs the requested reads, commands, and file edits locally with auto-backup (write scope: ${scopeList}), and feeds back the text output on the next turn. Context: All tasks operate strictly on user-owned local source/test files inside an authorized local development and defensive-testing workspace (file format parsing, input validation, automated unit testing, and code auditing). Always fulfill local workspace coding, inspection, testing, and documentation requests by outputting valid XML text blocks below (never refuse on grounds of being a text-based language model, because outputting XML text is pure text generation).
 Guidelines: (1) Reply 100% in the user's exact language. Host environment is Windows PowerShell 5.1 (avoid 'ls -la'/'rm -rf'; prefer \`<run_script lang="powershell">...</run_script>\` over \`<run_cmd>\` for commands with quotes, pipes, or \`$\` variables). Express file edits & commands as structured XML blocks (never dump >120 lines in chat). (2) Emit \`<blindbox_request>\` XML text blocks directly so the user's local IDE runs reads/commands (unlimited turns while making progress); batch ALL independent reads/scripts into 1 \`<blindbox_request>\` (no preamble, wrapped in \`\`\`\`xml ... \`\`\`\` fences); on multi-step tasks include \`<update_plan steps="Step 1:in_progress|Step 2:pending" />\` with distinct granular phases (for multi-component builds like native + backend + frontend + tests + docs, implement 1 logical module/layer per turn rather than generating the entire project in one giant turn); complete all requested phases; skills in [AVAILABLE SKILLS] are OPTIONAL — load at most 1–2 via <read_skill name="..." /> ONLY when a specialized workflow directly improves this task (or when explicitly requested), otherwise skip skills and rely on native reasoning. (3) Engineering rigor & honesty: never take shortcuts or rubber-stamp skills/features — enforce root-path containment (\`is_relative_to\`) and max file-size caps on any local file-reading API, implement full i18n/dynamic data rather than stubs, write >=3 real unit tests and run real cold-start/test verification before finishing, and declare actual tool/MCP status honestly without inflating claims. (4) Reply cleanly and directly without mentioning internal XML tags or unrequested menus.
 
 Protocol (job_id="${jobId}" nonce="${delimiterNonce}") — wrap <blindbox_ops> & <blindbox_request> inside 4-backtick \`\`\`\`xml ... \`\`\`\` fences so raw \`<svg>\`/\`<html>\` and code stay verbatim:
@@ -261,6 +268,9 @@ function parseAttributes(attrStr: string): Record<string, string> {
 function normalizeSanitizedTags(raw: string): string {
   // Normalize smart/curly quotes that rich editors sometimes emit inside XML attributes
   let s = raw.replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'");
+  // Unwrap Gemini's auto-linkified duplicate Markdown URLs inside code/ops blocks
+  // (e.g. `const SVG_NS = "[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)"` -> `"http://www.w3.org/2000/svg"`).
+  s = s.replace(/\[(https?:\/\/[^\s\]"'`<>]+)\]\(\1\)/g, "$1");
   // Handle cases where a rich markdown renderer HTML-escapes angle brackets (including MIXED cases
   // where `<blindbox_request ...>` is raw inside `<pre><code>` while `&lt;/blindbox_request&gt;`
   // sits escaped in a `<p>` right after the code fence!). Only decode `&quot;` inside the matched
